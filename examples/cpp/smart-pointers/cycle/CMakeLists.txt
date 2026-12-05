@@ -1,0 +1,2 @@
+lld_add_test(smart_cycle_tests SOURCES test_reading_group.cpp)
+target_include_directories(smart_cycle_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

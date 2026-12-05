@@ -1,0 +1,738 @@
+---
+title: State
+description: When what an object may do depends on its stage in a lifecycle, give each stage its own class (or value) that holds only that stage's data and allows only that stage's events. Shown with a C++ document review workflow in three designs (an enum and a switch, state objects, and std::variant), with the lifetime trap of a state that replaces itself.
+pageId: PAT-20
+section: patterns
+difficulty: intermediate
+prerequisites: [MOD-10, PAT-00]
+concepts:
+  [
+    state pattern,
+    context and state objects,
+    state-specific data,
+    transition returned as a value,
+    std::variant state machine,
+    impossible states,
+  ]
+related: [MOD-10, PAT-21, PAT-27, ADV-04, CS-02, MOD-06, CPP-07]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. State is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The document-workflow example is original (examples/patterns/state/document-workflow); the enum-and-switch version, the state-object version, and the std::variant version are compiled, run, and compared by one function template. The self-replacing state in the warning callout was compiled separately with g++ and clang++ and run under AddressSanitizer (g++), which reported a heap-use-after-free; it is not part of the example. The exercise answer is a design outline, not compiled code.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem State solves, shown before the pattern is named: an
+  object whose allowed operations **and data** depend on its stage in a
+  lifecycle.
+- How to decide which data members belong to the **whole object** and
+  which belong to **one stage**.
+- The parts of the pattern: the **context**, the **state interface**,
+  and one **concrete state** per stage.
+- A safe C++ way to change state: each event **returns** the next state,
+  and the context replaces the old one afterwards.
+- A second C++ form, `std::variant`, and how to choose between it, state
+  objects, and a plain `enum` with a `switch`.
+
+<Callout kind="prerequisite">
+
+This page assumes you can read a state diagram and turn a small one
+into an `enum class` and a `switch`, as taught in
+[state machine diagrams](/modeling/state-diagrams/), and that you know
+`std::unique_ptr` from [smart pointers](/cpp/smart-pointers/). The
+patterns overview, [how to study design patterns](/patterns/), explains
+how pattern pages are laid out.
+
+</Callout>
+
+## The problem
+
+A company keeps its staff guides in a small publishing tool. A guide
+goes through review before anyone can read it.
+
+**Requirements:**
+
+1. **FR-1** A new document is a **draft**. Only a draft can be edited.
+2. **FR-2** The author **submits** a draft for review. An empty document
+   cannot be submitted.
+3. **FR-3** In review, reviewers **approve** it. The author cannot
+   approve their own document, and nobody can approve twice in the same
+   review. With **two** approvals, the document is **published**, and
+   its version number goes up by one.
+4. **FR-4** A reviewer can **reject** it with a reason. It goes back to
+   draft, and the author sees the reason until they submit again. The
+   next review starts from **zero** approvals.
+5. **FR-5** A published document can be **revised** (back to draft,
+   same version) or **archived**. A draft can also be archived. An
+   archived document allows nothing.
+6. **FR-6** Any event not allowed in the current stage is refused with
+   an error that names the event and the stage.
+
+<Diagram
+  id="state-document-lifecycle"
+  kind="state"
+  caption="The document's stages, with each event, guard, and action"
+  code={`stateDiagram-v2
+  [*] --> Draft : create
+  Draft --> Draft : edit
+  Draft --> InReview : submit [content not empty]
+  InReview --> InReview : approve [fewer than 2 approvals]
+  InReview --> Published : approve [second approval] / version + 1
+  InReview --> Draft : reject / keep the reason
+  Published --> Draft : revise
+  Draft --> Archived : archive
+  Published --> Archived : archive
+  Archived --> [*]`}
+>
+A document is created as a draft. Editing a draft keeps it a draft.
+Submitting a draft whose content is not empty moves it to in review. In
+review, an approval that leaves fewer than 2 approvals keeps it in
+review; the second approval moves it to published and adds one to the
+version. Rejecting it in review moves it back to draft and keeps the
+reason. Revising a published document moves it to draft. Archiving
+moves a draft or a published document to archived, which is final. Any
+event not shown for a stage is refused.
+</Diagram>
+
+The same rules as a table: every stage against every event. A blank
+cell would be a rule nobody decided, so every cell is filled.
+
+| Event   | Draft                     | In review                                      | Published | Archived |
+| ------- | ------------------------- | ---------------------------------------------- | --------- | -------- |
+| edit    | change the content        | refuse                                         | refuse    | refuse   |
+| submit  | → in review, if not empty | refuse                                         | refuse    | refuse   |
+| approve | refuse                    | record; the second → published, version + 1    | refuse    | refuse   |
+| reject  | refuse                    | → draft, with the reason                       | refuse    | refuse   |
+| revise  | refuse                    | refuse                                         | → draft   | refuse   |
+| archive | → archived                | refuse                                         | → archived | refuse  |
+
+"Refuse" in the table means the FR-6 error. Three other errors are not
+about the stage at all, and they apply even where the event is allowed:
+an author approving or rejecting their own document, a reviewer
+approving twice, and submitting an empty document. Those are checks on
+the arguments or the content, made inside the stage that allows the
+event.
+
+**Where State shows up in requirements.** Listen for "**only** a draft
+can…", "**after** it is published, it cannot…", "**while** it is in
+review…", "it **goes back** to…". Each ties what is allowed to a stage
+in a lifecycle. In code, the signal is the same `switch (status_)`, or
+`if (status_ == …)`, at the top of most member functions, and data
+members whose comments say "meaningful only while…". State is one of
+the patterns that comes up most often, but most objects with a status
+are well served by the `enum` and `switch` that
+[the state diagram page](/modeling/state-diagrams/) teaches; the
+pattern is for when the stages grow their own data and behaviour.
+
+## The straightforward solution
+
+The first version stores the stage in an `enum class` and checks it in
+every event:
+
+<CodeFromExample example="patterns/state/document-workflow" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/state/document-workflow" file="before.cpp" region="before-review" />
+
+It works for most of the story, and it is easy to read. But look at the
+two data members at the bottom of the class. `approved_by_` means
+something only in review, and `feedback_` only in a draft. They exist
+in **every** stage, so every transition must remember to reset the ones
+that no longer apply. `submit` clears `feedback_`. Nothing clears
+`approved_by_`, as the comment in `reject` admits. This test pins the
+result:
+
+<CodeFromExample example="patterns/state/document-workflow" file="test_workflow.cpp" region="before-tests" />
+
+After a rejection, the next review starts with Ben's old approval
+already counted, so **one** new approval publishes the document. That
+breaks FR-3 and FR-4.
+
+The one-line fix is to clear `approved_by_` in `reject`. But the real
+cause is that the class allows **impossible states**: "a draft with
+approvals", "a published document with feedback". The type lets them
+exist, and only the discipline of every function stops them. Each new
+stage or new piece of stage data adds more combinations to get wrong.
+
+<Callout kind="trade-off" title="When the enum and the switch are the right design">
+
+If the stages carry **no data of their own** and each event is a line
+or two, keep the `enum class`. The loan in
+[the state diagram page](/modeling/state-diagrams/) is like that: four
+states, a handful of one-line rules, one class. A state pattern there
+would be more code for nothing. Move away from the `enum` when stages
+start to own data (as `approved_by_` does here), or when one stage's
+rules grow long enough to deserve their own class and tests.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+For each data member, ask: **in which stages does it mean something?**
+
+| Data member      | Meaningful in              | So it belongs to                     |
+| ---------------- | -------------------------- | ------------------------------------ |
+| title, author    | every stage                | the document                         |
+| content          | every stage (edited in draft only) | the document                 |
+| version          | every stage                | the document                         |
+| approvals so far | in review only             | **the in-review stage**              |
+| rejection reason | draft only                 | **the draft stage**                  |
+
+Then, for each event, ask: **whose rules decide it?**
+
+| Function                    | Its rules depend on | So it belongs to                                  |
+| --------------------------- | ------------------- | ------------------------------------------------- |
+| `edit`, `submit`            | being a draft       | the draft stage                                   |
+| `approve`, `reject`         | being in review     | the in-review stage                               |
+| `revise`                    | being published     | the published stage                               |
+| `archive`                   | draft or published  | those two stages                                  |
+| "refuse with a message"     | nothing             | written once, as the default for every stage      |
+| holding the current stage   | nothing             | the document                                      |
+
+The data and the rules of each stage go together. When a stage ends,
+its data should end with it. That is what the pattern arranges.
+
+## The pattern
+
+<Callout kind="good-solution" title="State, in one sentence">
+
+Give each stage of an object's lifecycle its own object, holding that
+stage's data and rules, and let the object delegate every event to its
+current stage, which says what the next stage is.
+
+</Callout>
+
+That is the <GlossaryTerm id="state-pattern">State pattern</GlossaryTerm>.
+
+| Role                | What it does                                                    | In this example                                 |
+| ------------------- | --------------------------------------------------------------- | ----------------------------------------------- |
+| **Context**         | The object callers use; holds the shared data and the current state | `Document`                                  |
+| **State interface** | One function per event; the default refuses                     | `DocumentState`                                 |
+| **Concrete states** | One per stage; allow their events and hold their own data       | `Draft`, `InReview`, `Published`, `Archived`    |
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="state-document-outline"
+  caption="The document holds the shared data and one state; each state holds only its own data"
+  code={`class Document final // the context
+- DocumentData data_; // title, author, content, version
+- std::unique_ptr<DocumentState> state_; // never null
++ void submit(); // and edit, approve, reject, revise, archive
++ std::string describe() const;
+- void move_to(std::unique_ptr<DocumentState> next); // private; stays if null
+interface DocumentState
++ virtual std::string_view name() const = 0;
++ virtual std::unique_ptr<DocumentState> approve(DocumentData& doc, const std::string& reviewer); // default: refuse
++ virtual std::unique_ptr<DocumentState> submit(DocumentData& doc); // default: refuse; and one per event
+class Draft final // a DocumentState
+- std::string feedback_; // why it was sent back
++ std::unique_ptr<DocumentState> submit(DocumentData& doc) override; // and edit, archive
+class InReview final // a DocumentState
+- std::set<std::string> approved_by_; // starts empty in every review
++ std::unique_ptr<DocumentState> approve(DocumentData& doc, const std::string& reviewer) override; // and reject
+class Published final // a DocumentState
++ std::unique_ptr<DocumentState> revise(DocumentData& doc) override; // and archive
+class Archived final // a DocumentState
++ std::string_view name() const override; // every event refused by default`}
+/>
+
+<Diagram
+  id="state-document-entities"
+  kind="flowchart"
+  caption="The document owns its data and exactly one state; four classes implement the state interface"
+  code={`flowchart TB
+  DOC["Document"] -->|owns| DD["DocumentData<br/>title, author, content, version"]
+  DOC -->|owns one| ST["DocumentState<br/>interface"]
+  DR["Draft<br/>feedback"] ==>|implements| ST
+  IR["InReview<br/>approved_by"] ==>|implements| ST
+  PB["Published"] ==>|implements| ST
+  AR["Archived"] ==>|implements| ST
+  ST -.->|"reads and updates, per event"| DD`}
+>
+A solid arrow means "owns", a dashed arrow means "uses", and a thick
+arrow means "implements". Document owns DocumentData (title, author,
+content, version) and owns one DocumentState. Draft (holding the
+feedback), InReview (holding approved_by), Published, and Archived each
+implement DocumentState. DocumentState has a dashed arrow to
+DocumentData labelled "reads and updates, per event".
+</Diagram>
+
+## The C++ implementation
+
+### The shared data
+
+<CodeFromExample example="patterns/state/document-workflow" file="document_data.hpp" region="data" />
+
+### The state interface: refuse by default
+
+<CodeFromExample example="patterns/state/document-workflow" file="document_state.hpp" region="state" />
+
+Three decisions are in this interface:
+
+- **Each event returns the next state**, or `nullptr` to stay. The state
+  decides **where** to go; the document does the moving. Why that
+  matters is explained in the next section.
+- **The events are virtual but not pure.** The default refuses the
+  event, so each state overrides only what it allows. `Archived`
+  overrides nothing but its name. FR-6's message is written once:
+
+<CodeFromExample example="patterns/state/document-workflow" file="document_state.cpp" region="refuse" />
+
+- **Each event receives the shared data as a parameter**, a
+  `DocumentData&`, instead of each state storing a pointer to the
+  document. A state then cannot outlive or dangle from the document it
+  serves, and it can be tested with a plain `DocumentData`.
+
+### The states
+
+<CodeFromExample example="patterns/state/document-workflow" file="states.hpp" region="states" />
+
+<CodeFromExample example="patterns/state/document-workflow" file="states.cpp" region="draft-impl" />
+
+<CodeFromExample example="patterns/state/document-workflow" file="states.cpp" region="review-impl" />
+
+<Walkthrough title="InReview::approve">
+
+`approve` either refuses, stays in review, or hands back a new state.
+
+1. **Refusals first.** If the reviewer is the author, or their name is
+   already in `approved_by_`, it throws `std::invalid_argument`. Nothing
+   has been changed yet, so a refused approval leaves the document as it
+   was.
+2. **Still short?** `approved_by_.size() + 1 < required_approvals` asks
+   whether, counting this approval, the review is still short of 2. If so,
+   the name is recorded and the function returns `nullptr`, which the
+   document reads as "stay in this state".
+3. **The last approval.** Otherwise this approval completes the review.
+   `std::make_unique<Published>()` creates the next state **first**; only
+   then is `doc.version` raised. If the allocation threw, the version would
+   be unchanged. The new state is returned, and the document destroys this
+   `InReview` after `approve` has returned.
+
+With Ana as the author, in one review:
+
+| Call               | `approved_by_` before | Check                    | Result                                       |
+| ------------------ | --------------------- | ------------------------ | -------------------------------------------- |
+| `approve("Ana")`   | empty                 | the author               | throws `std::invalid_argument`               |
+| `approve("Ben")`   | empty                 | 0 + 1 < 2 is true        | records Ben, returns `nullptr`               |
+| `approve("Ben")`   | Ben                   | already approved         | throws `std::invalid_argument`               |
+| `approve("Chen")`  | Ben                   | 1 + 1 < 2 is false       | version 0 to 1, returns a `Published` state |
+
+`reject` is shorter: after the author check, it returns a new `Draft`
+holding the reason. The approvals are never copied into it.
+
+</Walkthrough>
+
+The bug from the first version cannot happen here. `submit` creates a
+**new** `InReview`, and a new `InReview` has no approvals. `reject`
+creates a new `Draft` with the reason, and the `InReview` that held the
+approvals is destroyed when the document moves on. No function has to
+remember to reset anything.
+
+`approve` changes nothing until every check has passed, and on the
+last approval it creates the `Published` state **before** it raises the
+version. If `std::make_unique` threw `std::bad_alloc`, the document
+would be exactly as it was: in review, with the same approvals and the
+same version, so the reviewer can simply try again. (The last
+reviewer's name is not recorded, because the `InReview` that would hold
+it is about to be destroyed.)
+
+### The context
+
+<CodeFromExample example="patterns/state/document-workflow" file="document.hpp" region="context" />
+
+<CodeFromExample example="patterns/state/document-workflow" file="document.cpp" region="context-impl" />
+
+Every event is one line: ask the current state, then move to what it
+returns. The document has no `switch` and no knowledge of which stage
+allows what.
+
+## Who changes the state, and when
+
+Many descriptions of this pattern let a state change the context's
+state itself: the state calls something like `doc.set_state(...)`. In
+C++, with the context owning its state through a `std::unique_ptr`,
+that is a trap.
+
+<Callout kind="flawed-example" title="A state that replaces itself">
+
+```cpp
+// FLAWED: the state tells the document to replace it, while it is still
+// running. Doc owns its state through a std::unique_ptr.
+void InReview::approve(Doc& doc, const std::string& reviewer) {
+    approved_by_.insert(reviewer);
+    if (approved_by_.size() >= 2) {
+        // set_state assigns doc's unique_ptr, which deletes the old state:
+        // this very InReview object. The function keeps running anyway.
+        doc.set_state(std::make_unique<Published>());  // destroys *this
+        // approved_by_ is really this->approved_by_, and *this is gone:
+        // undefined behaviour. It may print 2, print garbage, or crash.
+        std::cout << approved_by_.size();             // reads a destroyed member
+    }
+}
+```
+
+`set_state` assigns the `unique_ptr`, which deletes the old state: the
+very `InReview` object whose function is still running. Any use of a
+member after that line reads freed memory. We compiled a small program
+like this with GCC and Clang: neither warned, and AddressSanitizer
+reported a heap-use-after-free when the GCC build ran. Without the
+sanitizer, it may appear to work, which is worse.
+
+</Callout>
+
+Returning the next state avoids the problem by construction. The state's
+function finishes, returns, and only then does `Document::move_to`
+replace (and destroy) the old state. If a design really needs the state
+to call back into the context, the rule is that the call that replaces
+the state must be the **last** thing the function does. Returning the
+next state makes that rule unnecessary.
+
+## Ownership and lifetime
+
+| Object                  | Owner                         | Lives                                                    |
+| ----------------------- | ----------------------------- | -------------------------------------------------------- |
+| `DocumentData`          | the `Document`, by value      | as long as the document                                  |
+| The current state       | the `Document`, through `std::unique_ptr` | from the transition into it until the transition out |
+| A state's own data      | that state                    | exactly as long as the stage: approvals die with the review |
+| The next state          | the event's return value, then the `Document` | moved into `state_` by `move_to`         |
+
+Because `Document` holds a `std::unique_ptr`, it can be **moved** but
+not copied. If documents had to be copied, each state would need a
+`clone()` function, or the `std::variant` form below, which copies for
+free. A moved-from `Document` has a null `state_`, so its events must
+not be called; the only safe things to do with it are to destroy it or
+assign a new document to it. The variant form has no such hole.
+
+`DocumentState` keeps its copy operations `protected`. Because it is
+abstract, nobody can copy one by value anyway; what `protected` blocks
+is assignment through base references, where `a = b` on two
+`DocumentState&` would copy only the base part and leave the rest of
+`a` as it was (a form of slicing).
+
+## One approval, step by step
+
+<Diagram
+  id="state-approve-sequence"
+  kind="sequence"
+  caption="Chen's approval is the second, so InReview returns a Published state, and the document moves to it after the call returns"
+  code={`sequenceDiagram
+  participant C as caller
+  participant D as Document
+  participant R as InReview state
+  participant P as Published state
+  C->>D: approve("Chen")
+  D->>R: approve(data_, "Chen")
+  R->>R: check author and repeat
+  R->>P: make_unique (second approval)
+  R->>R: version + 1 in data_
+  R-->>D: the Published state
+  D->>D: move_to: state_ = Published, InReview destroyed
+  D-->>C: returns`}
+>
+The caller calls approve("Chen") on the Document. The Document calls
+approve on its InReview state, passing its data and "Chen". InReview
+checks that Chen is not the author and has not already approved.
+Because this is the second approval, it creates a Published state, then
+adds one to the version in the data, and returns the Published state to
+the Document. The Document's move_to replaces its state with the
+Published state, which destroys the InReview state. Then approve returns
+to the caller.
+</Diagram>
+
+## Check
+
+The same review story runs against all three designs. It is a function
+template, so it works with any type that has the same member functions:
+
+<CodeFromExample example="patterns/state/document-workflow" file="scenario.hpp" region="scenario" />
+
+<CodeFromExample example="patterns/state/document-workflow" file="main.cpp" region="usage" />
+
+<Walkthrough title="review_story and main">
+
+1. **One story, three types.** `review_story` is a function template.
+   `review_story<Document>()` has the compiler write a version of it with
+   `Doc` replaced by `Document`; `review_story<var::Document>()` and
+   `review_story<before::Document>()` produce two more. Each copy builds its
+   own document, with Ana as the author.
+2. **`step` runs one event.** It is a lambda that takes the event's label
+   and an `action`, another lambda that calls one member function on `doc`.
+   It calls `action()` inside `try`. If the action returns, `step` logs
+   the label, the version, and `describe()`, as in
+   `approve by Ben: v0 in review (1 of 2 approvals)`. If the action throws a
+   `std::logic_error`, or `std::invalid_argument`, which is a kind of
+   `logic_error`, `step` logs `refused:` and the message instead, and the
+   story goes on to the next step.
+3. **The story's 13 steps** include three that must be refused: approving
+   a draft (step 5), editing a published document (step 10), and submitting
+   an archived one (step 13).
+4. **`main` compares the logs.** It prints the state-object log, then
+   compares the variant log with it using `==`, which is true only if
+   every line matches. Last, it prints each line of the `enum` and
+   `switch` log that differs, numbered from 1.
+
+The two differences are steps 7 and 8. At step 7 the old design starts
+the new review with Ben's approval from step 3 still in `approved_by_`,
+so it shows `1 of 2 approvals`. At step 8, inserting Ben again fails, so
+it throws `Ben already approved`. At step 9, Chen's approval is the second
+in the set either way, so both designs publish and the logs agree again.
+
+</Walkthrough>
+
+<ExampleOutput example="patterns/state/document-workflow" />
+
+The first 13 lines are the state-object design. The `enum` and
+`switch` version differs in exactly two steps, both caused by the leaked
+approval: after resubmitting, it already shows one approval (step 7),
+and it then refuses Ben as having "already approved" (step 8).
+
+<CodeFromExample example="patterns/state/document-workflow" file="test_workflow.cpp" region="tests" />
+
+## A second C++ form: `std::variant`
+
+The state objects above are one C++ form of the pattern. C++17 added
+another that fits the same problem: a `std::variant` holds **exactly
+one** of several types, and knows which. Each state becomes a plain
+struct with only its own data:
+
+<CodeFromExample example="patterns/state/document-workflow" file="variant_form.hpp" region="variant-states" />
+
+<CodeFromExample example="patterns/state/document-workflow" file="variant_form.hpp" region="variant-context" />
+
+The rules move back into the document, but the **data** stays with its
+stage, so "a draft with approvals" still cannot be written:
+
+<CodeFromExample example="patterns/state/document-workflow" file="variant_form.cpp" region="variant-approve" />
+
+`std::get_if<InReview>(&state_)` returns a pointer to the `InReview`
+inside the variant, or `nullptr` if the variant holds something else.
+The same lifetime rule applies in a new shape: assigning
+`state_ = Published{}` destroys the `InReview` that `review` points to,
+so the pointer must not be used after that line.
+
+<CodeFromExample example="patterns/state/document-workflow" file="variant_form.cpp" region="variant-describe" />
+
+The variant form told the same story as the state objects, line for
+line ("variant form agrees: yes"), and a test checks it.
+
+### How to choose
+
+| Question                                     | `enum` and `switch`                    | State objects                                    | `std::variant` of structs                          |
+| -------------------------------------------- | -------------------------------------- | ------------------------------------------------ | -------------------------------------------------- |
+| Where does stage-only data live?             | in the object, for every stage         | in the state object                               | in the state struct                                |
+| Can an impossible state be written?          | yes: every member exists in every stage | no                                               | no                                                 |
+| Where are a stage's rules?                   | spread over every event's `switch`     | together, in the state's class                    | spread over the document's events                   |
+| Adding a **stage**                           | a new enumerator; `-Wswitch` warns about each `switch` with no `default` that misses it, but the `if` chains must be found by hand | a new class; existing states change only if they move to it | a new struct; a `std::visit` over an overload set fails to compile until it handles it, but the `get_if` checks in the events must be found by hand |
+| Adding an **event**                          | one new function                       | a new virtual function, overridden where allowed | one new function                                    |
+| Copying the object                           | free                                   | needs a `clone()`                                 | free                                               |
+| Cost per event                               | a `switch`                             | a virtual call; an allocation per transition     | a type check; no allocation to change stage (a stage's own members, such as the approvals set, still allocate) |
+| Fits best                                    | few stages, no stage data              | many stages, each with long rules of its own     | stages with their own data, rules short enough to read in one class |
+
+For this workflow, the `std::variant` form is arguably the better
+default: the stage data is small, the rules are short, and copying is
+free. The state-object form earns its place when each stage's rules are
+long enough that reading them together, in one class, matters more than
+seeing one event across all stages.
+
+## State or Strategy?
+
+The class outlines look alike: an object holds another object behind an
+interface and delegates to it. The difference is **who changes it and
+why**:
+
+- In [Strategy](/patterns/strategy/), the **caller** chooses the
+  object, usually once, and the strategies do not know each other. A
+  help desk's assignment rule does not decide what the next rule is.
+- In State, the **states** decide the next state, as part of handling
+  an event. `InReview` knows that a second approval leads to
+  `Published`. The caller never picks a state; it sends events.
+
+If the object holding the behaviour would change because of something
+the object **itself** went through, it is State. If it changes because
+someone outside **chose** a different behaviour, it is Strategy.
+
+## When to use State, and when not to
+
+**Use it when:**
+
+- what an object may do depends on its stage, **and** some stages have
+  data that means nothing in the others;
+- the rules of one stage are long enough to deserve their own class and
+  tests;
+- stages are added over time, and adding one should not mean editing a
+  `switch` in every event.
+
+**Do not use it when:**
+
+- the stages have no data of their own and the rules are one-liners.
+  Use an `enum class` and a `switch`, as in
+  [the state diagram page](/modeling/state-diagrams/).
+- there are many states and events, but the rules are uniform ("from A,
+  event x goes to B"). A **transition table** in data, mapping (state,
+  event) to the next state, is shorter and easy to compare with the
+  diagram.
+- what varies is chosen from outside and does not move by itself. That
+  is Strategy.
+
+## Costs and alternatives
+
+| Approach                     | Good for                                         | Costs                                                                  |
+| ---------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------- |
+| `enum` and `switch`          | few stages, no stage data                        | impossible states once stage data appears; each event's `switch` grows |
+| Transition table (data)      | many states, uniform rules                       | guards and actions become functions in a table, harder to read         |
+| State objects                | stages with long rules of their own              | a class per stage; an allocation per transition; copying needs `clone` |
+| `std::variant` of structs    | stages with their own data, short rules          | rules for all stages in one class; `std::visit` syntax to learn         |
+
+## Common misuse
+
+- **A state class for every value of a flag.** "Bold" and "not bold"
+  are not stages of a lifecycle. Use a `bool`.
+- **States that set the context's state and keep running.** See the
+  flawed example above.
+- **Shared data copied into every state.** The title and version belong
+  to the document. If each state held its own copy, a transition would
+  have to copy them, and could forget.
+- **States that call each other's functions.** A state should know
+  which state comes **next**, not how the others work.
+- **Using State to avoid deciding the rules.** Every cell of the
+  state-event table still needs a decision. The pattern only gives each
+  decision a place.
+
+## When a requirement changes
+
+**"Legal documents need three approvals."** The number moves from the
+global constant into the document (`DocumentData` gains
+`required_approvals`), and `InReview::approve` reads it from the data it
+already receives. No stage is added; no other state changes.
+
+**"A reviewer can withdraw their approval while it is in review."** A
+new event, `withdraw`. Add one virtual function to `DocumentState` with
+the refusing default, override it in `InReview` (erase from
+`approved_by_`), and add one forwarding line to `Document`. The other
+three states do not change, because the default refuses for them.
+
+**"Approved documents wait for a publish date."** A new stage; see the
+exercise.
+
+## Exercise
+
+<Exercise title="Add a stage, in two designs" level={2}>
+
+Add FR-7: when the second approval arrives, a document with a
+**publish date** set goes to **scheduled** instead of published. A
+scheduled document is published when `publish_due(today)` is called on
+or after its date. It can be **cancelled**, which returns it to draft.
+Documents with no date are published at once, as before.
+
+1. Draw the new transitions.
+2. In the **state-object** design, which classes are new and which
+   existing ones change? Where does the publish date live?
+3. In the **`std::variant`** design, what changes?
+4. In the **`enum` and `switch`** design, what changes, and what new
+   impossible state could appear?
+
+<Fragment slot="answer">
+
+**1.** In review → scheduled on the second approval, if a date is set.
+Scheduled → published on `publish_due(today)` with today on or after
+the date (version + 1 then, not before). Scheduled → draft on `cancel`.
+
+**2.**
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="state-exercise-answer"
+  caption="One possible answer: one new state class, two new events; only InReview changes among the old states"
+  code={`class Scheduled final // a DocumentState
++ std::unique_ptr<DocumentState> publish_due(DocumentData& doc, int today) override; // on or after the day: version + 1, Published
++ std::unique_ptr<DocumentState> cancel(DocumentData& doc) override; // back to Draft
+interface DocumentState // two new events
++ virtual std::unique_ptr<DocumentState> publish_due(DocumentData& doc, int today); // default: refuse
++ virtual std::unique_ptr<DocumentState> cancel(DocumentData& doc); // default: refuse`}
+/>
+
+The date the author sets is document data (`DocumentData` gains an
+`std::optional<int> publish_day`), because it is set in a draft and
+read in review. `Scheduled` needs no data of its own: it reads the day
+from the document, and only a draft can change it. `InReview::approve` changes: on the second approval it returns
+`Scheduled` when a day is set. `Document` gains two forwarding
+functions. `Draft`, `Published`, and `Archived` do not change: the
+defaults refuse the new events.
+
+Should `publish_due` on a document that is not scheduled be refused
+with an error? It will be called for every document each night, so
+being refused is normal; returning "nothing to do" may be better than
+throwing. This is the same refuse-or-ignore question the state diagram
+page raises, and it needs a decision either way.
+
+**3.** A new empty `struct Scheduled {};` in the variant; `approve`
+assigns it instead of `Published{}` when a day is set; two new member
+functions; and the `name_of` overload set gains one function.
+`std::visit` in `status()` fails to compile until it does. That safety
+net covers only the visited functions: the events use `get_if` and
+`std::holds_alternative`, so you must still read each of them to decide
+whether it allows the new stage.
+
+**4.** A new enumerator; a new `case` in `approve`, `reject`, `describe`, and the
+name function (`-Wswitch` warns, because those `switch` statements have
+no `default`); a check of each `if` chain in `edit`, `submit`, `revise`,
+and `archive`, which no compiler warning finds; and two new functions.
+No new member is needed, because the day lives in the document data.
+The new risk is `approved_by_`: a scheduled document still holds its two
+approvals, and `cancel` moves it back to draft. Unless `cancel`
+remembers to clear them, the next review starts at two, which is the bug
+this page started with, now on a second path.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Strategy:** same shape, but the caller chooses the behaviour, and
+  strategies do not lead to one another. See
+  [Strategy](/patterns/strategy/), and
+  [Strategy vs State vs Template Method](/patterns/compare-strategy-state-template/).
+- **State diagrams and `enum` state machines:** the design to start
+  with; see [state machine diagrams](/modeling/state-diagrams/).
+- **Command:** turns an event into an object, so events can be queued
+  or undone. A state machine often receives commands. See
+  [Command](/patterns/command/).
+- **Memento:** saves a snapshot of an object's state so it can be
+  restored, which is different from State's "stage of a lifecycle". See
+  [Memento](/patterns/memento/).
+
+## Summary
+
+- State gives each **stage** of a lifecycle its own object (or value)
+  holding that stage's **data and rules**; the context delegates every
+  event to its current stage.
+- Decide where each data member belongs by asking in which stages it
+  means something. Data that means something in one stage belongs to
+  that stage, so it is created and destroyed with it, and impossible
+  states cannot be written.
+- In C++, let each event **return** the next state and have the context
+  replace the old one afterwards. A state that replaces itself destroys
+  the object whose function is still running.
+- `std::variant` of structs is a strong alternative when stage data is
+  small and rules are short; an `enum` and a `switch` remain right for
+  stages with no data.
+- State and Strategy look alike; in State, the stages choose the next
+  stage, and in Strategy, the caller chooses.
+
+## Related pages
+
+<RelatedPages />

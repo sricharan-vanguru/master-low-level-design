@@ -1,0 +1,8 @@
+add_library(patterns_builder_lib STATIC http_request.cpp request_builder.cpp get.cpp)
+target_include_directories(patterns_builder_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_builder SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_builder PRIVATE patterns_builder_lib)
+
+lld_add_test(patterns_builder_tests SOURCES test_request.cpp)
+target_link_libraries(patterns_builder_tests PRIVATE patterns_builder_lib)

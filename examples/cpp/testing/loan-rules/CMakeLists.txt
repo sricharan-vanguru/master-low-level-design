@@ -1,0 +1,5 @@
+add_library(testing_loan_rules_lib STATIC loan_rules.cpp)
+target_include_directories(testing_loan_rules_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_test(testing_loan_rules_tests SOURCES test_loan_rules.cpp LABELS loan-rules)
+target_link_libraries(testing_loan_rules_tests PRIVATE testing_loan_rules_lib)

@@ -1,0 +1,721 @@
+---
+title: Separation of concerns
+description: How to find the separate concerns hidden inside one piece of C++ code (input, domain rules, output formatting, and orchestration) and give each its own function, header, or class, with a refactoring of an overtime report that reads, calculates, formats, and prints in one function.
+pageId: PRN-03
+section: principles
+difficulty: beginner
+prerequisites: [PRN-02]
+concepts:
+  [
+    separation of concerns,
+    concern,
+    domain rule,
+    input and output,
+    formatting,
+    orchestration,
+    highlighter test,
+    values between steps,
+  ]
+related: [PRN-08, ARC-02, PRN-02, PRN-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. "Separation of concerns" is a long-standing term in computing and is used here informally, without quoting any source. The example is original (examples/principles/soc/report-generator), including the flawed version, which is compiled and tested. The "split by step" design, the exercise function, and the exercise answer are sketches that were syntax-checked with g++ and clang++ but are not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **concern** is, and the four concerns that appear in almost every
+  program: getting the input, applying the rules, shaping the output, and
+  deciding the order of the steps.
+- The **highlighter test**: how to find the concerns inside an existing
+  function, line by line.
+- Why the parts should pass **values** to each other instead of streams,
+  files, or `std::cout`.
+- Why splitting code into steps is not the same as separating concerns.
+- How the separation pays off when a second output format is needed, and
+  when it is not worth doing.
+
+<Callout kind="prerequisite">
+
+This page builds on [cohesion and coupling](/principles/cohesion-and-coupling/).
+Separating concerns is one practical way to get high cohesion: each part
+answers one kind of question. You should also be comfortable reading
+`std::string_view`, `std::span`, and `std::optional`
+([references, pointers, and ownership](/cpp/references-pointers-ownership/),
+[errors and contracts](/cpp/errors-and-contracts/)).
+
+</Callout>
+
+## The problem
+
+A payroll team wants a weekly overtime report from a timesheet file. Each
+line of the file is one day's work for one person.
+
+```text
+person,week,worked
+Ana,1,10:00
+Ana,1,12:30
+Ben,1,7:45
+```
+
+The requirements:
+
+1. **FR-1** Read the timesheet: a header line, then `person,week,hours:minutes`
+   on each line.
+2. **FR-2** For each person and week, add up the time worked. Time above 40
+   hours in one week is overtime.
+3. **FR-3** Print a text report, ordered by person, then by week, with the
+   time worked and the overtime.
+4. **FR-4** A bad line must not stop the report. List the numbers of the
+   lines that were skipped.
+
+A first version does all of this in one function of about 35 lines. It
+works, and it prints the right report. Then two things happen. The payroll
+system asks for the same numbers **as CSV**, and a tester asks how to check
+the 40-hour rule **without** writing a file and reading `std::cout`. Both
+questions are hard to answer, for the same reason: four different jobs are
+woven into the same lines.
+
+## What a concern is
+
+A **concern** is one kind of question that code has to answer, or, looking
+at it from the other side, one reason the code might have to change.
+<GlossaryTerm id="separation-of-concerns">Separation of concerns</GlossaryTerm>
+means giving each concern its own place, so that a change to one concern
+touches only that place.
+
+Most programs that take data in and produce a result have the same four
+concerns:
+
+| Concern           | The question it answers                                  | Who asks for changes      | In the overtime report                                   |
+| ----------------- | -------------------------------------------------------- | ------------------------- | -------------------------------------------------------- |
+| **Input**         | Where does the data come from, and in what format?       | whoever owns the data     | read the lines, split at commas, read `hours:minutes`    |
+| **Domain rules**  | What does the data mean? What do we calculate?           | the business (payroll)    | add up a person's week; time above 40 hours is overtime  |
+| **Output format** | How should the results look?                             | the readers of the report | text columns, `9:30` style times, or CSV                 |
+| **Orchestration** | In what order do the steps run, and where does output go? | whoever runs the program  | read, then calculate, then format, then write to a stream |
+
+There are often others: error handling policy, logging (see
+[Observability](/advanced/observability/)), configuration,
+storage, and talking to other systems. The four above are enough to start
+with, and they are the ones that are tangled most often.
+
+The domain rule is usually the **most valuable** concern and the one that
+should be easiest to test, because it is what the program is for. Input
+and output are where the outside world is, so they change for outside
+reasons: a new file format, a new reader of the report.
+
+## The highlighter test
+
+To find the concerns in existing code, go through it line by line and mark
+each line with the concern it serves, as if with four highlighter pens. If
+one function needs more than one colour, it has more than one concern. If
+the colours are **interleaved**, so that one line of rule sits between two
+lines of formatting, the concerns are tangled.
+
+Here is the first version of the report:
+
+<CodeFromExample example="principles/soc/report-generator" file="before.hpp" region="before" />
+
+The highlighter result:
+
+| Lines of `overtime_report`                                    | Concern           |
+| ------------------------------------------------------------- | ----------------- |
+| `getline`, the header skip, the line counter                  | input             |
+| the comma and colon search, the three `from_chars` calls      | input             |
+| building the `skipped` text `"9, 10"`                         | output format     |
+| `minutes[{person, week}] += h * 60 + m`                       | domain rule       |
+| `worked > 40 * 60 ? worked - 40 * 60 : 0`                     | domain rule       |
+| `std::setw`, `std::setfill`, `"  worked "`, `"  overtime "`   | output format     |
+| writing to `std::cout`                                        | orchestration     |
+| the order of everything above                                 | orchestration     |
+
+All four colours, and they alternate. The domain rule is two lines, and
+both are buried: one inside the reading loop, and one in the printing loop,
+just above a long `<<` chain.
+Notice also that the skipped lines are collected **as text** while the
+file is being read. The input code has already decided how the report will
+look.
+
+## Bad, good, great: where do the four jobs live?
+
+<Callout kind="bad-solution" title="One function that reads, calculates, formats, and prints">
+
+The function above. To test the 40-hour rule, a test must build a whole
+timesheet as text, redirect `std::cout`, and compare printed lines. A
+mistake in the rule and a mistake in the column widths look the same: the
+text is different. To add CSV, there are two poor choices: copy the
+function and change the bottom half (now the parsing and the rule exist
+twice), or add a `bool csv` parameter, which is control coupling and puts
+two layouts in one function. And a reader who wants to know "what is
+overtime here?" has to find two lines among thirty-five.
+
+</Callout>
+
+<Callout kind="good-solution" title="Better, but not enough: split into steps">
+
+A common first refactoring cuts the function in two, at the point where
+reading ends:
+
+```cpp
+// `using` gives the long map type a short name.
+using MinutesByWeek = std::map<std::pair<std::string, int>, int>;  // (person, week) -> minutes
+// Reads the file and adds up each week; writes the bad line numbers into
+// `skipped` (an out-parameter) as ready-made text.
+
+MinutesByWeek read_minutes(std::istream& in, std::string& skipped);         // skipped: "9, 10"
+void print_report(const MinutesByWeek& minutes, const std::string& skipped);  // applies 40 h, writes std::cout
+```
+
+The functions are shorter, and reading can now be tested with a
+`std::istringstream`. But the cut follows the **order of the steps**, not
+the concerns. `read_minutes` still adds up the week (a rule) and still
+writes the skipped list as text (a format). `print_report` still holds the
+overtime rule, the layout, and the choice of `std::cout`. CSV would still
+mean copying `print_report`, rule included. Splitting by step moves code
+around; it does not separate what changes for different reasons.
+
+</Callout>
+
+<Callout kind="great-solution" title="One home per concern, with values passed between them">
+
+Give each concern its own functions, and let them talk only through plain
+values:
+
+- **Input** turns text into `Entry` records and a list of `SkippedLine`s.
+  It knows the file format and nothing about overtime.
+- **The rule** turns entries into `WeekTotal`s. It knows nothing about
+  text, files, or streams.
+- **Formats** turn totals into a `std::string`. They calculate nothing.
+- **Orchestration** calls the three in order and writes the string to a
+  stream that **its caller** chose.
+
+Every part can be tested on its own with values made up in the test, and
+CSV is one new function.
+
+</Callout>
+
+## The new design
+
+The data that flows between the parts is a few plain records. They have
+no invariants to protect, so they are `struct`s with public members (see
+[encapsulation](/principles/encapsulation-and-abstraction/), "when not to"):
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="report-records"
+  caption="The values that flow between the concerns: plain records with public members"
+  code={`struct Entry // one line of the timesheet
+- std::string person;
+- int week = 0;
+- int minutes = 0; // worked that day
+struct SkippedLine // a line that could not be read, and why
+- int line_number = 0;
+- std::string reason;
+struct Timesheet // everything input produces
+- std::vector<Entry> entries;
+- std::vector<SkippedLine> skipped;
+struct WeekTotal // what the rule produces
+- std::string person;
+- int week = 0;
+- int worked_minutes = 0;
+- int overtime_minutes = 0;
+enum class Format // chosen by whoever runs the report
+text
+csv`}
+/>
+
+Look at what is **not** in these records. `SkippedLine` stores a number
+and a reason, not the text `"9, 10"`: input reports what happened, and the
+format decides how to show it. `WeekTotal` stores minutes as `int`, not
+`"42:30"`: the rule produces numbers, and the format turns them into text.
+That is the separation showing up in the data members.
+
+Each concern gets its own header, with the functions it offers:
+
+<CodeFromExample example="principles/soc/report-generator" file="timesheet.hpp" region="timesheet" />
+
+<CodeFromExample example="principles/soc/report-generator" file="overtime.hpp" region="overtime" />
+
+<CodeFromExample example="principles/soc/report-generator" file="report.hpp" region="report" />
+
+<CodeFromExample example="principles/soc/report-generator" file="report.hpp" region="run" />
+
+<Diagram
+  id="report-concerns"
+  kind="component"
+  caption="The orchestrator calls input, the rule, and one format in order; only the orchestrator touches the output stream"
+  code={`flowchart LR
+  subgraph Input["timesheet.hpp: input"]
+    RT["read_timesheet<br/>parse_entry"]
+  end
+  subgraph Rule["overtime.hpp: the rule"]
+    WT["weekly_totals"]
+  end
+  subgraph Formats["report.hpp: formats"]
+    FT["format_text"]
+    FC["format_csv"]
+  end
+  subgraph Orchestration["report.hpp: orchestration"]
+    RUN["run_overtime_report"]
+  end
+  IN[/"std::istream<br/>chosen by the caller"/]
+  OUT[/"std::ostream<br/>chosen by the caller"/]
+  RT -.->|reads| IN
+  RUN -.->|"1. text in, Timesheet out"| RT
+  RUN -.->|"2. entries in, totals out"| WT
+  RUN -.->|"3. totals in, string out"| FT
+  RUN -.->|"3. or, for CSV"| FC
+  RUN -.->|"4. writes the string"| OUT`}
+>
+Four groups. Input (timesheet.hpp) holds read_timesheet and parse_entry;
+the rule (overtime.hpp) holds weekly_totals; formats (report.hpp) hold
+format_text and format_csv; orchestration (report.hpp) holds
+run_overtime_report. All arrows are dashed "uses" arrows. read_timesheet
+reads from an input stream chosen by the caller. run_overtime_report calls,
+in order: (1) read_timesheet, which takes text and returns a Timesheet;
+(2) weekly_totals, which takes entries and returns totals; (3) format_text
+or, for CSV, format_csv, which take totals and return a string; and (4)
+writes the string to an output stream chosen by the caller. The orchestrator
+is the only code that calls across groups, and no part owns another.
+</Diagram>
+
+The headers depend on each other in one direction only:
+
+| Header          | Includes                          | Why                                                    |
+| --------------- | --------------------------------- | ------------------------------------------------------ |
+| `timesheet.hpp` | only standard headers             | input needs nothing from the rest of the program       |
+| `overtime.hpp`  | `timesheet.hpp`                   | the rule reads `Entry`                                 |
+| `report.hpp`    | `overtime.hpp`, `timesheet.hpp`   | formats read `WeekTotal` and `SkippedLine`             |
+
+The rule does not include `report.hpp`, so it cannot know how it will be
+shown. That is easy to check by reading the `#include` lines, and it is
+worth keeping true.
+
+### The implementation, one concern at a time
+
+Input. `parse_entry` handles one line and says why it failed;
+`read_timesheet` handles the file and collects the failures:
+
+<CodeFromExample example="principles/soc/report-generator" file="report.cpp" region="parse" />
+
+<Walkthrough title="parse_entry and read_timesheet">
+
+`parse_entry` does three things, in order, and leaves with a reason as
+soon as one fails.
+
+1. **Find the marks.** `c1` and `c2` are the positions of the two commas,
+   and `colon` the position of the colon after them. If any is missing, the
+   later searches are skipped and `colon` ends up as `npos`, so one test
+   covers all three.
+2. **Check the name.** `c1 == 0` means the line starts with a comma.
+3. **Read the three numbers** with `read_int`, which accepts only a field
+   made entirely of digits. The fields are cut out with
+   `substr(start, length)`: the week is the `c2 - c1 - 1` characters after
+   the first comma, the hours the `colon - c2 - 1` characters after the
+   second, and the minutes everything after the colon. Minutes above 59 are
+   refused.
+
+Here are the positions and results for some real lines (positions count
+from 0):
+
+| Line           | `c1` | `c2` | `colon` | Fields (week, hours, minutes) | Result                                     |
+| -------------- | ---- | ---- | ------- | ----------------------------- | ------------------------------------------ |
+| `Ana,1,9:30`   | 3    | 5    | 7       | `1`, `9`, `30`                | `Entry{"Ana", 1, 570}`                     |
+| `Cy,1,9:6O`    | 2    | 4    | 6       | `1`, `9`, `6O`                | `time is not hours:minutes` (`O` is a letter) |
+| `Ben,one,8:00` | 3    | 7    | 9       | `one`, `8`, `00`              | `week is not a number`                     |
+| `Ana,1`        | 3    | none | none    | not reached                   | `expected person,week,hours:minutes`       |
+| `,1,9:30`      | 0    | 2    | 4       | not reached                   | `person is missing`                        |
+
+For `Cy,1,9:6O`, `std::from_chars` reads the `6` and stops at the `O`, so
+`ptr` is not the end of the field and `read_int` says no. That is the check
+the old function had too. What it lacked was the test of `ec` and the test
+for an empty field or a leading `-`.
+
+**`read_timesheet`** wraps this for a whole stream. It reads the header and
+throws it away, then counts lines from 2. Each line goes to `parse_entry`
+with a fresh `reason`. A good line's `Entry` is moved into
+`sheet.entries`, and a bad line becomes a `SkippedLine` with its number and
+reason. With the example program's input, lines 9 and 10 are skipped (the
+two bad lines in the table) and the other seven lines become entries.
+
+Notice what `read_timesheet` does **not** do: it does not add up any
+minutes, and it does not write `"9, 10"`. Those belong to the rule and to
+the format.
+
+</Walkthrough>
+
+The rule. Eight lines, with no formatting and no stream:
+
+<CodeFromExample example="principles/soc/report-generator" file="report.cpp" region="rule" />
+
+The formats. Each one only arranges values it is given:
+
+<CodeFromExample example="principles/soc/report-generator" file="report.cpp" region="format" />
+
+Orchestration. Three calls and one write:
+
+<CodeFromExample example="principles/soc/report-generator" file="report.cpp" region="run-impl" />
+
+### Why each choice
+
+- **Free functions, not classes.** None of these parts has an invariant to
+  protect or state that lives between calls, so a class would add a
+  constructor and nothing else. Separation of concerns is about **where
+  code lives**, not about making classes. If a part later needs state, for
+  example a cache of parsed files, it can become a class then.
+- **Values between the steps.** `format_text` returns a `std::string`
+  instead of writing to a stream. That keeps the decision of where output
+  goes in one place, the orchestrator, and lets a test compare a string
+  directly. For a report of a few hundred lines, building one string is
+  cheap. (For very large output, see "when not to" below.)
+- **Streams chosen by the caller.** `run_overtime_report` takes
+  `std::istream&` and `std::ostream&`, not a file name and not
+  `std::cout`. `main` passes `std::cout`; a test passes a
+  `std::ostringstream`; a future version could pass a file. The function
+  borrows both streams for the length of the call and owns neither.
+- **The `Format` choice at the top.** Passing `Format` to
+  `run_overtime_report` is control coupling: the caller picks a path
+  inside the function. [Cohesion and coupling](/principles/cohesion-and-coupling/)
+  warns against that, so why is it acceptable here? Because the choice is
+  made **once, at the top**, where a command-line flag or a menu choice
+  arrives, and it selects one complete function. The two formats share no
+  code paths. The flag would be a problem if it travelled down into
+  `weekly_totals` or into `format_text`. If many formats appear, replace
+  the `enum class` with a table of functions or an interface (the next
+  page, on composition and interfaces, covers when that is worth it).
+- **An output parameter for the reason.** `parse_entry` returns an
+  `std::optional<Entry>` and writes the failure reason into a
+  `std::string&`. That keeps the example in C++20, but it is a trade-off:
+  the caller must provide a string, and the reason is meaningless when the
+  parse succeeds. With C++23, `std::expected<Entry, std::string>` returns
+  either the entry or the reason, and is the clearer choice. A small
+  `struct ParseResult` is another option.
+- **Bad lines are data, not exceptions.** FR-4 says a bad line must not
+  stop the report, so bad lines are expected input, not an exceptional
+  failure. Input returns them in `Timesheet::skipped`, and the format
+  decides how to show them.
+
+## Check: the same report, then a new format
+
+The example program runs the same timesheet through the old function and
+the new design, then asks the new design for CSV:
+
+<CodeFromExample example="principles/soc/report-generator" file="main.cpp" region="usage" />
+
+<ExampleOutput example="principles/soc/report-generator" />
+
+The text reports are identical. Ana's first week is 42:30, so 2:30 is
+overtime. Line 9 has a letter O in place of a zero, and line 10 has a week
+written as a word; both are skipped and listed. The CSV shows the same
+totals as minutes (2550 is 42:30), because a CSV file is read by another
+program, which should get numbers, not text to parse.
+
+The tests show what the separation buys. The rule is tested with entries
+made up in the test, with no text at all. Parsing is tested one line at a
+time. The text format is tested with totals made up in the test. Only the
+last test runs the whole pipeline, and it checks that the new design
+prints exactly what the old function printed:
+
+<CodeFromExample example="principles/soc/report-generator" file="test_report.cpp" region="tests" />
+
+Once `parse_entry` could be tested on its own, it was easy to try odd
+lines, and that showed cases the old function lets through. It accepts
+`Ana,1,-1:30`, because `std::from_chars` reads `-1` as a valid `int`. It
+accepts a line with no name, and a line with an empty week (`Ben,,8:00`
+becomes week 0). Given the first two lines, it prints a row with no name
+and a row that says `worked  0:-30`. The new `parse_entry` refuses all
+three, with a reason, and the test `negative_times_and_missing_names_are_refused`
+keeps it that way. The old function was always wrong here; the cases were
+just hard to reach through a function that needs a whole file and prints
+to `std::cout`.
+
+## Concerns inside classes
+
+Everything above applies to classes as well as to functions. A class that
+mixes concerns usually shows it in its member functions:
+
+| A class that mixes concerns                                                | Separated                                                                                  |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `Order` with `total_cents()`, `save_to_database()`, and `to_html()`         | `Order` keeps the rule (`total_cents`); an `OrderStore` saves; a free `to_html(const Order&)` formats |
+| `Thermostat` that reads the sensor hardware inside `on_reading`             | `Thermostat::on_reading(double)` takes the value; the caller reads the sensor (as in [encapsulation](/principles/encapsulation-and-abstraction/)) |
+| `ReportGenerator` that holds a file path, parses, calculates, and prints    | the four parts on this page, with the path known only to `main`                            |
+
+A useful sign: if a class's header includes `<iostream>`, `<fstream>`, a
+database client, and a networking library, and it also contains the core
+business rules, it probably has several concerns. The class that holds
+the rules should need **no I/O or system headers** at all.
+
+Separation of concerns also works at larger scales, which later pages
+cover:
+
+| Scale              | What is separated                              | Covered in                                                   |
+| ------------------ | ---------------------------------------------- | ------------------------------------------------------------ |
+| function           | the steps inside one function                  | this page                                                    |
+| header and file    | which declarations live together               | this page                                                    |
+| class              | which data members and functions belong together | the Single Responsibility Principle page                     |
+| layer or module    | domain, application, and infrastructure code   | the layered architecture page                                |
+
+## When not to
+
+- **Short, one-off code.** A 20-line tool that runs once to fix a data
+  file does not need four headers. Separate concerns when the code will
+  live, change, or be tested.
+- **When the concerns never vary independently.** If there is only ever
+  one input format and one output, and the rule is one line, splitting may
+  add more names than it removes confusion. Even then, keeping the rule out
+  of the print statement costs almost nothing.
+- **Very large inputs.** The design reads the whole timesheet into memory
+  and builds the whole report as one string. For a file of many gigabytes,
+  that is wrong. The concerns can still be separated, but the parts would
+  pass entries one at a time (for example, input calls a function for each
+  entry, and the rule keeps running totals) instead of passing whole
+  vectors.
+- **Splitting too finely.** A separate function for "skip the header" or
+  "find the second comma" is not a concern; it is a step. Split where the
+  reasons to change differ, not wherever a function could be cut.
+
+## Trade-offs
+
+| You gain                                                       | You pay                                                                  |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| the rule can be tested with no text, files, or streams          | more functions and more names to learn                                   |
+| a new format or input source is one new function                | plain records (`Entry`, `WeekTotal`) that exist only to carry data        |
+| a reader finds "what is overtime?" in one place                 | the flow is spread over files; the orchestrator is the map               |
+| bad input is reported as data, and each part decides how to treat what it receives | intermediate values use memory (fine here; see "when not to")            |
+
+## Common mistakes
+
+- **Splitting by step instead of by concern.** "Read, then process, then
+  print" functions that each still mix rules and formatting, as in the
+  good-but-not-enough version above.
+- **Passing streams down.** If `format_text` takes `std::ostream&`, the
+  format starts deciding when output happens. Passing `std::cout` into the
+  rule is worse: the rule now does output.
+- **Formatting inside input.** Collecting errors as display text
+  (`"9, 10"`) while reading. Store what happened; format it later.
+- **Rules inside the orchestrator.** `run_overtime_report` should not
+  contain `if (minutes > 2400)`. Once it does, there are two places that
+  know the rule.
+- **Reading configuration deep inside.** A rule that opens a settings file
+  to find "40 hours" has an input concern inside it. Pass the number in, or
+  keep it as a named constant next to the rule, as `regular_minutes_per_week`
+  is here.
+- **Creating a class per concern by reflex.** Separation is about where
+  code lives. A free function in its own header is a complete home.
+
+## When a requirement changes
+
+The payroll system asks for **CSV**, with times as plain minutes. That
+change is already in the example, so it is worth looking at what it took:
+
+| Part                    | Changed?                                             |
+| ----------------------- | ---------------------------------------------------- |
+| `parse_entry`, `read_timesheet` | no                                           |
+| `weekly_totals`         | no                                                   |
+| `format_text`           | no                                                   |
+| `format_csv`            | **new**, 8 lines                                     |
+| `Format`                | **one new value**, `csv`                             |
+| `run_overtime_report`   | **one line**: choose between the two formats         |
+| tests                   | existing tests unchanged; one new test for `format_csv`, with made-up totals |
+
+In the old design, the same request means copying the whole function or
+adding a flag that runs through it.
+
+Other likely changes land in one place too. Timesheets from a database
+instead of a file: a new input function that produces the same `Timesheet`.
+Overtime after 37.5 hours for part-time staff: `weekly_totals` changes,
+and so does wherever the part-time flag comes from (a new field in the
+input, or a new input source), but no format changes. A new column
+in the text report: only `format_text` changes.
+
+<Exercise title="Split a mixed-concern function" level={2}>
+
+A library sends late-fee emails. This function works, but it mixes
+concerns (the includes are left out):
+
+```cpp
+// Reads loans.csv (member_email,title,days_out). For each loan out more than
+// 14 days, emails the member: 25 cents per day after day 14, at most 10.00.
+void send_late_fee_emails(const std::string& path, SmtpClient& smtp) {
+    std::ifstream file{path};  // opens the file for reading
+    std::string line;
+    while (std::getline(file, line)) {
+        // find gives the first comma, rfind the last one, so a title that
+        // itself contains a comma still stays in one piece.
+        const auto c1 = line.find(',');
+        const auto c2 = line.rfind(',');
+        const std::string email = line.substr(0, c1);
+        const std::string title = line.substr(c1 + 1, c2 - c1 - 1);  // between the commas
+        // std::stoi turns the text after the last comma into an int. (What
+        // it does with text that is not a number is question 4.)
+        const int days = std::stoi(line.substr(c2 + 1));
+        if (days <= 14) continue;  // not late yet: next line
+        // 25 cents for each day after day 14, but never more than 1000 (10.00).
+        const int cents = std::min((days - 14) * 25, 1000);
+        // Builds the text, for example: "Dune" is 3 days late. Fee: 0.75
+        // cents / 100 is the whole amount and cents % 100 the cents; a
+        // value under 10 gets ".0" first, so 100 cents shows as "1.00".
+        smtp.send(email, "Late fee",
+                  '"' + title + "\" is " + std::to_string(days - 14) + " days late. Fee: " +
+                      std::to_string(cents / 100) + (cents % 100 < 10 ? ".0" : ".") +
+                      std::to_string(cents % 100));
+    }
+}
+```
+
+1. Do the highlighter test: which concerns does it contain? There are more
+   than four.
+2. Write the declarations (records and function signatures) of a separated
+   design.
+3. Which parts can you test without a file and without a mail server?
+4. What happens today when line 7 of the file has `seven` in place of a
+   number? What should happen?
+5. The front desk now wants a printed list of late loans, without emails.
+   What changes in your design?
+
+<Fragment slot="answer">
+
+**1. The concerns.** Input (opening the file, splitting the line, reading
+the number), the domain rule (14 days of grace, 25 cents a day, a cap of
+10.00), the output format (the email text and the money format), delivery
+(sending the email through `SmtpClient`), and orchestration (the loop and
+the order). Delivery is a fifth concern: it talks to another system.
+
+**2. A separated design**, as declarations:
+
+```cpp
+// One line of the file, read: plain values, no text to parse later.
+struct Loan {
+    std::string member_email;
+    std::string title;
+    int days_out = 0;
+};
+
+// What reading gives back: the good loans and the numbers of bad lines.
+struct LoanFile {
+    std::vector<Loan> loans;
+    std::vector<int> bad_lines;
+};
+
+// Input
+[[nodiscard]] LoanFile read_loans(std::istream& in);
+
+// The rule
+inline constexpr int grace_days = 14;
+inline constexpr int cents_per_late_day = 25;
+inline constexpr int max_fee_cents = 1000;
+[[nodiscard]] int late_fee_cents(int days_out);  // 0 when not late
+
+// Format
+[[nodiscard]] std::string late_fee_message(const Loan& loan, int fee_cents);
+
+// Delivery: what orchestration needs from a mail system. An interface:
+// `= 0` means each kind of mailer must supply its own send, and the
+// virtual destructor lets one be destroyed safely through a Mailer pointer.
+class Mailer {
+public:
+    virtual ~Mailer() = default;
+    virtual void send(const std::string& to, const std::string& subject,
+                      const std::string& body) = 0;
+};
+
+// Orchestration. Returns the numbers of the lines that could not be read.
+[[nodiscard]] std::vector<int> send_late_fee_emails(std::istream& loans, Mailer& mailer);
+```
+
+The rule and the orchestration, to show how small they become:
+
+```cpp
+#include <algorithm>  // std::min
+
+// The rule alone: no file, no text, no mail. 15 days gives 25, 54 gives
+// 1000, and anything longer is capped at 1000.
+int late_fee_cents(int days_out) {
+    if (days_out <= grace_days) return 0;
+    return std::min((days_out - grace_days) * cents_per_late_day, max_fee_cents);
+}
+
+// Orchestration: read, then for each loan apply the rule, format, deliver.
+std::vector<int> send_late_fee_emails(std::istream& in, Mailer& mailer) {
+    const LoanFile file = read_loans(in);
+    for (const Loan& loan : file.loans) {
+        // `if` with an initializer: `fee` is worked out first and exists
+        // only inside this if; the mail is sent only when there is a fee.
+        if (const int fee = late_fee_cents(loan.days_out); fee > 0) {
+            mailer.send(loan.member_email, "Late fee", late_fee_message(loan, fee));
+        }
+    }
+    return file.bad_lines;  // the caller decides how to report them
+}
+```
+
+`Mailer` is an interface because delivery is a real variation point: the
+real program sends mail, and a test records what would have been sent. An
+adapter class implements `Mailer` by calling `SmtpClient`. Whether an
+interface is worth it is the subject of the next page, on composition and
+interfaces.
+The file name is now known only to whoever opens the file and passes the
+stream in.
+
+**3. Testable without a file or mail server:** `late_fee_cents` (with
+plain numbers: 14 gives 0, 15 gives 25, 54 gives exactly 1000, 100 is
+capped at 1000), `late_fee_message` (with a made-up `Loan`), and
+`read_loans` (with a `std::istringstream`). Orchestration can be tested
+with a fake `Mailer` that stores the messages.
+
+**4. A bad number.** `std::stoi("seven")` throws `std::invalid_argument`,
+and the exception leaves the loop. The late loans on lines 1 to 6 have
+been emailed, and the rest have not. Nothing records how far it got, so
+running it again emails those members twice. In the separated design, `read_loans`
+reads the whole file first and returns line 7 in `bad_lines`, so the
+emails go out for every good line, and the bad line number is returned so
+the caller can report it.
+(Avoiding duplicate emails across runs is a separate storage concern.)
+
+**5. The desk list.** A new format function, for example
+`std::string format_desk_list(std::span<const Loan> loans)`, and a new
+small orchestrator that reads the loans, keeps those for which
+`late_fee_cents` returns more than 0, and prints the list. `read_loans`,
+`late_fee_cents`, and the email code do not change. Both orchestrators ask
+the rule whether a loan is late, so "late" is still defined in one place.
+If that test grows (say, fees can be waived), give it its own rule
+function, such as `late_loans(std::span<const Loan>)`, rather than
+repeating `fee > 0` in each orchestrator.
+In the original function, the desk list would have meant copying the
+parsing and the fee rule.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A **concern** is one kind of question code answers, or one reason it
+  changes. Most programs have at least four: **input**, **domain rules**,
+  **output format**, and **orchestration**.
+- Use the **highlighter test** to find them: mark each line with its
+  concern. Interleaved colours mean tangled concerns.
+- Give each concern its own home, and pass **plain values** between them.
+  Only the orchestrator should decide where input comes from and where
+  output goes.
+- Splitting by **step** is not the same as separating concerns.
+- The payoff: the rule is testable with no text or streams, and a new
+  format or input source is one new function.
+- Do not separate a 20-line one-off tool into four headers, and do not
+  split steps that change for the same reason.
+
+## Related pages
+
+<RelatedPages />

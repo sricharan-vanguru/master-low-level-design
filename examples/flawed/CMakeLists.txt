@@ -1,0 +1,17 @@
+# Intentionally flawed examples. They are compiled (so the article shows code
+# that really builds) but never run as tests (docs/technical-plan.md §6).
+add_subdirectory(classes/public-book)
+add_subdirectory(const/cast-away-const)
+add_subdirectory(ownership/dangling-reference)
+add_subdirectory(raii/manual-close)
+add_subdirectory(smart-pointers/cycle)
+add_subdirectory(rule-of-five/double-free)
+add_subdirectory(inheritance/no-virtual-destructor)
+add_subdirectory(inheritance/slicing)
+add_subdirectory(containers/dangling-after-growth)
+add_subdirectory(modeling/entity-equality)
+add_subdirectory(modeling/public-setters)
+add_subdirectory(observer/dangling-observer)
+add_subdirectory(concurrency/racy-counter)
+add_subdirectory(concurrency/lock-order-deadlock)
+add_subdirectory(concurrency/detached-autosaver)

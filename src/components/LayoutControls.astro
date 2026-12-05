@@ -1,0 +1,302 @@
+---
+// A drag handle and a hide/show button on the inner edge of each sidebar
+// (src/styles/layout.css, src/scripts/layout.ts). Rendered in the header,
+// so the controls sit above both sidebars on every page. Without
+// JavaScript they stay hidden and the sidebars keep their default width.
+---
+
+<lld-layout-controls hidden>
+  <div class="lld-edge lld-edge--left" data-side="left">
+    <div
+      class="lld-edge__handle"
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-controls="starlight__sidebar"
+      aria-label="Resize the navigation sidebar"
+      title="Drag, or use the arrow keys, to resize. Double-click to reset."
+    ></div>
+    <button
+      type="button"
+      class="lld-edge__toggle"
+      aria-controls="starlight__sidebar"
+      aria-expanded="true"
+    >
+      <span class="lld-edge__icon" aria-hidden="true"></span>
+      <span class="sr-only"></span>
+    </button>
+  </div>
+  <div class="lld-edge lld-edge--right" data-side="right">
+    <div
+      class="lld-edge__handle"
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-label="Resize the “On this page” sidebar"
+      title="Drag, or use the arrow keys, to resize. Double-click to reset."
+    ></div>
+    <button type="button" class="lld-edge__toggle" aria-expanded="true">
+      <span class="lld-edge__icon" aria-hidden="true"></span>
+      <span class="sr-only"></span>
+    </button>
+  </div>
+</lld-layout-controls>
+
+<script>
+  import { getStorage } from '../scripts/storage.ts';
+  import {
+    LAYOUT_KEY,
+    MIN_WIDTH_REM,
+    applyLayout,
+    clampWidth,
+    parseLayout,
+    type Side,
+  } from '../scripts/layout.ts';
+
+  const KEY_STEP_PX = 16;
+  const NAMES: Record<Side, string> = {
+    left: 'navigation',
+    right: '“On this page”',
+  };
+
+  class LayoutControls extends HTMLElement {
+    connectedCallback() {
+      const root = document.documentElement;
+      const storage = getStorage();
+      let state = parseLayout(storage?.getItem(LAYOUT_KEY) ?? null);
+
+      const remPx = () => parseFloat(getComputedStyle(root).fontSize) || 16;
+      const collapsed = (side: Side) =>
+        side === 'left' ? state.leftCollapsed : state.rightCollapsed;
+      const setCollapsed = (side: Side, value: boolean) => {
+        state =
+          side === 'left'
+            ? { ...state, leftCollapsed: value }
+            : { ...state, rightCollapsed: value };
+      };
+      const currentWidth = (side: Side) => {
+        const stored = state[side];
+        if (stored !== undefined) return stored;
+        const fallback = getComputedStyle(root).getPropertyValue('--sl-sidebar-width');
+        return parseFloat(fallback) * remPx() || 300;
+      };
+      const save = () => {
+        applyLayout(root, state);
+        try {
+          storage?.setItem(LAYOUT_KEY, JSON.stringify(state));
+        } catch {
+          // Storage full or blocked: the layout still applies to this page.
+        }
+        render();
+      };
+
+      const edges = [...this.querySelectorAll<HTMLElement>('[data-side]')];
+      const render = () => {
+        for (const edge of edges) {
+          const side = edge.dataset.side as Side;
+          const isCollapsed = collapsed(side);
+          const handle = edge.querySelector<HTMLElement>('.lld-edge__handle')!;
+          const toggle = edge.querySelector<HTMLButtonElement>('.lld-edge__toggle')!;
+          const label = `${isCollapsed ? 'Show' : 'Hide'} the ${NAMES[side]} sidebar`;
+          toggle.setAttribute('aria-expanded', String(!isCollapsed));
+          toggle.title = label;
+          toggle.querySelector('.sr-only')!.textContent = label;
+          edge.toggleAttribute('data-collapsed', isCollapsed);
+          handle.hidden = isCollapsed;
+          const rem = remPx();
+          const max = clampWidth(Infinity, rem, window.innerWidth);
+          const width = clampWidth(currentWidth(side), rem, window.innerWidth);
+          handle.setAttribute('aria-valuemin', String(Math.round(MIN_WIDTH_REM * rem)));
+          handle.setAttribute('aria-valuemax', String(max));
+          handle.setAttribute('aria-valuenow', String(width));
+          handle.setAttribute('aria-valuetext', `${width} pixels wide`);
+        }
+      };
+
+      for (const edge of edges) {
+        const side = edge.dataset.side as Side;
+        const handle = edge.querySelector<HTMLElement>('.lld-edge__handle')!;
+        const toggle = edge.querySelector<HTMLButtonElement>('.lld-edge__toggle')!;
+        const setWidth = (px: number) => {
+          state = { ...state, [side]: clampWidth(px, remPx(), window.innerWidth) };
+        };
+
+        toggle.addEventListener('click', () => {
+          setCollapsed(side, !collapsed(side));
+          save();
+        });
+
+        handle.addEventListener('pointerdown', (event) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          handle.setPointerCapture(event.pointerId);
+          root.dataset.lldResizing = '';
+        });
+        handle.addEventListener('pointermove', (event) => {
+          if (!handle.hasPointerCapture(event.pointerId)) return;
+          setWidth(side === 'left' ? event.clientX : window.innerWidth - event.clientX);
+          applyLayout(root, state);
+        });
+        const finish = (event: PointerEvent) => {
+          if (!handle.hasPointerCapture(event.pointerId)) return;
+          handle.releasePointerCapture(event.pointerId);
+          delete root.dataset.lldResizing;
+          save();
+        };
+        handle.addEventListener('pointerup', finish);
+        handle.addEventListener('pointercancel', finish);
+
+        handle.addEventListener('dblclick', () => {
+          state = { ...state };
+          delete state[side];
+          save();
+        });
+
+        handle.addEventListener('keydown', (event) => {
+          // Arrow keys move the separator: for the right sidebar, moving
+          // it left makes the sidebar wider.
+          const grow = side === 'left' ? 'ArrowRight' : 'ArrowLeft';
+          const shrink = side === 'left' ? 'ArrowLeft' : 'ArrowRight';
+          const width = currentWidth(side);
+          if (event.key === grow) setWidth(width + KEY_STEP_PX);
+          else if (event.key === shrink) setWidth(width - KEY_STEP_PX);
+          else if (event.key === 'Home') setWidth(0);
+          else if (event.key === 'End') setWidth(Infinity);
+          else return;
+          event.preventDefault();
+          save();
+        });
+      }
+
+      window.addEventListener('storage', (event) => {
+        if (event.key !== LAYOUT_KEY) return;
+        state = parseLayout(event.newValue);
+        applyLayout(root, state);
+        render();
+      });
+      window.addEventListener('resize', render);
+      render();
+      this.hidden = false;
+    }
+  }
+  customElements.define('lld-layout-controls', LayoutControls);
+</script>
+
+<style is:global>
+  lld-layout-controls[hidden],
+  lld-layout-controls .lld-edge {
+    display: none;
+  }
+
+  .lld-edge {
+    position: fixed;
+    inset-block: var(--sl-nav-height) 0;
+    width: 0;
+  }
+  .lld-edge--left {
+    inset-inline-start: var(--lld-left-eff);
+  }
+  .lld-edge--right {
+    inset-inline-end: var(--lld-right-eff);
+  }
+
+  /* A strip 9px wide, centred on the sidebar's edge. */
+  .lld-edge__handle {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: -4px;
+    width: 9px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .lld-edge__handle[hidden] {
+    display: none;
+  }
+  .lld-edge__handle::after {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 3px;
+    width: 3px;
+    background: transparent;
+    transition: background-color 0.15s;
+  }
+  .lld-edge__handle:hover::after,
+  :root[data-lld-resizing] .lld-edge__handle::after {
+    background: var(--sl-color-accent);
+  }
+  .lld-edge__handle:focus-visible {
+    outline: none;
+  }
+  .lld-edge__handle:focus-visible::after {
+    background: var(--lld-focus-color);
+  }
+
+  .lld-edge__toggle {
+    position: absolute;
+    inset-block-start: 0.75rem;
+    inset-inline-start: -0.875rem;
+    display: grid;
+    place-items: center;
+    width: 1.75rem;
+    height: 1.75rem;
+    padding: 0;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 50%;
+    background: var(--sl-color-bg-nav);
+    color: var(--sl-color-gray-2);
+    cursor: pointer;
+  }
+  .lld-edge__toggle:hover {
+    border-color: var(--sl-color-gray-3);
+    color: var(--sl-color-white);
+  }
+  .lld-edge__toggle:focus-visible {
+    outline: var(--lld-focus-width) solid var(--lld-focus-color);
+    outline-offset: var(--lld-focus-offset);
+  }
+  /* When the sidebar is hidden, the button sits just inside the window. */
+  .lld-edge--left[data-collapsed] .lld-edge__toggle {
+    inset-inline-start: 0.375rem;
+  }
+  .lld-edge--right[data-collapsed] .lld-edge__toggle {
+    inset-inline-start: calc(-1.75rem - 0.375rem);
+  }
+
+  /* A chevron that points the way the edge will move. */
+  .lld-edge__icon {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-block-start: 2px solid currentColor;
+    border-inline-start: 2px solid currentColor;
+    transform: translateX(0.1rem) rotate(-45deg);
+  }
+  .lld-edge--left[data-collapsed] .lld-edge__icon,
+  .lld-edge--right:not([data-collapsed]) .lld-edge__icon {
+    transform: translateX(-0.1rem) rotate(135deg);
+  }
+  [dir='rtl'] .lld-edge__icon {
+    scale: -1 1;
+  }
+
+  :root[data-lld-resizing] {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  @media screen and (min-width: 50em) {
+    :root[data-has-sidebar] lld-layout-controls .lld-edge--left {
+      display: block;
+    }
+  }
+  @media screen and (min-width: 72em) {
+    :root[data-has-toc] lld-layout-controls .lld-edge--right {
+      display: block;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .lld-edge__handle::after {
+      transition: none;
+    }
+  }
+</style>

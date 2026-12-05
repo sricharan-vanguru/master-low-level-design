@@ -1,0 +1,1828 @@
+---
+title: 'Case study: ATM workflow'
+description: A complete design of an ATM's controller in C++, from a vague request to tested code. A session as a state machine, a bank behind an interface that may not answer, a cash dispenser that may jam, a journal written before every step so that a restarted machine knows what it was doing, a PIN the software never sees, and a later change, daily limits and deposits.
+pageId: CS-07
+section: case-studies
+difficulty: advanced
+prerequisites: [ADV-04, ADV-16, ARC-14]
+sidebar:
+  label: ATM workflow
+concepts:
+  [
+    session state machine,
+    std::variant states,
+    hold and commit,
+    write-ahead journal,
+    recovery after a crash,
+    idempotent bank requests,
+    transaction id,
+    sealed PIN block,
+    daily limit,
+    deposit escrow,
+  ]
+related: [ADV-04, ADV-16, ARC-14, ADV-02, ADV-09, ADV-03, PAT-20, CS-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, the bank contract, the devices, and all code are original to this site. This is an educational model of an ATM controller, not a description of any real ATM, bank network, or standard. The example is examples/case-studies/atm in two steps (29 and 44 tests, demos checked against expected output on gcc-debug, clang-debug, and asan-ubsan; tsan builds it and runs none of its tests, which are single-threaded). Mutation checks in a scratch copy killed 8 of 8 step 1 mutants and 11 of 11 step 2 mutants. The six flawed sketches compile against the step 1 headers with g++ and clang++ and were not run. The exercise answer was checked in a scratch copy of step 2 with four extra tests under GCC, Clang, and ASan with UBSan. Independent Opus review applied (2026-11-19).
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to model a customer's session (card in, PIN, choices, card out)
+  as a state machine whose states are types, so that a bank session
+  cannot exist in a state where it makes no sense.
+- Why an ATM asks the bank to **hold** money before it gives out cash,
+  and **commits** only after, and what goes wrong in the other order.
+- How a **journal written before each step** lets a machine that lost
+  power in the middle of a withdrawal work out what may have happened,
+  and finish the job without charging twice or paying twice.
+- Which failures software can finish on its own, and which only a
+  person counting the cassette can, and how the design keeps the two
+  apart.
+- How one id per withdrawal makes every request to the bank safe to
+  repeat, and why that id must come from the journal, not from a
+  counter in memory.
+- Where the PIN may and may not go: a
+  <GlossaryTerm id="trust-boundary">trust boundary</GlossaryTerm> that
+  the ATM's own code stays outside of.
+- How a change (a daily limit across every ATM, and deposits) lands:
+  one rule in the bank, and a deposit that is a withdrawal in reverse.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[State machines and invalid-state prevention](/advanced/state-machines/),
+[Security-sensitive boundaries](/advanced/security-boundaries/), and
+[Transaction and persistence boundaries](/architecture/transaction-boundaries/).
+Those pages build each idea on its own; this one needs all three at
+once, in a program where money and paper move in different places and
+can disagree.
+
+<Callout kind="warning" title="A model for learning, not a banking system">
+
+Real ATMs follow card-scheme rules, use certified hardware, and talk to
+banks over standard message formats with their own reversal and
+reconciliation rules. None of that is modelled here, and nothing on
+this page describes how any particular bank or ATM works. The aim is
+the design reasoning: what to write down before acting, what to ask a
+remote system to do, and what to do when it does not answer.
+
+</Callout>
+
+## The request
+
+> "We are replacing the software in our ATMs. The old code was written
+> for a machine that never loses power and a bank that always answers.
+> Last year a cassette jammed and we charged forty customers for cash
+> they never got. Another time the network dropped after the cash came
+> out and nobody was charged. Can you design the part that runs a
+> customer's session and the withdrawal?"
+
+Two complaints, and they are mirror images. One machine took money for
+cash it did not give; another gave cash it never took money for. Both
+happened because the software did one thing, then another, and assumed
+that nothing could stop it between the two.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                         | Answer (from the team)                                                                                                                   | What it changes                                                                                                                       |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| What can the bank do for us?                                     | Check a PIN and open a session, give a balance, and hold money, then take it or give it back. Each held amount has an id that we choose. | A `Bank` interface with `verify`, `available`, `hold`, `commit`, and `release`. The ATM chooses the id.                               |
+| Does the bank always answer?                                     | No. Requests time out, and sometimes the bank did the work and the answer was lost.                                                     | "No answer" is an ordinary result, not an exception, and every request must be safe to send again.                                    |
+| Who decides whether a PIN is right?                              | The bank. The PIN pad encrypts the PIN, and our software must never see it.                                                              | The ATM passes on a sealed `PinBlock` it cannot read. It never compares PINs.                                                         |
+| After how many wrong PINs do we keep the card?                   | Three, counted by the bank, across all our machines.                                                                                     | The bank counts. The ATM only does what the bank says.                                                                                |
+| How does the dispenser fail?                                     | Mostly it fails to pick the first note and gives nothing. Sometimes it jams part way, and then nobody knows how many notes came out.     | Three outcomes: all, nothing, or unknown. Unknown means a person counts.                                                              |
+| What happens after a jam today?                                  | An engineer opens the safe and counts the cassette against the machine's records.                                                        | A withdrawal can wait for an **operator**, and the machine is out of service until then.                                              |
+| Can the machine lose power in the middle of a withdrawal?        | Yes, a few times a year per machine. It reboots and must carry on.                                                                       | A journal on disk, written **before** each step, read on start-up.                                                                    |
+| What does a customer take first, the card or the cash?           | The card. People forget a card once they have the money.                                                                                 | The card comes out, then the cash.                                                                                                    |
+| Which notes, and how much at a time?                             | One cassette of 20s in this model. At most 400 per withdrawal at this machine.                                                          | One denomination; a per-machine limit in the config.                                                                                  |
+| How long does a session wait for the customer?                   | 30 seconds of no input, then the card comes back.                                                                                        | A timeout, checked by a tick from a timer.                                                                                            |
+| Do we show the card number anywhere?                             | Only the last four digits, on screen and in logs.                                                                                        | The journal stores a masked card number.                                                                                              |
+| One customer at a time?                                          | Yes. One card reader, one thread for events.                                                                                             | Step 1 is single-threaded and says so.                                                                                                |
+
+Three answers decide the shape. "Hold, then take it or give it back"
+puts the irreversible step, notes leaving the machine, **between** two
+bank requests that can be redone. "It reboots and must carry on" makes
+a journal the first thing written and the first thing read. "Nobody
+knows how many notes came out" means some withdrawals cannot be
+finished by software at all, and the design must say which.
+
+## Scope
+
+**Confirmed:**
+
+- A session: card in, PIN checked by the bank, balance and withdrawal,
+  cancel, timeout, card out.
+- Cards kept when the bank says so.
+- Withdrawals in whole notes, up to a limit per withdrawal and the cash
+  in the cassette.
+- A bank that may not answer, or may answer late, at every step.
+- A dispenser that may give everything, nothing, or an unknown amount.
+- Recovery after a power cut, from a journal.
+- An operator who counts after a jam and tells the machine what they
+  found.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- Every machine has a unique id, such as `atm-7`, and the bank keys
+  held amounts by an id that starts with it.
+- The bank keeps a hold until it is committed or released, however long
+  that takes. (A real bank also lets holds expire, and settles them
+  with the machine's records later.)
+- The journal is written to storage that survives a power cut, and an
+  append returns only once it is safe there. The example keeps it in
+  memory, so that a test can "restart" the machine on the same journal.
+
+**Out of scope:** the bank's side (the example has a fake bank),
+encryption of the PIN (the example has a toy stand-in, marked as such),
+receipts, card-scheme messages, cassettes of several denominations,
+and the screen and keypad drivers. Daily limits and deposits arrive as
+a change, below.
+
+## Requirements
+
+**Functional requirements.**
+
+- **FR-1 Session.** A card and a PIN accepted by the bank open a
+  session. A wrong PIN may be tried again while the bank allows it; when
+  the bank says to keep the card, the machine keeps it. An unknown card
+  is returned. If the bank does not answer, the card is returned.
+- **FR-2 Balance.** In a session, the customer can see how much money is
+  available: the balance less any money on hold.
+- **FR-3 Withdrawal.** In a session, the customer can take out an amount
+  that is a whole number of notes, no more than the machine's limit per
+  withdrawal, and no more than the cash in the cassette. The card comes
+  out before the cash.
+- **FR-4 No money without cash, no cash without money.** Whatever fails
+  (the bank, the dispenser, the power), the customer is charged exactly
+  for the cash that left the machine.
+- **FR-5 Recovery.** After a restart, the machine finishes every
+  withdrawal that software can finish. One that only a count of the
+  cassette can settle waits for an operator, and the machine is out of
+  service until then.
+- **FR-6 Sessions end.** Cancel ends a session and returns the card, and
+  so do 30 seconds with no input. Every way out that the ATM controls
+  ends the session at the bank. A power cut cannot, so the bank must
+  expire a session it has not heard from.
+- **FR-7 Out of service.** With no cash left, or a withdrawal waiting for
+  an operator, the machine returns any card at once.
+
+**Non-functional requirements.**
+
+- **NFR-1 The PIN stays sealed.** The ATM's code never holds a PIN it
+  can read, and keeps no whole card number.
+- **NFR-2 Every bank request is safe to repeat.** Each withdrawal has an
+  id, and a request sent twice under it has the effect of one.
+- **NFR-3 Testable without hardware.** The bank, the dispenser, and the
+  clock are interfaces. Every failure in this list can be produced on
+  demand by a fake.
+- **NFR-4 Not thread-safe, on purpose.** One thread delivers every
+  event, and the documentation says so.
+- **NFR-5 Exact money.** Amounts are integer cents, never floating
+  point.
+
+FR-4 is both of the team's complaints in one line. Most of this design
+is about keeping it when a step in the middle of a withdrawal does not
+happen, happens without the machine knowing, or happens and then the
+machine loses power.
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Start and end a session.**
+
+- **AC-1.1** A card and the right PIN open a session at the bank.
+- **AC-1.2** Wrong PINs are counted by the bank, across ATMs: two wrong
+  at one machine and one at another keep the card. The right PIN resets
+  the count.
+- **AC-1.3** A blocked card is kept; an unknown card is returned.
+- **AC-1.4** If the bank does not answer a PIN, the card is returned.
+- **AC-1.5** Cancel returns the card and ends the bank session, before
+  or after the PIN.
+- **AC-1.6** A session with no input ends after the timeout, and not one
+  second before.
+- **AC-1.7** An event in the wrong state (a withdrawal with no card, a
+  second card) changes nothing and writes nothing.
+- **AC-1.8** No PIN and no whole card number is kept: the sealed PIN
+  does not contain the digits, and the journal shows only the last four.
+
+**UC-2 Check the balance.**
+
+- **AC-2.1** The balance is the money available less holds, including
+  holds made at another ATM.
+- **AC-2.2** A balance the bank does not answer can be asked for again;
+  the session stays open.
+
+**UC-3 Withdraw cash.**
+
+- **AC-3.1** A withdrawal returns the card, gives the cash, and commits
+  the hold.
+- **AC-3.2** An amount that is not whole notes, above the limit, or more
+  than the cassette holds is refused before the bank hears of it.
+- **AC-3.3** Not enough money holds nothing, and the session stays open
+  for another amount.
+- **AC-3.4** A hold the bank does not answer is released, because it
+  may have arrived.
+- **AC-3.5** A release the bank does not answer is finished later by
+  `settle`.
+- **AC-3.6** A dispenser that gives nothing releases the hold.
+- **AC-3.7** A lost reply to a commit is sent again later, and the
+  customer is charged once.
+- **AC-3.8** A jam keeps the hold and takes the ATM out of service.
+- **AC-3.9** A dispenser that throws is treated as a jam.
+- **AC-3.10** The last notes take the ATM out of service.
+
+**UC-4 Recover.**
+
+- **AC-4.1** After a crash at any stage that software can finish,
+  `settle` finishes it: commits if the cash left, releases if it did not
+  or may never have been held.
+- **AC-4.2** A crash while notes were being counted out waits for an
+  operator, and the ATM starts out of service.
+- **AC-4.3** Ids never repeat after a restart.
+- **AC-4.4** `resolve` accepts only a withdrawal that waits for an
+  operator.
+- **AC-4.5** The journal refuses a second start for a known id, a
+  first entry that is not a start, and anything after a final stage.
+- **AC-4.6** The fake bank keeps the contract: commit and release are
+  safe to repeat, a late hold for a released id is refused.
+
+**UC-5 Set up.**
+
+- **AC-5.1** A config with no id, a note that is not positive, a limit
+  below one note, or a timeout that is not positive is rejected.
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 Write ahead.** Before every request to the bank about a
+  withdrawal, and before notes move, the journal holds an entry naming
+  that withdrawal at the stage about to begin. Kept by
+  `Atm::withdraw`, which calls `record` before `hold` and before
+  `dispense`.
+- **INV-2 A hold is committed only after its cash left.** `commit` is
+  called only for a withdrawal whose last stage is `dispensed`. Kept by
+  `Atm::finish`, the only code that calls `commit`.
+- **INV-3 Nothing is left open by accident.** Every withdrawal that is
+  not final is either one `settle` can finish (`holding`, `dispensed`,
+  `not dispensed`), or one waiting for an operator (`dispensing`,
+  `jammed`), and then the machine is out of service. Kept by
+  `needs_operator`, `resting_state`, and `tick`, which calls `settle`.
+- **INV-4 An id is used once.** No two withdrawals share an id, even
+  across restarts. Kept by `next_id`, which numbers from the journal,
+  and by `Journal::append`, which refuses a second start for a known id.
+- **INV-5 A bank session exists only in `Ready`.** Kept by the state
+  types: only `Ready` has a `session` member, and `end_session` ends it
+  on every way out the ATM controls. After a power cut, the bank's
+  expiry ends it instead.
+- **INV-6 The journal only moves forward.** A new id starts at
+  `holding`, and nothing follows a final stage. Kept by
+  `Journal::append`.
+- **INV-7 The money adds up.** Over any run, the account falls by
+  exactly the cash that left the machine, and once every withdrawal is
+  final, nothing is held. A consequence of INV-1 to INV-4, checked by
+  the random test.
+
+The random test makes 4,000 random steps with every failure on, and
+checks INV-7 at the end, and after every step that the bank never holds
+more than the open withdrawals.
+
+## Entities and relationships
+
+The nouns from the answers: _card, PIN, session, bank, balance, hold,
+withdrawal, id, note, cassette, dispenser, jam, power cut, journal,
+operator, timeout, machine_. Filtered:
+
+- **Card** is a card number, a `std::string`, kept whole only in memory
+  for the session and masked everywhere else.
+- **PIN** is a `PinBlock`: sealed bytes the ATM forwards and cannot
+  read.
+- **Session** is a state of the machine (`AwaitingPin`, `Ready`), and a
+  session id that the bank gave.
+- **Bank**, **balance**, and **hold** become the `Bank` interface, its
+  `BalanceReply`, and the `hold`, `commit`, and `release` requests.
+- **Withdrawal** and **id** become a `TxnId` and the journal's entries
+  for it. There is no `Withdrawal` object: a withdrawal **is** its
+  entries, because they are what survives a power cut.
+- **Note**, **cassette**, **dispenser**, and **jam** become the
+  `CashDispenser` interface and its `DispenseStatus`.
+- **Journal** is a `Journal` of `Entry` values, each with a `Stage`.
+- **Operator** is a caller of `Atm::resolve`. **Timeout** is a tick and
+  a `Clock`. **Power cut** is destroying the `Atm` and building another
+  on the same journal.
+- **Machine** is the `Atm`, with an `AtmConfig`.
+
+<Diagram
+  id="atm-classes"
+  kind="uml-class"
+  caption="Classes in step 1. Filled diamond: owns. Plain arrow: uses, not owned"
+  code={`classDiagram
+  class Atm {
+    -AtmConfig config_
+    -Bank* bank_
+    -CashDispenser* dispenser_
+    -Journal* journal_
+    -const Clock* clock_
+    -State state_
+    +insert_card(card) Response
+    +enter_pin(const PinBlock&) Response
+    +check_balance() Response
+    +withdraw(Money) Response
+    +cancel() Response
+    +tick() Response
+    +settle() size_t
+    +resolve(id, bool cash_left_machine)
+  }
+  class Bank {
+    <<interface>>
+    +verify(card, const PinBlock&) PinReply*
+    +available(session) BalanceReply*
+    +hold(session, id, Money) BankStatus*
+    +commit(id) BankStatus*
+    +release(id) BankStatus*
+    +end(session)*
+  }
+  class CashDispenser {
+    <<interface>>
+    +notes_left() int*
+    +dispense(int notes) DispenseStatus*
+  }
+  class Clock {
+    <<interface>>
+    +now() TimePoint*
+  }
+  class Journal {
+    -vector~Entry~ entries_
+    -map~TxnId, size_t~ last_
+    +append(Entry)
+    +open() vector~Entry~
+    +started() size_t
+  }
+  class Entry {
+    +TxnId id
+    +string card
+    +Money amount
+    +Stage stage
+    +TimePoint at
+  }
+  class PinBlock {
+    -string sealed_
+    +sealed() const string&
+  }
+  Bank <|.. FakeBank
+  CashDispenser <|.. FakeDispenser
+  Clock <|.. ManualClock
+  Atm --> Bank : uses
+  Atm --> CashDispenser : uses
+  Atm --> Journal : appends, reads
+  Atm --> Clock : reads
+  Journal *-- Entry : entries_
+  Atm ..> PinBlock : forwards`}
+>
+Atm holds its config and its state, and pointers to a Bank, a
+CashDispenser, a Journal, and a Clock, none of which it owns. It offers
+insert_card, enter_pin, check_balance, withdraw, cancel, tick, settle,
+and resolve. Bank is an interface with verify, available, hold, commit,
+release, and end; FakeBank implements it. CashDispenser is an interface
+with notes_left and dispense; FakeDispenser implements it. Clock is an
+interface with now; ManualClock implements it. Journal owns a vector of
+Entry values (id, masked card, amount, stage, time) and a map from id
+to the position of its latest entry, and offers append, open, and
+started. Atm forwards a PinBlock, which holds sealed bytes, to the bank
+without reading it.
+</Diagram>
+
+Ownership is simple and worth saying out loud. The `Atm` owns its
+config and its state, and nothing else. The bank, the dispenser, the
+journal, and the clock are owned by whoever builds the machine, the
+<GlossaryTerm id="composition-root">composition root</GlossaryTerm>,
+and must outlive it. That is not only tidiness: the journal **must**
+outlive an `Atm`, because a restart is a new `Atm` reading the same
+journal. The tests and the demo restart a machine by destroying it and
+building another on the same objects.
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1
+… FR-7. Daily limits and deposits are added in
+[When the requirements change](#when-the-requirements-change).
+
+### Money and the clock
+
+<CodeFromExample example="case-studies/atm" file="step-1/money.hpp" region="money" />
+
+`Money` is a count of cents in a `std::int64_t`, with only the
+operations a withdrawal needs: add, subtract, compare. It is a
+<GlossaryTerm id="value-object">value object</GlossaryTerm>, and a
+small instance of [Strong types](/advanced/strong-types/): a function
+that takes `Money` cannot be given a count of notes by mistake.
+
+<CodeFromExample example="case-studies/atm" file="step-1/clock.hpp" region="clock" />
+
+The timeout needs the time, and tests need to move it. A `Clock`
+interface with a `ManualClock` lets `ac_1_6` check the 30-second
+timeout to the second without sleeping.
+
+### The PIN
+
+<CodeFromExample example="case-studies/atm" file="step-1/pin.hpp" region="pin" />
+
+`PinBlock` has no way to get the PIN out. It has no comparison, no
+stream output, and its only accessor returns the sealed bytes, which
+are for the message to the bank. The ATM's code can forward it and
+nothing else. That is the shape of the real thing, where an encrypting
+PIN pad seals the PIN in hardware with a key that the ATM's software
+never holds; see
+[Trust boundaries](/advanced/security-boundaries/#trust-boundaries).
+
+<CodeFromExample example="case-studies/atm" file="step-1/pin.hpp" region="pin-pad" />
+
+The demo and the tests need something that makes a `PinBlock` and
+something that reads it on the bank's side. This toy does both with a
+key, and says plainly that it is not encryption. Keeping it in its own
+namespace, `toy`, makes every use of it easy to find.
+
+### The bank
+
+<CodeFromExample example="case-studies/atm" file="step-1/bank.hpp" region="bank" />
+
+Every request about money is keyed by a `TxnId` that the ATM chooses,
+and the contract says what a repeat does:
+
+- `hold` with the same id and amount is ok and reserves nothing more.
+- `commit` and `release` are safe to repeat.
+- `release` of an id the bank has never seen is ok. The ATM may have
+  sent a hold that never arrived, and it has no way to tell that from a
+  hold whose answer was lost, so it must be able to release either.
+- `hold` for an id already released is a **conflict**. Without that
+  rule, a hold delayed in the network could arrive after its release
+  and reserve the money again, for a withdrawal the ATM has given up
+  on.
+
+That is <GlossaryTerm id="idempotency">idempotency</GlossaryTerm> keyed
+by the ATM's id, as in
+[Idempotency, retries, and duplicate handling](/advanced/idempotency-and-retries/):
+the ATM may send any request again, as often as it likes, and the
+effect is that of one. And "no answer" is a `BankStatus`, not an
+exception, because it is an ordinary outcome that every caller must
+handle, not a bug.
+
+<CodeFromExample example="case-studies/atm" file="step-1/fake_bank.hpp" region="fake-bank" />
+
+The fake bank is a <GlossaryTerm id="test-double">test double</GlossaryTerm>
+that keeps the contract (AC-4.6 tests that it does) and can fail its
+next call of each kind in two ways: before doing anything, or after,
+so that only the reply is lost. The second way is the one that matters
+most, and the one a simpler fake would leave out.
+
+### The dispenser
+
+<CodeFromExample example="case-studies/atm" file="step-1/dispenser.hpp" region="dispenser" />
+
+Three outcomes, and the third is the reason for most of this design:
+`jammed` means the machine does not know how many notes left. The
+driver could guess, but a guess about money is worse than "unknown",
+because "unknown" tells the software to stop and ask a person.
+
+<CodeFromExample example="case-studies/atm" file="step-1/dispenser.hpp" region="fake-dispenser" />
+
+`FakeDispenser::fail_next(DispenseStatus::jammed, n)` jams with `n`
+notes out. The ATM cannot see `n`; only the test, playing the
+operator who counts, uses it.
+
+### The journal
+
+<CodeFromExample example="case-studies/atm" file="step-1/journal.hpp" region="journal" />
+
+The journal is the heart of the design. Each withdrawal is a short run
+of entries, one per stage, and the **last** entry of each says what to
+do next. The stage is written **before** each step whose effect the
+ATM cannot see, so that after a power cut at any point the last entry
+names the step that may or may not have happened.
+
+<Diagram
+  id="atm-journal-stages"
+  kind="state"
+  caption="The stages of one withdrawal in the journal, and who moves it on"
+  code={`stateDiagram-v2
+  [*] --> holding : record, then ask the bank to hold
+  holding --> released : refused, or released after no answer
+  holding --> dispensing : hold ok, record, then dispense
+  dispensing --> dispensed : every note out, or operator counted
+  dispensing --> not_dispensed : nothing left, or operator counted
+  dispensing --> jammed : stopped part way
+  dispensed --> committed : commit ok
+  not_dispensed --> released : release ok
+  jammed --> dispensed : operator counted, the cash left
+  jammed --> not_dispensed : operator counted, the cash is there
+  committed --> [*]
+  released --> [*]`}
+>
+A withdrawal starts at holding, written before the ATM asks the bank to
+hold the money. From holding it goes to released if the bank refuses,
+or if the bank does not answer and the ATM releases the hold, and to
+dispensing if the hold is ok; dispensing is written before the
+dispenser is told to count out notes. From dispensing it goes to
+dispensed if every note came out, to not dispensed if nothing left the
+cassette, and to jammed if the dispenser stopped part way. From
+dispensed, a commit that the bank accepts makes it committed. From not
+dispensed, an accepted release makes it released. From jammed, an
+operator who has counted the cassette moves it to dispensed if the cash
+left, or to not dispensed if it is all there. Committed and released
+are final. An operator can also move a withdrawal left at dispensing by
+a crash, in the same two ways.
+</Diagram>
+
+Read the stages by what a restarted machine knows:
+
+| Last stage      | What may have happened                                | What `settle` does              |
+| --------------- | ----------------------------------------------------- | ------------------------------- |
+| `holding`       | the bank may or may not hold the money                | release (ok even if never held) |
+| `dispensing`    | some notes, all, or none may have left                | nothing: waits for an operator  |
+| `dispensed`     | the customer has the cash; the hold may be committed  | commit (safe to repeat)         |
+| `not dispensed` | no cash left; the hold may be released                | release (safe to repeat)        |
+| `jammed`        | an unknown number of notes left                       | nothing: waits for an operator  |
+| `committed`     | done                                                  | nothing                         |
+| `released`      | done                                                  | nothing                         |
+
+Every row has one answer, and none of them is a guess. That is the
+test of a good set of stages: if two different situations end at the
+same stage and need different actions, the stages are too coarse.
+
+The `Journal` itself checks the shape of each run (AC-4.5): an append
+throws if it starts a known id again, begins a new id anywhere but
+`holding`, or follows a final stage. It does not check every step in
+between; `finish` and the stage table keep those. It keeps a map from each id to
+the position of its latest entry, so that `append` and `open` do not
+scan every entry, as a journal read from a file would rebuild on
+start-up.
+
+### The machine's states
+
+<CodeFromExample example="case-studies/atm" file="step-1/atm.hpp" region="states" />
+
+<Diagram
+  id="atm-states"
+  kind="state"
+  caption="The states of the ATM in step 1 and the events that move it"
+  code={`stateDiagram-v2
+  [*] --> Idle : built, nothing waits, cash in the cassette
+  [*] --> OutOfService : built, a withdrawal waits, or no cash
+  Idle --> AwaitingPin : insert_card
+  AwaitingPin --> AwaitingPin : wrong PIN, tries left
+  AwaitingPin --> Ready : PIN accepted
+  AwaitingPin --> Idle : card kept, card unknown, no answer, cancel, timeout
+  Ready --> Ready : balance, or a withdrawal refused
+  Ready --> Idle : withdrawal done, cancel, timeout, session lost
+  Ready --> OutOfService : jam, or the last notes given
+  OutOfService --> Idle : resolve, nothing else waits, cash in the cassette`}
+>
+Four states. A new ATM starts in OutOfService if its journal has a
+withdrawal waiting for an operator or its cassette is empty, and in
+Idle otherwise. In Idle, insert_card
+moves it to AwaitingPin. In AwaitingPin, a wrong PIN with tries left
+keeps it there, an accepted PIN moves it to Ready, and a kept card, an
+unknown card, a bank that does not answer, cancel, or the timeout move
+it back to Idle. In Ready, a balance or a refused withdrawal keeps it
+in Ready; a finished withdrawal, cancel, the timeout, or a session the
+bank no longer knows move it to Idle; a jam, or a withdrawal that empties
+the cassette, moves it to OutOfService. From OutOfService, an
+operator's resolve moves it to Idle if no other withdrawal waits for
+an operator and there is cash in the cassette.
+</Diagram>
+
+Each state is a struct holding only what exists in it, and `State` is
+a `std::variant` of them, as in
+[The states as types](/advanced/state-machines/#the-states-as-types).
+The card number exists in `AwaitingPin` and `Ready`; the bank's session
+id exists **only** in `Ready`. No code can read a session in `Idle`,
+because `Idle` has none, and leaving `Ready` destroys it. INV-5 is kept
+by the compiler, not by care.
+
+### The controller
+
+<CodeFromExample example="case-studies/atm" file="step-1/atm.hpp" region="response" />
+
+<CodeFromExample example="case-studies/atm" file="step-1/atm.hpp" region="config" />
+
+<CodeFromExample example="case-studies/atm" file="step-1/atm.hpp" region="atm" />
+
+The `Atm` takes events and returns a `Response`: what the screen says,
+what to do with the card, and the cash to present. It does not drive
+the screen or the card reader itself; something around it does that
+with the response. That keeps the controller testable with plain
+values, and keeps "card before cash" in one place: a `Response` with
+cash always ejects the card too, and the hardware layer presents them
+in that order.
+
+The constructor reads the journal to decide whether to start
+`OutOfService`, but makes **no** call to the bank. A constructor that
+talked to a bank that might not answer would either throw, which leaves
+no machine at all, or hide a failure. Instead, the owner calls `settle`
+once the machine is built, and `tick` calls it again every second.
+
+#### The session
+
+<CodeFromExample example="case-studies/atm" file="step-1/atm.cpp" region="session" />
+
+Each event starts by asking whether it is allowed in the current
+state, with `std::get_if`, and returns "Not available now." if not
+(AC-1.7). A wrong PIN changes nothing but the time of the last input;
+the count of tries lives in the bank, and the ATM only shows what the
+bank says is left.
+
+`tick` calls `settle` first. That is how a commit whose reply was lost
+gets sent again (AC-3.7) without any retry loop in `withdraw`: the
+entry stays at `dispensed`, and within a second the next tick commits
+it. A request the bank still does not answer is simply tried on the
+next tick.
+
+#### The withdrawal
+
+<CodeFromExample example="case-studies/atm" file="step-1/atm.cpp" region="withdraw" />
+
+The order is the design:
+
+1. **Checks that need no one.** Whole notes, the limit, the cassette.
+   They come first and write nothing, so a refused amount leaves no
+   trace (AC-3.2).
+2. **Record `holding`, then ask for the hold.** If the bank says no
+   (`insufficient_funds`), nothing is held, and the session stays open
+   for a smaller amount. If it does not answer, the hold may or may not
+   exist; the ATM releases it at once, and if the release does not get
+   through either, the entry stays at `holding` for `settle`.
+3. **Record `dispensing`, then dispense.** This is the step that cannot
+   be undone. Any exception from the driver is caught and treated as a
+   jam (AC-3.9), because after an exception nobody knows how far the
+   dispenser got.
+4. **Record what happened, then finish.** `dispensed` commits;
+   `not dispensed` releases; `jammed` stops and waits for an operator.
+
+A bank that answers `unknown` or `conflict` to a hold means the session
+or the id is not what the ATM thinks, a bug or a session the bank has
+dropped. For `unknown`, nothing is held under the id. For `conflict`,
+something is, but it belongs to another request, so releasing it would
+undo someone else's withdrawal. Either way this withdrawal holds
+nothing: the ATM records it as released **without** calling `release`,
+and ends the session.
+
+<Walkthrough title="Every way out of Atm::withdraw">
+
+`withdraw` has many `return`s, and each one leaves the journal, the
+bank, and the machine in a known state. Here they all are, for one
+withdrawal of 120.00 (six notes) from a signed-in session:
+
+| What happens                          | Journal stages for the id                         | What the customer is told                                   | Session afterwards |
+| ------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------- | ------------------ |
+| a check fails (say 130.00)            | none, and no id is used                           | "Choose a multiple of 20.00."                               | stays open         |
+| hold: `insufficient_funds`            | holding, released                                 | "Your account does not have enough money for that."         | stays open         |
+| hold: `unknown` or `conflict`         | holding, released (no release request is sent)    | "Your session has ended. Take your card."                   | ended              |
+| hold: `unavailable`, release ok       | holding, released                                 | "The bank is not answering. Nothing was taken. ..."         | ended              |
+| hold: `unavailable`, release lost too | holding (`settle` releases it later)              | the same                                                    | ended              |
+| dispensed, commit ok                  | holding, dispensing, dispensed, committed         | "Take your card, then your cash." with 120.00               | ended              |
+| dispensed, commit not answered        | holding, dispensing, dispensed (`tick` commits)   | the same                                                    | ended              |
+| dispense `failed`                     | holding, dispensing, not dispensed, released      | "The machine could not give cash. Nothing was taken. ..."   | ended              |
+| `jammed`, or the driver threw         | holding, dispensing, jammed                       | "The machine could not finish. ..."                         | ended, out of service |
+
+Three things to notice:
+
+1. **Nothing is written until every free check has passed.** The first
+   row leaves no trace at all, so a customer who mistypes an amount
+   does not use up an id.
+2. **Every row except the first two ends the session**, through
+   `end_session()`, which ends the bank's session and moves to
+   `resting_state()`. That is `Idle`, unless a withdrawal now waits for
+   an operator (the jam row) or the cassette has just been emptied.
+3. **A failed `finish` never changes the answer to the customer.** In
+   the "not answered" rows the customer is told the same thing as when
+   the bank answered, because what happened to the cash is already
+   decided; only the bank's bookkeeping is late, and the journal makes
+   sure it catches up.
+
+</Walkthrough>
+
+#### Settling and recovery
+
+<CodeFromExample example="case-studies/atm" file="step-1/atm.cpp" region="settle" />
+
+`finish` is the only code that commits or releases, and it decides
+from the stage alone. It is called right after each step, by `settle`
+after a restart, and by `resolve` after an operator counts. Because
+every bank request it makes is safe to repeat, it does not matter how
+many of those calls reach the bank for the same withdrawal.
+
+`next_id` numbers from `journal_->started()`, the count of withdrawals
+the journal has ever seen. A restarted machine therefore carries on
+from the next number, and an id is never used twice (AC-4.3). The
+number is zero-padded to six digits, so ids sort in the order they
+started, which is the order `open` returns them.
+
+`resting_state` is where the machine goes when a session ends: out of
+service if any withdrawal waits for an operator or the cassette is
+empty, otherwise idle.
+
+<Walkthrough title="finish, settle, and resolve on the demo's jam">
+
+The step 1 demo ends with a jam, a restart, and an operator. Here is
+what each of these functions does with withdrawal `atm-7-000003`
+(100.00, five notes, every note still inside):
+
+1. **The jam.** `withdraw` records `jammed` and does not call `finish`:
+   the 100.00 stays on hold. `end_session` calls `resting_state`, which
+   finds the open `jammed` entry, so the state becomes
+   `OutOfService{"cash to count for atm-7-000003"}`.
+2. **The restart.** A new `Atm` is built on the same journal. Its
+   constructor calls `resting_state` too, and starts out of service for
+   the same reason. It does not call the bank.
+3. **`settle`.** `journal_->open()` returns one entry, at `jammed`.
+   `finish` matches neither `dispensed` nor `holding`/`not dispensed`,
+   so it returns false without a request. `settle` then counts the
+   open entries again: 1, which the demo prints as "1 still open".
+4. **`resolve("atm-7-000003", false)`.** The loop finds the entry, and
+   `needs_operator(jammed)` is true. With `false` ("no cash left"),
+   `record` appends `not dispensed`, and `finish` sees that stage and
+   sends `release`. The bank answers ok, so `finish` appends
+   `released`. The machine was `OutOfService`, so `resting_state` runs
+   again: nothing waits now and 42 notes are left, so it is `Idle`.
+
+The journal for that id now reads holding, dispensing, jammed, not
+dispensed, released, and the bank holds 0.00. Had the release been
+lost, the entry would have stayed at `not dispensed`, and the next
+`settle` would have sent it again. Note that `settle` and `resolve`
+both loop over `journal_->open()`, which is a new vector of copies, so
+the appends made inside the loop cannot disturb it.
+
+</Walkthrough>
+
+### Where each rule lives
+
+| Rule                                                | Where it lives                                             |
+| --------------------------------------------------- | ---------------------------------------------------------- |
+| Which events are allowed when                       | the state types, and the `get_if` at the top of each event |
+| Whether a PIN is right, and when to keep a card     | the bank                                                   |
+| The order of steps in a withdrawal                  | `Atm::withdraw`                                            |
+| What each stage means after a crash                 | `finish`, `needs_operator`, and the `Stage` comments       |
+| When to commit and when to release                  | `Atm::finish`, and nowhere else                            |
+| Every request is safe to repeat                     | the `Bank` contract, keyed by `TxnId`                      |
+| Ids never repeat                                    | `next_id`, from `Journal::started`                         |
+| No second start, nothing after a final stage       | `Journal::append`                                          |
+| When the machine is out of service                  | `resting_state`                                            |
+| What the ATM may know about a PIN or card           | `PinBlock` and `masked`                                    |
+
+### Verification trace
+
+Take the second withdrawal in the step 1 demo: the customer takes out
+40.00, the bank commits it, and the reply to the commit is lost.
+
+<Diagram
+  id="atm-withdraw-sequence"
+  kind="sequence"
+  caption="A withdrawal whose commit reply is lost, finished by the next tick"
+  code={`sequenceDiagram
+  participant C as customer
+  participant A as Atm
+  participant J as Journal
+  participant B as Bank
+  participant D as dispenser
+  C->>A: withdraw(40.00)
+  A->>J: append atm-7-000002 holding
+  A->>B: hold(s-2, atm-7-000002, 40.00)
+  B-->>A: ok
+  A->>J: append dispensing
+  A->>D: dispense(2)
+  D-->>A: dispensed
+  A->>J: append dispensed
+  A->>B: commit(atm-7-000002)
+  Note over B: commits, then the reply is lost
+  B-->>A: unavailable
+  A-->>C: card out, then cash 40.00
+  Note over A: one second later
+  A->>A: tick, then settle
+  A->>J: open()
+  J-->>A: atm-7-000002 dispensed
+  A->>B: commit(atm-7-000002)
+  B-->>A: ok, already committed
+  A->>J: append committed`}
+>
+The customer asks to withdraw 40.00. The ATM appends atm-7-000002 at
+holding to the journal, then asks the bank to hold 40.00 under that id
+in session s-2; the bank says ok. The ATM appends dispensing and tells
+the dispenser to count out two notes; the dispenser reports dispensed.
+The ATM appends dispensed and sends a commit. The bank commits, but the
+reply is lost, so the ATM sees unavailable. The withdrawal stays at
+dispensed, and the customer gets the card and then the 40.00. A second
+later, tick calls settle, which asks the journal for open withdrawals
+and gets atm-7-000002 at dispensed. It sends the commit again; the bank
+answers ok, because the id is already committed, and the ATM appends
+committed.
+</Diagram>
+
+Step by step, in the code:
+
+1. `withdraw(dollars(40))` finds `Ready`, passes the three checks (two
+   notes, under 400.00, 44 notes left), and `next_id` gives
+   `atm-7-000002`, because the journal has seen one withdrawal.
+2. `record(..., Stage::holding)` appends; then `hold` returns `ok`.
+3. `record(entry, Stage::dispensing)` appends; then `dispense(2)`
+   returns `dispensed`.
+4. `finish(record(entry, Stage::dispensed))` appends `dispensed` and
+   calls `commit`. The fake bank commits and returns `unavailable`, so
+   `finish` returns false and appends nothing.
+5. The response ejects the card and presents 40.00. The bank balance is
+   already 140.00, but the journal still shows one open withdrawal.
+6. `tick` calls `settle`, which calls `finish` on the open
+   `dispensed` entry. `commit` returns `ok`, `committed` is appended,
+   and the journal has nothing open. The balance is still 140.00: one
+   charge.
+
+Now put a power cut at each arrow. Before `holding` is written, there
+is no withdrawal at all. After `holding`, `settle` releases a hold that
+may exist. After `dispensing`, the machine starts out of service and an
+operator counts. After `dispensed`, `settle` commits. There is no point
+at which a restart leaves the customer paying for nothing or getting
+something for nothing, and no point at which it leaves a decision to
+chance.
+
+## Architecture and patterns
+
+### Charge when?
+
+<Callout kind="bad-solution" title="Take the money, then give the cash">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: takes the money for good, and only then tries to give the cash.
+Response withdraw_charge_first(Bank& bank, CashDispenser& dispenser, const std::string& session,
+                               const TxnId& id, Money amount, int notes) {
+    // A hold can still be undone, so asking for one first is right (an
+    // unanswered hold still needs a release, which this skips).
+    if (bank.hold(session, id, amount) != BankStatus::ok) return {"Not now."};
+    // The mistake: commit makes the charge final BEFORE the step that can
+    // fail. And a commit with no answer (unavailable) may have been
+    // applied, so "Not now." can come with a charge and no cash.
+    if (bank.commit(id) != BankStatus::ok) return {"Not now."};
+    // A failure or a jam ends up here with the money already taken. Only
+    // a refund, a new transaction in the other direction, can put it right.
+    if (dispenser.dispense(notes) != DispenseStatus::dispensed) {
+        return {"The machine could not give cash."};  // and the customer has paid
+    }
+    return {"Take your card, then your cash.", CardAction::eject, amount};
+}
+```
+
+This is the team's first complaint, the forty customers charged after a
+jam. Once `commit` has gone, the money is gone, and the step that can
+fail (the dispenser) comes after it. Putting it right needs a refund,
+which is a new transaction in the other direction, with its own way of
+failing, and a customer on the phone.
+
+</Callout>
+
+<Callout kind="good-solution" title="Hold, dispense, then commit">
+
+The bank is asked to **hold**, which can be undone. Then the step that
+cannot be undone, the dispense. Then **commit** or **release**,
+depending on what happened, and both can be sent again. The
+irreversible physical step sits between a reversible request and an
+idempotent one. This is the same shape as the card sale in the vending
+machine, explained in
+[Why reserve first and charge after?](/case-studies/vending-machine/#why-reserve-first-and-charge-after),
+and the same idea as keeping a change failure-atomic in
+[Failure atomicity](/architecture/transaction-boundaries/#failure-atomicity-the-basics):
+put everything that can fail before the point of no return.
+
+</Callout>
+
+### Remember before you act
+
+Hold-dispense-commit fixes the order. It does not survive a power cut.
+
+<Callout kind="bad-solution" title="The right order, kept only in memory">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the order is right (hold, dispense, then commit or release), but
+// the only record of how far it got is where this function is when the
+// power goes. Nothing is written down, so a restarted machine knows nothing.
+Response withdraw_no_journal(Bank& bank, CashDispenser& dispenser, const std::string& session,
+                             const TxnId& id, Money amount, int notes) {
+    if (bank.hold(session, id, amount) != BankStatus::ok) return {"Not now."};
+    if (dispenser.dispense(notes) == DispenseStatus::dispensed) {
+        // static_cast<void> throws the result away: a commit with no answer
+        // is forgotten here, and the cash is already out.
+        static_cast<void>(bank.commit(id));  // a power cut before this line: who commits?
+        return {"Take your card, then your cash.", CardAction::eject, amount};
+    }
+    // Reached for a failure AND for a jam. After a jam some notes may have
+    // left, yet the hold is released: the customer may keep cash for free.
+    static_cast<void>(bank.release(id));  // and if the bank does not answer?
+    return {"The machine could not give cash."};
+}
+```
+
+A power cut after `dispense` and before `commit` is the team's second
+complaint: the cash is out and nobody is charged. The hold sits at the
+bank with no one to finish it. The same happens, without any power
+cut, when the bank does not answer the `commit`: the result is thrown
+away. Retrying in a loop here would block the customer, and would
+still lose everything on a restart.
+
+</Callout>
+
+<Callout kind="good-solution" title="A journal written before each step">
+
+Write down what you are **about** to do, then do it, then write down
+what happened. After a restart, the last entry of each withdrawal says
+which step may have been under way, and the table under
+[The journal](#the-journal) says what to do about it. This is a
+write-ahead log, the same idea a database uses to recover a
+transaction, and the same idea as the outbox in
+[The outbox and the relay](/architecture/transaction-boundaries/#the-outbox-and-the-relay):
+record the intent where it cannot be lost, and let a separate step
+(here, `settle`) send it, as often as it takes.
+
+</Callout>
+
+Two details make the journal work, and both are easy to miss. The
+entry must be written **before** the step, not after: an entry written
+after `dispense` would be lost by a power cut during it, and the
+restarted machine would not know that notes may have moved. And every
+request that `settle` sends must be safe to repeat, because a restart
+cannot know whether the request it is about to send was already sent.
+
+### What software cannot finish
+
+The stages `dispensing` and `jammed` are different from the others: no
+request to the bank can settle them, because the question is about
+paper, not data. How many notes left the machine? The design answers
+it by not answering it: the machine goes out of service, keeps the
+hold, and waits for an operator to count and call `resolve`. Keeping
+the hold is what keeps FR-4 either way. If the cash left, the hold is
+committed; if not, released; and in the meantime the customer cannot
+spend money that may already be in their hand.
+
+A design that guessed (say, "a jam usually gives nothing, so release")
+would be right most of the time and wrong in the worst way the rest.
+When a fact is unknowable to the program, make it a state that waits
+for someone who can know it.
+
+### Who counts wrong PINs?
+
+<Callout kind="bad-solution" title="The ATM counts">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the machine keeps its own count of wrong PINs.
+class PinCountingAtm {
+public:
+    Response enter_pin(const PinBlock& pin) {
+        const PinReply reply = bank_->verify(card_, pin);
+        // ++wrong_tries_ adds one, then compares. The count lives in this
+        // object, so another machine, or this one after a restart, starts
+        // again from 0. It is not even per card: nothing shown resets it
+        // between customers.
+        if (reply.result == PinResult::wrong_pin && ++wrong_tries_ == 3) {
+            return {"Your card has been kept.", CardAction::retain};
+        }
+        return {"..."};
+    }
+
+private:
+    Bank* bank_ = nullptr;
+    std::string card_;
+    int wrong_tries_ = 0;  // this machine's count, since this machine started
+};
+```
+
+A thief with a stolen card tries two PINs at this machine, two at the
+next one, and two more after this one restarts: six guesses, and the
+card is never kept. The count is a fact about the **card**, not about
+the machine, so it belongs with the one party that sees every attempt
+at every machine. Making the machine's count survive restarts does not
+help either: a count per machine that never resets would keep an honest
+customer's card for three slips spread over a year.
+
+</Callout>
+
+<Callout kind="good-solution" title="The bank counts, the ATM obeys">
+
+`verify` returns `wrong_pin` with the tries left, or `card_retained`,
+and the ATM shows the one and keeps the card for the other. `ac_1_2`
+makes two wrong attempts at one ATM and one at another, and the card is
+kept. The rule lives where the data does.
+
+</Callout>
+
+### What the ATM may see
+
+<Callout kind="bad-solution" title="The PIN as a string">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the PIN crosses the ATM's code as a plain, readable string.
+class ClearPinBank {
+public:
+    virtual ~ClearPinBank() = default;
+    // A std::string can be copied, compared, printed, and logged, so every
+    // function that the PIN passes through could leak it.
+    [[nodiscard]] virtual PinReply verify(const std::string& card, const std::string& pin) = 0;
+};
+```
+
+Now the PIN is a readable string in the ATM's memory, in every
+function it passes through, and one careless log line away from a file.
+Every part of the ATM's code is inside the boundary that must protect
+it, and every change to that code is a security review.
+
+</Callout>
+
+<Callout kind="good-solution" title="A sealed block the ATM cannot open">
+
+With `PinBlock`, the PIN pad and the bank are inside the boundary and
+the ATM's code is outside it. The type has no operation that could leak
+the PIN: no comparison, no printing, no way back to digits. As in
+[Secrets](/advanced/security-boundaries/#step-4-secrets), the safest
+code to review for a secret is code that never has it. `ac_1_8` checks
+that the sealed bytes do not contain the digits and that the journal
+holds only `****7899`.
+
+</Callout>
+
+The same thinking applies to the card number, less strictly: the
+`Atm` needs the whole number for the length of a session, to send to
+the bank, so it keeps it in the session's state and nowhere else. The
+journal, which lasts, keeps only the last four digits.
+
+### States, not flags
+
+<Callout kind="bad-solution" title="A struct of booleans">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the state is spread over three flags that must agree.
+struct AtmFlags {
+    // Three flags make 8 combinations, but only 4 are real states. Nothing
+    // stops pin_ok being true while card_in is false, for example.
+    bool card_in = false;
+    bool pin_ok = false;
+    bool out_of_service = false;
+    // Both strings exist in every combination, so they can still hold an
+    // old card or session after the session that owned them has ended.
+    std::string card;
+    std::string session;  // meaningful only when pin_ok; nothing makes sure
+};
+```
+
+Three booleans make eight combinations, and only four mean anything.
+`pin_ok` without `card_in`, or `out_of_service` with a session open,
+can be reached by forgetting one assignment, and every event handler
+must check all of them. `session` outlives the state it belongs to:
+code that reads it after a cancel gets a session the bank has ended.
+
+</Callout>
+
+<Callout kind="good-solution" title="A variant of states">
+
+`std::variant<Idle, AwaitingPin, Ready, OutOfService>` has exactly four
+values, and `session` exists only inside `Ready`. Moving to another
+state destroys it. The cost is a `get_if` at the top of each event,
+which is also the place where "not allowed now" is decided. See
+[State machines and invalid-state prevention](/advanced/state-machines/).
+
+</Callout>
+
+Why not the [State pattern](/patterns/state/), with an `AtmState`
+interface and a class per state? The states here differ in their
+**data** (a card, a session) much more than in their behaviour, and
+most events are allowed in one state only. A variant puts each event's
+whole logic in one function, where the order of steps in a withdrawal
+can be read top to bottom. The State pattern pays off when each state
+has a lot of its own behaviour for many events; here it would spread
+`withdraw` over four classes, three of which say "not now".
+
+### Where ids come from
+
+<Callout kind="bad-solution" title="A counter in memory">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the next id comes from a counter that lives only in memory.
+class CountingIds {
+public:
+    // ++counter_ adds one first, so the first id is "atm-7-1". The counter
+    // is lost with the object, so a restart hands out "atm-7-1" again.
+    // (The ids are not zero-padded either, so "atm-7-10" sorts before
+    // "atm-7-2".)
+    TxnId next_id() { return machine_id_ + "-" + std::to_string(++counter_); }
+
+private:
+    std::string machine_id_ = "atm-7";
+    int counter_ = 0;  // starts again at 0 after every restart
+};
+```
+
+After a restart, the machine hands out `atm-7-1` again. If the old
+`atm-7-1` was committed, every new hold under it is a conflict, and
+customers are turned away until the counter passes the old ids. Worse,
+if the old `atm-7-1` is still **held** (its commit never reached the
+bank), the same card asking for the
+same amount gets `ok`: the bank sees a harmless repeat. The machine
+dispenses cash against a hold that already belongs to cash given out
+before the power cut, and one commit pays for both.
+
+</Callout>
+
+<Callout kind="good-solution" title="Ids from the journal">
+
+`next_id` numbers from `journal_->started()`, which only grows, and
+survives a restart with the journal. `ac_4_3` withdraws, restarts, and
+withdraws again, and checks that the second withdrawal has an id of its
+own, with its own four entries, and that both were charged. And `Journal::append` refuses a
+second `holding` for a known id, so a bug that did reuse one would
+throw instead of dispensing.
+
+</Callout>
+
+The id is the machine id plus a number, so it is unique across
+machines only if machine ids are. The step 2 tests met this the hard
+way: two ATMs in one test were both `atm-7`, and their holds collided at
+the bank. The fix was to name the second one `atm-8`, and the
+assumption is now stated in [Scope](#scope).
+
+### What is not here, and why
+
+- **No State pattern classes.** The variant, for the reasons above.
+- **No retry loop.** A request that fails stays in the journal, and
+  `tick` calls `settle` every second. The schedule is the journal.
+- **No refund.** A hold is released, not refunded, because nothing was
+  ever taken. Refunds exist only where money was taken first.
+- **No exceptions for bank failures.** "No answer" is a result. The
+  only exceptions are for programming errors: a bad config, a hold for
+  zero, a journal entry after a final stage, an unknown id passed to
+  `resolve`.
+- **No thread.** One thread delivers every event (NFR-4). A device call
+  blocks that thread, which is what a single-customer machine does
+  anyway.
+
+## Building it step by step
+
+The example has two steps, each a complete program with its own tests:
+
+- **Step 1** is the design above: sessions, PINs, balance, withdrawal,
+  the journal, and recovery.
+- **Step 2** is the change: a daily limit and deposits. See
+  [When the requirements change](#when-the-requirements-change).
+
+The order inside step 1 is worth copying. The fake bank and the fake
+dispenser came first, each with its failure switches, and the tests of
+the bank's own contract (AC-4.6), because every later test trusts them.
+Then the session states and their events, with no money at all. Then a
+withdrawal that only worked when nothing failed, then the journal and
+`settle`, and then each failure, one test at a time, from the table of
+stages.
+
+## Scenarios
+
+### The step 1 demo
+
+The demo signs in after one wrong PIN, takes out 120.00, takes out
+40.00 with the commit reply lost, and then has the dispenser jam with
+every note still inside. Then the machine restarts, and an operator
+counts.
+
+<CodeFromExample example="case-studies/atm" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/atm" file="step-1/expected_output.txt" />
+
+Read the output against the rules:
+
+- **130.00** is not whole notes and is refused before the bank hears of
+  it.
+- **The lost commit**: the cash comes out, the journal shows one open
+  withdrawal at `dispensed`, and the next tick finishes it. The
+  balance falls by 40.00, once.
+- **The jam**: the customer pays nothing yet, the 100.00 stays on hold,
+  and the machine is out of service. The next card is returned at once.
+- **The restart**: the new machine's constructor calls
+  `resting_state`, finds the jammed withdrawal, and starts out of
+  service. `settle` cannot finish it and reports 1 still open.
+- **The operator** counts the cassette, finds every note, and calls
+  `resolve` with "no cash left the machine". The hold is released and
+  the machine is idle again.
+- **8 notes** went out: six for 120.00 and two for 40.00.
+
+## Tests
+
+The tests are named after the acceptance criteria and run against the
+real `Atm` and `Journal`, with the fake bank and dispenser. A `World`
+builds everything in the order the machine needs it, and can restart
+the machine on the same journal.
+
+<CodeFromExample example="case-studies/atm" file="step-1/tests/test_step1.cpp" region="world" />
+
+<CodeFromExample example="case-studies/atm" file="step-1/tests/test_step1.cpp" region="session-tests" />
+
+<CodeFromExample example="case-studies/atm" file="step-1/tests/test_step1.cpp" region="withdraw-tests" />
+
+Most failure tests check what the customer was told and what the bank
+holds and has taken, and many also check the exact list of stages in
+the journal. The stages are the strongest check. Two designs can give the
+same balance at the end of a test while one of them would lose money
+after a power cut in the middle; only the journal tells them apart.
+
+<CodeFromExample example="case-studies/atm" file="step-1/tests/test_step1.cpp" region="recovery-tests" />
+
+`ac_4_1` writes a journal as a crash would leave it at each stage that
+software can finish (`holding` with and without the hold at the bank,
+`not dispensed`, and `dispensed`), restarts, and checks that `settle`
+does the one right thing for each. For the hold that never arrived, it
+then sends that hold late and checks that the bank refuses it. `ac_4_2`
+does the same for `dispensing`, and checks that the machine starts out
+of service.
+
+**A random run.** The last test makes 4,000 random steps: sessions,
+withdrawals, failures of every kind from the bank and the dispenser,
+time passing, restarts, and an operator who counts truthfully.
+
+<CodeFromExample example="case-studies/atm" file="step-1/tests/test_step1.cpp" region="random-test" />
+
+<Walkthrough title="The step 1 random run">
+
+1. **A repeatable dice.** `std::mt19937 random(2026)` is a
+   pseudo-random generator with a fixed seed, so every run makes the
+   same 4,000 steps, and a failure can be replayed exactly. `pick(n)`
+   gives a whole number from 0 to `n - 1`.
+2. **One random step at a time.** Each step is one of nine things:
+   cancel; sign in and withdraw; withdraw (refused unless a session is
+   open); arm a bank failure of a random kind, applied or not; let 0 to
+   39 seconds pass and tick; restart; let the operator count every jam;
+   ask for the balance; or settle.
+3. **Each withdrawal decides its ending in advance**: one time in ten the
+   dispenser fails, one in ten it jams with nothing out, one in ten it
+   jams with every note out, and otherwise it works.
+4. **The operator knows the truth.** For each withdrawal set up to jam,
+   `cash_out_by_jam` records whether its notes left. That is what an
+   honest count of the cassette would find, and what `resolve` is told.
+5. **The checks**, after every step and at the end, are described just
+   below. The per-step check allows the bank to hold **less** than the
+   open withdrawals: a hold that never arrived holds nothing, and a
+   commit whose reply was lost is no longer held.
+
+</Walkthrough>
+
+After every step, the bank must not hold more than the open
+withdrawals. At the end, after a few settles and the operator, nothing
+is open, nothing is held, and the balance has fallen by exactly 20.00
+for every note the dispenser gave out. Any order of failures and
+restarts that charged twice, or not at all, would break that last
+check.
+
+**Checking the tests.** The tests were checked by 8 hand-written
+mutations of the step 1 code, applied one at a time by a script to a
+scratch copy (the script is not part of the example): committing a
+`not dispensed` hold, leaving `dispensing` out of the operator stages,
+not recording `released` after a release, numbering ids from a counter
+that starts again on a restart, letting an exception from the dispenser
+escape, skipping the release after a hold with no answer, treating a
+jam as "nothing left", and never timing out. Each made at least one test
+fail.
+
+## When the requirements change
+
+> "Two things from the business. Cards need a daily cash limit, 500 by
+> default, and a fraudster with a copied card should not get round it
+> by going from machine to machine. And our new machines take deposits:
+> the customer puts notes in, sees the total, and confirms."
+
+Two new rules:
+
+- **FR-8 Daily limit.** Each card may take out at most its daily limit
+  in one day, at every ATM together. Money held and then released does
+  not count. The balance shows what is left today.
+- **FR-9 Deposit.** In a session, the customer puts notes in the slot.
+  The machine takes them into an escrow, shows the total, and waits for
+  confirm or cancel. On confirm, the notes go into the store and the
+  account is credited. On cancel or the timeout, the notes come back.
+  FR-4 extends: the account is credited exactly for the notes that
+  reached the store.
+
+"At every ATM together" decides where the limit lives. An ATM sees only
+its own withdrawals; only the bank sees all of them. So the limit is a
+rule of the bank, checked when it is asked to hold, and the ATM only
+reports it.
+
+The deposit is the more interesting one. Read the money flow backwards
+and it is a withdrawal: an irreversible movement of paper, with a bank
+request before it that can be undone and one after it that can be
+repeated.
+
+### Use cases for the change
+
+**UC-6 Keep to the daily limit.**
+
+- **AC-6.1** A withdrawal past the daily limit is refused, nothing is
+  held, and the session stays open for a smaller amount.
+- **AC-6.2** The limit counts every ATM: 400.00 at one machine leaves
+  100.00 at another.
+- **AC-6.3** Money held and then released (a failed dispense, a bank
+  with no answer) does not count.
+- **AC-6.4** The limit starts again at midnight, by the bank's clock,
+  and not a minute before.
+- **AC-6.5** The balance shows what is left today.
+
+**UC-7 Deposit cash.**
+
+- **AC-7.1** A deposit is stored, then credited, and the stages are
+  `expecting`, `storing`, `stored`, `committed`.
+- **AC-7.2** Cancel or the timeout gives the notes back, writes
+  nothing to the journal, and leaves the balance as it was.
+- **AC-7.3** No notes accepted keeps the session; while notes are in
+  escrow, other events wait.
+- **AC-7.4** A bank that does not answer the announcement gives the
+  notes back.
+- **AC-7.5** Notes the store does not take go back, and nothing is
+  credited.
+- **AC-7.6** A credit with no answer, whether or not the bank applied
+  it, is sent again and credits once.
+- **AC-7.7** A store jam waits for an operator.
+- **AC-7.8** After a crash, `settle` finishes a deposit that software
+  can.
+- **AC-7.9** An acceptor that throws is treated as a jam.
+- **AC-7.10** A deposit does not count toward the limit, and does not
+  raise it.
+
+AC-7.10 is a business rule worth asking about rather than guessing.
+The team's answer: the limit is on cash going out, so depositing 200.00
+does not let a card take out 700.00 today.
+
+### What moved
+
+| File                | Change                                                                                                                               |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `bank.hpp`          | `BankStatus::limit_exceeded`; `BalanceReply::left_today`; a new request, `expect`; `commit` and `release` also finish a deposit      |
+| `fake_bank.*`       | a clock; a daily limit per account; `taken_today`; holds and expected deposits share one table                                       |
+| `note_acceptor.hpp` | new: `NoteAcceptor`, with escrow, and `FakeAcceptor`                                                                                  |
+| `journal.*`         | five deposit stages; `needs_operator` and `is_start` know them                                                                        |
+| `atm.*`             | a `Depositing` state; `deposit` and `confirm`; `finish` commits `stored` and releases `expecting` and `not stored`                    |
+| tests               | the step 1 tests pass the acceptor and the bank's clock, and expect the longer balance text; otherwise unchanged                     |
+
+The journal's design and the way ids are made did not change, and
+`settle`, `resolve`, and `finish` changed only by learning the five new
+stages. That is what a good stage
+table buys: a new kind of operation is new rows, not new machinery.
+
+### The daily limit
+
+<CodeFromExample example="case-studies/atm" file="step-2/bank.hpp" region="bank" />
+
+The limit is in the bank's contract, so every bank the ATM talks to
+must keep it, and the ATM's only change is to say so:
+`limit_exceeded` from a hold records the withdrawal as released and
+tells the customer, and the session stays open, as for not enough
+money.
+
+<CodeFromExample example="case-studies/atm" file="step-2/fake_bank.hpp" region="fake-bank" />
+
+The fake bank counts a card's withdrawals for the day: held or
+committed, not released, and not deposits. It checks the funds first
+and the limit second, so a customer who has neither hears about the
+money. The day comes from the bank's clock, not the ATM's: machines in
+different places, or with clocks that drift, would otherwise disagree
+about when a day starts.
+
+### Deposits
+
+<CodeFromExample example="case-studies/atm" file="step-2/note_acceptor.hpp" region="acceptor" />
+
+The escrow is what makes cancel possible. Notes in escrow have been
+counted but not yet taken; `give_back` returns them. `store` moves them
+somewhere they cannot come back from, and, like the dispenser, it can
+jam with an unknown number moved.
+
+<CodeFromExample example="case-studies/atm" file="step-2/note_acceptor.hpp" region="fake-acceptor" />
+
+<CodeFromExample example="case-studies/atm" file="step-2/atm.hpp" region="states" />
+
+`Depositing` holds the card, the session, and the count of notes in
+escrow. Only `Ready` and `Depositing` hold a session now, and the
+variant still makes sure that nothing else can.
+
+<CodeFromExample example="case-studies/atm" file="step-2/atm.cpp" region="deposit" />
+
+<Walkthrough title="deposit and confirm in the step 2 demo">
+
+The step 2 demo deposits seven notes, and the bank does not answer the
+credit.
+
+1. **`deposit()`** finds `Ready`, and `take_in` moves the seven notes
+   from the slot to escrow and returns 7. The amount is 7 times 2000
+   cents, 140.00. The state becomes `Depositing`, and the card number and
+   session are **moved** into it from `Ready` (the old `Ready` is then
+   destroyed). Nothing is in the journal yet, and the bank knows
+   nothing: a cancel now would just give the notes back.
+2. **`confirm()`** finds `Depositing`. `next_id` gives `atm-7-000003`:
+   the journal has seen two ids already, the 400.00 withdrawal and the
+   refused 200.00, which was recorded as holding then released.
+3. **Write ahead.** `expecting` is recorded, then `expect` is sent; the
+   bank says ok.
+4. **The step that cannot be undone.** `storing` is recorded, then
+   `store` moves all seven notes into the store.
+5. **Credit.** `stored` is recorded and `finish` sends `commit`. The demo
+   made the bank fail that call before doing anything, so `finish`
+   returns false and the entry stays at `stored`. The customer still
+   sees "Deposited 140.00": the notes are in the store, and the credit
+   will follow. The session ends and the machine is `Idle`.
+6. **The restart.** The new `Atm`'s `settle` finds `atm-7-000003` at
+   `stored`, sends `commit` again, gets ok, and records `committed`.
+   The balance goes from 500.00 to 640.00, once.
+
+</Walkthrough>
+
+The order, side by side with a withdrawal:
+
+| Withdrawal                     | Deposit                                    | Why                                                        |
+| ------------------------------ | ------------------------------------------ | ---------------------------------------------------------- |
+| record `holding`, then `hold`  | record `expecting`, then `expect`          | the bank can still refuse, and nothing has moved           |
+| record `dispensing`, dispense  | record `storing`, then `store`             | the step that cannot be undone                             |
+| `dispensed`, then `commit`     | `stored`, then `commit` (the credit)       | the money follows the paper, and can be sent again         |
+| `not dispensed`, then release  | give back, `not stored`, then release      | nothing moved                                              |
+| `jammed`: wait for an operator | `store jammed`: wait for an operator       | only a count can say how much moved                        |
+
+Why tell the bank before storing, when nothing is debited? Because the
+bank can still say no: the session has expired, or the account cannot
+take deposits. Once the notes are in the store, a refusal from the bank
+would leave the customer's money inside the machine with nowhere to
+credit it. Asked first, a refusal just gives the notes back.
+
+And why not credit before storing? For the same reason a withdrawal
+does not commit before dispensing: the store can fail, and then the
+bank has credited notes the machine gave back.
+
+<Diagram
+  id="atm-deposit-stages"
+  kind="state"
+  caption="The stages of one deposit in the journal: a withdrawal in reverse"
+  code={`stateDiagram-v2
+  [*] --> expecting : record, then tell the bank
+  expecting --> released : refused, or released after no answer
+  expecting --> storing : bank ok, record, then store
+  storing --> stored : every note in the store, or operator counted
+  storing --> not_stored : nothing moved, or operator counted
+  storing --> store_jammed : stopped part way
+  stored --> committed : commit ok, the account is credited
+  not_stored --> released : release ok
+  store_jammed --> stored : operator counted, the notes arrived
+  store_jammed --> not_stored : operator counted, nothing arrived
+  committed --> [*]
+  released --> [*]`}
+>
+A deposit starts at expecting, written before the ATM tells the bank to
+expect it. From expecting it goes to released if the bank refuses, or
+if it does not answer and the ATM releases the expected deposit, and
+to storing if the bank says ok; storing is written before the acceptor
+moves the notes into the store. From storing it goes to stored if every
+note arrived, to not stored if nothing moved and the notes were given
+back, and to store jammed if the acceptor stopped part way. From
+stored, an accepted commit credits the account and makes it committed.
+From not stored, an accepted release makes it released. From store
+jammed, an operator who has counted the store moves it to stored or to
+not stored. Committed and released are final. An operator can also move
+a deposit left at storing by a crash, in the same two ways.
+</Diagram>
+
+The `Atm`'s states gain one: `Ready` goes to `Depositing` when notes
+are taken in; `Depositing` goes back to `Idle` on confirm, cancel, or
+the timeout, or to `OutOfService` on a store jam.
+
+### Step 2 tests
+
+The step 1 tests run against step 2 with the new constructor argument
+and the longer balance text. Then:
+
+<CodeFromExample example="case-studies/atm" file="step-2/tests/test_step2.cpp" region="limit-tests" />
+
+`ac_6_3` is the case a quick design gets wrong: a hold that was
+released after a failed dispense must not use up the limit, or a
+customer whose withdrawal failed twice is locked out for the day
+without having taken anything.
+
+<CodeFromExample example="case-studies/atm" file="step-2/tests/test_step2.cpp" region="deposit-tests" />
+
+The random test now mixes deposits into the run, with store failures
+and jams, a limit of 3,000.00, and a day passing now and then:
+
+<CodeFromExample example="case-studies/atm" file="step-2/tests/test_step2.cpp" region="random-test" />
+
+<Walkthrough title="The step 2 random run">
+
+1. **The same run every time.** As in step 1, `std::mt19937 random(2026)`
+   has a fixed seed, so the 4,000 choices are the same on every run.
+   `pick(12)` gives a whole number from 0 to 11; 10 and 11 both settle.
+2. **The new kinds of step.** Time passing is a whole day one time in
+   30, so the limit starts again now and then. A deposit signs in, puts 0
+   to 7 notes in the slot, and takes them into escrow; one time in three
+   it stops there, so a later cancel, timeout, or confirm finds notes in
+   escrow, and otherwise it goes on to confirm. A confirm, like a
+   withdrawal, may be set up to fail, to jam with nothing stored, or to
+   jam with every note stored.
+3. **The operator knows the truth.** `moved_by_jam` records, for each
+   jam the test set up, whether the notes really moved, and the operator
+   step passes exactly that to `resolve`.
+4. **Only withdrawals count toward the held total.** The per-step check
+   adds up the open entries whose first stage is `holding`; deposits,
+   which start at `expecting`, hold no money.
+5. **No restart in `Depositing`.** Notes in escrow are recorded nowhere
+   but the `Depositing` state, which a restart destroys. The design does
+   not cover that case, so the test does not check a made-up answer.
+
+</Walkthrough>
+
+After every step it checks that the bank holds no more than the open
+withdrawals and that nothing taken today passes the limit. At the end,
+the balance must be the start, less the cash out, plus the notes in the
+store. It skips a restart while notes are in escrow, a case the design
+does not cover; see [Production limitations](#production-limitations).
+
+**Checking the tests.** 11 mutations of the step 2 code were run the
+same way: storing before the bank hears of the deposit, counting
+released holds toward the limit, counting deposits toward it, a limit
+that never resets, `finish` not committing `stored`, `store jammed` not
+an operator stage, cancel keeping the notes, a failed store not giving
+them back, a deposit credited as a debit, the limit never checked, and
+an exception from the acceptor escaping. Each made at least one test
+fail.
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/atm" file="step-2/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/atm" file="step-2/expected_output.txt" />
+
+- **400.00** uses most of the day's 500.00, so a second **200.00** is
+  refused, and the balance says 100.00 is left today.
+- **The deposit** of seven notes is stored, but the bank does not
+  answer the credit (in the demo it never applied it). The journal
+  holds one deposit at `stored`, and the balance has not moved yet.
+- **The restart** settles it: the credit is sent again, and the balance
+  rises by 140.00, once. The deposit did not raise the limit.
+- **The next morning** the limit starts again, and 200.00 goes through.
+  A second deposit is cancelled, and its three notes come back.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                                         | What to say                                                                                                   |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask what the bank offers, who checks the PIN, how the dispenser fails, what happens after a jam, and whether the machine can lose power.           | "When the dispenser jams, does anyone know how many notes came out?"                                          |
+| 5 min       | Sketch the states, `Bank` and `CashDispenser` as interfaces, the `Atm`, and the journal. Say who owns what.                                        | "The journal outlives the controller: a restart is a new controller on the same journal."                     |
+| 10–15 min   | Write the states as a variant, then `withdraw`: hold, dispense, commit, each preceded by a journal entry. State INV-1 and INV-2.                    | "Everything that can fail goes before the dispense. What comes after it must be safe to repeat."              |
+| 10 min      | Walk the stage table: a crash at each stage, and what `settle` does. Show the lost commit, and the jam that waits for an operator.                  | "Some failures software cannot finish. Those become a state that waits for a person, not a guess."            |
+| About 5 min | Take a change: a daily limit, or deposits.                                                                                                        | "The limit spans machines, so the bank keeps it. A deposit is a withdrawal in reverse."                       |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                                                           |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | States for the session (idle, card in, PIN entered); a bank interface; checks on the amount; a dispenser that can fail; returning the card; a few tests with fakes.                                                                                                        |
+| Mid-level | All of the above, plus: states that hold their own data; hold then commit or release; a bank that may not answer; a timeout from an injected clock; the PIN checked and counted by the bank; money in integer cents.                                                       |
+| Senior    | All of the above, plus: a journal written before each step and read on restart; idempotent requests keyed by an id that survives restarts; a jam as a state that waits for an operator; the PIN as a sealed block; the daily limit in the bank; deposits through an escrow. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+## Production limitations
+
+- **The journal is in memory.** A real journal is a file, flushed to
+  storage before each append returns, and read back on start-up. Its
+  entries would also need a checksum, so that a half-written last entry
+  after a power cut is detected and ignored rather than misread.
+- **A jam is all or nothing.** The operator says "the cash left" or "it
+  did not". A real count can find that 40.00 of 100.00 left. See the
+  [Exercise](#exercise).
+- **Notes in escrow at a power cut are not modelled.** A machine that
+  restarts with a customer's notes in escrow has no journal entry for
+  them, because nothing was written before `confirm`. A crash after
+  `confirm` records `expecting` but before `store` is no better: `settle`
+  releases what the bank expected (AC-7.8), and nothing deals with the
+  notes still in escrow. The fake acceptor would keep them for the next
+  customer. A real machine returns or
+  retains escrowed notes on start-up and records it; the step 2 random
+  test skips this case rather than pretend.
+- **One denomination.** A real dispenser chooses notes from several
+  cassettes, and can run out of one.
+- **Ids assume order.** The six-digit number sorts correctly up to
+  999,999 withdrawals per machine, and ids are unique only if machine
+  ids are.
+- **The bank keeps holds and sessions for ever.** A real bank lets an
+  unconfirmed hold expire, and reconciles against the machine's journal
+  later. It also expires a session that a power cut left open, because
+  the restarted machine has no session to end.
+- **The PIN sealing is a toy.** It hides digits from a casual reader in
+  a demo, and nothing more.
+- **Synchronous devices on one thread.** Each device call blocks until
+  it returns. A real controller needs a deadline on every device and
+  bank call, and a dispenser that never answers is a jam.
+- **The journal never shrinks.** A real one is archived once its
+  entries are final and reconciled.
+
+## Traceability
+
+| Requirement                        | Design element                                            | Code                                   | Tests                                                                | Status |
+| ---------------------------------- | --------------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------- | ------ |
+| FR-1 session                       | `AwaitingPin`, `Ready`, `enter_pin`, `Bank::verify`       | step 1 `atm.*`, `bank.hpp`             | `ac_1_1_…` to `ac_1_4_…`                                             | Tested |
+| FR-2 balance                       | `check_balance`, `Bank::available`                        | step 1 `atm.cpp`                       | `ac_2_1_…`, `ac_2_2_…`                                               | Tested |
+| FR-3 withdrawal                    | `withdraw`, `Response`, `AtmConfig`                       | step 1 `atm.*`                         | `ac_3_1_…` to `ac_3_3_…`, `ac_3_10_…`                                | Tested |
+| FR-4 no money without cash         | hold, dispense, commit; `finish`; the journal             | step 1 `atm.cpp`, `journal.*`          | `ac_3_4_…` to `ac_3_9_…`, random test                                | Tested |
+| FR-5 recovery                      | `settle`, `resolve`, `needs_operator`, `resting_state`    | step 1 `atm.cpp`, `journal.hpp`        | `ac_4_1_…` to `ac_4_5_…`, random test                                | Tested |
+| FR-6 sessions end                  | `cancel`, `tick`, `end_session`                           | step 1 `atm.cpp`                       | `ac_1_5_…`, `ac_1_6_…`                                               | Tested |
+| FR-7 out of service                | `OutOfService`, `resting_state`                           | step 1 `atm.cpp`                       | `ac_3_8_…`, `ac_3_10_…`, `ac_4_2_…`                                  | Tested |
+| NFR-1 the PIN stays sealed         | `PinBlock`, `masked`                                      | step 1 `pin.hpp`, `journal.cpp`        | `ac_1_8_…`                                                           | Tested |
+| NFR-2 requests safe to repeat      | the `Bank` contract, `TxnId`, `next_id`                   | step 1 `bank.hpp`, `fake_bank.cpp`     | `ac_3_7_…`, `ac_4_3_…`, `ac_4_6_…`                                   | Tested |
+| NFR-3 testable without hardware    | `Bank`, `CashDispenser`, `Clock`, and fakes               | step 1 headers                         | every test                                                           | Tested |
+| NFR-4 not thread-safe              | documented on `Atm`                                       | step 1 `atm.hpp`                       | none: a statement, not a behaviour                                   | Stated |
+| NFR-5 exact money                  | `Money` in cents                                          | step 1 `money.hpp`                     | `ac_3_2_…` and every balance check                                   | Tested |
+| FR-8 daily limit                   | `limit_exceeded`, `left_today`, the fake bank's day count | step 2 `bank.hpp`, `fake_bank.cpp`     | `ac_6_1_…` to `ac_6_5_…`, `ac_7_10_…`, step 2 random test            | Tested |
+| FR-9 deposit                       | `NoteAcceptor`, `Depositing`, `confirm`, deposit stages   | step 2 `note_acceptor.hpp`, `atm.cpp`  | `ac_7_1_…` to `ac_7_9_…`, step 2 random test                         | Tested |
+
+## Exercise
+
+<Exercise title="Count what the jam let out" level={2}>
+
+The engineers say that "all or nothing" is not what they find. After a
+jam, the count usually shows that some notes left and some did not.
+Change the design so that the operator enters the amount that moved,
+and the customer is charged (or, for a deposit, credited) exactly that.
+Start from step 2.
+
+1. Which part of the bank's contract has to change? What should a
+   repeat of the changed request do?
+2. Where does the counted amount live after `resolve`, so that a
+   restart before the bank answers still commits the right amount?
+3. Which counts must `resolve` refuse?
+4. Write it, and a test for each answer.
+5. Run the step 2 random test with partial jams. Which check breaks
+   first, and is it the code or the check that is wrong?
+
+<Fragment slot="answer">
+
+1. **`commit` takes the amount.** `commit(id, amount)` commits at most
+   the amount held (or expected, for a deposit) and releases the rest
+   in the same step, so that no second request is needed. A repeat with
+   the **same** amount is ok; a repeat with a different amount is a
+   conflict, because it cannot be a resend of the same request. An
+   amount of zero is not a commit; it is a release.
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // in FakeBank::commit(const TxnId& id, Money amount)
+   // `found` is the hold for this id, looked up as in step 2's commit.
+   if (found == holds_.end()) {
+       status = BankStatus::unknown;
+   // `Hold& hold = ...;` before the condition declares a name that the
+   // later else-if branches can use too.
+   } else if (Hold& hold = found->second; hold.state == HoldState::released) {
+       status = BankStatus::conflict;
+   } else if (hold.state == HoldState::committed) {
+       if (amount != hold.amount) status = BankStatus::conflict;  // not a resend
+   } else {
+       // zero never reaches here: resolve sends it to release
+       if (amount <= Money{} || amount > hold.amount) throw std::invalid_argument("commit more than zero, at most the hold");
+       hold.amount = amount;  // the rest is released with it
+       // A reference to the balance itself, so the line below changes it:
+       // up for a deposit, down for a withdrawal.
+       Money& funds = accounts_.at(hold.card).balance;
+       funds = hold.deposit ? funds + hold.amount : funds - hold.amount;
+       hold.state = HoldState::committed;
+   }
+   ```
+
+2. **In the journal.** `resolve` records the `dispensed` (or `stored`)
+   entry with the **counted** amount, and `finish` commits
+   `last.amount`. Then a crash after `resolve` and before the bank
+   answers leaves the counted amount in the last entry, and `settle`
+   commits that. Keeping the count only in a variable, or passing it
+   straight to `commit`, would lose it with the power.
+
+3. **Anything that cannot be a count.** A negative amount, more than
+   the withdrawal asked for, or an amount that is not whole notes. Each
+   throws `std::invalid_argument` and changes nothing, so the operator
+   can try again. Zero is allowed: it is "nothing moved", and releases.
+
+4. One way, in `atm.cpp`:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   void Atm::resolve(const TxnId& id, Money moved) {
+       // `Entry entry`, a copy, not `const Entry&`: its amount is changed below.
+       for (Entry entry : journal_->open()) {
+           if (entry.id != id || !needs_operator(entry.stage)) continue;
+           // Checked before anything is recorded, so a refused count changes nothing.
+           if (moved < Money{} || moved > entry.amount || moved.cents % config_.note.cents != 0) {
+               throw std::invalid_argument("the count must be whole notes, at most the amount asked for");
+           }
+           const bool deposit = entry.stage == Stage::storing || entry.stage == Stage::store_jammed;
+           const Stage moved_stage = deposit ? Stage::stored : Stage::dispensed;
+           const Stage not_moved = deposit ? Stage::not_stored : Stage::not_dispensed;
+           // Zero moved means "nothing moved": record the not-moved stage,
+           // and finish releases. Otherwise record the moved stage with the
+           // counted amount, and finish commits that amount.
+           const bool any = moved > Money{};
+           if (any) entry.amount = moved;  // from here on, the journal says what moved
+           static_cast<void>(finish(record(entry, any ? moved_stage : not_moved)));
+           if (std::holds_alternative<OutOfService>(state_)) state_ = resting_state();
+           return;
+       }
+       throw std::invalid_argument("no withdrawal waits for an operator under " + id);
+   }
+   ```
+
+   and in `finish`, `bank_->commit(last.id, last.amount)`. The loop
+   variable is a copy now, because the entry is changed before it is
+   recorded. The tests:
+
+   - A jam with 40.00 of 100.00 out charges 40.00, holds nothing, and
+     counts 40.00 toward the day's limit.
+   - A store jam with 60.00 of 100.00 in the store credits 60.00.
+   - 120.00, 10.00, and −20.00 are refused, the journal is unchanged,
+     and the machine stays out of service.
+   - With the commit's reply lost after `resolve`, a restart and
+     `settle` commit 40.00; a second commit of 40.00 is ok, and of
+     100.00 a conflict.
+
+5. **The check breaks, not the code.** The per-step check "the bank
+   holds no more than the open withdrawals" summed the amounts of the
+   open entries. After a partial `resolve` whose commit is not yet
+   through, the open entry says 40.00, but the bank still holds 100.00
+   until the commit arrives. The bank is right: the hold is released
+   only by the commit. The check was reading the wrong number. The fix
+   is to sum the amount from the **first** entry of each open
+   withdrawal, the amount held. The other way is to keep the counted
+   amount in a field of its own, next to the amount asked for, so that
+   an entry says both. That costs a field and makes each entry clearer;
+   either is defensible, and the choice should be written down.
+
+This answer was checked in a scratch copy of step 2; it is not part of
+the example in the repository. With these changes, the four tests
+above passed along with the other step 2 tests (with `resolve` given
+amounts instead of booleans, and the random test using partial jams)
+under GCC, Clang, and AddressSanitizer with
+UndefinedBehaviorSanitizer.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Make the session's **states types**, each holding only what exists in
+  it. A bank session that exists only in `Ready` cannot leak into
+  `Idle`.
+- **Hold, dispense, commit.** Put everything that can fail before the
+  step that cannot be undone, and make everything after it safe to
+  repeat.
+- **Write the stage before the step.** After a power cut, the last
+  entry of each withdrawal names the one step that may have happened,
+  and so the one thing to do.
+- Some facts are about paper, not data. When software **cannot know**
+  how much moved, make it a state that waits for a person.
+- Key every request to the bank by an **id that survives restarts**,
+  and let the bank make repeats harmless.
+- Keep secrets out of code that does not need them. The ATM forwards a
+  **sealed PIN** and never reads one, and the bank counts wrong tries.
+- A rule that spans machines, like a **daily limit**, lives with the
+  party that sees every machine. A **deposit** is a withdrawal in
+  reverse, and the same journal and stages carry it.
+
+## Related pages
+
+<RelatedPages />

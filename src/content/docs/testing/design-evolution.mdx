@@ -1,0 +1,902 @@
+---
+title: 'Incremental design evolution'
+description: How to take a design through a series of requirement changes without breaking the programs that call it. Follows a car park's fee calculator through three changes, each read against the design, prepared by a refactoring when the design has no place for it, checked against the version before, and made without changing what existing callers get. Covers when to refactor and when to rewrite.
+pageId: TST-06
+section: testing
+difficulty: intermediate
+prerequisites: [TST-05, REQ-09]
+concepts:
+  [
+    incremental design,
+    public interface,
+    backward compatibility,
+    preparatory refactoring,
+    comparison test,
+    deprecation,
+    refactor or rewrite,
+    behaviour change,
+  ]
+related: [CS-00, TST-05, REQ-09, ADV-14, ADV-03, PRN-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from common software design practice in our own words; no text is reproduced. Make the change easy, then make the easy change, is a widely quoted remark attributed to Kent Beck, and strangler fig is a widely used name for replacing a system piece by piece; both are described from general knowledge. The car park, its prices, and the exercise are invented for teaching. The example (examples/testing/evolution/parking-fee-v1-v3) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer. The demo output is the example's recorded expected output, which the build compares with the real output. The counts of stays that change 2 changes, and the counts of differences for the deliberate mistakes, were produced on this machine by scratch programs and scratch copies of a version that are not part of the example. The compiler errors for a member added in the middle of Stay and for a call of the deprecated function were produced on this machine with both compilers and are quoted in part. The exercise answer's code was compiled with both compilers. The page and example were checked by an independent review, which reproduced the counts and prices, found that change 2's hand-worked tests did not cover a capped first day and that the motorcycle cap was not tested by hand, and found several claims about compatibility, the header's promise, and daylight saving that were too strong; tests were added, the header comments now state the rules, and the claims were corrected. The structured binding and function address errors were reproduced with both compilers, and the effect of the three slips on v2's own tests was measured on scratch copies.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to take a design through a series of requirement changes that
+  nobody knew about at the start, one change at a time, each small
+  enough to review.
+- A routine for each change: read it against the design; if the
+  design has no place for it, make one first with a
+  <GlossaryTerm id="refactoring">refactoring</GlossaryTerm> that
+  changes no result; then make the change.
+- How to check each step against the version before it, so that the
+  earlier version is the judge of what was meant to stay the same.
+- How to protect a public interface that other programs, released on
+  their own schedule, depend on: add with defaults, keep old
+  signatures while callers move, and treat a change of behaviour as a
+  change of interface.
+- How to decide between refactoring a part and rewriting it.
+
+<Callout kind="prerequisite">
+
+This page builds on
+[refactoring safely in small steps](/testing/refactoring/), which
+shows how to change structure with a net of tests, and on
+[changing requirements with bounded rework](/requirements/prioritization-and-change/#changing-requirements-with-bounded-rework),
+which shows how to find what a change touches before agreeing to it.
+This page starts where that check ends: the change has been agreed,
+and now the design has to absorb it.
+
+</Callout>
+
+## The problem
+
+A company runs a car park in a city centre. Its fee calculator is a
+small library with one function, `parking_fee`, which takes a stay
+and returns a price in cents. Two programs call it: the software in
+the barrier at the exit, and the mobile app, which shows a driver the
+price so far. Neither is released with the library. The barrier's
+software is updated a few times a year, by another team; the app is
+updated when its users choose to.
+
+The first rules are simple:
+
+1. A stay of up to 15 minutes is free.
+2. Otherwise, every started hour costs 3.00.
+3. No 24 hours, counted from entry, cost more than 18.00.
+
+Over the next year, three changes arrive, one at a time. Nobody knew
+about the second when the first was made, or about the third when the
+second was:
+
+- **Change 1:** motorcycles pay half, and vans one and a half times.
+- **Change 2:** the daily cap applies to each calendar day, not to
+  each 24 hours from entry.
+- **Change 3:** a second car park opens, at the station, with
+  different prices that depend on the time of day; more are planned.
+
+The aim is a design that takes each change as it comes: no step is a
+big rewrite, every step can be reviewed and tested on its own, and
+neither the barrier nor the app has to change unless it wants the new
+behaviour.
+
+## The starting version
+
+The header is all that the callers see:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="start/fee.hpp" region="interface" />
+
+The time is `std::chrono::local_time`, a time on the car park's own
+clock, counted in minutes, and the price is a whole number of cents,
+so no price here is ever rounded; change 3 adds the first rounding,
+and says where. The body:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="start/fee.cpp" region="start-fee" />
+
+<Walkthrough title="The starting parking_fee, with real stays">
+
+1. **Refuse an impossible stay.** An exit before the entry throws
+   `std::invalid_argument`.
+2. **Free if short.** `stayed` is the length of the stay in minutes. Up
+   to and including 15 minutes costs nothing.
+3. **Split the stay into whole days and the rest.** `stayed / 24h` counts
+   the full 24 hours; `stayed % 24h` is what is left over.
+4. **Count the started hours of the rest.** Adding 59 minutes, then
+   dividing by an hour, rounds up: any part of an hour counts as a whole
+   one.
+5. **Price it.** Each whole day costs the cap, 18.00. The rest costs 3.00
+   per started hour, but never more than one cap.
+
+| stay              | minutes | `whole_days` | rest    | `started_hours` | fee                              |
+| ----------------- | ------- | ------------ | ------- | --------------- | -------------------------------- |
+| 16 minutes        | 16      | 0            | 16      | 1               | 300                              |
+| 6 hours 1 minute  | 361     | 0            | 361     | 7               | 7 × 300 = 2,100, capped to 1,800 |
+| 24 hours 1 minute | 1,441   | 1            | 1       | 1               | 1,800 + 300 = 2,100              |
+| 49 hours 15 min   | 2,955   | 2            | 75      | 2               | 2 × 1,800 + 600 = 4,200          |
+
+The first three are in the tests of the rules. A stay of exactly 24
+hours has a rest of 0, so `(0 + 59) / 60` is 0 started hours, and the
+fee is one cap, 1,800.
+
+</Walkthrough>
+
+The constants are in an unnamed namespace in the `.cpp` file, so no
+caller can use them. That matters more than it looks: **the public
+interface is the header, plus what the header promises the function
+does.** Everything else can change without asking anyone. The more
+that is kept out of the header, the more of the next three changes
+will be free.
+
+## A routine for each change
+
+Each change follows the same four steps:
+
+1. **Read the change against the design.** Which parts does it
+   touch? Does the design already have a place where this kind of
+   thing varies, or would the change have to be spread through code
+   that was not built for it?
+2. **If there is no place for it, make one first,** by a refactoring
+   that changes no result, checked against the version before. A
+   widely quoted piece of advice, attributed to Kent Beck, puts it as
+   "make the change easy, then make the easy change". The refactoring
+   and the change are separate steps, reviewed separately.
+3. **Make the change,** with tests of the new rules worked out by
+   hand, since no earlier version knows them.
+4. **Check the interface.** Does every existing call still compile?
+   Does every existing caller still get what it got before, unless
+   the change was meant to change that? If a caller has to move,
+   how does it move, and how long can the old way stay?
+
+Every version is kept in the example, in folders named `start`, `v1`,
+`v2-prep`, `v2`, and `v3`, so that the tests can compare them. In real
+work there is one version in version control, and the earlier one is
+the commit before. The tests run each version over the same 378 stays:
+seven entry times, from midnight to one minute before the next, times
+eighteen lengths, from no time at all to a week, times three vehicles.
+The values sit on and around every edge in the rules: 15 and 16
+minutes, whole hours, six hours, where 3.00 an hour reaches the cap,
+24 hours, and midnight.
+
+## Change 1: vehicles
+
+"Motorcycles pay half, and vans one and a half times, both per hour
+and for the daily cap."
+
+**Reading it against the design.** The rates are two constants, so
+the rule fits inside the function: the rates become a choice by
+vehicle. The interface is the problem: `parking_fee` has no way to
+know the vehicle. Three ways to tell it:
+
+- **A second parameter,** `parking_fee(stay, vehicle)`. Without a
+  default, every existing call stops compiling, and the barrier and the
+  app would have to be released at the same time as the library, which
+  they are not. With a default, `Vehicle vehicle = Vehicle::car`, the
+  calls compile again, but each future input would lengthen the list,
+  when `Stay` already exists to carry what is known about a stay.
+- **An overload,** keeping `parking_fee(stay)` for cars. That works,
+  but every future input would need another overload, and code that
+  takes the function's address, `auto f = &parking_fee;`, stops
+  compiling once there are two.
+- **A new member of `Stay`, with a default.** `Stay` is already a
+  parameter object, so it can grow.
+
+The third is the cheapest that works:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v1/fee.hpp" region="stay-vehicle" />
+
+The new member goes at the end. `Stay{entry, exit}` still compiles,
+and the default, a car, is what every stay was before vehicles
+existed, so every existing caller still gets the same price. Putting
+it anywhere else breaks positional initialization. The following
+does not compile, with either compiler, which is the point:
+
+```cpp
+// Does not compile, on purpose: the new member is in the wrong place.
+struct Stay {
+    Time entry;
+    Vehicle vehicle = Vehicle::car;  // added in the middle
+    Time exit;
+};
+// Braces fill the members in declaration order: entry, then vehicle,
+// then exit. So `exit`, a Time, is given to `vehicle`, a Vehicle, and
+// there is no conversion from one to the other.
+Stay stay{entry, exit};  // the second value now initializes vehicle
+```
+
+GCC reports that it cannot convert `Time` to `Vehicle`, and Clang
+that there is no viable conversion. The strong types made a silent
+mistake into a compile error. If all three members were plain
+integers of the same type, the same line would compile, with the exit time in
+`vehicle`; GCC and Clang warn about the member left without a value
+only with `-Wextra`. That is one more reason, from
+[strong types and API contracts](/advanced/strong-types/), not to
+pass times and kinds as bare numbers.
+
+The body changes only where the rates come from:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v1/fee.cpp" region="rates" />
+
+**Checking it.** Two kinds of test. The rules for motorcycles and vans
+are new, so they are tested with prices worked out by hand: two hours
+on a motorcycle is 2 × 1.50 = 3.00. The rules for cars are not new, so
+the start version is the judge: over every car stay in the grid, `v1`
+must give exactly what `start` gave.
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="tests/test_compat.cpp" region="compat" />
+
+The second test in that region belongs to change 2, below. A
+comparison like this is the golden master from the previous page,
+without the file: since the old version is still there, it is run
+directly, and a difference names the stay. Once the old version is
+deleted, its results can be recorded, as on that page.
+
+<Callout kind="trade-off" title="A default keeps old callers working, and lets new ones forget">
+
+The default is what makes the change compatible, and it has a cost.
+A new caller, written for a motorcycle bay, that forgets to set
+`vehicle` gets a car's price, and no compiler says anything. Without
+a default, every caller would have to say which vehicle, which is
+safer for new code and impossible for callers that are released on
+their own schedule. The default is right here because it is the old
+meaning, not a guess: every stay before change 1 was a car. A default
+that is merely common, chosen for a new member whose old meaning is
+unclear, is a bug waiting for its caller.
+
+The change is compatible in source for callers that build a `Stay`
+with braces or set its members. Code that unpacks one with a
+structured binding, `auto [entry, exit] = stay;`, stops compiling,
+because there are now three members; both compilers say so. The change
+is not compatible in binary: `Stay` is now bigger, so a program compiled against the old header must be
+compiled again before it is linked with the new library. Whether that
+matters depends on how the library is shipped; the page on
+[PImpl, ABI, versioning, and compatibility](/advanced/pimpl-abi-versioning/)
+covers the difference.
+
+</Callout>
+
+<Diagram
+  id="parking-change-1-before-after"
+  kind="before-after"
+  caption="Change 1: Stay gains a vehicle with a default, and the two constants become a choice of rates by vehicle"
+  code={`flowchart TB
+  subgraph Before
+    B1["Stay<br/>entry, exit"] --> B2["parking_fee<br/>uses per_hour 3.00, day_cap 18.00"]
+  end
+  subgraph After
+    A1["Stay<br/>entry, exit,<br/>vehicle = car"] --> A2["parking_fee"]
+    A2 -.->|calls| A3["rates_for(vehicle)<br/>car 3.00 / 18.00<br/>motorcycle 1.50 / 9.00<br/>van 4.50 / 27.00"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: a Stay box holding entry and
+exit, with an arrow to parking_fee, which uses two constants, 3.00 per
+hour and an 18.00 day cap. After: the Stay box holds entry, exit, and
+vehicle, which defaults to car, with an arrow to parking_fee, which
+has a dashed arrow labelled "calls" to rates_for(vehicle), giving a
+car 3.00 and 18.00, a motorcycle 1.50 and 9.00, and a van 4.50 and
+27.00. A flow arrow from the Before group to the After group shows the
+change.
+</Diagram>
+
+## Change 2: a cap for each calendar day
+
+"Drivers who park overnight pay one day's cap for nearly two days.
+The cap should apply to each calendar day."
+
+**Reading it against the design.** The rule needs something the code
+does not have. `start` and `v1` work only from the length of the
+stay: whole 24-hour periods, then the hours left over. They never ask
+what time of day an hour falls in. A calendar day needs exactly that.
+
+One question had to go back to the people who own the prices before
+any code was written: an hour that starts at 23:30 ends at 00:30, so
+which day does it belong to? Starting hours on the clock, at 23:00 and
+00:00, instead of from entry would change the price of many stays,
+even daytime ones, since 12:30 to 13:30 would then cover two hours;
+splitting the hour would charge 3.00 twice. The answer: **hours are
+still counted from entry, and an hour belongs to the day on which it
+starts.** That decision is now part of the interface's promise, so
+it is written in the header's comment on `parking_fee`, as well as in
+the code next to the rule.
+
+The design has no place for "which day does this hour belong to", so
+it gets one first.
+
+### The preparing refactoring
+
+The new shape bills each started hour in turn, puts it in a period,
+and caps each period. Which period an hour belongs to is one small
+function, `period_of`. In this step a period is still 24 hours from
+entry, so every price must stay the same:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v2-prep/fee.cpp" region="periods" />
+
+<Walkthrough title="The loop over billed hours">
+
+The loop keeps three variables: `total`, what the finished periods cost
+after capping; `this_period`, what the current period has cost so far,
+before capping; and `period`, which period that is. `period_of`
+divides the time since entry by 24 hours and rounds down, so hours 0 to
+23 of a stay are in period 0, hours 24 to 47 in period 1, and so on.
+
+1. `hour` starts at the entry and moves on one hour at a time while it
+   is still before the exit, so the loop runs once for each started
+   hour.
+2. If `hour` is in a different period from the one being filled, that
+   period is finished: its cost, capped, is added to `total`, and
+   counting starts again from zero for the new period.
+3. The hour's price is added to the current period.
+4. After the loop, the last period is still open, so it is capped and
+   added once more.
+
+**A car from 12:00 for 30 hours.** Hours 0 to 23 after entry are in
+period 0, and hours 24 to 29 in period 1.
+
+| billed hours          | period | `this_period` at the end | capped | `total` after |
+| --------------------- | ------ | ------------------------ | ------ | ------------- |
+| 12:00 … 11:00 (24)    | 0      | 24 × 300 = 7,200         | 1,800  | 1,800         |
+| 12:00 … 17:00 (6)     | 1      | 6 × 300 = 1,800          | 1,800  | 3,600         |
+
+The result, 3,600, is what `v1` gives: one whole day at the cap plus six
+started hours, 1,800, at most one cap. Only `period_of` decides where a
+period ends, which is why change 2 needs to change only that function.
+
+</Walkthrough>
+
+Nothing in the header changes. The test is the second one in the
+region above: over all 378 stays, `v2-prep` must give exactly what
+`v1` gave. It passed. To find out what it would catch, scratch copies
+of `v2-prep` were given one mistake at a time:
+
+| Deliberate mistake in the refactoring                | Stays that differ, of 378 |
+| ---------------------------------------------------- | ------------------------- |
+| The loop runs while `hour <= stay.exit`              | 63                        |
+| A finished period is added without its cap           | 84                        |
+| The grace period is dropped                          | 42                        |
+
+Each is the kind of slip a restructuring makes, and each was caught,
+with the stays named. The tests of the rules check only the released
+versions, so they could not have caught these. Hand-worked tests are
+also weaker than they look: had the same three slips been made in
+`v2` itself, its rule tests would have caught the first two and
+missed the dropped grace period. A preparing refactoring is checked
+by comparison, not by new tests.
+
+The new shape has a cost. `start` worked out a price in a few
+operations whatever the length of the stay; the loop takes one turn
+per billed hour, so a week takes 168 turns and a car left for a year
+takes 8,760. For a fee worked out once per stay, that is nothing, and
+it buys a place to put the new rule. For a function called millions
+of times a second, it might not be, and the closed form could be kept
+with the period rule worked into it, at the cost of harder code.
+
+### The change itself
+
+With the place made, the change is a few lines. This is the whole
+diff from `v2-prep` to `v2`, leaving out the lines that only change
+the include, the namespace, and the snippet markers:
+
+```diff
+-// Which capped period a billed hour belongs to: here, the number of whole
+-// 24-hour periods since entry, as before.
+-std::chrono::days period_of(Time entry, Time hour_start) {
+-    return std::chrono::days{(hour_start - entry) / 24h};
++// Change 2: a billed hour belongs to the calendar day on which it starts.
++std::chrono::days period_of(Time hour_start) {
++    return std::chrono::floor<std::chrono::days>(hour_start).time_since_epoch();
+ }
+@@
+-    // period: which period that is; the first hour is in period 0.
++    // period: which calendar day that is, as a count of days since the clock's epoch.
+     Cents total = 0;
+     Cents this_period = 0;
+-    std::chrono::days period = period_of(stay.entry, stay.entry);
++    std::chrono::days period = period_of(stay.entry);
+     // `hour` is the start of each billed hour: entry, entry + 1h, and so on,
+     // while it is before the exit. A stay of 61 minutes has two: at entry
+     // and an hour later. So the loop runs once per started hour.
+     for (Time hour = stay.entry; hour < stay.exit; hour += 1h) {
+         // This hour starts a new period: close the old one, capped, and
+         // start counting the new one from zero.
+-        if (period_of(stay.entry, hour) != period) {
++        if (period_of(hour) != period) {
+             total += std::min(this_period, rates.day_cap);
+             this_period = 0;
+-            period = period_of(stay.entry, hour);
++            period = period_of(hour);
+         }
+```
+
+`std::chrono::floor<std::chrono::days>` rounds a time down to the
+midnight before it, so two hours on the same calendar day have the
+same period.
+
+**Checking it.** This change is meant to change prices, so comparing
+with `v2-prep` cannot expect no differences. It can expect them in
+one place only: a stay whose billed hours all start on one calendar
+day has the same periods either way, so its price must not change.
+The test says exactly that:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="tests/test_compat.cpp" region="scope" />
+
+The new rule itself is tested with prices worked out by hand,
+including the stay that motivated it:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="tests/test_rules.cpp" region="v2-rules" />
+
+The scope test guards only the stays whose price must not change.
+Where prices may change, these hand-worked prices are the only judge,
+so they cover each part of the new rule: a first day under the cap, a
+first day over it, and the 23:30 hour. The 10:00 to 10:00 check was
+added after a review. Without it, a scratch copy of `v2` that added the
+first day without its cap passed every rule test and the scope test;
+only change 3's comparison, written later, would have caught it.
+
+A car from 20:00 to 10:00 the next day used to cost 18.00: fourteen
+hours, inside one 24-hour period, capped. Now it costs 30.00: four
+hours on the first day, 12.00, and ten on the second, capped at
+18.00.
+
+**What changed, measured.** A scratch program ran `v2-prep` and `v2`
+over the grid. Of the 378 stays, 99 cost more and none cost less, by
+between 1.50 and 27.00; the 27.00 is a van, whose cap is 27.00, gaining
+a whole extra day's cap. Of the 150 stays whose billed hours start on
+more than one day, 51 kept their price, because both ways of counting
+gave the same caps. Those numbers are for this grid, not a proof
+about every stay. They are what the owners of the prices were shown
+before the release: which kinds of stay go up, by how much, and that
+nothing goes down.
+
+<Callout kind="warning" title="A change of behaviour is a change of interface">
+
+The header of `v2` is the same as the header of `v1`, apart from its
+comments, and every caller compiles unchanged. The interface still
+changed: the app shows drivers the price so far, and for an overnight
+stay that price is now different. The promise in the header's comment
+is part of the interface, so it is updated, and the people who own
+the callers are told before the release, not after. A change that
+compiles is not therefore a change nobody notices.
+
+</Callout>
+
+<Callout kind="advanced" title="Local time and daylight saving">
+
+`Time` is the car park's own clock, `std::chrono::local_time`, and the
+callers supply it. A calendar day is then easy, but on the night the
+clocks change, local time skips or repeats an hour, so a stay that
+spans the change is billed for one hour more or less than it lasted.
+Worse, when the clocks go back, a short stay can leave, on the local
+clock, before it arrived, and `parking_fee` refuses it with an
+exception. The design leaves that to the callers, and says so in the
+comment on `Time`. If it matters,
+the stay can carry the real time, `std::chrono::sys_time`, and the
+car park's time zone, and the calendar day can be worked out in that
+zone; C++20 has the types for it, `std::chrono::zoned_time` and the
+time zone database, but the standard library used to build this
+example does not provide them yet.
+
+</Callout>
+
+<Diagram
+  id="parking-change-2-before-after"
+  kind="before-after"
+  caption="Change 2: the closed-form price becomes billed hours grouped into capped periods, and then a period becomes a calendar day"
+  code={`flowchart TB
+  subgraph Before
+    B1["parking_fee<br/>whole 24 h periods × cap<br/>+ capped leftover hours"]
+  end
+  subgraph After
+    A1["parking_fee<br/>bills each started hour,<br/>caps each period"] -.->|calls| A2["period_of(...)<br/>v2-prep: 24 h periods from entry<br/>v2: the calendar day it starts on"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: parking_fee works out the price
+as the number of whole 24-hour periods times the cap, plus the
+leftover hours, capped. After: parking_fee bills each started hour and
+caps each period, with a dashed arrow labelled "calls" to
+period_of, which in v2-prep takes the entry and the hour's start and
+returns the number of 24-hour periods since entry, and in v2 takes only
+the hour's start and in v2 returns the calendar day on which the
+hour starts. A flow arrow from the Before group to the After group
+shows the change.
+</Diagram>
+
+## Change 3: a second car park
+
+"We are opening a car park at the station. It charges by the half
+hour: 1.50 from 07:00 to 19:00 and 0.50 otherwise, with a cap of
+12.00 a calendar day and a grace period of 10 minutes. Vehicles pay
+the same percentages as in the city centre. Two more car parks are
+planned for next year, with prices still to be decided."
+
+**Reading it against the design.** Every price in `v2` is a constant
+in code: the grace period, the hour, and a table of rates by vehicle.
+A second car park in the same style would be a second copy of the
+function, and two more planned car parks would make four. What
+varies between car parks is data, so the prices should become data:
+a value that says what one car park charges, passed to one function.
+
+The loop of change 2 nearly fits. It bills steps of an hour at one
+price and caps each calendar day. The station needs steps of half an
+hour, at a price that depends on the time of day the step starts.
+Both are small generalizations of the same loop.
+
+### Refactor or rewrite?
+
+At this point the code had been changed twice, and the team asked
+whether it was time to throw it away and write a general pricing
+engine. The questions that decided it:
+
+| Question                                                         | Here                                                         |
+| ---------------------------------------------------------------- | ------------------------------------------------------------ |
+| Does the current structure still fit the new rules?              | Yes: billed steps, capped per day, are still the model.      |
+| Is the knowledge in the code written down anywhere else?         | Only in the tests: grace, started hours, the 23:30 decision. |
+| Is there a judge for what must stay the same?                    | Yes: `v2`, and the grid of 378 stays.                        |
+| Is the part small, with a narrow interface?                      | Yes: one function and one struct.                            |
+| Are the future rules known well enough to design an engine for? | No: two car parks have no prices yet.                        |
+
+Those answers say to refactor. A general engine designed now would
+have to guess what the next two car parks will charge, which is
+<GlossaryTerm id="speculative-generality">speculative generality</GlossaryTerm>,
+the code smell that [YAGNI](/principles/dry-kiss-yagni/) warns against: it would cost
+more now and, when the real prices arrived, probably be wrong in
+some other way. What is known is that prices vary by car park and by
+time of day, so that, and only that, becomes data.
+
+The same table points the other way when the answers change. Rewrite
+a part, rather than refactor it, when the model itself has changed so
+much that every rule fights the old structure; when the part is small
+and its interface narrow, so the rewrite can be finished; and when
+there is a judge for what must stay, so the rewrite can be checked.
+Even then, build the new part behind the same interface, run it on
+the same inputs as the old one and compare, which is often called a
+parallel run, and switch callers over only when they agree. Replacing
+a larger system piece by piece in this way, with old and new living
+side by side until the old is gone, is widely called the strangler
+fig approach. A rewrite without a judge loses the rules nobody wrote
+down; here, those would be that a 15-minute stay is free but a
+16-minute one costs a whole hour, and that the 23:30 hour belongs to
+the day it starts on.
+
+### Prices as data
+
+The new type, `Tariff`, holds one car park's prices. It is a class,
+not a struct, because a tariff has rules of its own, which the
+constructor checks:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v3/fee.hpp" region="tariff" />
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v3/fee.cpp" region="tariff-check" />
+
+The constructor is the only way to make a `Tariff`, so every tariff
+that exists has bands that start at midnight and increase, and a step
+longer than zero. Those are the
+<GlossaryTerm id="invariant">invariants</GlossaryTerm> that
+`price_at` relies on: since the first band starts at midnight, the
+band before `after` always exists, and `std::prev` is safe. A tariff
+loaded from a file later would go through the same check.
+
+The loop is the one from change 2, with the step and the price
+taken from the tariff, and the vehicle table replaced by a
+percentage. Taking a percentage is the first place a price could be
+rounded; it rounds down to a whole cent, and the comment says that
+every price in both tariffs divides exactly:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v3/fee.cpp" region="fee" />
+
+<Walkthrough title="A night at the station, step by step">
+
+A car at the station from 22:00 on Friday to 08:00 on Saturday. The
+station's tariff has 10 minutes' grace, half-hour steps, and bands
+starting at 00:00 (50), 07:00 (150), and 19:00 (50), with a cap of
+1,200 a day. A car pays 100 percent, so `day_cap` is 1,200.
+
+1. The stay is 10 hours, well past the grace period, so it is billed.
+2. `day` is Friday's midnight. Steps start at 22:00, 22:30, 23:00, and
+   23:30. For each, `price_at` finds the last band starting at or before
+   that time of day, the one from 19:00, so each step costs 50. `today`
+   reaches 200.
+3. The step at 00:00 is on Saturday: `floor<days>` of it is a different
+   midnight. Friday is closed: `total` becomes `min(200, 1,200)`, 200, and
+   `today` goes back to 0.
+4. Saturday's steps from 00:00 to 06:30 are 14 steps in the band from
+   midnight, 50 each, so 700. The steps at 07:00 and 07:30 are in the
+   band from 07:00, 150 each. `today` is 1,000.
+5. The next step would start at 08:00, which is not before the exit, so
+   the loop ends. The result is `200 + min(1,000, 1,200)`, 1,200, the
+   value the station test expects.
+
+For a motorcycle, `percent` is 50: every step costs half, and so does
+the day cap, 600. Each step is scaled and rounded down on its own, which
+is exact here because every price in both tariffs is a multiple of 2.
+
+</Walkthrough>
+
+The two tariffs, and the old signature:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v3/fee.cpp" region="tariffs" />
+
+Each tariff is a function-local static, made on first use and kept
+until the program exits, so the references that `city_centre` and
+`station` return stay valid for every caller until static objects are
+destroyed at exit. Since C++11, that first use is also safe when two
+threads make it at once: one builds the tariff and the other waits.
+
+### The interface
+
+Callers now have to say which car park:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="v3/fee.hpp" region="interface" />
+
+The old signature stays and means what it always meant, the city
+centre, so the barrier and the app keep working, unless they take the
+address of `parking_fee`, which now has to say which overload. It is marked
+`[[deprecated]]`, so that every caller that still uses it gets a
+warning naming the replacement. The warning is a choice with a cost:
+a caller that builds with warnings as errors, as this site's examples
+do, stops building. Both compilers, given a call of the old function
+with `-Werror`, refuse it with an error that quotes the attribute's
+message, "say which car park: parking_fee(stay,
+v3::city_centre())". Tell the callers' owners before releasing a
+deprecation, give them a date by which the old signature goes, and
+remove it only when the last caller has moved. A caller who wants
+to see the warning without failing the build can add
+`-Wno-error=deprecated-declarations`, which both compilers accept.
+
+Until then the old signature is part of the interface, so it has a
+test, and that test silences the warning that every other caller
+sees:
+
+```cpp
+// push saves the current warning settings; the next line turns off the
+// "deprecated" warning; pop restores the saved settings. So the warning is
+// off for this one call only, and on again for everything after it.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        const v3::Cents old_way = v3::parking_fee(stay);
+#pragma GCC diagnostic pop
+```
+
+That excerpt is from the example's comparison tests, which compile
+with both compilers; Clang accepts the GCC form of the pragma.
+
+**Checking it.** Two judges, one for each half of the change. The
+city centre's prices must not change at all, so `v3` with the city
+centre tariff is compared with `v2` over all 378 stays, and must
+agree on every one. The station's prices are new, so they are
+checked by hand, including the edges between bands:
+
+<CodeFromExample example="testing/evolution/parking-fee-v1-v3" file="tests/test_rules.cpp" region="station-rules" />
+
+The comparison was given a deliberate mistake too: with the day cap
+not scaled by the vehicle's percentage, 114 of the 378 stays differ,
+all of them motorcycles and vans, since a car pays 100 percent. A
+test of car prices alone would have missed it.
+
+The demo prices four stays with every version. Each line changes
+only where a change meant it to:
+
+<ExampleOutput example="testing/evolution/parking-fee-v1-v3" />
+
+<Diagram
+  id="parking-change-3-before-after"
+  kind="before-after"
+  caption="Change 3: prices in code become a Tariff per car park, and parking_fee takes the tariff, with the old signature kept and deprecated"
+  code={`flowchart TB
+  subgraph Before
+    B1["parking_fee(stay)"] -.->|calls| B2["rates_for(vehicle)<br/>constants in code"]
+    B1 -.->|calls| B3["period_of(hour)"]
+  end
+  subgraph After
+    A0["parking_fee(stay)<br/>deprecated"] -.->|calls| A1["parking_fee(stay, tariff)"]
+    A1 -.->|reads| A2["Tariff<br/>grace, step, bands, day cap<br/>checked when made"]
+    A3["city_centre()"] -.->|returns| A2
+    A4["station()"] -.->|returns| A2
+    A1 -.->|calls| A5["percent_of_car_price(vehicle)"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: parking_fee(stay) has dashed
+arrows labelled "calls" to rates_for(vehicle), which holds the prices
+as constants in code, and to period_of(hour). After: a deprecated
+parking_fee(stay) has a dashed "calls" arrow to parking_fee(stay,
+tariff), which has a dashed "reads" arrow to Tariff, holding the
+grace period, the step, the bands, and the day cap, checked when it is
+made, and a dashed "calls" arrow to percent_of_car_price(vehicle).
+city_centre() and station() each have a dashed "returns" arrow to
+Tariff. A flow arrow from the Before group to the After group shows
+the change.
+</Diagram>
+
+## When this fits, and when it does not
+
+Evolving a design one change at a time fits when the changes are not
+known in advance, which is most of the time. Each step is small, and
+the code at every step is only as general as the requirements so far.
+The `Tariff` of change 3 would have been a guess on the first day:
+nobody then knew about vehicles, calendar days, or time-of-day bands,
+and an engine designed for imagined car parks would have been built
+around the wrong things.
+
+It does not mean never designing ahead:
+
+- **When a change is known, design for it.** If the station had been
+  in the plan from the start, prices as data would have been the
+  right first design, not a later refactoring.
+- **When an interface is expensive to change, think harder about it
+  first.** The `Stay` parameter object is what made change 1 cheap.
+  A public function of two bare times would have needed an overload
+  for every new input. Interfaces that others compile against are
+  worth more thought up front than the code behind them.
+- **When the changes have stopped,** a later tidy-up can be worth
+  it. Evolution leaves traces, such as a deprecated signature or a
+  type named for its history, and once nothing more is coming, those
+  can go.
+
+## Common mistakes
+
+- **Making the change and the refactoring in one step.** If the
+  prices then differ, nobody can tell whether the new rule or the
+  restructuring caused it. Change 2 was two steps, each with its own
+  check.
+- **Adding a parameter where a member would do.** Without a default,
+  every caller stops compiling, and callers released on their own
+  schedule cannot all move at once. With one, the calls compile, but
+  the list grows with every input.
+- **A default that changes the old meaning.** A new member's default
+  must give existing callers what they got before. If no value does,
+  the change is not compatible, and the callers have to be told.
+- **Treating "it compiles" as "it is compatible".** Change 2 kept
+  every signature and changed what overnight stays cost. A promise in
+  a comment or a document is part of the interface.
+- **Deleting a deprecated signature on a schedule nobody agreed to.**
+  Removing it breaks every caller that has not moved. Find the callers
+  first.
+- **Rewriting because the code looks old.** The question is whether
+  the structure still fits the rules, not how many times it has been
+  changed. A rewrite loses every rule that is only in the code.
+- **Building the general version early.** A pricing engine on the
+  first day would have been designed for guesses, and paid for long
+  before it was needed.
+
+## When the requirements change
+
+The next request: the city centre car park is fitting charging points
+for electric cars, at 0.40 per kilowatt hour. It is tempting to add
+`kwh` to `Stay` and a charging rate to `Tariff`. Read it against the
+design first. Charging is not parking: it is metered by the charger,
+not the clock, it may be billed by another company, and a car can
+park without charging. It belongs in its own function, with its own
+input, and the receipt shows two lines. `parking_fee` and its callers
+do not change at all. Not every change belongs in the abstraction
+that is already there, and the cheapest change is the one that does
+not touch the protected interface. The parking lot case study, later
+in the site, designs a whole car park, including its fees.
+
+## Exercise
+
+<Exercise title="Plan the next change" level={2}>
+
+The city centre's shops want to offer their customers free parking.
+A shop can stamp a driver's ticket, and a stamped stay at the city
+centre has its first two hours free. The barrier's software will
+learn to read a stamp in its next release, in about four months; the
+app will never see stamps. Starting from `v3`:
+
+1. Read the change against the design. What does it touch, and does
+   `Tariff` have a place for it?
+2. What questions must go back to the people who own the prices
+   before any code is written?
+3. How does a caller say that a stay was stamped, without breaking
+   the barrier's current release or the app?
+4. Is a preparing refactoring needed? What would it be?
+5. Which tests show that nothing else changed, and which test the new
+   rule?
+
+<Fragment slot="answer">
+
+1. **It touches the stay and the tariff.** Whether a stay was stamped
+   is a fact about the stay, like the vehicle. How much a stamp is
+   worth is a fact about the car park: the station has no shops, and
+   the two planned car parks may differ. So `Stay` needs a new member,
+   and `Tariff` needs the free time for a stamp, zero for the station.
+   `Tariff` has no place for a discount yet, and the loop has none
+   either.
+2. **The edges of the rule.** Do the two free hours come off before
+   the day cap or after it? Is a stamped stay of two hours and five
+   minutes charged for the five minutes, for the whole third hour, or
+   given its own grace period? Can a ticket carry two stamps? Do
+   motorcycles get the same two hours? Each answer changes the code,
+   and each is the owners' decision, not the programmer's; like the
+   23:30 hour in change 2, it should be written next to the rule.
+3. **A member at the end of `Stay`, with a default that means "not
+   stamped".** That is what every stay before this change was, so the
+   current barrier and the app get the prices they get now. This was
+   compiled with both compilers:
+
+   ```cpp
+   struct Stay {
+       Time entry;
+       Time exit;
+       Vehicle vehicle = Vehicle::car;
+       // Added for shop stamps. Callers written before it still mean a stay
+       // without a stamp.
+       bool stamped = false;
+   };
+
+   // Designated initializers name each member set; `vehicle` is not named,
+   // so it keeps its default, a car. The names must be in declaration order.
+   Stay stamped_car(Time entry, Time exit) { return Stay{.entry = entry, .exit = exit, .stamped = true}; }
+   ```
+
+   The designated initializer, from C++20, lets a caller set
+   `stamped` without restating the vehicle. `Tariff` gains a member
+   for the free time with a stamp, set by its constructor and checked
+   there: not negative. That constructor is public, so the new
+   parameter goes last, with a default of no free time, or every
+   place that builds a `Tariff` stops compiling.
+
+4. **Probably a small one.** The loop bills every step from entry. If
+   the answer to question 2 is "the first two hours are not billed",
+   the change is to start billing two hours later for a stamped stay,
+   which fits the loop without a refactoring. If the answer is "two
+   hours' worth of money comes off the total, after the cap", the
+   change is one subtraction at the end, also without one. If free
+   time can come from several sources later, such as stamps and
+   season tickets, a refactoring that works out "the time to bill"
+   in one function first would make each later source a small change;
+   but with one source and no others planned, that would be designing
+   for a guess.
+5. **The comparison tests, extended.** Over all 378 stays, unstamped,
+   the new version must agree with `v3` for both tariffs, since
+   nothing changed for them; that covers the station too, now that
+   `v3` is the judge for it. Stamped stays at the station must also
+   agree with `v3`, since its free time is zero. The new rule gets
+   hand-worked tests at its edges: a stamped stay of exactly two
+   hours, of two hours and one minute, one that reaches the day cap,
+   and one over midnight, each with the answers from question 2.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Requirements arrive one at a time, and a design can follow them
+  in small steps, each reviewed and tested on its own, if it keeps
+  what callers can see small.
+- For each change: read it against the design; if there is no place
+  for it, make one with a refactoring that changes no result; then
+  make the change, as a separate step.
+- The previous version is the judge of what was meant to stay the
+  same: compare the two over a grid of inputs. A change meant to
+  change results can still be checked, by saying where it may and
+  may not change them.
+- New rules have no judge, so they are tested with numbers worked
+  out by hand.
+- Protect a public interface: add members with a default that keeps
+  the old meaning, at the end; keep an old signature, deprecated,
+  until its last caller has moved; and treat a change of behaviour as
+  a change of interface, told to callers before release.
+- Refactor while the structure fits. Rewrite a part only when the
+  model has changed, the part is small, and there is a judge for what
+  must stay; even then, run the old and the new side by side first.
+- Design ahead for what is known, not for what is guessed.
+
+## Related pages
+
+<RelatedPages />

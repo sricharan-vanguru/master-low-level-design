@@ -1,0 +1,889 @@
+---
+title: Strong types and API contracts
+description: How to turn the rules of an API into C++ types, so that the most common mistakes do not compile and the rest are caught once, at the edge of the program. Wraps ids in one class template, gives money a currency and only the operations that mean something, checks quantities and discounts once when they are made, writes down each function's contract, and tests that misuse does not compile. Shown with an invoice that a swapped argument used to break.
+pageId: ADV-03
+section: advanced
+difficulty: advanced
+prerequisites: [MOD-03, CPP-13]
+concepts:
+  [
+    strong type,
+    phantom type,
+    tag type,
+    money type,
+    minor unit,
+    validated type,
+    API contract,
+    wide contract,
+    narrow contract,
+    deleted function,
+    compile-time check,
+  ]
+related: [MOD-03, MOD-02, CPP-14, CPP-13, ARC-12, ADV-02, ADV-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and software design practice in our own words. Strong types, tag types, money as an integer number of minor units, and checking a rule once in a constructor are common ideas; the invoice and its requirements are invented for teaching. The example is original (examples/advanced/strong-types/money-and-ids), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The static_assert checks in tests/compile_checks.cpp are part of that build. The compiler behaviour reported for a double passed to an integer parameter and for designated initializers written out of order was observed by compiling small separate files with GCC 11.4 and Clang 14 using -std=c++20 -Wall -Wextra -Wpedantic. The exercise answer was compiled the same way against the example. The flawed API, the exercise's starting API, the std::expected declaration, the boolean-parameter snippets, the assert snippet, and the C++26 contract syntax are illustrative and were not compiled. Currencies with three minor digits (such as the Bahraini dinar) are general knowledge.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to find the **rules hidden in plain parameters**, such as "this
+  number is a customer, not an invoice" or "this amount is in cents".
+- How to write **one class template** for every kind of id, and why it
+  costs no space and copies like the number it holds.
+- How to give a **money type** only the operations that mean
+  something, so that `price * price` or `price * 1.5` does not compile.
+- How to check a rule **once**, when a value is made, so that every
+  function receiving it can rely on it.
+- How to write down an **API contract**: what a function needs, what it
+  promises, and what it throws, and how to choose where each rule is
+  enforced.
+- How to **test that misuse does not compile**.
+
+<Callout kind="prerequisite">
+  This page builds on strong id types and defaulted comparisons from
+  [Identity and equality](/modeling/identity-and-equality/), on `Money` as a
+  value object from [Entities, value objects, and
+  services](/modeling/entities-values-services/), and on class templates and
+  concepts from [Templates: run-time versus compile-time
+  polymorphism](/cpp/templates-and-polymorphism/). Preconditions and the
+  choice between exceptions and error values are explained in [Errors and
+  failure contracts](/cpp/errors-and-contracts/), which is worth reading
+  first if they are new.
+</Callout>
+
+## The problem
+
+A small billing service turns orders into invoices. Its first version
+was written in an afternoon, and its main function looks like this:
+
+<Callout kind="flawed-example" title="Every parameter is a number">
+
+```cpp
+// Returns the invoice total in euros.
+// Flawed: every parameter is a plain number or a bool. The compiler checks
+// only that each argument converts to the type, so any two arguments of
+// the same type can be swapped without a word, and nothing says which unit
+// (euros or cents, percent or basis points) a number is in. A double also
+// cannot hold most amounts with cents, such as 19.99, exactly.
+double invoice_total(std::uint64_t customer, std::uint64_t invoice,
+                     double unit_price, int quantity, int discount,
+                     bool round_up);
+
+// A call from the order screen:
+// Wrong, and it compiles: the invoice id is passed as the customer and the
+// customer id as the invoice. 3 and 10 could be swapped just as easily,
+// and `true` does not say what it turns on.
+double total = invoice_total(order.invoice_id, order.customer_id,
+                             19.99, 3, 10, true);
+```
+
+This code is illustrative and was not compiled.
+
+</Callout>
+
+The call compiles. It is also wrong, and nothing in the signature can
+tell anyone so. Collecting the bug reports from the first months gives
+a list:
+
+- **B1.** The invoice id and the customer id were passed the wrong way
+  round, as in the call above. Both are `std::uint64_t`, so the
+  compiler accepts either order. The wrong customer was billed.
+- **B2.** A caller passed `1999`, meaning cents, where the function
+  expected `19.99`, meaning euros. The invoice was a hundred times too
+  high.
+- **B3.** A caller passed the discount and the quantity in the wrong
+  order: 10 items at 3% instead of 3 items at 10%.
+- **B4.** Totals were sometimes a cent out. `double` cannot hold most
+  decimal fractions exactly, so `0.1 + 0.2` is not exactly `0.3`, and
+  the errors depend on the order of the additions.
+- **B5.** A quantity of `0` and a discount of `150` were accepted and
+  produced an empty invoice and a negative total.
+- **B6.** When the service started billing in yen, a yen price was
+  added to a euro invoice. The function has no idea which currency a
+  `double` is in.
+- **B7.** Nobody remembered what `true` meant at the end of the call.
+
+The requirements for the new version:
+
+- **R1.** An invoice belongs to one customer and is in one currency:
+  euros, US dollars, or yen.
+- **R2.** Amounts are exact. Every total is a whole number of the
+  currency's smallest unit (a cent, or a yen), and no step loses one.
+- **R3.** A discount is a percentage from 0% to 100%, with up to two
+  decimal places, such as 12.5%. Its rounding rule is written down.
+- **R4.** A total can be split into instalments that add up to exactly
+  the total.
+- **R5.** Bad data, such as a zero quantity or a price in the wrong
+  currency, is rejected with a clear message, and the invoice is left
+  as it was.
+
+Notice that only B4, B5, and B6 are about the data. B1, B2, B3, and B7
+are about the **call**: values that were each correct ended up in the
+wrong place. Tests of `invoice_total` itself would not find them; the
+function did what it was told.
+
+## Step 1: what does each number mean?
+
+Before writing any type, list each plain value in the old API and
+write down what it really holds and how it can go wrong:
+
+| Parameter                 | What it really is                                  | How it went wrong            | What prevents it                                  |
+| ------------------------- | -------------------------------------------------- | ---------------------------- | ------------------------------------------------- |
+| `customer`, `invoice`     | two different kinds of id                          | swapped (B1)                 | a different type for each kind                    |
+| `unit_price`              | an amount in a currency, in some unit              | cents or euros (B2); currency (B6); rounding (B4) | a money type with a currency, in whole minor units |
+| `quantity`                | a count of items, at least 1                       | zero (B5); swapped (B3)      | a type whose constructor checks the rule          |
+| `discount`                | a percentage, 0 to 100                             | 150 (B5); swapped (B3)       | a type whose factory checks the range             |
+| `round_up`                | one of two rounding rules                          | unreadable (B7)              | a named rule (or none, if there is only one)      |
+
+The right-hand column falls into three kinds of fix, and they are
+enforced at different times:
+
+1. **Different types for different meanings.** Two ids, or a count and
+   a percentage, should not be interchangeable. Make each its own type,
+   and a swap stops compiling. This is checked **at compile time**, for
+   free.
+2. **Only the operations that mean something.** You can add two prices
+   in the same currency, and multiply a price by a count. You cannot
+   multiply two prices, or add a count to a price. Leave those
+   operations out, and the mistakes stop compiling too.
+3. **Rules about the value.** "At least 1" and "0 to 100" depend on the
+   number, which may come from a user at run time. The type checks
+   them **once**, when the value is made, and every function that
+   receives one can rely on it.
+
+A type that wraps a plain value to give it a meaning of its own is
+called a **strong type**. The rest of the page builds one for each row.
+
+## One template for every kind of id
+
+[Identity and equality](/modeling/identity-and-equality/) wrote a
+`MemberId` class by hand. With many kinds of id, writing the same
+class for each one is repetitive, and the copies drift apart. One class
+template, with a **tag** type that only names the kind, replaces them
+all:
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="ids.hpp" region="id" />
+
+- **`Id<CustomerTag>` and `Id<InvoiceTag>` are different types**,
+  because their template arguments differ. Neither converts to the
+  other, so passing an invoice id where a customer id is expected does
+  not compile. That is B1.
+- **The tag is only declared.** `struct CustomerTag` inside the alias
+  declares a struct named `pay::CustomerTag` and does nothing else. No
+  object of it is ever created. A type parameter that only tells types
+  apart is sometimes called a **phantom type**.
+- **The constructor is `explicit`**, so a plain number never becomes an
+  id by accident. Making one is always visible in the code:
+  `CustomerId{42}`.
+- **There is no default constructor.** An id always names something.
+  If "no customer" is possible, say so with `std::optional<CustomerId>`
+  rather than a magic `CustomerId{0}`.
+- **The only operations are comparisons**, from the defaulted
+  `operator<=>`. Adding two ids, or multiplying one by two, means
+  nothing, so it does not compile.
+- **It costs nothing in space.** An `Id` holds only its number; the
+  example's tests check with `static_assert` that it is the size of a
+  `std::uint64_t` and trivially copyable, so copying one copies only
+  the number.
+
+One `std::hash` specialization makes every kind of id usable as a key
+in `std::unordered_map`, as the identity page explained for one id
+type:
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="ids.hpp" region="id-hash" />
+
+<Callout kind="warning" title="Two aliases with one tag are one type">
+
+`using OrderId = Id<struct InvoiceTag>;`, copied from the line above and
+not fully edited, makes `OrderId` and `InvoiceId` the **same** type,
+and every protection between them is gone without any warning. Give
+each kind its own tag, and keep the aliases together in one header so
+a reviewer can see them side by side.
+
+</Callout>
+
+## Money: only the operations that mean something
+
+The money type from [Entities, value objects, and
+services](/modeling/entities-values-services/) held cents in the
+library's one currency and did not check for overflow. The billing
+service needs more: three currencies (R1), exact totals (R2), and
+mistakes that do not compile.
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="money.hpp" region="money" />
+
+### Exact amounts in minor units
+
+A `Money` holds a whole number of the currency's **minor unit**: cents
+for euros and dollars, yen for yen, which has no smaller unit in use.
+Every amount the service handles is exact, adding two of them is exact,
+and the B4 rounding errors cannot happen (R2). The only place a
+fraction of a minor unit appears is in a discount, and that rounding is
+in one function, with its rule written down.
+
+The factory's name says the unit: `Money::from_minor(499,
+Currency::eur)` is EUR 4.99. A caller who has euros has to think about
+the conversion, which is the point. That is B2.
+
+### Nothing converts from floating point
+
+A `double` passed where a `std::int64_t` is expected is converted
+silently, dropping the fraction. When we compiled such a call by itself
+with `-std=c++20 -Wall -Wextra -Wpedantic`, GCC 11.4 gave no warning
+at all. Clang 14 warned for a literal such as `4.99`, but neither
+compiler warned when the `double` was in a variable.
+
+The deleted function template closes that gap. For an `int` or a
+`std::int64_t` argument, the template does not apply, because the
+`std::floating_point` constraint fails, and the ordinary function is
+called. For a `double`, the template is an exact match, which is better
+than a conversion, so overload resolution picks it, and calling a
+deleted function does not compile. The two deleted `operator*`
+templates after the class do the same for `price * 1.5`.
+
+The deleted templates block floating point only. Other integer types
+still convert: `price * true` compiles, and so does `price *
+items.size()`, where a `std::size_t` too large for a `std::int64_t`
+becomes a wrong, possibly negative, count. Multiplying by a count type
+such as the `Quantity` below, instead of an integer, would close that
+gap too; the example keeps a plain integer to stay short.
+
+### Operations as non-members
+
+`operator+`, `operator-`, `operator*`, and `operator<=>` need only
+`minor_units()` and `currency()`, which are public, so they are plain
+functions outside the class rather than friends. Each checks the
+currency, then checks that the result fits in a `std::int64_t`, and
+throws `std::overflow_error` instead of letting the number wrap. An
+`int64_t` holds about 9.2 × 10¹⁸ cents, over 90 thousand trillion
+euros, so overflow needs absurd amounts, but a wrapped total would be a silent and very wrong
+invoice, and the check is cheap.
+
+The full set of operations is a design decision, so it is worth
+writing down:
+
+| Expression                    | Allowed? | Why                                                                 |
+| ----------------------------- | -------- | ------------------------------------------------------------------- |
+| `price + price`, `price - price` | yes, one currency | the sum of two amounts is an amount; two currencies throw `CurrencyMismatch` (B6) |
+| `price * 3`, `3 * price`      | yes      | three of something that costs `price`                                |
+| `price * price`               | no       | "euros squared" means nothing                                        |
+| `price * 1.5`                 | no, deleted | would silently become `price * 1`                                 |
+| `price + 5`                   | no       | 5 what? Make the 5 a `Money` first                                    |
+| `price / 3`                   | no       | dividing loses a remainder; use `allocate` (below)                   |
+| `price == other`              | yes      | equal when the currency and the amount are equal; never throws      |
+| `price < other`               | yes, one currency | two currencies have no order, so it throws `CurrencyMismatch`  |
+
+<Callout kind="trade-off" title="An ordering that throws, or no ordering">
+
+`EUR 5 < JPY 600` has no answer without an exchange rate. The example
+lets `<` throw, because comparing two currencies is a mistake in the
+caller's data, and the tests can check it. The cost is that callers
+rarely expect `<` to throw: a `std::sort` or a `std::map<Money, ...>`
+insert over mixed currencies would throw from inside the library,
+part way through.
+
+The alternative is to give `Money` no `operator<` at all, and a named
+function such as `std::optional<std::strong_ordering> compare(Money,
+Money)` that returns nothing for two currencies. Every caller then has
+to handle the "no answer" case, which is more honest and more typing.
+A service that never mixes currencies in one container can take
+either. A third option, returning `std::partial_ordering::unordered`
+(which is how `double` treats NaN), is worse here: `<` would quietly
+return `false` both ways, and a sort would silently misbehave.
+
+`==` is different: "is EUR 0 the same value as USD 0?" has an answer,
+no, so `==` returns `false` and never throws.
+
+</Callout>
+
+### Splitting an amount exactly
+
+Dividing EUR 10.00 into three instalments cannot give three equal
+amounts in whole cents. `10.00 / 3` rounded is 3.33, and three of those
+are 9.99: a cent has disappeared. R4 asks for parts that add up to
+exactly the total, so `Money` has no division, and `allocate` does the
+job instead:
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="money.hpp" region="allocate" />
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="money.cpp" region="allocate-impl" />
+
+<Walkthrough title="allocate">
+
+1. **Refuse a bad count.** `parts < 1` throws before anything else,
+   which also keeps the division below from dividing by zero.
+2. **Divide.** `base` is what every part gets, and `left_over` is what
+   division could not share out. Together they rebuild the amount
+   exactly: `base * parts + left_over == units`.
+3. **Pick the direction.** `step` is `+1` for a positive remainder and
+   `-1` for a negative one. A remainder of zero also gives `+1`, but then
+   no part uses it.
+4. **Build the parts.** The first `std::abs(left_over)` parts get
+   `base + step`; the rest get `base`.
+
+Three runs, with the values the tests and the demo use:
+
+| Call                        | `base` | `left_over` | `step` | Parts                    |
+| --------------------------- | ------ | ----------- | ------ | ------------------------ |
+| 1000 cents, 3 parts         | 333    | 1           | +1     | 334, 333, 333            |
+| -1000 cents, 3 parts        | -333   | -1          | -1     | -334, -333, -333         |
+| 1419 cents (EUR 14.19), 4 parts | 354 | 3          | +1     | 355, 355, 355, 354       |
+
+In each row the parts add up to the amount: 334 + 333 + 333 = 1000, and
+355 × 3 + 354 = 1419. No part differs from another by more than one
+cent, because at most one extra unit is added to any part.
+
+</Walkthrough>
+
+Integer division gives the base amount, and the remainder, which is
+smaller in size than `parts`, gives one extra minor unit to that many of the
+parts. Division in C++ rounds toward zero, and `%` then has the sign of
+the amount, so a negative amount, such as a refund, splits the same way
+with the extra units negative. Which parts get the extra units is a
+rule, here "the first ones", and a requirement can change it; what
+cannot change is that the parts add up.
+
+## Rules checked once: validated types
+
+Some rules depend on the value, not the type: a quantity must be at
+least 1, and a discount must be between 0% and 100%. The compiler
+cannot check a number typed by a user. What a type **can** do is check
+the rule once, when the value is made, and refuse to exist otherwise.
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="invoice.hpp" region="quantity" />
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="invoice.hpp" region="discount" />
+
+- **Every `Quantity` that exists is at least 1.** The constructor throws
+  otherwise, and the class has no setter, so nothing can change it
+  later. A function that takes a `Quantity` does not need to check
+  again, and does not need a test for the zero case.
+- **The check runs where the data enters.** The order screen turns the
+  text the user typed into a `Quantity` once. If it is `0`, the user
+  gets the message there (R5), and nothing further into the program
+  ever sees an invalid count.
+- **`Discount` uses a named factory**, `Discount::basis_points(1250)`,
+  because a constructor called with `1250` would not say what the
+  number means. One basis point is a hundredth of a percent, so 12.5%
+  is exactly 1250 (R3). A `Discount::percent(int)` factory could be
+  added for whole percentages.
+- **Being a different type also stops B3.** `Quantity` and `Discount`
+  are no longer both `int`, so they cannot be passed in each other's
+  place.
+
+The rounding rule is part of the discount's contract, written in its
+comment and implemented in one place:
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="invoice.cpp" region="apply" />
+
+<Walkthrough title="Discount::apply_to">
+
+The exact discount is `units * points_ / 10000`, but `units * points_`
+can be far too large for a `std::int64_t`. So the amount is split first:
+
+1. **Split.** `whole = units / 10000` and `rest = units % 10000`, so
+   `units == whole * 10000 + rest`, and `rest` is less than 10000 in
+   size.
+2. **The whole part is exact.** `whole * 10000 * points_ / 10000` is
+   just `whole * points_`: no division, so no rounding, and it fits
+   because `whole` is at most a ten-thousandth of the amount.
+3. **The rest is rounded.** `rest * points_` is at most 9999 × 10000,
+   small enough for any `std::int64_t`. Adding `half` (5000, or -5000
+   for a negative `rest`) before dividing by 10000 turns "drop the
+   fraction" into "round to the nearest, halves away from zero".
+4. **Subtract.** The price after the discount is the amount minus `off`.
+
+Worked through with real values:
+
+| Amount    | Discount | `whole` | `rest` | `half` | `off`                          | Result    |
+| --------- | -------- | ------- | ------ | ------ | ------------------------------ | --------- |
+| EUR 16.22 | 12.5%    | 0       | 1622   | 5000   | (2027500 + 5000) / 10000 = 203 | EUR 14.19 |
+| EUR 0.05  | 50%      | 0       | 5      | 5000   | (25000 + 5000) / 10000 = 3     | EUR 0.02  |
+| EUR -0.05 | 50%      | 0       | -5     | -5000  | (-25000 - 5000) / 10000 = -3   | EUR -0.02 |
+
+The second row is the half case: 2.5 cents of discount rounds to 3.
+Without `half`, `25000 / 10000` would be 2: integer division just drops
+the fraction, which rounds toward zero.
+
+</Walkthrough>
+
+`units * points` could overflow for a large amount, so the code splits
+the amount into whole multiples of 10000 minor units, which divide
+exactly, and a remainder, which is small. Adding half of 10000, with
+the remainder's sign, before the last division rounds halves away from
+zero. The tests check a value that rounds, a negative amount, and the
+largest amount at 100%.
+
+<Callout kind="later-standard" title="C++23: returning the error instead of throwing">
+
+A constructor can only report a broken rule by throwing. Where bad
+input is common and expected, such as parsing a form, a factory that
+returns the error as a value can read better. C++23 adds
+`std::expected<T, E>`, which holds either a `T` or an error `E`:
+
+```cpp
+// Reads a quantity from text. Returns either a valid Quantity or, if the
+// text is not a whole number of at least 1, a message saying why.
+static std::expected<Quantity, std::string> parse(std::string_view text);
+```
+
+This code is illustrative and was not compiled; it needs a C++23
+library. In C++20, `std::optional<Quantity>` gives the same shape
+without the error message, and [Errors and failure
+contracts](/cpp/errors-and-contracts/) shows a `std::variant` version.
+Either way, the important part is the same: a `Quantity` that exists is
+valid.
+
+</Callout>
+
+## Writing down the contract
+
+A type carries some rules. The rest belong in the function's
+**contract**: what the caller must make true before the call (the
+**preconditions**), what the function makes true after it (the
+**postconditions**), what it throws, and what state it leaves behind if
+it does. The invoice writes its contract next to each function:
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="invoice.hpp" region="invoice" />
+
+`add_line` promises the strong guarantee from [Exception safety and
+failure atomicity](/advanced/exception-safety/): if it throws, the
+invoice is as it was (R5). The implementation computes everything that
+can throw before changing anything. The one change that can still
+throw, `push_back`, has the strong guarantee itself, because `Line`'s
+move constructor does not throw; the last step, assigning a `Money`,
+cannot throw:
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="invoice.cpp" region="add-line" />
+
+Notice how much of the contract the types now carry. The comment does
+not need to say "quantity must be at least 1", or "unit_price is in
+cents", or "the first argument is the invoice"; those are in the
+parameter types and cannot be broken. What is left is the rule that
+needs two values together, "the price is in the invoice's currency",
+and that is checked on every call.
+
+### Wide and narrow contracts
+
+A function with a **wide contract** accepts every value of its
+parameter types and does something defined with each, perhaps throwing.
+`Money::from_minor` has a wide contract: every `std::int64_t` is a
+valid amount. `allocate` has one too: it throws `std::invalid_argument`
+for `parts < 1` instead of requiring the caller never to pass it.
+
+A function with a **narrow contract** has a precondition that the
+caller must keep, and does not promise what happens if it is broken.
+`std::vector::operator[]` is the standard example: an index out of
+range is undefined behavior. A narrow contract is not a bad design; it
+says "checking is the caller's job", which is right when the caller
+already knows, and checking again on every call would cost time in an
+inner loop. It is often checked in debug builds only:
+
+```cpp
+// Precondition: i < lines().size(). Not checked in release builds.
+// assert (from <cassert>) stops the program with a message if its condition
+// is false, but only in builds without NDEBUG defined, usually debug
+// builds. In a release build the line disappears, and a bad i makes
+// lines_[i] undefined behavior: that is what "narrow" means.
+const Line& line(std::size_t i) const noexcept {
+    assert(i < lines_.size());
+    return lines_[i];  // a reference into the vector: add_line may invalidate it
+}
+```
+
+This code is illustrative and was not compiled.
+
+A strong type turns a narrow contract into a wide one for free: a
+function taking `Quantity` has no "count must be at least 1"
+precondition left, because every `Quantity` already meets it.
+
+### Where to enforce a rule
+
+Each rule can be enforced in one of four places, from strongest to
+weakest:
+
+| Where                                       | When it is checked        | Example here                              | Use it when                                            |
+| ------------------------------------------- | ------------------------- | ----------------------------------------- | ------------------------------------------------------ |
+| In the **type**: the wrong thing does not compile | compile time, always | `CustomerId` vs `InvoiceId`; no `price * price` | the rule is about kinds of value, not their numbers   |
+| In a **constructor or factory**             | once, when the value is made | `Quantity`, `Discount`                  | the rule is about one value, and many functions need it |
+| In the **function**, on every call          | every call                | the currency check in `add_line`           | the rule needs several values together                |
+| In the **documentation**, maybe an `assert` | debug builds, or never    | a narrow `line(i)`                         | checking is too costly, and the caller already knows  |
+
+Move a rule up the table when you can. A rule in a type cannot be
+forgotten by a new caller; a rule in a comment can. [API contracts and
+validation placement](/architecture/api-contracts-and-validation/)
+asks the same question for a whole application, deciding which layer
+checks what; this table is the same idea inside one C++ API.
+
+<Callout kind="later-standard" title="C++26: contract assertions">
+
+C++26 adds **contract assertions** to the language: a `pre` and a `post`
+on a function declaration, and `contract_assert` inside a function
+body. A build chooses what happens when one fails, from ignoring it to
+stopping the program, so the same code can check everything in testing
+and less in production.
+
+```cpp
+// The precondition written as part of the declaration, where a compiler,
+// a tool, or a reader can see it, instead of inside the body.
+const Line& line(std::size_t i) const noexcept
+    pre(i < lines_.size());
+```
+
+This code is illustrative and was not compiled; GCC 11.4 and Clang 14
+do not support it. It makes a precondition part of the declaration,
+where tools can see it, but it is still a check at run time. It does
+not replace a type that makes the mistake impossible.
+
+</Callout>
+
+## Booleans and other unnamed choices
+
+B7 is the same problem as B1 in a smaller form: `true` says nothing at
+the call. A two-valued `enum class` names the choice:
+
+```cpp
+// Before: what do true and false mean?
+send_invoice(invoice, true, false);
+
+// After: the call says what it does.
+enum class Delivery { email, post };
+enum class Copy { none, to_accountant };
+send_invoice(invoice, Delivery::email, Copy::none);
+```
+
+This code is illustrative and was not compiled.
+
+Two `enum class` types are also different types from each other and
+from `bool`, so they cannot be swapped. For `round_up` the better fix
+was to remove the parameter: R3 fixes one rounding rule, and the
+discount type applies it.
+
+## Testing that misuse does not compile
+
+A test that runs cannot check that some code fails to compile. A
+`static_assert` can check it in a roundabout way: a **concept** with a
+`requires` expression is `true` if an expression would compile and
+`false` if it would not, without compiling a broken program.
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="tests/compile_checks.cpp" region="compile-checks" />
+
+- `addable<Money, Money>` is true and `addable<Money, std::int64_t>` is
+  false. Writing the positive cases too matters: a concept that is written wrongly, for example with a misspelled member name,
+  is false for everything, and a test of only negative cases
+  would then pass for the wrong reason.
+- `std::is_constructible_v<pay::Invoice, CustomerId, InvoiceId,
+  Currency>` being false is the B1 call, written as a test.
+- A deleted function counts as "does not compile", so `makes_money<double>`
+  is false.
+- These are checked by the compiler when the file is built. If someone
+  adds an implicit conversion to `Id` next year, the build fails with
+  the line that says why.
+
+<Callout kind="advanced" title="What these checks cannot see">
+
+A concept does not check the compiler's error message, and it sees only
+its immediate context: an error deep inside a function template's body
+is a hard error, not a `false`. A `requires` expression also holds
+expressions, not declarations or statements. When that matters, a
+project can add a source file that must fail to compile, and a test
+that builds it and expects the build to fail; CTest's `WILL_FAIL`
+property can express that. `WILL_FAIL` passes for any failure,
+including an unrelated typo, so checking the output with
+`PASS_REGULAR_EXPRESSION` makes such a test say which error it
+expects. The example does
+not do this, because the concept checks cover its rules.
+
+</Callout>
+
+## Running it
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/strong-types/money-and-ids" />
+
+Reading the output:
+
+- The subtotal is 3 × 4.99 + 1.25 = 16.22, exact.
+- 12.5% of EUR 16.22 is EUR 2.0275, rounded to EUR 2.03 off, so the
+  total is EUR 14.19.
+- EUR 14.19 in four parts is 3.55, 3.55, 3.55, and 3.54: the three left
+  over cents go to the first three parts, and the parts add up to 14.19.
+- The yen price and the zero quantity are rejected with messages, and
+  the invoice still has its two lines.
+
+## Testing
+
+The run-time rules are tested like any other behavior:
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="tests/test_money.cpp" region="money-tests" />
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="tests/test_invoice.cpp" region="rule-tests" />
+
+<CodeFromExample example="advanced/strong-types/money-and-ids" file="tests/test_invoice.cpp" region="invoice-tests" />
+
+- The **overflow tests** use the limits of `std::int64_t`, including the
+  case that only just fits, so the checks are not off by one.
+- The **allocate test** checks the properties for many amounts and
+  part counts, not one hand-worked answer: the right number of parts,
+  a sum equal to the amount, and parts that differ by at most one unit.
+  [Property-based and table-driven
+  tests](/testing/property-and-table-tests/) takes that idea further,
+  with a split of a bill into cents.
+- The **rule tests** check each boundary on both sides: 0 and 1 for a
+  quantity, -1, 0, 10000, and 10001 for a discount.
+- The **invoice test** checks R5's second half: after a rejected line,
+  the invoice is unchanged.
+- There is no test that the B1 call is caught at run time, because it
+  cannot happen at run time. The compile checks hold that rule.
+
+## The types at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-strong-types-outline"
+  caption="The strong types in the invoice example; members summarized"
+  code={`class pay::Id // template on Tag; CustomerId and InvoiceId are aliases
++ explicit Id(std::uint64_t value) noexcept;
++ std::uint64_t value() const noexcept;
++ friend auto operator<=>(Id, Id) = default; // comparisons only
+- std::uint64_t value_;
+class pay::Money // whole minor units in one currency; immutable
++ static Money from_minor(std::int64_t units, Currency currency) noexcept;
++ static Money from_minor(F units, Currency currency) = delete; // F floating point
++ std::int64_t minor_units() const noexcept;
++ Currency currency() const noexcept;
++ friend bool operator==(Money, Money) = default;
+- std::int64_t units_;
+- Currency currency_;
+class pay::Quantity // invariant: count is at least 1
++ explicit Quantity(int count); // throws std::invalid_argument
++ int count() const noexcept;
+- int count_;
+class pay::Discount // invariant: 0 to 10000 basis points
++ static Discount basis_points(int points); // throws std::invalid_argument
++ Money apply_to(Money amount) const; // rounds half away from zero
+- int points_;
+class pay::Invoice // invariant: subtotal is the sum of the lines
++ Invoice(InvoiceId id, CustomerId customer, Currency currency);
++ void add_line(std::string description, Quantity quantity, Money unit_price); // strong
++ Money subtotal() const noexcept;
++ Money total(Discount discount) const;
+- std::vector<Line> lines_;
+- Money subtotal_;`}
+/>
+
+The arithmetic on `Money` (`+`, `-`, `*`, `<=>`), `allocate`, and the
+`to_string` functions are non-member functions in namespace `pay`.
+
+## When strong types fit, and when they do not
+
+Strong types fit when:
+
+- **Several values share a representation but not a meaning**: ids of
+  different kinds, amounts in different currencies or units, a count
+  and a percentage. These are where swaps happen.
+- **A value has rules** that many functions rely on, such as a range
+  or a format. Checking once beats checking everywhere.
+- **The value crosses an API** that other people or other teams call.
+  The type is documentation the compiler reads.
+- **A mistake is expensive**: money, medical doses, physical units.
+
+They are not worth it when:
+
+- **The value never leaves one function**, such as a loop index or a
+  temporary count. A wrapper adds typing and protects nothing.
+- **There is only one value of that kind** in a signature and no rule
+  on it. A `std::string name` beside no other string gains little from
+  a `Name` type.
+- **Every use unwraps it.** If most code calls `.value()` to do
+  arithmetic, the type has the wrong operations, or the value is not
+  really a separate kind.
+
+The real cost is at the **edges**: reading from a database or JSON,
+and writing back, needs a conversion for each type. Keep those
+conversions in the code that maps outside data to domain objects, so
+the rest of the program sees only the strong types. [DTOs, domain
+objects, and persistence records](/architecture/dtos-and-domain-objects/)
+shows where that mapping sits.
+
+## Common mistakes
+
+- **An implicit conversion back to the plain type.** `operator
+  std::uint64_t() const` on `Id` lets `customer + 1` and
+  `invoice == customer` compile again, through the conversion. Use a
+  named `value()`.
+- **A default constructor that makes "no id".** `CustomerId{}` with a
+  value of 0 becomes a magic value that every function has to check
+  for. Use `std::optional<CustomerId>`.
+- **Every operator "for completeness".** Adding `operator+` to `Id`
+  because it was easy makes `invoice + invoice` mean something. Add an
+  operation only when a requirement needs it.
+- **`double` for money**, even inside a strong type. Wrapping a
+  `double` in `Money` fixes B6 but not B4.
+- **Checking the rule in every function** instead of in the type. Each
+  check is a place to get the boundary wrong, and a new function can
+  forget it.
+- **Reusing one tag** for two aliases, which makes them one type (see
+  the warning above).
+- **Strong types inside, plain values in the API.** If the public
+  function still takes two `std::uint64_t`s and wraps them inside, the
+  swap happens at the call, before the wrapping.
+
+## When the requirements change
+
+- **A currency with three minor digits**, such as the Bahraini dinar.
+  Add it to `Currency`, and a case to `code` and to `minor_digits`.
+  Nothing else changes,
+  because no code assumes two digits. The `switch` statements have no
+  `default`, so the compiler warns about any one that is missed.
+- **Converting between currencies.** A conversion needs a rate and a
+  rounding rule, so it becomes a type of its own, such as an
+  `ExchangeRate` with a function that turns EUR into JPY. `Money *
+  Money` still means nothing.
+- **Ids become text**, such as UUIDs from another system. Give `Id` a
+  second template parameter for the representation, or write a
+  separate template for text ids. Code that only passes ids around does
+  not change; code that makes them from numbers does, and the compiler
+  lists every place.
+- **A fixed-amount discount** as well as a percentage. That is a second
+  kind of discount with a different rule and a different rounding, so
+  it is a second type, and `total` takes either one (for example, as a
+  `std::variant`) or there are two functions. Do not add an
+  `is_percentage` flag to `Discount`.
+- **Quantities by weight**, such as 1.25 kg of tea. That is not a
+  `Quantity` with a fraction; it is a different kind of value with its
+  own unit (grams, as a whole number) and its own price per unit.
+
+## Exercise
+
+<Exercise title="Eliminate a parameter-swap bug" level={2}>
+
+A customer can move credit from their account to another customer's,
+for example to pay an invoice for a colleague. The service has this
+function:
+
+```cpp
+// Moves cents of credit from one customer to another, to pay `invoice`.
+void move_credit(std::uint64_t from_customer, std::uint64_t to_customer,
+                 std::uint64_t invoice, std::int64_t cents);
+
+// Compiles, but wrong: the invoice id comes first, which pushes the two
+// customer ids one place to the right. All three are std::uint64_t, so
+// the compiler cannot tell them apart.
+move_credit(invoice_id, payer_id, payee_id, 500);
+```
+
+This code is illustrative and was not compiled.
+
+The call has the invoice in the first place. Using the example's
+`pay` types:
+
+1. Change the signature so that the call above does not compile.
+2. Which swap does your new signature still allow? Why can't another
+   strong type alone fix it without making the code worse?
+3. Fix that swap too, so that the call says which customer is which.
+
+<Fragment slot="answer">
+
+**1.** Use the strong types:
+
+```cpp
+// Each id now has its own type, and the amount carries its currency.
+void move_credit(pay::CustomerId from, pay::CustomerId to,
+                 pay::InvoiceId invoice, pay::Money amount);
+```
+
+This declaration was compiled against the example with GCC 11.4 and
+Clang 14. Now the invoice id cannot go in a customer's place, and the amount must
+be a `Money` in a stated currency, not a bare number of cents.
+
+**2.** `from` and `to` are both `CustomerId`, so `move_credit(payee,
+payer, invoice, amount)` still compiles and moves the money the wrong
+way. Making `PayerId` and `PayeeId` separate types would stop it, but
+the same customer is a payer in one call and a payee in the next, so
+the code would convert between them all the time, and each conversion
+is another place for the same mistake. The difference between `from`
+and `to` is a **role** in this one call, not a kind of value.
+
+**3.** Name the roles at the call. One way is a parameter struct with
+designated initializers:
+
+```cpp
+// One struct holds all four arguments, so each can be named at the call.
+struct CreditMove {
+    pay::CustomerId from;
+    pay::CustomerId to;
+    pay::InvoiceId invoice;
+    pay::Money amount;
+};
+void move_credit(const CreditMove& move);
+
+// `{.from = payer, ...}` builds a CreditMove in place, setting each field
+// by name (C++20 designated initializers), and passes it to move_credit.
+move_credit({.from = payer, .to = payee, .invoice = pay::InvoiceId{7},
+             .amount = pay::Money::from_minor(500, pay::Currency::eur)});
+```
+
+We compiled this against the example with GCC 11.4 and Clang 14. What
+it does and does not catch:
+
+- Every argument is **named at the call**, so `.from = payee` is
+  visible to a reviewer.
+- Leaving out a field does not compile, because `CustomerId`,
+  `InvoiceId`, and `Money` have no default constructor.
+- C++20 requires designators in the order the fields are declared.
+  Writing `.to` before `.from` was an error with GCC 11.4 and a
+  warning with Clang 14 (`-Wreorder-init-list`), which this site's
+  `-Werror` builds turn into an error. That catches a reordered call,
+  not a wrong one.
+- `{.from = payee, .to = payer, ...}` **still compiles**. The names make
+  the mistake readable; they do not make it impossible.
+
+Another way is to make the role part of the function: a member
+function on the payer's account, `payer_account.move_credit_to(payee,
+invoice, amount)`, where only one customer is a parameter. Both fixes
+work by leaving no two same-type values side by side.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Many bugs are **wrong calls**, not wrong functions: correct values in
+  the wrong place. Plain `int`s and `double`s let the compiler accept
+  them.
+- A **strong type** gives a plain value a meaning of its own. Different
+  meanings get different types, and a swap stops compiling.
+- **One class template with a tag** covers every kind of id. It is as
+  small as the number it holds.
+- Give a type **only the operations that mean something**, and
+  **delete** the conversions that would quietly lose data, such as from
+  `double`.
+- Hold money as a **whole number of minor units** with its currency,
+  and split it with an **allocation** that keeps every unit.
+- Check a rule about a value **once**, in its constructor or factory,
+  where the data enters the program. Every function that receives the
+  type can rely on it.
+- Write the **contract** next to each function, and enforce each rule
+  as high up the table as it will go: type, constructor, function,
+  comment.
+- **Test** that misuse does not compile with concepts and
+  `static_assert`, and include the positive cases.
+
+## Related pages
+
+<RelatedPages />

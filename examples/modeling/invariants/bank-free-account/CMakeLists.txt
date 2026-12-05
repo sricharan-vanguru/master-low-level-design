@@ -1,0 +1,8 @@
+add_library(modeling_invariants_lib STATIC account.cpp)
+target_include_directories(modeling_invariants_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_invariants SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_invariants PRIVATE modeling_invariants_lib)
+
+lld_add_test(modeling_invariants_tests SOURCES test_account.cpp)
+target_link_libraries(modeling_invariants_tests PRIVATE modeling_invariants_lib)

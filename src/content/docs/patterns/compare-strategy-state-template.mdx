@@ -1,0 +1,468 @@
+---
+title: Strategy vs State vs Template Method
+description: Strategy, State, and Template Method all let one part of a design vary while the rest stays fixed. This page solves one billing problem with all three - the plan's formula as a Template Method and as a Strategy, and the account's stage as a State - to show the question that separates them, who chooses the variation and when it can change, and what inheritance and composition each cost in C++.
+pageId: PAT-27
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-20, PAT-21, PAT-22]
+concepts:
+  [
+    strategy pattern,
+    state pattern,
+    template method pattern,
+    composition vs inheritance,
+    choosing a pattern,
+  ]
+related: [PAT-21, PAT-20, PAT-22, PAT-29]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The storage-billing example is original (examples/patterns/compare/billing-modes); the Template Method and Strategy forms of the plans, the State form of the account's stages, and the account that holds both are compiled, run, and tested with GCC 11.4 and Clang 14, and under AddressSanitizer and UndefinedBehaviorSanitizer. The nine-class Template Method design for plans and stages together is described in prose and was not compiled. The exercise's four scenarios are described in prose and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The question that separates [Strategy](/patterns/strategy/),
+  [State](/patterns/state/), and
+  [Template Method](/patterns/template-method/): **who chooses the
+  variation, and when can it change?**
+- How the same varying part, a pricing plan, looks as a Template Method
+  and as a Strategy, and what each makes easy or hard.
+- Why an account's stages are a State and not a Strategy, even though
+  the two look the same in a class diagram.
+- How the difference shows in C++: inheritance against a held
+  `std::unique_ptr`, and a **public** setter against a **private** one.
+
+<Callout kind="prerequisite">
+
+Read [Strategy](/patterns/strategy/), [State](/patterns/state/), and
+[Template Method](/patterns/template-method/) first. This page assumes
+you know each pattern's roles, and spends its time on the choice
+between them.
+
+</Callout>
+
+## The short answer
+
+All three keep some code fixed and let one part vary. They differ in
+**who picks** the varying part, and **when** it can change:
+
+- **Template Method:** **whoever creates the object** picks it, by
+  choosing which derived class to create. A base class fixes the
+  steps; each derived class fills in the step that varies. The choice
+  is made when the object is created, and it cannot change for that
+  object's life.
+- **Strategy:** someone **outside** picks it. The object holds the
+  varying part behind an interface. A caller chooses it, at
+  construction or later, if the context offers a setter (here,
+  `change_plan`). The strategies do not know each other.
+- **State:** the object **itself** moves it. Each state handles events,
+  and decides, as part of handling one, which state comes next. No
+  caller chooses a state; callers only send events.
+
+## The problem: billing a storage account
+
+A small cloud-storage service bills each account once a month, on the
+gigabytes stored:
+
+- **FR-1.** There are three plans: **flat** (10.00 a month, whatever
+  the usage), **metered** (0.05 per GB), and **tiered** (the first
+  50 GB free, then 0.08 per GB).
+- **FR-2.** Every bill follows the same steps, whatever the plan: the
+  plan's charge, capped at 50.00, then 20% tax, rounded to the cent.
+- **FR-3.** A customer may change plan at any time. The next bill uses
+  the new plan.
+- **FR-4.** A new account gets two free months, and then becomes active
+  **by itself**. If a payment fails, the account becomes overdue, and
+  each bill adds a 5.00 late fee until a payment is received. There is
+  nothing to pay during a trial, so recording a payment then is a
+  mistake.
+
+## Step 1: what varies, and who changes it
+
+| Requirement | What varies                     | Who changes it, and when                                      |
+| ----------- | ------------------------------- | ------------------------------------------------------------- |
+| FR-1        | the plan's formula              | —                                                             |
+| FR-2        | nothing: the steps are fixed    | —                                                             |
+| FR-3        | which formula an account uses   | the **customer**, at any time                                 |
+| FR-4        | the account's stage             | the **account**, as months close and payments succeed or fail |
+
+The rows already point at the answer. The plan is chosen from
+**outside**, so it suits Strategy. The stage moves **by itself**, so it
+suits State. The fixed steps of FR-2 suit a Template Method's skeleton,
+or simply one function. To see why, the plans are written twice below:
+once as a Template Method and once as a Strategy.
+
+## Form 1: the plan as a Template Method
+
+<CodeFromExample example="patterns/compare/billing-modes" file="template_form.hpp" region="template" />
+
+<CodeFromExample example="patterns/compare/billing-modes" file="template_form.cpp" region="template-impl" />
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="compare-sst-template-outline"
+  caption="Template Method: the base fixes the steps; each plan is a derived class"
+  code={`class MonthlyBill // abstract; not copyable
++ Cents total(int gigabytes) const; // non-virtual: charge, cap, tax, always in that order
++ std::string_view plan() const;
+- virtual Cents plan_charge(int gigabytes) const = 0; // private: the step that varies
+- virtual std::string_view plan_name() const = 0; // private
+class MeteredBill final // also FlatBill, TieredBill; derives from MonthlyBill
+- Cents plan_charge(int gigabytes) const override; // private: 0.05 per GB`}
+/>
+
+This form gets FR-1 and FR-2 right. `total` is not virtual, so no plan
+can skip the cap or the tax; a plan overrides only its own charge, and
+that override is private, so no caller can call it directly. Adding a
+plan is one small class.
+
+Its problem is FR-3. A `MeteredBill` **is** a metered bill: the plan is
+the object's class, and a C++ object's class cannot change. If the account
+were a `MeteredBill`, changing its plan would mean destroying it and
+creating another, and
+anything else the account held, its history, its stage, must be moved
+across by hand.
+
+FR-4 makes it worse. If the stage were also expressed by inheritance,
+every plan would need a class for every stage: `TrialFlatBill`,
+`OverdueMeteredBill`, and so on, 3 × 3 = 9 classes, and a fourth stage
+would add three more. And even then, moving from trial to active would
+mean replacing the object, because its class is fixed. Template Method handles **one** axis of
+variation well, and multiplies classes when there are two.
+
+<Callout kind="trade-off">
+
+**A fresh bill each month would hide the problem, not remove it.** If
+the program created a new `MonthlyBill` object every month, from the
+plan in force, FR-3 would seem to work. But then something must remember
+which plan the customer chose, and create the matching class each month:
+a factory that holds the customer's choice. That choice is the
+Strategy, written in a less direct way.
+
+</Callout>
+
+## Form 2: the plan as a Strategy
+
+<CodeFromExample example="patterns/compare/billing-modes" file="strategy_form.hpp" region="strategy" />
+
+<CodeFromExample example="patterns/compare/billing-modes" file="strategy_form.hpp" region="strategy-account" />
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="compare-sst-strategy-outline"
+  caption="Strategy: the account holds a rule the customer chose, and can be given another"
+  code={`interface PricingRule // the strategy
++ virtual Cents charge(int gigabytes) const = 0; // before the cap and tax
++ virtual std::string_view name() const = 0;
+class Metered final // also Flat, Tiered; implements PricingRule
++ Cents charge(int gigabytes) const override; // 0.05 per GB
+class Account final // the context
+- std::unique_ptr<PricingRule> rule_; // owned; never null (unless moved from)
++ explicit Account(std::unique_ptr<PricingRule> rule); // throws for null
++ void change_plan(std::unique_ptr<PricingRule> rule); // public: the customer's choice
++ Cents close_month(int gigabytes) const; // bill_total(*rule_, gigabytes)
+namespace strategy_form
++ Cents bill_total(const PricingRule& rule, int gigabytes); // the fixed steps, as a function`}
+/>
+
+The plans are the same three formulas, and the tests check that both
+forms give the same total for every plan at 0, 1, 50, 51, 120, and
+1200 GB. What changed:
+
+- **FR-3 is one function.** `change_plan` replaces the rule; the next
+  `close_month` uses it. Nothing else in the account is touched. A null
+  rule is refused, and the old rule stays.
+- **The fixed steps moved into a function.** `bill_total` does what
+  `MonthlyBill::total` did: charge, cap, tax. It is still the only place
+  those steps are written, but nothing **forces** a caller to use it:
+  code that called `rule.charge(gb)` directly would skip the cap and
+  the tax. Template Method's guarantee came from the class structure;
+  here it comes from keeping `bill_total` the one function that the
+  account calls.
+- **A plan can be tested alone.** `Metered{}.charge(120)` is an
+  ordinary call on an ordinary object.
+
+## Form 3: the account's stage as a State
+
+FR-4 is a different kind of variation. Nobody outside chooses "overdue":
+the account becomes overdue because a payment failed. Each stage knows
+which stage follows it.
+
+<CodeFromExample example="patterns/compare/billing-modes" file="state_form.hpp" region="state" />
+
+<CodeFromExample example="patterns/compare/billing-modes" file="state_form.cpp" region="states-impl" />
+
+The account holds **both** objects, for two different reasons:
+
+<CodeFromExample example="patterns/compare/billing-modes" file="state_form.hpp" region="account" />
+
+<Walkthrough title="How an event moves the account's stage">
+
+`Account` does not decide anything about stages. For each event it does
+the same two things, in `state_form.cpp`:
+
+1. **Ask the current stage.** `close_month` calls
+   `state_->close_month(*plan_, gigabytes)`, passing the plan the
+   customer chose. The stage returns a `Transition`: the amount due, and
+   either a new stage object or `nullptr`. The payment events work the
+   same way, but return only the next stage.
+2. **Follow the answer.** The private `move_to` replaces `state_` with
+   the new stage if there is one, and does nothing for `nullptr`.
+   Replacing the `std::unique_ptr` destroys the old stage object.
+
+That order is what makes the ownership safe. The old stage is destroyed
+only **after** its function has returned, so no stage is ever deleted
+while its own code is running. A refused event (a payment during a
+trial) throws before `move_to` is reached, so the stage stays as it was.
+
+The run in `main.cpp` starts a metered account with 2 free months and
+uses 80 GB every month. A metered bill for 80 GB is 400 cents, and
+with tax 480 cents, or 4.80:
+
+| Event                 | Stage before  | The stage returns            | Due   | Stage after |
+| --------------------- | ------------- | ---------------------------- | ----- | ----------- |
+| `close_month(80)`     | trial, 2 left | due 0, a new `Trial(1)`      | 0.00  | trial       |
+| `close_month(80)`     | trial, 1 left | due 0, a new `Active`        | 0.00  | active      |
+| `close_month(80)`     | active        | due 480, `nullptr`           | 4.80  | active      |
+| `payment_failed()`    | active        | a new `Overdue`              |       | overdue     |
+| `close_month(80)`     | overdue       | due 480 + 500, `nullptr`     | 9.80  | overdue     |
+| `payment_received()`  | overdue       | a new `Active`               |       | active      |
+| `change_plan`, to Flat | active       | (the stage is not asked)     |       | active      |
+| `close_month(80)`     | active        | due 1200, `nullptr`          | 12.00 | active      |
+
+The last two rows show the two objects varying separately: the plan
+changed and the stage did not, and the next bill used the new plan.
+
+</Walkthrough>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="compare-sst-state-outline"
+  caption="State: each stage handles events and returns the next stage; the account only follows"
+  code={`interface AccountState // the state; payment events refused by default; every stage must handle close_month
++ virtual Transition close_month(const PricingRule& plan, int gigabytes) const = 0; // due, and the next stage
++ virtual std::unique_ptr<AccountState> payment_failed() const; // next stage, or null to stay
++ virtual std::unique_ptr<AccountState> payment_received() const;
+class Trial final // implements AccountState
+- int free_months_; // this stage's own data
++ Transition close_month(const PricingRule& plan, int gigabytes) const override; // free; ends by itself
+class Overdue final // implements AccountState (Active is similar, but bills without a fee and moves to Overdue on payment_failed)
++ Transition close_month(const PricingRule& plan, int gigabytes) const override; // bill plus late fee
++ std::unique_ptr<AccountState> payment_received() const override; // back to Active
+class Account final // the context: holds a strategy and a state
+- std::unique_ptr<PricingRule> plan_; // never null (unless moved from); chosen from outside
+- std::unique_ptr<AccountState> state_; // never null (unless moved from); chosen by the states
+- void move_to(std::unique_ptr<AccountState> next); // private: only events move the stage
++ void change_plan(std::unique_ptr<PricingRule> plan); // public: the customer's choice
++ Cents close_month(int gigabytes);
++ void payment_failed();
++ void payment_received();`}
+/>
+
+A run of the example, with the same usage every month:
+
+<ExampleOutput example="patterns/compare/billing-modes" />
+
+Read the state part from the top. Two free months pass, and the trial
+ends by itself: no caller wrote "now become active". A failed payment
+moves the account to overdue, and that month's bill is 4.80 plus the
+5.00 fee. A payment moves it back. Then the **customer** changes plan,
+and the stage does not care: the plan and the stage vary independently,
+which a test also checks by changing plan during a trial.
+
+### Why the stage is not a Strategy
+
+`PricingRule` and `AccountState` have the same shape: an interface, a
+few implementations, and a `std::unique_ptr` in `Account`. You could
+give the account a public `set_stage` and call it a strategy. Then:
+
+- **Every caller must know the rules.** The code that closes a month
+  would have to count the free months and set "active" after the
+  second; the payment code would have to set "overdue". FR-4 would be
+  spread across the program instead of living in three classes.
+- **Impossible moves become possible.** Nothing would stop a caller
+  from setting "overdue" during a trial, or "trial" on an account that
+  has paid for a year.
+- **The stage's own data has no home.** `Trial` keeps its count of free
+  months; in a strategy chosen from outside, the caller would have to
+  keep it.
+
+In the C++ code, the difference shows in **access**. `change_plan` is
+public, because choosing a plan is the customer's job. `move_to` is
+private, because only the account's own events, through the stages,
+may change the stage.
+
+## Side by side
+
+| Question                              | Template Method (`MonthlyBill`)                         | Strategy (`PricingRule`)                                   | State (`AccountState`)                                         |
+| ------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------- |
+| Who chooses the variation?            | whoever creates the object, by choosing its class       | a caller outside the object                                | the states themselves, as they handle events                   |
+| When can it change?                   | never, for one object                                   | at construction, or later if the context offers a setter (here `change_plan`) | after each event, through a private move                       |
+| How is it attached?                   | **inheritance**: the variant is a derived class         | **composition**: a held `std::unique_ptr`                  | **composition**: a held `std::unique_ptr`, replaced by events   |
+| Where do the fixed steps live?        | in the base class's non-virtual function                | in the context, or a function such as `bill_total`         | the context only forwards events and applies the next state; shared work such as `bill_total` is called by the states |
+| Do the variants know each other?      | no                                                      | no                                                         | yes: a state creates the state that follows it                 |
+| Variant-specific data                 | members of the derived class                            | members of the strategy                                    | members of the state; gone when the state is left              |
+| Two axes of variation at once         | one class per combination                               | hold two strategies                                        | a state and a strategy, as `Account` does                      |
+| Cost of one more variant              | one derived class                                       | one class; callers can use it at once                      | one class, plus edits to the states that move to it            |
+
+## Choosing
+
+<Diagram
+  id="compare-sst-decision"
+  kind="flowchart"
+  caption="Choosing by who changes the varying part, and when"
+  code={`flowchart TD
+  Q1{"Can the varying part change<br/>while the object lives?"}
+  Q1 -- "no" --> Q2{"Must the fixed steps<br/>be enforced, with only<br/>a step or two varying?"}
+  Q2 -- "yes" --> TM["Template Method"]
+  Q2 -- "no" --> S1["Strategy chosen at construction,<br/>or a template parameter"]
+  Q1 -- "yes" --> Q3{"Who changes it?"}
+  Q3 -- "a caller outside" --> S2["Strategy"]
+  Q3 -- "the object itself,<br/>as events happen" --> ST["State"]`}
+>
+A decision flowchart. The first question: can the varying part change
+while the object lives? If not, ask whether the fixed steps must be
+enforced, with only a step or two varying. If so, use a Template Method.
+If not, use a Strategy chosen at construction, or a template parameter.
+If the varying part can change while the object lives, ask who changes
+it. If a caller outside changes it, use a Strategy. If the object
+itself changes it, as events happen, use a State.
+</Diagram>
+
+1. **Can the varying part change while the object lives?** If not, it
+   can be bound when the object is created. Template Method binds it
+   by class; a Strategy passed to the constructor and never replaced
+   binds it by object; a template parameter binds it at compile time,
+   as the Strategy page's
+   [three ways to write a strategy](/patterns/strategy/#three-ways-to-write-a-strategy-in-c)
+   shows.
+2. **If it cannot change: must the steps be enforced?** Template
+   Method's real strength is the non-virtual function that fixes the
+   order. If there are only one or two varying steps, and the variants
+   are few and stable, it is the shortest design. If the variants
+   should be tested alone, or may combine with another axis later,
+   prefer a Strategy even though it never changes.
+3. **If it can change: who changes it?** A caller choosing a behaviour
+   is Strategy. The object moving through stages because of what
+   happened to it is State.
+
+## When none of them is needed
+
+- **The variants are one-liners with no data of their own.** The three
+  plans here are each one line of arithmetic. If they will stay that
+  way, an `enum class Plan` and a `switch` in `bill_total`, or a
+  `std::function`, would be shorter. The classes earn their place when
+  plans grow data of their own, such as a contract's end date or a
+  per-customer allowance. Be honest about which is true.
+- **The stages are few and the rules are uniform.** Three stages and
+  three events could be a `switch` on an `enum class Stage`. State pays
+  off when stages have **their own data** (`Trial`'s free months), when
+  refusals differ by stage, and when stages are added over time. For
+  many states with uniform rules, a transition table is often clearer,
+  as the [State](/patterns/state/#when-to-use-state-and-when-not-to)
+  page explains.
+- **Nothing varies yet.** One plan does not need a `PricingRule`
+  interface. Add it when the second plan is real.
+
+<Callout kind="warning">
+
+**Do not swap a state from inside its own function.** In this example a
+stage's event **returns** the next stage, and `Account` replaces
+`state_` only after that function has returned. If a stage instead
+called something like `account.set_state(...)` while running, the
+`std::unique_ptr` would destroy the very object whose member function is
+still executing. That is undefined behaviour if the function then
+touches any of its members. The [State page](/patterns/state/#who-changes-the-state-and-when)
+explains this design choice in detail.
+
+</Callout>
+
+## When the requirements change
+
+- **A fourth plan, "family", with an allowance per member.** One new
+  `PricingRule` class with its own data. No stage changes, and no other
+  plan changes. In the Template Method form, one new derived class.
+- **A new stage: suspended, after three failed payments.** `Overdue`
+  gains a count of failed payments, its own data.
+  `Active::payment_failed` returns `Overdue{1}`;
+  `Overdue::payment_failed` returns `Overdue{count + 1}`, or
+  `Suspended` on the third. `Suspended` overrides `close_month` to
+  refuse. No plan
+  changes. With an enum and a switch, the count would have to live in
+  the account, meaningful in one stage only.
+- **A new fixed step: a 1% card-processing surcharge on every bill.**
+  One change in `bill_total` (or `MonthlyBill::total`), and every billed
+  month gets it (the late fee, added afterwards, does not). This is the payoff of keeping the fixed steps in
+  one place in **either** form.
+
+## Exercise
+
+<Exercise title="Choose for four scenarios">
+
+For each scenario, choose Template Method, Strategy, State, a
+combination, or something simpler. Say who chooses the variation and
+when it can change.
+
+1. A text editor checks spelling in a language the user picks in the
+   settings. The user may change it at any time, and the editor should
+   check the open document again with the new language.
+2. A vending machine is idle, has coins, is dispensing, or is out of
+   stock. What "insert coin" and "press button" do depends on which of
+   these it is in, and each action can move it to another.
+3. Every export the program writes must have a header, a body, and a
+   checksum footer, in that order. Only the body's format differs
+   between the CSV and JSON exporters, and an exporter never changes
+   format.
+4. A traffic-light controller cycles through red, green, and amber, and
+   each light's timing depends on a timing plan, day or night, that a
+   city operator switches twice a day.
+
+<Fragment slot="answer">
+
+**1. Strategy.** The user, from outside, chooses the language, and can
+change it at any time. The editor holds a `SpellChecker` behind an
+interface (or a dictionary object) and replaces it when the setting
+changes. Languages do not know each other or choose the next language.
+
+**2. State.** Nobody outside picks "dispensing"; the machine moves
+there because a button was pressed with enough coins inserted. Each
+stage decides what an action does and which stage follows, and
+"has coins" carries its own data, the amount inserted. With four
+stages and two actions, an `enum class` and a `switch` is a fair
+alternative; State earns its place if the stages grow their own data
+and rules.
+
+**3. Template Method.** The order of the steps is the rule that must
+not be broken, only the body varies, and the variant is fixed for each
+exporter. A base class with a non-virtual `write` that writes the
+header, calls a private virtual `write_body`, and adds the checksum
+enforces the order. If formats later combined with another axis, such
+as compression, switch the body format to a Strategy.
+
+**4. Both: State for the lights, Strategy for the timing.** The lights
+move by themselves, red to green to amber to red, as timers expire:
+State (or, with three lights and one rule, an `enum class` and a
+`switch`). The timing plan is chosen from outside by the operator and
+can change at any time: Strategy. The controller holds both, as
+`Account` holds a stage and a plan, and the current light asks the
+timing plan how long it lasts.
+
+</Fragment>
+
+</Exercise>
+
+## Related pages
+
+<RelatedPages />

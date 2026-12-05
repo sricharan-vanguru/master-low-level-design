@@ -1,0 +1,319 @@
+---
+title: Adapter vs Bridge
+description: Adapter and Bridge both put an interface between two pieces of code, and are often confused. This page compares them using the payment-gateway and shape-renderer examples - one fits existing code after the fact, the other separates two growing hierarchies on purpose - with who designs each interface, ownership in C++, the cases where they meet, and when neither is needed.
+pageId: PAT-25
+section: patterns
+difficulty: advanced
+prerequisites: [PAT-06, PAT-07]
+concepts:
+  [
+    adapter pattern,
+    bridge pattern,
+    retrofit,
+    implementor interface,
+    choosing a pattern,
+  ]
+related: [PAT-06, PAT-07, PAT-26, PAT-31]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. This page adds no new example; the code shown is taken from the compiled and tested examples patterns/adapter/legacy-payment-gateway and patterns/bridge/shape-renderer. The exercise's three designs are described in prose and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- Why [Adapter](/patterns/adapter/) and [Bridge](/patterns/bridge/)
+  look alike: in both, one piece of code reaches another through an
+  interface.
+- What separates them: **when** the interface is designed, **who**
+  designs it, and **how many** things vary on each side of it.
+- How each one holds the object on the other side, in C++.
+- Where the two meet in one design, and when a plain interface is all
+  you need.
+
+<Callout kind="prerequisite">
+
+Read [Adapter](/patterns/adapter/) and [Bridge](/patterns/bridge/)
+first. This page reuses their examples, a shop charging cards through a
+vendor's terminal and shapes drawn as SVG and as plain text, and does
+not explain them again.
+
+</Callout>
+
+## The short answer
+
+- An **adapter is a retrofit.** Two pieces of code already exist and do
+  not fit: the shop wants `PaymentGateway::charge`, and the vendor
+  offers `oldpay::Terminal::authorize`, with different units, codes, and
+  errors. `OldPayGateway` translates between them. Nobody planned this
+  class; it exists because the two sides were written separately.
+- A **bridge is a separation made on purpose.** A design varies in two
+  independent ways, shapes and output formats, and would otherwise
+  need one class for every pair. So it is split into two hierarchies,
+  `Shape` and `Canvas`, joined by one small interface that the designer
+  chose: `line`, `circle`, `text`. Both sides are written to fit it.
+
+A short test: an adapter is something you **add** when code does not
+fit; a bridge is something you **design** so that two kinds of code
+never need to know each other's **concrete** classes.
+
+## Side by side
+
+The interfaces at the centre of each example:
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="payments.hpp" region="gateway" />
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="oldpay_adapter.hpp" region="adapter" />
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="shapes.hpp" region="shape" />
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="canvas.hpp" region="canvas" />
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="compare-adapter-outline"
+  caption="Adapter: one class that makes the vendor's Terminal fit the shop's PaymentGateway"
+  code={`class OldPayGateway final // the adapter; derives from PaymentGateway
+- oldpay::Terminal* terminal_; // borrowed: the adaptee, written by the vendor; must outlive this
++ explicit OldPayGateway(oldpay::Terminal& terminal);
++ ChargeResult charge(const ChargeRequest& request) override; // translates in, calls authorize, translates out`}
+/>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="compare-bridge-outline"
+  caption="Bridge: two hierarchies, each written against the other's interface"
+  code={`interface Shape // the abstraction: what to draw
++ virtual void draw(Canvas& canvas) const = 0; // uses only Canvas operations
+class Rectangle final // a refined abstraction; derives from Shape
+- Point top_left_;
+- int width_;
+- int height_;
++ void draw(Canvas& canvas) const override; // four calls to line
+interface Canvas // the implementor: how to draw
++ virtual void line(Point from, Point to) = 0;
++ virtual void circle(Point centre, int radius) = 0;
++ virtual void text(Point at, std::string_view words) = 0;
+class SvgCanvas final // a concrete implementor; derives from Canvas
+- std::string elements_;
++ void line(Point from, Point to) override; // appends an SVG line element
++ std::string document() const;`}
+/>
+
+<Diagram
+  id="compare-adapter-bridge-classes"
+  kind="uml-class"
+  caption="Adapter: one interface, one class per outside system. Bridge: two hierarchies that meet at one interface"
+  code={`classDiagram
+  direction LR
+  class PaymentGateway {
+    <<interface>>
+    +charge(ChargeRequest) ChargeResult
+  }
+  class OldPayGateway {
+    -Terminal* terminal_
+    +charge(ChargeRequest) ChargeResult
+  }
+  class Terminal {
+    +authorize(token, amount, currency) Response
+  }
+  PaymentGateway <|.. OldPayGateway
+  OldPayGateway --> Terminal : translates to
+  class Shape {
+    <<interface>>
+    +draw(Canvas&) void
+  }
+  class Rectangle
+  class Badge
+  class Canvas {
+    <<interface>>
+    +line(Point, Point) void
+    +circle(Point, int) void
+    +text(Point, string_view) void
+  }
+  class SvgCanvas
+  class TextCanvas
+  Shape <|.. Rectangle
+  Shape <|.. Badge
+  Canvas <|.. SvgCanvas
+  Canvas <|.. TextCanvas
+  Shape ..> Canvas : draws on`}
+>
+Two separate structures. First, the adapter: the shop's
+PaymentGateway interface has one function, charge. OldPayGateway
+implements it, holds a pointer to the vendor's Terminal, and translates
+each charge into a call to Terminal's authorize function. Terminal is
+not part of the shop's design and does not implement any shop
+interface. Second, the bridge: a Shape interface with one
+function, draw, which takes a Canvas; Rectangle and Badge implement it.
+A Canvas interface with line, circle, and text; SvgCanvas and
+TextCanvas implement it. Shapes depend on Canvas only, and canvases
+know nothing about shapes. Connector, the third shape, is left out to
+keep the diagram small.
+</Diagram>
+
+| Question                                  | Adapter (`OldPayGateway`)                                                      | Bridge (`Shape` and `Canvas`)                                                       |
+| ----------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| When is it designed?                      | **after** both sides exist, when they turn out not to fit                       | **before** the hierarchies grow, usually while the second side is still unwritten   |
+| Who designs the interface in the middle?  | the **client**: `PaymentGateway` says what the shop needs, in the shop's terms | the **designer of both sides**: `Canvas` is the few operations every format can do |
+| Can the other side be changed?            | no: the vendor's `Terminal` is fixed, so the adapter does the translating      | yes: every canvas is written to implement `Canvas`; any translation happens inside a canvas, not between the hierarchies |
+| How many hierarchies vary?                | usually one: the target's implementations, one adapter per vendor; the adaptee is not your hierarchy | two, independently: shapes and formats                                              |
+| What does a new case cost?                | a new vendor: one new adapter                                                  | a new shape: one class; a new format: one class; never one per pair               |
+| What does the class in the middle do?     | translates: units, codes, errors, exceptions                                    | nothing in between: shapes call canvases directly through the interface             |
+
+## Questions that tell them apart
+
+1. **Did both sides exist before the interface?** If one side was
+   written by someone else, a vendor, another team, or a C library, and
+   cannot be changed, the class that makes it fit is an adapter. The
+   adaptee's interface was never designed with yours in mind, which is
+   why there is translation to do.
+2. **Are there two things that vary, each with its own hierarchy?** A bridge pays off when **both** sides vary: shapes and formats, messages and channels, reports and writers. If only one side has several classes, an interface with several implementations is enough; calling it a Bridge adds little.
+3. **Is there translation in the middle?** An adapter's code is mostly
+   conversion: cents to `"12.34"`, `Currency::eur` to `978`, vendor
+   code `51` to `ChargeStatus::declined`, `oldpay::LinkDown` to
+   `try_again_later`. In a bridge there is no mismatch to fix: a `Rectangle` calls `canvas.line(...)`, and `SvgCanvas::line` turns that call into an SVG element. That is the work of producing a format, not of fitting one interface to another. If you find yourself translating between the two
+   hierarchies of a bridge, the implementor interface was chosen badly.
+4. **Which way does the design pressure point?** An adapter keeps a
+   foreign interface **out** of your code. A bridge keeps your two
+   hierarchies **apart** from each other, so that neither multiplies the
+   other.
+
+## Who designs the interface
+
+This is the difference that matters most in practice.
+
+- **Adapter: the target interface belongs to the client.**
+  `PaymentGateway` was written for the shop, in the shop's types: a
+  `ChargeRequest` in cents and a `ChargeResult` with a reason a
+  customer can read. It does not mention the vendor at all, and it
+  should not: when the shop adds a second vendor, it writes a second
+  adapter against the same interface. The adaptee's interface is fixed,
+  and you take it as it is.
+- **Bridge: the implementor interface belongs to the design.** The
+  designer chose `Canvas` by asking what every format can do, so that
+  every shape can be drawn with it. It is deliberately small and
+  primitive. Its quality decides whether the bridge works: if a new
+  format cannot be written with `line`, `circle`, and `text`, the
+  interface must change, and every canvas with it. The Bridge page's
+  [When not to use it](/patterns/bridge/#when-not-to-use-it) covers
+  the case where no common operations exist.
+
+## Ownership in C++
+
+- **An adapter holds its adaptee, borrowed or owned, and usually little else.** `OldPayGateway` holds a `oldpay::Terminal*`, so the terminal must outlive the adapter; its constructor takes a non-`const` reference, which stops a temporary from being passed. [the Adapter page](/patterns/adapter/#ownership-and-lifetime)
+  explains why it borrows rather than owns. A [class adapter](/patterns/adapter/#the-class-adapter), which
+  inherits privately from the adaptee, owns it as a base-class
+  subobject instead.
+- **A bridge's abstraction either receives its implementor per call or stores it.** In the classic form the abstraction stores it, set at construction; this example passes it to each call instead (see the Bridge page's pass-or-store trade-off). `Shape::draw` takes a `Canvas&` and keeps nothing, so
+  there is no lifetime rule. In the stored form, each abstraction object
+  holds a pointer or reference to its implementor and must not outlive
+  it, or owns it in a `std::unique_ptr`. The Bridge page's
+  [Ownership and lifetime](/patterns/bridge/#ownership-and-lifetime)
+  section covers both.
+- **Neither pattern requires shared ownership.** If you reach for
+  `std::shared_ptr` to keep the other side alive, first ask who
+  actually owns it; usually the code that creates both objects does.
+
+## Where they meet
+
+The two patterns are not exclusive, and real designs often contain
+both.
+
+- **A concrete implementor can be an adapter.** Suppose the shape
+  program must also write PDF, through a PDF library the team did not
+  write. `PdfCanvas` implements `Canvas`, which makes it part of the
+  bridge, and does so by translating each `line` call into the
+  library's own calls and units, which makes it an adapter. The bridge
+  decides **where** the line between the hierarchies is; the adapter
+  is how one outside library is fitted to that line.
+- **Several adapters behind one interface are still adapters.** If the
+  shop adds a second vendor, it has `PaymentGateway` with
+  `OldPayGateway` and, say, `NewPayGateway`. That is one interface with
+  two implementations. It becomes a bridge only if the other side also
+  grows into a hierarchy designed against `PaymentGateway`, for
+  example one-off orders and subscriptions, each built on the gateway's operations.
+- **PImpl looks like a bridge with one implementation.** It separates a
+  class from its private data for compile-time and binary-stability
+  reasons, not to let two hierarchies vary. The Bridge page's
+  [Bridge and the PImpl idiom](/patterns/bridge/#bridge-and-the-pimpl-idiom)
+  section explains the difference.
+
+## When neither is needed
+
+- **You own both sides and they do not fit.** Change one of them. An
+  adapter between two classes the same team writes is usually a sign
+  that one interface was not finished.
+- **Only one thing varies.** One interface with several implementations, such as a sort order passed to a function, is enough; calling it a Bridge adds a word, not a design. (`PaymentGateway`'s implementations are still adapters, because each translates, but there is no Bridge.)
+- **The second side is imagined.** A `Canvas` interface for a program
+  that will only ever write SVG is
+  [unnecessary abstraction](/principles/cost-of-abstraction/). Write
+  the SVG code directly, and split it when the second format is real.
+
+## Exercise
+
+<Exercise title="Classify three designs">
+
+For each design, say whether it is an Adapter, a Bridge, both, or
+neither, using the questions above. Say what the interface in the
+middle is, and who should design it.
+
+1. A game calls `Sound::play(SoundId id, int volume_percent)`
+   everywhere. It now has to use a third-party audio library whose only
+   function is `play_wav(const char* path, float volume)`, with volume
+   from 0.0 to 1.0, and which returns an error code instead of
+   throwing.
+2. A reporting tool, still being designed, will produce invoices,
+   statements, and summaries, and must write each of them as PDF, HTML,
+   and CSV. More reports and more formats are expected.
+3. An order service sends notifications through one `Notifier`
+   interface. `EmailNotifier` implements it with a vendor's SMTP
+   library, and `SmsNotifier` with another vendor's web API. The order
+   service is the only caller.
+
+<Fragment slot="answer">
+
+**1. An adapter.** Both sides exist: the game's `Sound` interface and
+the vendor's `play_wav` (question 1). There is plenty to translate:
+`SoundId` to a file path, a percentage to a float, an error code to the
+game's error handling (question 3). Only one side varies, if any. The
+target interface, `Sound`, belongs to the game and should not change to
+suit the library. The adapter has no adaptee object to hold, only free
+functions, so the question of borrowing or owning does not arise; it
+may own a table from `SoundId` to path.
+
+**2. A bridge.** Two things vary independently, reports and formats,
+and without a split they would need nine classes, growing with every
+addition (question 2). It is being designed now, so both sides can be
+written to fit one interface. The designer chooses it: the few
+operations every format can do, such as `heading`, `row`, and
+`total`, which each report uses to describe itself. CSV will make that choice hard, since it has a header row of column names but no section headings; deciding what
+`heading` means for CSV, or whether CSV belongs in a different
+interface, is the real design work.
+
+**3. Adapters, not a bridge.** `EmailNotifier` and `SmsNotifier` each
+fit a vendor library to the service's own `Notifier` interface, so
+each is an adapter (questions 1 and 3), and `Notifier` should be
+written in the service's terms, not either vendor's. Only one side has
+a hierarchy: there is one order service. If the service later grew
+separate message classes, such as order shipped or password reset,
+that each build their text from `Notifier` operations, the design would
+have the second hierarchy that makes it a bridge, with the two
+notifiers as concrete implementors that are also adapters.
+
+</Fragment>
+
+</Exercise>
+
+## Related pages
+
+<RelatedPages />

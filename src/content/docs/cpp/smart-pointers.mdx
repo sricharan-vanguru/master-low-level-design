@@ -1,0 +1,419 @@
+---
+title: 'Smart pointers: unique_ptr, shared_ptr, weak_ptr'
+description: When to own through std::unique_ptr, when shared ownership with std::shared_ptr is justified, how std::weak_ptr observes without owning and breaks reference cycles, and how to pass smart pointers in function signatures.
+pageId: CPP-07
+section: cpp
+difficulty: intermediate
+prerequisites: [CPP-06]
+concepts:
+  [
+    std::unique_ptr,
+    std::shared_ptr,
+    std::weak_ptr,
+    make_unique,
+    make_shared,
+    reference count,
+    ownership transfer,
+    reference cycle,
+  ]
+related: [ADV-01, PAT-19]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 standard library specification of unique_ptr, shared_ptr, and weak_ptr, and widely used guidance on passing smart pointers. Examples are original (examples/cpp/smart-pointers/loan-registry, examples/cpp/smart-pointers/cycle, examples/flawed/smart-pointers/cycle). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why values come first, and when an object needs to live behind a pointer.
+- How `std::unique_ptr` expresses exclusive ownership and its transfer.
+- When `std::shared_ptr` is justified, and what it costs.
+- How `std::weak_ptr` observes without owning, and how it breaks reference
+  cycles.
+- How to write function signatures that take or return smart pointers.
+
+## Values first
+
+The previous lessons established the default: own objects **by value**, as local
+variables, members, or container elements. Values need no pointers, no
+allocation, and no thought about who deletes what.
+
+Sometimes an object cannot simply be a value:
+
+- **Polymorphism.** A member that can hold "any kind of fee policy" cannot be a
+  `FeePolicy` value, because of slicing (see the value semantics lesson). It must
+  be held through a pointer (or reference) to the base class.
+- **Lifetime not tied to one scope.** An object is created in one place and must
+  outlive it, or is handed from one owner to another.
+- **Identity that must stay put.** Other code holds observers of the object, and
+  the object must not move in memory.
+- **Genuinely shared lifetime.** Several parts of the program use an object, and
+  it should live as long as the longest of them, with no single obvious owner.
+
+For these cases, the object is created on the **heap** (memory not tied to any
+scope) and owned through a smart pointer. A **smart pointer** is an RAII class
+that owns a heap object and destroys it in its destructor. Never own with a raw
+pointer and `new`/`delete`; every early return and exception becomes a potential
+leak, exactly the problem RAII solves.
+
+## std::unique_ptr: exactly one owner
+
+A <GlossaryTerm id="unique-ptr">`std::unique_ptr<T>`</GlossaryTerm> owns one
+object, and only one `unique_ptr` can own it at a time. It cannot be copied, only
+moved: moving transfers ownership, and the source becomes null. When the
+`unique_ptr` is destroyed or given a new object, it deletes the object it owned.
+With the default deleter it is the same size as a raw pointer and has
+essentially no run-time overhead.
+
+Here a loan registry needs a fee policy, and there are several kinds:
+
+<CodeFromExample example="cpp/smart-pointers/loan-registry" file="registry.hpp" region="fee-policy" />
+
+`FeePolicy` is an interface (the inheritance lesson covers `virtual` and `= 0`
+in detail). Its destructor is `virtual`, which is required when objects are
+destroyed through a base-class pointer, as `unique_ptr<FeePolicy>` does.
+
+The registry owns exactly one policy at a time, and nothing else needs to own it,
+so `std::unique_ptr<FeePolicy>` is the right owner:
+
+<CodeFromExample example="cpp/smart-pointers/loan-registry" file="registry.hpp" region="registry" />
+
+<CodeFromExample
+  example="cpp/smart-pointers/loan-registry"
+  file="registry.cpp"
+  region="registry-impl"
+/>
+
+Read the ownership from the signatures:
+
+- **`LoanRegistry(std::unique_ptr<FeePolicy> policy, ...)`** takes the pointer
+  **by value**. Because a `unique_ptr` cannot be copied, the caller must hand it
+  over, either as a temporary (`std::make_unique<FlatFee>(10)`) or with
+  `std::move(ptr)`. The signature says "I take ownership".
+- **`set_fee_policy(std::unique_ptr<FeePolicy> policy)`** takes ownership of the
+  new policy. Assigning it to `policy_` deletes the old one.
+- **`fee_for(int)`** uses the policy without exposing ownership. If another
+  function only needed to _use_ a policy, it would take `const FeePolicy&`, not a
+  smart pointer.
+
+`std::make_unique<T>(args...)` creates the object and its owner in one step; use it
+instead of `new`. The constructor rejects a null policy, so the invariant "the
+policy is never null" holds and `fee_for` does not need to check.
+
+## std::shared_ptr: shared ownership, when it is real
+
+A <GlossaryTerm id="shared-ptr">`std::shared_ptr<T>`</GlossaryTerm> shares
+ownership: any number of `shared_ptr`s can own the same object, which is destroyed
+when the last of them is destroyed or reset. It works by keeping a **reference
+count**, the number of owners, in a separate control block. Copying a
+`shared_ptr` increments the count, and destroying one decrements it.
+
+In the registry, loan rules (how many days, how many renewals) change from time
+to time, but each open loan must keep the rules it was opened under:
+
+<CodeFromExample example="cpp/smart-pointers/loan-registry" file="registry.hpp" region="rules" />
+
+This is genuine shared ownership. The registry holds the current rules; every
+loan opened under them holds them too. When the rules change, the registry gets a
+new `LoanRules` object, and the old one must live exactly as long as the last
+loan that uses it. No single object is the natural owner, so a reference count is
+the right tool. Notice that it is a `shared_ptr<const LoanRules>`: the shared
+object is immutable, so sharing it cannot cause one owner's changes to surprise
+another.
+
+<CodeFromExample example="cpp/smart-pointers/loan-registry" file="main.cpp" region="usage" />
+
+<Walkthrough title="who owns the 21-day rules">
+
+Follow one object through `main`: the first `LoanRules`, with `max_days` 21.
+Its **owner count** is the number of `shared_ptr`s that point at it, which is
+what `use_count()` would report.
+
+| Step                                   | Owners of the 21-day rules  | Count |
+| -------------------------------------- | --------------------------- | ----- |
+| the registry is constructed            | the registry's `rules_`     | 1     |
+| `open_loan("Middlemarch")`             | `rules_`, loan 1            | 2     |
+| `old_rules` is made from `current_rules()` | `rules_`, loan 1 (a `weak_ptr` is not an owner) | 2     |
+| `update_rules(LoanRules{14, 1})`       | loan 1                      | 1     |
+| `close_loan(first)`                    | nobody: the rules are destroyed | 0 |
+
+A few details behind the table:
+
+1. **Opening a loan copies the `shared_ptr`.** `open_loan` passes `rules_`
+   (not `std::move(rules_)`) to the `Loan` constructor, so the loan gets its own
+   share and the registry keeps its share.
+2. **`current_rules()` returns a copy**, a temporary `shared_ptr`. For a moment
+   there are three owners; the `weak_ptr` is made from the temporary, and the
+   temporary is destroyed at the end of the statement, leaving two.
+3. **`update_rules` does not touch the old object.** It points `rules_` at a
+   new `LoanRules`, which drops the registry's share of the old one. Loan 1
+   still owns it, so it lives on, and loan 1 still reports 21 days.
+4. **Closing loan 1** erases it from the map. Destroying the loan destroys its
+   `shared_ptr`, the count reaches 0, and the 21-day rules are deleted. The
+   `weak_ptr` notices: `expired()` becomes `true`.
+
+The fee lines follow the same "replace the owner" idea with a `unique_ptr`:
+`FlatFee(10)` charges `3 * 10 = 30` for 3 days late; after `set_fee_policy`
+deletes it, `GracePeriodFee(2, 10)` charges `(3 - 2) * 10 = 10`.
+
+</Walkthrough>
+
+<ExampleOutput example="cpp/smart-pointers/loan-registry" />
+
+The first loan still reports 21 days after the rules change, because it shares
+the old rules. When it is closed, the old rules have no owner left, and they are
+destroyed.
+
+<Callout kind="trade-off" title="What shared_ptr costs">
+- **Unclear lifetime.** The object lives "until the last owner lets go", which can
+  be hard to predict when owners are spread across a program. That is the
+  opposite of what the earlier lessons worked towards.
+- **Run time.** Copying and destroying `shared_ptr`s changes the reference count
+  with atomic (thread-safe) operations, and the control block is an extra
+  allocation (combined with the object's if you use `std::make_shared`).
+- **Cycles.** Objects that own each other through `shared_ptr` are never
+  destroyed (next section).
+
+Choose `shared_ptr` when lifetime really is shared and has no natural owner. If
+you can name one owner, use a value or a `unique_ptr`, and give everyone else a
+reference or pointer.
+</Callout>
+
+## std::weak_ptr: observing a shared object
+
+A <GlossaryTerm id="weak-ptr">`std::weak_ptr<T>`</GlossaryTerm> refers to an object
+owned by `shared_ptr`s, without being an owner itself. It does not keep the object
+alive. To use the object, you call `lock()`, which returns a `shared_ptr` that
+owns it for as long as you hold it, or a null `shared_ptr` if the object has
+already been destroyed. `expired()` says whether it is gone.
+
+That is what `main` above uses to watch the old rules: `old_rules` is a
+`weak_ptr`, so it can report whether the rules are still alive without keeping
+them alive itself.
+
+### Reference cycles
+
+`weak_ptr`'s most important job is breaking **cycles**. In this flawed design, a
+reading group owns its readers, and each reader owns its group:
+
+<CodeFromExample example="flawed/smart-pointers/cycle" file="cycle.cpp" region="cycle" />
+
+<CodeFromExample example="flawed/smart-pointers/cycle" file="cycle.cpp" region="leak" />
+
+When `main`'s two local `shared_ptr`s are destroyed, each count drops from 2 to
+1, because the group still owns Ada and Ada still owns the group. Neither count
+ever reaches 0, so neither object is destroyed: a memory leak that no error
+message reports. (A leak checker such as AddressSanitizer would find it, which
+is one reason this program is compiled but not run as a test.)
+
+The fix is to decide which direction is ownership and which is only observation.
+The group owns its readers; a reader merely needs to know its group, if it still
+exists:
+
+<CodeFromExample example="cpp/smart-pointers/cycle" file="reading_group.hpp" region="fixed" />
+
+<CodeFromExample example="cpp/smart-pointers/cycle" file="test_reading_group.cpp" region="tests" />
+
+<Walkthrough title="why the fixed reading group is destroyed">
+
+Take the second test. Inside the block there are two objects, the group and
+Ada, and their owners are:
+
+- **the group:** the local `group` only (Ada's `weak_ptr` does not count), so 1;
+- **Ada:** the local `ada` and the group's `readers_` vector, so 2.
+
+At the closing brace, local variables are destroyed in the reverse order of
+their creation:
+
+1. `ada` is destroyed first. Ada's count drops from 2 to 1; the vector
+   still owns Ada.
+2. `group` is destroyed next. The group's count drops from 1 to 0, so the
+   group is destroyed, and with it its `readers_` vector.
+3. Destroying the vector destroys its `shared_ptr` to Ada. Ada's count drops
+   from 1 to 0, so Ada is destroyed too.
+
+Compare the flawed version: there, Ada's member was a `shared_ptr`, so the
+group started with a count of 2 and step 2 only took it down to 1. The chain
+never started. With the `weak_ptr`, ownership runs one way, from group to
+reader, and destruction can follow it.
+
+</Walkthrough>
+
+The tests check that the reader does not add to the group's reference count, that
+both objects are destroyed when the outside owners let go (both `weak_ptr`
+watchers report expired), and that a reader held elsewhere copes when its group
+is gone.
+
+<Diagram
+  id="smart-pointer-ownership"
+  kind="component"
+  caption="Ownership in this lesson: unique, shared, and weak (dashed arrows do not own)"
+  code={`flowchart LR
+  Reg[LoanRegistry] -->|unique_ptr| Policy[FeePolicy]
+  Reg -->|shared_ptr| Rules[LoanRules]
+  Reg -->|by value| Loan1
+  Loan1[Loan] -->|shared_ptr| Rules
+  W(["weak_ptr in main"]) -.->|observes| Rules
+  Group[ReadingGroup] -->|shared_ptr| Reader
+  Reader -.->|weak_ptr| Group`}
+>
+Solid arrows own; dashed arrows only observe. The `LoanRegistry` owns its
+`FeePolicy` exclusively through a `unique_ptr`, and owns each `Loan` by value.
+The registry and each `Loan` share
+ownership of the `LoanRules` through `shared_ptr`s, and a `weak_ptr` in `main`
+observes the rules without owning them. In the fixed reading-group design, the
+`ReadingGroup` owns each `Reader` through a `shared_ptr`, and each `Reader` refers
+back to its group only through a `weak_ptr`, so there is no ownership cycle.
+</Diagram>
+
+Before reaching for `weak_ptr`, ask whether the shared ownership is needed at all.
+Often the simplest fix for a cycle is a clear single owner (the group holds
+readers by value or `unique_ptr`) and a plain pointer or an ID for the back
+reference. A plain pointer is safe only if the group is guaranteed to outlive its
+readers, and an ID only if it is looked up and checked each time. If neither
+holds, as in the last test above, where a reader outlives its group, use
+`weak_ptr`.
+
+## Smart pointers in function signatures
+
+The type you write for a parameter says what the function does with ownership.
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+void use(const FeePolicy& policy);                 // uses it; ownership irrelevant
+void use_if_any(const FeePolicy* policy);          // may be null; ownership irrelevant
+void adopt(std::unique_ptr<FeePolicy> policy);     // takes ownership
+void keep(std::shared_ptr<const LoanRules> rules); // becomes one more owner
+std::unique_ptr<FeePolicy> make_policy(int kind);  // gives ownership to the caller
+```
+
+- **Only using the object?** Take `const T&` or `T&` (or `T*` if it may be absent),
+  even if the caller holds it in a smart pointer. Pass `*ptr` or `ptr.get()`. This
+  keeps the function usable with objects owned in any way.
+- **Taking ownership?** Take `std::unique_ptr<T>` by value.
+- **Becoming one more shared owner?** Take `std::shared_ptr<T>` by value and move
+  it into place.
+- **Creating an object for the caller?** Return `std::unique_ptr<T>` by value. The
+  caller can convert it to a `shared_ptr` later if needed; the reverse is
+  impossible.
+
+Avoid `const std::unique_ptr<T>&` parameters: they tie the function to one
+ownership style and say nothing a `const T&` would not. Take a non-const
+`std::unique_ptr<T>&` or `std::shared_ptr<T>&` only when the function reseats or
+resets the caller's pointer. `const std::shared_ptr<T>&` is reasonable when the
+function only _sometimes_ keeps a copy, because it saves a reference-count update
+when it does not; if it only uses the object, take `T&` or `const T&`.
+
+## When to use each
+
+| Situation                                          | Choice                                  |
+| -------------------------------------------------- | --------------------------------------- |
+| One owner, object can be a member or local         | A value                                 |
+| One owner, but polymorphic, must outlive its scope, or must not move | `std::unique_ptr<T>`                    |
+| Lifetime truly shared, no natural owner            | `std::shared_ptr<T>` (prefer `<const T>`) |
+| Observe a shared object that may disappear         | `std::weak_ptr<T>`                      |
+| Use an object during a call                        | `T&`, `const T&`, or `T*`               |
+
+## Common mistakes
+
+- **`shared_ptr` by default.** It hides who owns what and costs more. Start with
+  values and `unique_ptr`.
+- **Creating two owners from one raw pointer.** `std::shared_ptr<T> a(raw);
+  std::shared_ptr<T> b(raw);` gives two separate reference counts, and the object
+  is deleted twice. Create shared objects with `std::make_shared` and copy the
+  `shared_ptr`.
+- **Calling `new` and `delete` directly.** Use `std::make_unique` and
+  `std::make_shared`.
+- **Smart pointer parameters for functions that only use the object.** Take a
+  reference instead.
+- **`shared_ptr` cycles.** Decide which direction owns, and make the other
+  direction a `weak_ptr`, or a raw pointer or an ID if the owner is guaranteed to
+  outlive it.
+- **A missing virtual destructor.** Deleting a derived object through a
+  `unique_ptr<Base>` whose `Base` destructor is not `virtual` has undefined
+  behaviour.
+
+## When a requirement changes
+
+New requirement: _"Members can choose their own fee policy, for example a
+student discount."_
+
+Each member now needs a policy. If each member's policy is its own, each
+`Member` gets a `std::unique_ptr<FeePolicy>` member, and the registry looks up the
+member's policy when computing a fee. If many members share one of a few standard
+policies, a `std::shared_ptr<const FeePolicy>` per member is reasonable: the
+policies are immutable and shared, like `LoanRules`. A third option, often the
+simplest, is that the registry owns the few policies (by `unique_ptr`, in a map)
+and each member stores just a policy name or ID. The choice depends on whether
+policies can be created per member and how long they must live, which is a
+question to ask, not guess.
+
+<Exercise title="Choose ownership for five scenarios" level={3}>
+
+For each scenario, choose how the object should be owned and referred to, and
+give the reason.
+
+1. A `Library` has exactly one `Catalog`, created with it and destroyed with it.
+2. A `ReportBuilder` is given one of several `ReportFormat` implementations (CSV,
+   HTML) when it is constructed, and uses it until it is destroyed.
+3. Image thumbnails are expensive to load. Several open windows may show the same
+   thumbnail; it should stay loaded while any window shows it, and be freed when
+   none does.
+4. A thumbnail cache maps file names to thumbnails, but must not keep a thumbnail
+   loaded just because it is in the cache.
+5. A function `print_policy` prints a description of a `FeePolicy`.
+
+<Fragment slot="answer">
+
+1. **A value member: `Catalog catalog_;`** One owner, same lifetime, no
+   polymorphism. No pointer of any kind is needed.
+2. **`std::unique_ptr<ReportFormat>` member, taken by value in the constructor.**
+   Exactly one owner, but polymorphic, so it cannot be a value.
+3. **`std::shared_ptr<const Thumbnail>` held by each window.** Lifetime is truly
+   shared: the thumbnail must live as long as the longest-lived window showing it,
+   and no single window is the natural owner. `const` because the windows only
+   display it.
+4. **`std::weak_ptr<const Thumbnail>` in the cache.** The cache observes without
+   owning; on lookup it calls `lock()` and, if the thumbnail has expired, loads it
+   again and stores a new `weak_ptr`.
+5. **`void print_policy(const FeePolicy& policy);`** It only uses the policy, so
+   ownership is irrelevant. A caller holding a `unique_ptr<FeePolicy>` passes
+   `*ptr`.
+
+Scenarios 3 and 4 together form the classic justified use of `shared_ptr` plus
+`weak_ptr`. Scenarios 1, 2, and 5 are far more common, and none needs shared
+ownership.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Own by value first. Use a smart pointer when the object is polymorphic, must
+  outlive its scope, must not move, or is truly shared.
+- `std::unique_ptr` is exclusive ownership with essentially no overhead; it moves,
+  never copies.
+  Create it with `std::make_unique`.
+- `std::shared_ptr` is shared ownership by reference count; justify it, prefer
+  `shared_ptr<const T>`, and create it with `std::make_shared`.
+- `std::weak_ptr` observes a shared object without keeping it alive, and breaks
+  ownership cycles.
+- Functions that only use an object take a reference or pointer; take or return a
+  smart pointer by value only to transfer or share ownership.
+
+## Related pages
+
+<RelatedPages />

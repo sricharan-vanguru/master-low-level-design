@@ -1,0 +1,779 @@
+---
+title: Mediator
+description: When several objects must coordinate with each other, let them talk to one object that knows the rules, instead of holding links to each other. Shown with a C++ chat room that owns its participants, decides who receives each message, and queues the replies bots make while it is delivering, and without growing into a god class.
+pageId: PAT-17
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-19, CPP-07]
+concepts:
+  [
+    mediator pattern,
+    colleagues,
+    many-to-many coupling,
+    centralized interaction rules,
+    re-entrant delivery,
+    god mediator,
+  ]
+related: [PAT-28, PAT-19, PAT-14, PRN-02, PRN-08, MOD-11, CPP-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Mediator is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The chat-room example is original (examples/patterns/mediator/chat-room); the linked-members version and the room design are compiled, run, and tested. The claim about delivering replies at once instead of queueing them was checked by changing the queue in a scratch copy and running the tests, which failed as the page describes. The three exercise answers were compiled and run with GCC 11.4 under AddressSanitizer and UndefinedBehaviorSanitizer in a scratch directory; they are not part of the examples.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Mediator solves, shown before the pattern is named:
+  several objects must **coordinate**, and the links between them grow
+  with every pair.
+- How to decide what the **mediator** knows, what each **colleague**
+  knows, and where a rule about two objects belongs.
+- A C++ chat room that owns its participants, keeps every delivery
+  rule in one function, and stays correct when a participant answers
+  **while** the room is delivering.
+- How to keep the mediator from becoming a
+  <GlossaryTerm id="god-class">god class</GlossaryTerm>, and when you
+  should not use a mediator at all.
+
+<Callout kind="prerequisite">
+
+This page assumes you know `std::unique_ptr` from
+[smart pointers](/cpp/smart-pointers/), and virtual functions from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/). It
+builds on [Observer](/patterns/observer/): the re-entrancy questions
+asked there come back here in a new form. The patterns overview,
+[how to study design patterns](/patterns/), explains how pattern pages
+are laid out.
+
+</Callout>
+
+## The problem
+
+A team-chat app has rooms. People join and leave a room while it runs,
+and the app also lets bots join, small programs that answer commands.
+
+**Requirements:**
+
+1. **FR-1** A member can post a message to everyone else in the room.
+2. **FR-2** A member can send a direct message to one other member;
+   nobody else sees it.
+3. **FR-3** A member can block another member, so that they no longer
+   see that member's messages. Blocking affects only the member who
+   blocks.
+4. **FR-4** Members and bots join and leave at any time, and everyone
+   present is told when someone joins or leaves.
+5. **FR-5** A bot answers the command `!rules` by posting the room's
+   rules. Everyone sees the question **before** the answer.
+
+**Non-functional requirements:**
+
+- **NFR-1** Single-threaded: all messages are handled on one thread.
+- **NFR-2** A new delivery rule (for example, muting a member for an
+  hour) must be added in **one** place.
+
+<Diagram
+  id="mediator-chat-context"
+  kind="component"
+  caption="Every message goes through the room, which decides who receives it"
+  code={`flowchart LR
+  ANA["ana's chat window"] -->|"posts, sends, blocks"| ROOM["chat room"]
+  BEN["ben's chat window"] -->|"posts, sends, blocks"| ROOM
+  BOT["rules bot"] -->|"posts answers"| ROOM
+  ROOM -->|"delivers what each should see"| ANA
+  ROOM -->|"delivers what each should see"| BEN
+  ROOM -->|"delivers what each should see"| BOT`}
+>
+A solid arrow is a flow of messages. Ana's chat window, Ben's chat
+window, and the rules bot each send their posts, direct messages, and
+blocks to the chat room. The chat room delivers to each of them only
+what that participant should see. (In the code below, `main` plays the
+app: it calls the room on each window's behalf.)
+</Diagram>
+
+**Where Mediator shows up in requirements.** Listen for rules that
+involve **two or more** objects at once: "A sees B's message unless A
+blocked B", "when this box is ticked, that field is enabled and the
+button is disabled", "a plane may land only if no other plane is on
+the runway". In code, the signal is a set of peer objects that each
+hold pointers to several of the others, and a change in one rule that
+touches all of them. Mediator comes up **sometimes**: in user-interface
+dialogs, in chat and game rooms, and in workflows where several parts
+must take turns.
+
+## The straightforward solution
+
+Let each member keep a list of the members it has met, and send its
+messages to them directly:
+
+<CodeFromExample example="patterns/mediator/chat-room" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/mediator/chat-room" file="before.cpp" region="before-impl" />
+
+It works for two or three people who all know each other, and it is
+easy to follow. Then a third person is introduced to only one of them:
+
+<CodeFromExample example="patterns/mediator/chat-room" file="test_room.cpp" region="before-tests" />
+
+It fails three of the requirements:
+
+- **FR-1 fails.** A post reaches only the members its sender has met,
+  so "everyone in the room" depends on who called `meet`. With _n_
+  members, the room needs _n_(_n_ − 1)/2 links, and every new member
+  must be linked to every member already there.
+- **FR-4 has no home.** "Tell everyone when someone joins" needs
+  somebody who knows everyone. No member does, and `leave` must unlink
+  from every contact, through raw pointers in both directions.
+- **NFR-2 fails.** The blocking rule lives inside `Member`. A bot is a
+  different class, so it would need its own copy of the rule, and a
+  new rule such as muting changes every class that can receive a
+  message.
+
+<Callout kind="trade-off" title="When direct links are the right design">
+
+If there are **two** or **three** objects with fixed relationships, a
+mediator only adds a class and an indirection. A dialog with one text
+box and one OK button that is enabled when the box is not empty is
+clearest when the dialog wires the box directly to the button. Reach
+for a mediator when the number of peers changes, when the rules involve
+several of them at once, or when the same rule would otherwise be
+copied into each peer.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+Before naming a pattern, ask of each piece of data and each job:
+**who needs to know this to do their work?**
+
+| Data                               | Who needs it                                 | Where it goes                        |
+| ---------------------------------- | -------------------------------------------- | ------------------------------------ |
+| a participant's name               | everyone who addresses or shows it           | the participant                      |
+| the lines shown in a chat window   | only that window                             | `Member`                             |
+| the rules text a bot answers with  | only that bot                                | `RulesBot`                           |
+| who is in the room                 | posting to "everyone", join and leave notices | the room                             |
+| who has blocked whom               | the decision to deliver, which involves two people | the room, not either member      |
+| messages waiting to be delivered   | the delivery loop                            | the room                             |
+
+| Job                                       | Who does it                           | Why there                                                      |
+| ----------------------------------------- | ------------------------------------- | -------------------------------------------------------------- |
+| post, send, block, join, leave            | the room, asked by the app on a participant's behalf, or by a participant inside `receive` | they change or use who is present                           |
+| decide whether a reader gets a message    | the room, in one private function     | the rule involves the reader, the sender, and the blocks (NFR-2) |
+| show a message as a line of text          | `Member`                              | how a window looks is not the room's business                  |
+| answer `!rules`                           | `RulesBot`                            | it is the bot's own behaviour                                  |
+
+Two rows decide the design. **A block is a fact about a pair**, so
+putting it in one member (as the straightforward solution did) means
+the other side cannot see it, and putting it in both means keeping two
+copies in step. It belongs to the object that knows every pair: the
+room. And **formatting a line is not a delivery decision**, so it stays
+in the window, even though the room is the one calling the window. That
+second row is the first defence against a god mediator.
+
+## The pattern
+
+When a set of objects must coordinate, and the rules about who affects
+whom involve several of them, give the coordination to **one** object.
+The peers, called **colleagues**, know only that object, never each
+other. That is the
+<GlossaryTerm id="mediator-pattern">Mediator pattern</GlossaryTerm>.
+
+The roles here:
+
+- **Mediator:** `ChatRoom`. It knows who is present and holds the
+  rules. It decides who receives each message.
+- **Colleague:** `Participant`, an abstract class whose one virtual
+  function is `receive`. `Member` (a chat window) and `RulesBot` are the concrete
+  colleagues.
+- **Client:** `main`, which stands in for the app: it creates
+  participants, puts them in the room, and asks the room to post on a
+  participant's behalf.
+
+The classic description gives the mediator its own abstract interface
+too, so colleagues can work with several kinds of mediator. We leave it
+out: there is one kind of room, and the colleagues are tested through
+the real room. Add the interface when a second kind of room appears,
+not before.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="mediator-chat-outline"
+  caption="The room knows everyone and every rule; each participant knows only how to receive"
+  code={`class ChatRoom final // the mediator
+- std::vector<std::unique_ptr<Participant>> present_; // owns them, in joining order
+- std::set<std::pair<std::string, std::string>> blocks_; // (who, blocked)
+- std::deque<Message> pending_; // posted, not yet delivered
+- bool delivering_;
++ Participant& join(std::unique_ptr<Participant> participant);
++ void leave(const std::string& name);
++ void post(const std::string& from, std::string text);
++ void send(const std::string& from, const std::string& to, std::string text);
++ void block(const std::string& who, const std::string& blocked);
+class Participant // abstract: a colleague; not copyable or movable
+- std::string name_;
++ virtual void receive(const Message& message, ChatRoom& room) = 0;
+class Member final // a Participant: a chat window
+- std::vector<std::string> inbox_; // lines as shown
+class RulesBot final // a Participant
+- std::string rules_;
+- int answered_;`}
+/>
+
+<Diagram
+  id="mediator-chat-entities"
+  kind="flowchart"
+  caption="The room owns the participants and the rules; participants use the room only while it calls them"
+  code={`flowchart TB
+  MAIN["main"] -->|owns| ROOM["ChatRoom<br/>mediator"]
+  ROOM -->|"owns, unique_ptr"| PART["Participant<br/>colleague interface"]
+  ROOM -->|owns| RULES["blocks and<br/>pending messages"]
+  ROOM -.->|"calls receive"| PART
+  PART -.->|"posts through the room<br/>it was given"| ROOM
+  MEMBER["Member"] ==>|implements| PART
+  BOT["RulesBot"] ==>|implements| PART`}
+>
+A solid arrow means "owns", a dashed arrow means "uses", and a thick
+arrow means "implements". Main owns the ChatRoom (the mediator). The
+room owns each Participant through a unique_ptr, and owns the blocks
+and the pending messages. The room calls receive on participants, and a
+participant may post through the room it was given in that call.
+Member and RulesBot implement Participant.
+</Diagram>
+
+## The C++ implementation
+
+### The message and the colleague interface
+
+<CodeFromExample example="patterns/mediator/chat-room" file="message.hpp" region="message" />
+
+A `Message` is a plain value: who sent it, who it is for, and the text.
+An empty `from` marks the room's own notices; an empty `to` means
+everyone.
+
+<CodeFromExample example="patterns/mediator/chat-room" file="participant.hpp" region="participant" />
+
+Three decisions are in this small class:
+
+- **`receive` is given the room.** A participant does not store a
+  pointer to its room, so there is no back-pointer to keep valid, and a
+  participant cannot outlive "its" room with a dangling reference. The
+  price is that a participant can act only when the room calls it; the
+  app posts on a member's behalf by calling the room (see
+  [design choices](#design-choices-inside-the-pattern)).
+- **Participants cannot be copied.** The room owns each one through a
+  `std::unique_ptr` and hands out references to it, so a participant is
+  an object with identity. Deleting the copy operations also stops the
+  compiler from generating moves, so participants cannot be moved
+  either; a test checks this with `static_assert`.
+- **The constructor is protected**, so only derived classes can create
+  a `Participant`, and the name is set once and cannot change. The room
+  finds participants by name, so a name that changed after joining
+  would break every rule that uses it.
+
+### The room
+
+<CodeFromExample example="patterns/mediator/chat-room" file="chat_room.hpp" region="room" />
+
+The public functions are the **only** way colleagues affect each other.
+The private ones hold the rules and the delivery loop. The room
+**owns** its participants:
+`join` takes a `std::unique_ptr` and returns a reference that stays
+valid until that participant leaves or the room is destroyed. `leave`
+takes the name **by value**: a caller may well pass `p.name()`, a
+reference into the participant that `leave` is about to destroy, and a
+test checks exactly that. For callers who want the concrete
+type back, a small helper creates the participant in place:
+
+<CodeFromExample example="patterns/mediator/chat-room" file="chat_room.hpp" region="join-new" />
+
+#### Joining and leaving (FR-4)
+
+<CodeFromExample example="patterns/mediator/chat-room" file="chat_room.cpp" region="membership" />
+
+`join` checks everything before it changes anything, so a refused join
+leaves the room as it was. One exception: the notice `x joined` is
+delivered after the participant is added, so if a participant throws
+during that delivery, `join` throws but the new participant stays in
+the room. It keeps a reference to the new participant
+**before** moving the `unique_ptr` into the vector: after the move, the
+local `participant` is null, but the object it pointed to has not moved.
+`leave` destroys the participant (the `unique_ptr` in `present_` is
+erased) and removes every block that mentions it, so a new participant
+who later joins with the same name does not inherit old blocks.
+
+#### The rules (FR-1, FR-2, FR-3, NFR-2)
+
+<CodeFromExample example="patterns/mediator/chat-room" file="chat_room.cpp" region="rules" />
+
+`wants` is the heart of the pattern. Every rule about who receives what
+is one `if` in this one function: the sender does not get their own
+message, a direct message goes only to its recipient, and a reader does
+not get messages from someone they blocked. Muting (NFR-2) would be one
+more `if` here, plus a function and a member to record who is muted;
+no participant class changes. `post`, `send`, and `block`
+check names first, so an unknown name is an error, not a silently lost
+message.
+
+#### Delivery, and replies during delivery (FR-5)
+
+<CodeFromExample example="patterns/mediator/chat-room" file="chat_room.cpp" region="delivery" />
+
+<Walkthrough title="Delivering cai's !rules, step by step">
+
+In `main.cpp`, the room holds ana, ben, rulesbot, and cai, in that
+order, when `room.post("cai", "!rules")` runs. Call the question M1 and
+the bot's answer M2.
+
+| Step | What runs                               | `pending_` after | `delivering_` after |
+| ---- | --------------------------------------- | ---------------- | ------------------- |
+| 1    | `post` checks cai, calls `enqueue(M1)`  | M1               | true (it was false) |
+| 2    | the loop takes M1, calls `deliver(M1)`  | empty            | true                |
+| 3    | ana and ben receive M1                  | empty            | true                |
+| 4    | rulesbot receives M1, calls `room.post` | M2               | true                |
+| 5    | cai is the sender, so `wants` says no   | M2               | true                |
+| 6    | the loop takes M2, calls `deliver(M2)`  | empty            | true                |
+| 7    | ana, ben, and cai receive M2            | empty            | true                |
+| 8    | the queue is empty, so the loop ends    | empty            | false               |
+
+1. **Step 1.** `enqueue` puts M1 in the queue. `delivering_` is false,
+   so this call becomes the one that runs the loop: it sets the flag.
+2. **Step 4 is the interesting one.** The bot's `post` calls `enqueue`
+   a second time, while the first call is still running further up the
+   call stack. This second call finds `delivering_` true, adds M2 to the
+   back of the queue, and returns at once. Control goes back into the
+   bot's `receive`, then back into `deliver(M1)`, which carries on with
+   cai.
+3. **Step 6.** Only when M1 has reached everyone does the loop come
+   round again and find M2. That is why ana and ben both see
+   `cai: !rules` before `rulesbot: be kind; no spam`.
+4. **Step 8.** The outer `enqueue` clears the flag and returns, and so
+   does `post`.
+
+If any `receive` had thrown in steps 3 to 7, the `catch (...)` block
+would empty the queue (dropping M2, if it was waiting), clear the flag,
+and rethrow, so the exception reaches the code that called `post`.
+
+</Walkthrough>
+
+The [Observer](/patterns/observer/) page asked "what may change during
+a notification?". The room has the same question, and answers it with
+three rules:
+
+- **A message posted during a delivery waits in a queue.** When the
+  bot answers `!rules` inside its `receive`, the room is still in the
+  middle of delivering the question. `enqueue` adds the answer to
+  `pending_` and returns; the loop that is already running delivers it
+  after the question has reached everyone. We checked the alternative:
+  in a scratch copy where a message posted during a delivery was
+  delivered at once, a member who joined after the bot received the
+  bot's answer **before** the question, and the test for FR-5 failed.
+- **Joining and leaving during a delivery are refused.** `deliver`
+  walks `present_`; adding or erasing an element in the middle of that
+  loop would invalidate it, and leaving could destroy the very
+  participant whose `receive` is running. `join` and `leave` throw
+  `std::logic_error` instead. This is a deliberate limit; the exercise
+  shows how to lift it.
+- **A participant that throws stops the delivery.** The exception
+  reaches whoever called `post`, the messages queued behind it are
+  dropped, and `delivering_` is reset, so the room keeps working.
+  Dropping is a choice: the queued messages were replies to a message
+  that not everyone received.
+
+### The colleagues
+
+<CodeFromExample example="patterns/mediator/chat-room" file="participants.hpp" region="member" />
+
+<CodeFromExample example="patterns/mediator/chat-room" file="participants.cpp" region="member-impl" />
+
+`Member` knows nothing about the other participants, blocks, or direct
+messages for someone else; it never sees those. It decides only how a
+delivered message looks.
+
+<CodeFromExample example="patterns/mediator/chat-room" file="participants.hpp" region="bot" />
+
+<CodeFromExample example="patterns/mediator/chat-room" file="participants.cpp" region="bot-impl" />
+
+The bot answers through the room it was given. It does not know who
+will see the answer; if a member has blocked the bot, the room's rule
+already covers that.
+
+## Keeping the mediator from becoming a god class
+
+A mediator collects the rules that used to be spread over the
+colleagues, which is the point, and also the risk: it is the natural
+place to put **everything**. Signs that a mediator has become a god
+class:
+
+- It has a function per colleague type (`deliver_to_member`,
+  `deliver_to_bot`), or it checks a colleague's concrete type.
+- It does the colleagues' own work: formatting lines, deciding what a
+  bot says, storing a window's scroll position.
+- Every new feature, even one that involves a single colleague,
+  changes the mediator.
+- Its private data covers several unrelated concerns (who is present,
+  message history, user settings, network connections).
+
+This room avoids them by keeping to one job, **who receives what**:
+
+| Concern                              | Where it lives here  | Why not in the room                              |
+| ------------------------------------ | -------------------- | ------------------------------------------------ |
+| how a message looks on screen        | `Member::receive`    | only the window cares                            |
+| what the bot answers                 | `RulesBot::receive`  | the bot's own behaviour                          |
+| who sent a message (identity)        | the app, outside     | the room trusts the name it is given (see below) |
+| message history                      | not built            | it would be its own class, fed by the room       |
+
+When the rules themselves grow (muting, slow mode, moderators,
+keyword filters), the next step is to move `wants` into its own class,
+for example a `DeliveryRules` object that the room owns and asks. The
+room then keeps the membership and the queue, and the rules can be
+tested without participants. Until there are several rules, one private
+function is simpler, and splitting early would be a pattern for its own
+sake. [Cohesion and coupling](/principles/cohesion-and-coupling/) and
+the [single responsibility principle](/principles/srp/) give the
+general test: one reason to change per class.
+
+## Ownership and lifetime
+
+| Object                          | Owner                                      | Lives                                                   |
+| ------------------------------- | ------------------------------------------ | ------------------------------------------------------- |
+| the room                        | `main` (the app)                           | as long as the app needs the room                       |
+| a participant                   | the room, through `std::unique_ptr`        | from `join` until `leave`, or until the room is destroyed |
+| a reference from `join_new`     | nobody: a plain reference                  | valid only while that participant is in the room        |
+| the room, seen from a participant | nobody: a reference argument to `receive` | valid for that call                                     |
+| a pending message               | the room's queue                           | until it is delivered, or dropped after an exception    |
+
+The one rule the caller must keep is in the comment on `join`: a
+reference to a participant is valid until that participant leaves. In
+`main`, the reference `cai` is used for the last time just before
+`room.leave("cai")`. Because participants never hold a pointer to the
+room or to each other, there are no other references to go stale: when
+the room is destroyed, it destroys its participants, and nothing points
+back at them.
+
+## One question and its answer, step by step
+
+<Diagram
+  id="mediator-rules-sequence"
+  kind="sequence"
+  caption="cai asks for the rules: everyone sees the question, then the bot's answer, which waited in the queue"
+  code={`sequenceDiagram
+  participant M as main
+  participant R as ChatRoom
+  participant A as ana
+  participant B as ben
+  participant T as rulesbot
+  participant C as cai
+  M->>R: post(cai, !rules)
+  R->>R: queue the question, start delivering
+  R->>A: receive(question)
+  R->>B: receive(question)
+  R->>T: receive(question)
+  T->>R: post(rulesbot, rules)
+  R->>R: delivering, so queue the answer
+  R->>A: receive(answer)
+  R->>B: receive(answer)
+  R->>C: receive(answer)
+  R-->>M: returns`}
+>
+Main asks the ChatRoom to post "!rules" from cai. The room queues the
+question and starts delivering. It calls receive with the question on
+ana, ben, and rulesbot; cai is the sender, so cai does not receive it.
+Inside its receive, rulesbot posts the rules through the room. The room
+is already delivering, so it queues the answer. When the question has
+reached everyone, the room delivers the answer to ana, ben, and cai;
+rulesbot is its sender, so it does not receive it. Then post returns
+to main.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/mediator/chat-room" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/mediator/chat-room" />
+
+Read the output against the requirements:
+
+- Everyone sees every join notice from the moment they are present
+  (FR-4); ana's window ends with `* cai left`.
+- ana sees `cai: !rules` and then `rulesbot: be kind; no spam`, in that
+  order (FR-5), and does not see their own `hi all` (FR-1).
+- ben blocked cai, so ben's window has `cai: !rules` (sent before the
+  block) but not `cai: anyone there?` (FR-3); ana, who did not block
+  cai, sees it.
+- Only ben sees `ana (direct): lunch?` (FR-2), and sending to `dan`,
+  who is not in the room, is an error rather than a lost message.
+
+The tests check the same rules one at a time, plus the edge cases:
+
+<CodeFromExample example="patterns/mediator/chat-room" file="test_room.cpp" region="tests" />
+
+## Design choices inside the pattern
+
+**Pass the room to each call, or store it in each participant?** We
+pass it. A stored `ChatRoom&` would let a member post on its own
+initiative (`ana.post("hi")`), which reads naturally, but it has two
+real costs. The reference would dangle if the `ChatRoom` object were
+moved (it is movable: its members are a vector, a set, a deque, and a
+flag). And a participant could call the room when the room does not
+expect it, for example from its destructor while `leave` or the room's
+own destructor is running. Passing the room keeps the ownership one-way:
+the room owns the participants, and nothing points back. If your
+colleagues must act on their own (a timer in a bot, say), store a
+reference and document that the room outlives them, or give the bot a
+small handle from the room.
+
+**Names or references in the room's API?** `post("ana", ...)` finds
+the sender by name, which keeps the API simple and the tests readable.
+It also means the room trusts whoever calls it: anyone with the room
+can post as anyone. In a real app, the connection or session that
+belongs to a user would call the room, so the name comes from a
+trusted place. That check belongs to the app, not to the mediator.
+
+**Queue, or deliver at once?** The queue is what makes FR-5 true, as
+the scratch experiment above showed. It also stops a chain of bots
+answering each other from growing the call stack without limit, though
+two bots that always answer each other would still keep the queue busy
+forever. Deliver at once only if colleagues never post from inside
+`receive`.
+
+**Refuse, or defer, changes to membership during a delivery?**
+Refusing is simple and safe. Deferring (recording the change and
+applying it when the queue is empty) is what
+[Observer](/patterns/observer/)'s feed does with cancelled
+subscriptions, and it is needed as soon as a colleague must make
+someone leave, as a moderator does. The exercise builds it.
+
+## When to use it
+
+Use Mediator when:
+
+- several peers must coordinate, and the **rules** involve more than
+  one of them at once;
+- the set of peers changes while the program runs;
+- the same coordination rule would otherwise be copied into each peer;
+- you want to test the rules in one place, and each peer on its own.
+
+## Costs
+
+- **One more class, and an indirection** for every interaction: a
+  reader must look in the mediator to see what a call to `post` does.
+- **The mediator is a single point of change** for every rule. That is
+  the goal while the rules are about coordination; it becomes a cost
+  when unrelated work collects there.
+- **Colleagues depend on the mediator's interface**, so changing it
+  changes them all. Keep it small.
+
+## Common misuse
+
+- **A god mediator.** The room that also formats messages, stores
+  history, checks passwords, and runs bots. Each colleague becomes a
+  thin shell, and the mediator becomes the whole program.
+- **A mediator for two objects.** If only two objects interact, a
+  direct call is clearer.
+- **A mediator that only forwards.** If the mediator's functions only
+  pass calls through without deciding anything, it adds indirection and
+  no rules; colleagues might as well call each other, or an
+  [Observer](/patterns/observer/) might fit better.
+- **Colleagues that still talk to each other** behind the mediator's
+  back, for example a bot that keeps a pointer to a member. Then the
+  rules are in two places again.
+
+## When the requirements change
+
+- **"Mute a member for an hour."** One more condition in `wants`, and
+  a member of the room for the mute list. No colleague changes.
+- **"Add a message archive for people who join later."** A new
+  colleague, or a separate class the room feeds; see the exercise.
+- **"Several rooms, and a member can be in more than one."** Each room
+  is its own mediator. Because a participant is owned by one room, a
+  person in two rooms is two participants (two windows) that share a
+  user account outside the rooms. Ownership by one room is what makes
+  this so.
+- **"Messages arrive from the network, on another thread."** The room
+  is single-threaded (NFR-1). Keep it that way: let the network thread
+  put messages on a queue that the room's thread reads, rather than
+  adding locks to the room.
+
+## Exercise
+
+<Exercise title="Add a colleague">
+
+1. Add an `Archive` participant that keeps every message posted to
+   the whole room, so that people who join later could read the
+   history. Which existing classes must change?
+2. Compliance now requires the archive to keep **direct** messages
+   too. A teammate proposes adding this to `wants`:
+   `if (reader.name() == "archive") { return true; }`. What is wrong
+   with it, and what would you do instead?
+3. Add a `Moderator` bot that removes anyone who posts a banned word.
+   Why does calling `room.leave(message.from)` inside its `receive`
+   fail today, and how would you change the room to allow it?
+
+<Fragment slot="answer">
+
+**1.** No existing class changes; that is the point of the pattern.
+
+```cpp
+class Archive final : public Participant {
+public:
+    explicit Archive(std::string name) : Participant{std::move(name)} {}
+    // The room has already applied its rules; the archive keeps a copy of
+    // each message it is given (push_back copies the Message).
+    void receive(const Message& message, ChatRoom&) override {
+        if (!message.from.empty()) {  // skip the room's own notices
+            kept_.push_back(message);
+        }
+    }
+    const std::vector<Message>& kept() const { return kept_; }
+private:
+    std::vector<Message> kept_;
+};
+```
+
+It joins like anyone else (`join_new<Archive>(room, "archive")`), and
+the room's rules already decide what it sees: posts from everyone else,
+but no direct messages for other people.
+
+**2.** The check names one particular colleague inside the mediator.
+That is the first step to a god mediator: the room now knows about a
+kind of participant, and the next special case will be added the same
+way. It is also a **privacy bug**: anyone who joins with the name
+`archive` reads every direct message. Make the special role explicit
+instead, outside the list of participants. For example, give the room
+a log it reports every message to:
+
+```cpp
+// An interface for "something that is told about every message". The
+// room holds a pointer to one; it does not own it.
+class MessageLog {
+public:
+    virtual ~MessageLog() = default;
+    virtual void record(const Message& message) = 0;
+};
+
+// In ChatRoom:
+//     // Declaring any constructor stops the compiler providing the
+//     // default one, so it is written out again:
+//     ChatRoom() = default;  // must now be written out
+//     explicit ChatRoom(MessageLog& log) : log_{&log} {}
+//     MessageLog* log_ = nullptr;  // a private member
+// and deliver() starts with: if (log_) { log_->record(message); }
+```
+
+Now the room's interface says, for anyone to read, that this room
+reports everything to a log, and only the code that builds the room
+can supply one. This is an [Observer](/patterns/observer/) of the room
+with a single listener; the log must outlive the room.
+
+**3.** `leave` is refused with `std::logic_error` because the room is
+in the middle of `deliver`: erasing from `present_` would invalidate
+the loop, and the participant being removed might be the one whose
+`receive` is running. The fix is to **defer** the removal, the same
+idea as marking cancelled subscriptions in Observer:
+
+```cpp
+// During a delivery, only remember the name; the removal happens once
+// the delivery loop has finished. Otherwise, remove at once.
+void ChatRoom::leave(std::string name) {
+    require(name);
+    if (delivering_) {
+        leaving_.insert(std::move(name));  // a std::set<std::string> member
+        return;
+    }
+    remove(name);  // the old body of leave: erase, drop blocks, notice
+}
+
+// In wants(): nothing more goes to, or comes from, someone leaving.
+//     if (leaving_.contains(reader.name()) || leaving_.contains(message.from)) {
+//         return false;
+//     }
+
+// At the end of enqueue(), after delivering_ = false. One name at a
+// time, so the names still waiting stay filtered by wants():
+// extract() takes the first name out of the set (as a "node handle");
+// value() is the string inside, which std::move then takes over.
+//     while (!leaving_.empty()) {
+//         std::string name = std::move(leaving_.extract(leaving_.begin()).value());
+//         remove(name);  // may deliver "x left", and so run enqueue again
+//     }
+
+// In the catch in enqueue(), next to pending_.clear():
+//     leaving_.clear();
+```
+
+The removal now happens when the queue is empty, and the "left" notice
+is delivered as a normal message. Three details are easy to get wrong:
+
+- **Take one name at a time.** Emptying the whole set first (with
+  `std::exchange`, say) would let participants still waiting to leave
+  receive the first "left" notice, and a `leave` requested during that
+  notice would be processed twice, sending two "left" notices.
+- **Members before the moderator have already received the banned
+  message** when the moderator sees it; the `from` check stops it
+  reaching those after the moderator.
+- **Decide what an exception means.** Without the `leaving_.clear()`
+  in the `catch`, the names would stay in the set, and those
+  participants would stay in the room receiving nothing (a direct
+  message to them silently lost) until some later delivery finished.
+  Clearing means the removal is lost, like the queued messages.
+
+In our scratch run, a member who joined before the moderator received
+ben's banned message, then the moderator's "ben was removed", then the
+"ben left" notice; a member who joined after the moderator received
+only the last two. Two leaves
+requested in one round, plus a repeated `leave` during the first
+notice, gave exactly one notice for each.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Observer:** also removes direct links between objects, but in the
+  other shape: a subject announces an event to whoever subscribed
+  without deciding who should react, and each listener decides. A
+  mediator takes requests from its colleagues and itself decides which
+  colleagues are affected. The two also combine: many mediators subscribe to their colleagues'
+  events, and a mediator can itself be a subject, as the room is for
+  the `MessageLog` in answer 2 above. See [Observer](/patterns/observer/), and
+  [Observer vs Mediator](/patterns/compare-observer-mediator/).
+- **Command:** a message in the queue is close to a command waiting to
+  run; if messages need undo or replay, make them commands. See
+  [Command](/patterns/command/).
+- **Facade:** also one object in front of several, but a facade
+  simplifies a subsystem for **outside** callers, and the parts behind
+  it do not know it exists. A mediator's colleagues know it and use it.
+  See [Facade](/patterns/facade/).
+
+## Summary
+
+- Mediator moves the coordination between peers into one object; the
+  peers (colleagues) know only that object, never each other.
+- Put a rule that involves two or more colleagues in the mediator; keep
+  each colleague's own work (how it looks, what it says) in the
+  colleague. That split is what keeps the mediator from becoming a god
+  class.
+- In C++, decide ownership first: here the room owns its participants
+  through `std::unique_ptr`, and passes itself to each `receive`, so
+  nothing points back at the room.
+- Decide what may happen **during** a delivery: here, posts are queued
+  so everyone sees a message before any reply, membership changes are
+  refused, and a throwing participant leaves the room usable.
+- Prefer direct links for two or three fixed objects, and split the
+  mediator's rules into their own class once there are many of them.
+
+## Related pages
+
+<RelatedPages />

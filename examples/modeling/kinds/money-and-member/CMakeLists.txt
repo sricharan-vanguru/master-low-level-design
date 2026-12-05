@@ -1,0 +1,8 @@
+add_library(modeling_kinds_lib STATIC kinds.cpp)
+target_include_directories(modeling_kinds_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_kinds SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_kinds PRIVATE modeling_kinds_lib)
+
+lld_add_test(modeling_kinds_tests SOURCES test_kinds.cpp)
+target_link_libraries(modeling_kinds_tests PRIVATE modeling_kinds_lib)

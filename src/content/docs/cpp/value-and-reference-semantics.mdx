@@ -1,0 +1,340 @@
+---
+title: Value and reference semantics
+description: The difference between copying an object and referring to it, how to choose between passing by value, by reference, and by reference to const, and why copying a derived object into a base-class value loses part of it (slicing).
+pageId: CPP-03
+section: cpp
+difficulty: beginner
+prerequisites: [CPP-02]
+concepts:
+  [value semantics, reference, alias, pass by value, pass by const reference, sink parameter, slicing]
+related: [CPP-04, CPP-05, MOD-03]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for copying, references, and parameter passing, and widely used parameter-passing guidance. Examples are original (examples/cpp/semantics/value-vs-reference). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What it means that C++ types are copied by default, and why that is useful.
+- The difference between a copy and a reference (another name for the same
+  object).
+- How to choose a parameter type: by value, by reference, or by reference to
+  `const`.
+- Why passing a derived object by value can silently lose part of it.
+
+## Copies by default
+
+In Java, Python, or C#, a variable of a class type holds a reference: assigning
+one variable to another makes both refer to the same object. **C++ does the
+opposite by default.** Assigning or passing an object makes a **copy**, a new
+object with the same value, unless you ask for a reference.
+
+A type whose copies are independent has
+<GlossaryTerm id="value-semantics">value semantics</GlossaryTerm>. `int`,
+`std::string`, and `std::vector` all behave this way, and so does a class built
+from them. This one holds a list of titles:
+
+<CodeFromExample example="cpp/semantics/value-vs-reference" file="shelf.hpp" region="shelf" />
+
+`Shelf` declares no copy operations, so C++ generates them: copying a `Shelf`
+copies its `std::vector`, which copies each string. Now compare a copy with a
+reference:
+
+<CodeFromExample example="cpp/semantics/value-vs-reference" file="main.cpp" region="copies" />
+
+The output begins with:
+
+```text
+mine: 2, copy: 2
+```
+
+`copy` started as a copy of `mine` (one title) and gained "Emma": two titles.
+`alias` is a **reference**, written `Shelf&`: another name for `mine` itself, not a
+new object. Adding "Ivanhoe" through `alias` changed `mine`, which now also has two
+titles. Adding to `copy` did not affect `mine` at all.
+
+<Diagram
+  id="value-vs-reference"
+  kind="component"
+  caption="Two Shelf objects in memory: mine and alias name the same object; copy is a separate object"
+  code={`flowchart LR
+  mine([name: mine]) --> A["Shelf object 1<br/>Persuasion, Ivanhoe"]
+  alias([name: alias]) --> A
+  copy([name: copy]) --> B["Shelf object 2<br/>Persuasion, Emma"]`}
+>
+Three names and two objects. The names `mine` and `alias` both lead to the same
+Shelf object, which holds "Persuasion" and "Ivanhoe". The name `copy` leads to a
+second, separate Shelf object, which holds "Persuasion" and "Emma". Changing the
+object through either `mine` or `alias` changes the same object; changing `copy`
+changes only the second one.
+</Diagram>
+
+A reference must be bound to an object when it is created, and it can never be
+re-bound to another object or be null. It does not own the object or keep it
+alive: if the object is destroyed, the reference dangles (see the previous
+lesson).
+
+### Why value semantics is a design advantage
+
+Values are easy to reason about. When a function receives a copy, nothing it does
+can surprise the caller, and nothing the caller does later can change the
+function's copy. There is no question of who else might be changing the object,
+which matters even more once several threads are involved. That is why most standard
+containers and strings are value types, and why this site prefers them where
+they fit.
+
+The cost is the copy itself. Copying a `Shelf` with thousands of titles copies
+thousands of strings. Choosing parameter types is mostly about avoiding copies
+that nobody needs, without giving up the safety of values where it matters.
+
+## Three ways to pass a parameter
+
+Here are three functions that take a `Shelf` in different ways:
+
+<CodeFromExample
+  example="cpp/semantics/value-vs-reference"
+  file="shelf.hpp"
+  region="parameters"
+/>
+
+<CodeFromExample example="cpp/semantics/value-vs-reference" file="main.cpp" region="calls" />
+
+<Walkthrough title="the three calls">
+
+Track `mine`, which holds two titles (Persuasion, Ivanhoe) when the calls start.
+
+| Call                            | What the function works on | Result | `mine` afterwards |
+| ------------------------------- | -------------------------- | ------ | ----------------- |
+| `size_after_adding_draft(mine)` | a fresh copy of `mine`     | 3      | 2 titles          |
+| `add_classics(mine)`            | `mine` itself              | (none) | 4 titles          |
+| `count_long_titles(mine, 10)`   | `mine` itself, read only   | 3      | 4 titles          |
+
+1. **By value.** At the call, C++ copies `mine` into the parameter `shelf`:
+   a second vector with its own two strings. The function adds "Draft" to that
+   copy and returns its size, 3. When the function returns, the copy is
+   destroyed, and "Draft" with it. `mine` never saw it.
+2. **By reference.** `shelf` is bound to `mine`, so each `shelf.add(...)` is
+   really `mine.add(...)`. Nothing is copied, and both titles stay after the
+   call: `mine` now holds Persuasion, Ivanhoe, Middlemarch, Bleak House.
+3. **By const reference.** Again no copy, but the function may only read.
+   It visits each title and counts those with at least 10 characters:
+   Persuasion (10, counted, because the test is `>=`), Ivanhoe (7, not
+   counted), Middlemarch (11), and Bleak House (11, counting the space). The
+   answer is 3.
+
+</Walkthrough>
+
+The full output, including the lines from the next section:
+
+<ExampleOutput example="cpp/semantics/value-vs-reference" />
+
+- **By value, `Shelf shelf`.** The function gets its own copy. It may change the
+  copy freely (here, adding a draft title), and the caller's `mine` still has two
+  titles afterwards. The signature tells the caller: "I will not change your
+  object."
+- **By reference, `Shelf& shelf`.** The function works on the caller's object.
+  After `add_classics(mine)`, `mine` has four titles. The signature tells the
+  caller: "I may change your object." It is a temporary borrow: the function
+  uses the object during the call but does not keep or destroy it, so
+  <GlossaryTerm id="ownership">ownership</GlossaryTerm> stays with the caller.
+- **By reference to const, `const Shelf& shelf`.** No copy, and the compiler
+  rejects any attempt to change the object. The signature tells the caller: "I
+  only read your object." This is the usual choice for read-only access to
+  anything bigger than a few numbers.
+
+The signature is part of the design. A reader can tell, without reading the
+function body, whether a call can change their object.
+
+### A rule of thumb for parameters
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+bool is_overdue(int days_late);                  // small and cheap: by value
+void print_title(const Book& book);              // read-only, not tiny: const&
+void add_classics(Shelf& shelf);                 // changes the caller's object: &
+Member::Member(std::string name)                 // keeps its own copy: by value,
+    : name_(std::move(name)) {}                  //   then moved into the member
+```
+
+1. **Only reading, and the type is cheap to copy** (built-in types such as `int`
+   and `double`, and small structs of a few such members): pass by value.
+2. **Only reading, and the type is not cheap to copy** (strings, containers, most
+   classes): pass by `const&`.
+3. **The function must change the caller's object:** pass by `&`. Make this rare,
+   because a function that changes its arguments is harder to follow than one
+   that returns a result.
+4. **The function keeps its own copy** (stores it in a member, for example), or
+   needs a modifiable copy anyway (and returns it): pass by value and then _move_ it into place with `std::move`, as in the `Member`
+   constructor above. Moving transfers the contents instead of copying them; the
+   move semantics lesson explains how. A parameter the function keeps is called a
+   **sink parameter**.
+
+Returning works differently: return results **by value**. Modern compilers build
+a returned local object directly in the caller's variable, or move it, so returning
+a `std::vector` from a function does not copy its elements. Return a reference only
+to something that outlives the call, such as `Shelf::titles()`, which refers to a
+member of the `Shelf`. Its comment says the reference is valid only while the
+`Shelf` is alive and unchanged.
+
+<Callout kind="advanced" title="Read-only views of strings and arrays">
+For read-only string parameters, `std::string_view` (C++17) accepts string
+literals and `std::string` alike without copying. `std::span` (C++20) does the same
+for arrays and vectors. Both are non-owning views: like a reference, they must not
+outlive the data they view. The ownership lessons return to them.
+</Callout>
+
+## Slicing: when a copy loses part of the object
+
+Value semantics has one trap with inheritance (covered fully in a later lesson).
+Here a base class `Notice` has a derived class `OverdueNotice` that overrides
+`text()`. Marking `text()` as `virtual` means a call through a `Notice&` runs the
+version for the object's real type; `override` marks the derived version that
+replaces it. A class used this way, through a base class, is called
+_polymorphic_.
+
+<CodeFromExample example="cpp/semantics/value-vs-reference" file="notice.hpp" region="notice" />
+
+<CodeFromExample example="cpp/semantics/value-vs-reference" file="main.cpp" region="slicing" />
+
+The last two lines of the output above show the problem:
+
+```text
+by reference: Your loan is overdue
+by value:     Library notice
+```
+
+`describe_copy` takes a `Notice` by value. A `Notice` variable has room for a
+`Notice` and nothing more, so copying an `OverdueNotice` into it copies only the
+`Notice` part. The copy is a plain `Notice`, and calling `text()` on it runs
+`Notice::text()`. This is called
+<GlossaryTerm id="object-slicing">object slicing</GlossaryTerm>: the derived part is
+"sliced off". It compiles without a warning on GCC 11 and Clang 14 with the warnings
+this site enables, and it is not undefined behaviour; the result is just not what
+you intended.
+
+`describe` takes a `const Notice&`, so it refers to the caller's actual
+`OverdueNotice`, and the override runs.
+
+The design rule: **pass and store objects of a polymorphic class (one meant to be
+used through a base class) by reference or pointer, never by value.** The
+inheritance lessons show how to make a base class impossible to copy, so the
+compiler catches slicing for you.
+
+## Testing the behaviour
+
+The tests pin down each behaviour this page relies on, including slicing:
+
+<CodeFromExample
+  example="cpp/semantics/value-vs-reference"
+  file="test_semantics.cpp"
+  region="tests"
+/>
+
+## When to choose values, and when references
+
+Prefer value semantics when:
+
+- the object represents a value (a title, a date, a list of results), so copies
+  being independent is what you want;
+- the data is small, or copies are rare;
+- you want to rule out surprises from shared changes, for example between threads.
+
+Use references (or pointers, next lessons) when:
+
+- the object has identity: there must be exactly one of it, such as _the_ catalog
+  or _the_ member account, and code needs to work on that one object;
+- copying would be expensive and the function only reads;
+- the object is polymorphic, to avoid slicing.
+
+## Common mistakes
+
+- **Passing large objects by value just to read them.** Each call copies the whole
+  object. Use `const&`.
+- **Passing by non-const reference "for speed".** If the function only reads, a
+  `&` parameter misleads readers and prevents passing temporary values. Use
+  `const&`.
+- **Expecting Java-style sharing.** `Shelf b = a;` makes a copy; changing `b`
+  never changes `a`.
+- **Passing polymorphic objects by value.** The derived part is sliced off.
+- **Returning a reference to a local variable.** The local is destroyed when the
+  function returns, so the reference dangles. Return by value.
+
+## When a requirement changes
+
+New requirement: _"Several librarians share one reading shelf, and each sees the
+others' changes."_
+
+That is a change from value to shared identity. Passing `Shelf` by value to each
+librarian's code would give everyone a private copy, which is exactly wrong now.
+The design needs one `Shelf` object owned by something that outlives all the
+librarians' code, which each part refers to. Who owns that shared object, and for
+how long, is the subject of the next lessons on ownership. The `Shelf` class
+itself does not change; what changes is how the rest of the program holds it.
+
+<Exercise title="Choose parameter types for six functions" level={2}>
+
+Choose the parameter type for each function, and give a one-line reason.
+
+1. `print_title(Book book)`: prints a book's title.
+2. `days_between(Date from, Date to)`: `Date` holds three small integers.
+3. `Member(std::string name)`: a constructor that stores the name in a member.
+4. `record_return(Loan loan)`: marks the caller's loan as returned.
+5. `send(Notice notice)`: sends any kind of notice, including derived types.
+6. `normalized(std::string title)`: returns a trimmed, lower-case version of the
+   title, leaving the caller's string alone.
+
+<Fragment slot="answer">
+
+1. **`const Book&`.** It only reads, and a `Book` holds strings, so a copy is not
+   cheap.
+2. **`Date` by value.** A `Date` of three small integers is about as cheap to copy
+   as a reference, and copies are easier to reason about.
+3. **`std::string` by value, then `std::move` into the member.** It is a sink
+   parameter: the constructor needs its own copy anyway. A caller passing a
+   temporary pays only for a move.
+4. **`Loan&`.** It must change the caller's object. (If you find yourself writing
+   many such functions, ask whether `return_loan()` should be a member function
+   of `Loan` instead.)
+5. **`const Notice&`.** `Notice` is polymorphic, so passing by value would slice
+   derived notices down to the base.
+6. **`std::string` by value.** The function needs a copy to modify anyway, so
+   taking the parameter by value makes the copy at the call and lets the function
+   change it freely. `const std::string&` plus a local copy inside the function
+   also works, but it always copies, even when the caller passes a temporary.
+
+For 1, `std::string_view` would be the choice if the function took only the title
+string rather than the whole `Book`.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- C++ copies objects by default; a reference is another name for an existing
+  object.
+- Value semantics (independent copies) makes code easier to reason about, at the
+  cost of copying.
+- Pass small values by value, larger read-only objects by `const&`, objects the
+  function must change by `&`, and sink parameters by value plus `std::move`.
+- Return results by value; return references only to objects that outlive the
+  call.
+- Copying a derived object into a base-class value slices it; pass polymorphic
+  objects by reference.
+
+## Related pages
+
+<RelatedPages />

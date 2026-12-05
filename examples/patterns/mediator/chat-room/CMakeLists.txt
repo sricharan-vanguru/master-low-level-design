@@ -1,0 +1,8 @@
+add_library(patterns_mediator_lib STATIC before.cpp chat_room.cpp participants.cpp)
+target_include_directories(patterns_mediator_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_mediator SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_mediator PRIVATE patterns_mediator_lib)
+
+lld_add_test(patterns_mediator_tests SOURCES test_room.cpp)
+target_link_libraries(patterns_mediator_tests PRIVATE patterns_mediator_lib)

@@ -1,0 +1,342 @@
+---
+title: Copy and move semantics
+description: The difference between copying and moving an object, which statements do each, why std::move is only a cast, what state a moved-from object is left in, and why move operations should be noexcept, traced with a buffer class that announces every copy and move.
+pageId: CPP-08
+section: cpp
+difficulty: intermediate
+prerequisites: [CPP-03, CPP-06]
+concepts:
+  [
+    copy constructor,
+    copy assignment,
+    move constructor,
+    move assignment,
+    rvalue,
+    std::move,
+    moved-from state,
+    copy elision,
+    noexcept,
+  ]
+related: [CPP-09, ADV-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for copy and move constructors and assignment, value categories, guaranteed copy elision, and the standard library's use of noexcept moves. Examples are original (examples/cpp/copy-move/buffer). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What copying and moving an object each do, and why moving exists.
+- Which statements copy, which move, and which do neither.
+- Why `std::move` does not move anything by itself.
+- What you may do with an object after it has been moved from.
+- Why move operations should be `noexcept`, and what containers do when they are
+  not.
+
+## Copying is sometimes wasted work
+
+The value semantics lesson showed that C++ copies objects by default. A copy of an
+object that owns memory, such as a `std::vector` or a `std::string`, allocates new
+memory and duplicates every element. That is exactly right when both objects are
+still needed afterwards.
+
+Often, though, the source is about to disappear: it is a temporary, or a local
+variable that is never used again. Duplicating its contents and then destroying
+the original is wasted work. <GlossaryTerm id="move-semantics">Move
+semantics</GlossaryTerm> lets the new object **take over** the source's resources
+instead: for a vector, that means copying its internal pointers and clearing the
+source's. No elements are touched, and nothing is allocated.
+
+To see which happens when, this lesson uses a `Buffer` that owns a block of bytes
+and prints a line every time it is copied or moved:
+
+<CodeFromExample example="cpp/copy-move/buffer" file="buffer.hpp" region="buffer" />
+
+<Walkthrough title="Buffer's copy assignment and move constructor">
+
+**Copy assignment, `b = c;`** (as in statement 3 below, where `c` is named
+`"a"` and holds 1024 bytes):
+
+1. `name` and `bytes` are local copies of `c`'s name and bytes. This is the
+   only step that allocates, so it is the only step that can throw. If it does,
+   the locals are destroyed and `b` has not been touched yet.
+2. The locals are moved into `b`'s members. Each assignment releases what the
+   member held before (`b`'s old bytes), and moving cannot throw.
+3. `note` adds 1 to `counts.copies` and prints `copy-assign a`, because `b`'s
+   name is now `"a"`.
+4. `return *this;` hands back `b` itself, so assignments can be chained.
+
+Doing the risky work first and then committing it with operations that cannot
+fail means `b` ends up either fully updated or unchanged, never half-copied.
+
+**Move constructor, `Buffer c = std::move(a);`** (statement 2):
+
+1. `std::move(a)` lets `a` bind to `Buffer&&`, so this constructor is chosen.
+2. `std::exchange(other.name_, {})` returns `"a"` and leaves `a.name_` empty;
+   that `"a"` becomes `c.name_`.
+3. `std::exchange(other.bytes_, {})` does the same with the vector: `c.bytes_`
+   takes over the block of 1024 bytes, and `a.bytes_` is left empty. Moving a
+   vector only moves its internal pointers, so no byte is copied.
+4. `note` adds 1 to `counts.moves` and prints `move-construct a`.
+
+| After `Buffer c = std::move(a);` | `name()`  | `size()` |
+| -------------------------------- | --------- | -------- |
+| `a`                              | `""`      | 0        |
+| `c`                              | `"a"`     | 1024     |
+
+`a` is still a valid object, and its destructor still runs at the end of
+`main`; it just has nothing left to free.
+
+</Walkthrough>
+
+A class has four operations for this, plus the destructor; together with the
+default constructor they are called its **special member functions**:
+
+- **Copy constructor** `Buffer(const Buffer&)`: creates a new object as a copy.
+- **Copy assignment** `Buffer& operator=(const Buffer&)`: makes an existing object
+  a copy of another.
+- **Move constructor** `Buffer(Buffer&&)`: creates a new object by taking over
+  another's resources.
+- **Move assignment** `Buffer& operator=(Buffer&&)`: makes an existing object take
+  over another's resources, after releasing its own.
+
+`Buffer&&` is an **rvalue reference**: a reference that binds only to objects the
+caller has said may be taken over. `Buffer` writes all four so that it can print,
+and so that its moved-from state is exactly "empty". The versions the compiler
+generates would copy and move correctly too, but would not guarantee that state. The next
+lesson explains when you should write them yourself (rarely).
+
+<Diagram
+  id="move-transfer"
+  kind="before-after"
+  caption="Before and after Buffer c = std::move(a): the bytes change owner; nothing is copied"
+  code={`flowchart LR
+  subgraph before ["Before"]
+    A1["a: name a, size 1024"] --> M1[("1024 bytes")]
+    C1["c: not yet constructed"]
+  end
+  subgraph after ["After"]
+    A2["a: moved-from, empty, size 0"]
+    C2["c: name a, size 1024"] --> M2[("the same 1024 bytes")]
+  end
+  before --> after`}
+>
+Before the move, `a` owns a block of 1024 bytes, and `c` does not exist yet. After
+`Buffer c = std::move(a);`, `c` owns the same block of 1024 bytes, which was not
+copied or reallocated, and `a` is left empty, with size 0, still a valid object.
+</Diagram>
+
+## Which statements copy, and which move
+
+The compiler chooses between the copy and move operations by looking at the
+expression that provides the value:
+
+- An **lvalue** is an expression that refers to an existing object, such as a
+  variable `a`. The object may be used again afterwards, and taking it over would
+  surprise the code that uses it, so the **copy** operation is chosen.
+- An **rvalue** is a temporary, such as the result of `make_buffer(...)`, or an
+  object explicitly marked with `std::move`. Nobody can use it afterwards (or the
+  programmer has promised not to), so the **move** operation is chosen.
+
+(The standard has a few more value categories; for choosing between copy and move,
+these two ideas are enough.)
+
+<CodeFromExample example="cpp/copy-move/buffer" file="main.cpp" region="basics" />
+
+<ExampleOutput example="cpp/copy-move/buffer" />
+
+Statement by statement:
+
+1. **`Buffer b = a;`** copies, because `a` is a named object.
+2. **`Buffer c = std::move(a);`** moves. Afterwards `a` is empty and `c` has the
+   1024 bytes.
+3. **`b = c;`** is copy assignment: `b` already exists, and `c` is named.
+4. **`b = make_buffer(...)`** is move assignment: the function's result is a
+   temporary, so `b` takes over its bytes.
+5. **`Buffer d = make_buffer(...)`** prints nothing at all. Since C++17, when a
+   function returns a temporary (a _prvalue_) and that value initializes an
+   object, the object is constructed directly in its final place. This is called
+   **guaranteed copy elision**: there is no copy or move to perform.
+6. **`Buffer e = std::move(frozen);`** _copies_, even though it says `std::move`.
+   The next section explains why.
+
+## std::move is only a cast
+
+`std::move(x)` does not move anything. It is a cast that turns `x` into an rvalue,
+which says "the caller allows `x` to be taken over". Whether anything is moved
+depends on which constructor or assignment operator is then chosen.
+
+For a `const` object, the result is a `const Buffer&&`. The move constructor takes
+a non-const `Buffer&&`, because moving changes the source (it empties it), so it
+cannot accept a `const` object. The copy constructor, which takes
+`const Buffer&`, can, so it is chosen. The code compiles, and silently copies.
+GCC 11 and Clang 14 give no warning for this with this site's warning flags.
+
+So: **`std::move` on a `const` object copies.** Do not make an object `const` if
+you intend to move from it later, and do not rely on `std::move` alone to prove that
+nothing was copied.
+
+## The moved-from state
+
+After `Buffer c = std::move(a);`, the object `a` still exists, and its destructor
+will still run. What state is it in?
+
+- **Standard library types** leave a moved-from object in a _valid but unspecified_
+  state. It is still a real object with its invariants intact, so you can destroy
+  it, assign a new value to it, or call functions that have no preconditions (such
+  as `size()` or `empty()`), but you must not assume what value it holds.
+- **Your own types** decide. `Buffer` documents its moved-from state in the
+  invariant comment ("empty: no name, size 0"), and its move operations make it so
+  with `std::exchange`, which replaces a member with a new value and returns the
+  old one.
+
+The safe rule for code that uses a moved-from object: **only destroy it or assign a
+new value to it**, unless its type documents more. Code that moves from a variable
+and then reads it is usually a bug, and the test below checks that a moved-from
+`Buffer` can be reused by assignment.
+
+## When moves happen automatically
+
+You rarely need to write `std::move`. Moves happen without it in two common
+cases:
+
+- **Temporaries:** `b = make_buffer("report", 64);` moves.
+- **Returning a local variable or parameter:** `return result;` is treated as an
+  rvalue even though `result` is a name. For a non-`const` local, the compiler
+  either constructs `result` directly in the caller's object (an optimization
+  compilers usually make, but are not required to, and never for parameters), or
+  moves it. A `const` local is copied, for the reason in the previous section.
+
+Write `std::move` when you pass on a named object that you will not use again, as
+in the sink parameter from the value semantics lesson:
+`Member(std::string name) : name_(std::move(name)) {}`.
+
+Do not write `return std::move(result);` for a local variable. It prevents the
+compiler from constructing `result` directly in place and forces a move. GCC 11
+and Clang 14 both warn about it (`-Wpessimizing-move`, enabled by `-Wall`), and
+this site's builds treat warnings as errors.
+
+## noexcept moves and containers
+
+When a `std::vector` runs out of room, it allocates a larger block and transfers
+its elements there. It promises that if anything throws during this growth, the
+vector is left unchanged. That promise decides between moving and copying:
+
+- If a move could throw halfway, some elements would already have been moved out
+  of the old block, and the vector could not restore them. So if the move
+  constructor is **not** `noexcept` (and the type can be copied), the vector
+  **copies** the elements instead. A failed copy leaves the originals untouched.
+- If the move constructor is `noexcept`, the vector moves.
+
+<CodeFromExample example="cpp/copy-move/buffer" file="main.cpp" region="vector" />
+
+The last line of the output above counts what happened: one copy (`push_back(d)`),
+and four moves: `push_back(std::move(e))`, the temporary `Buffer("x", 8)`, and
+the two existing elements transferred when the third element did not fit. Had the
+move constructor not been `noexcept`, the two transfers would have been copies,
+each duplicating a block of bytes.
+
+Mark a move constructor and move assignment `noexcept` whenever they cannot fail,
+which is the usual case: they only transfer pointers and do not allocate. The
+compiler-generated moves are `noexcept` automatically when every member's moves
+are.
+
+## Testing copies and moves
+
+<CodeFromExample example="cpp/copy-move/buffer" file="test_buffer.cpp" region="tests" />
+
+The `static_assert` checks at compile time that the move constructor is
+`noexcept`, so a change that dropped it would fail the build rather than silently
+make vectors copy.
+
+## When to care about copies and moves
+
+- **Most classes need nothing.** If a class's members are standard types (strings,
+  containers, smart pointers), the generated copy and move operations are correct
+  and efficient. The next lesson calls this the Rule of Zero.
+- **Write `std::move`** when handing on a named object you are finished with,
+  especially into a member or a container.
+- **Think about copies** when an object is large and copied often, such as in a
+  loop or a frequently called function. Measure before rewriting code for this.
+- **Delete copying** for types whose objects must be unique, such as the RAII
+  lesson's `File`.
+
+## Common mistakes
+
+- **Using an object after moving from it.** Its value is unspecified unless its
+  type says otherwise. Assign it a new value first.
+- **`std::move` on a `const` object.** It copies silently.
+- **`return std::move(local);`** It prevents direct construction in the caller.
+- **A move constructor without `noexcept`.** Containers copy instead of moving
+  when they grow.
+- **A move that leaves the source invalid.** The source's destructor still runs,
+  so it must still be safe to destroy; a move must not leave, for example, a
+  pointer that both objects will delete.
+
+## When a requirement changes
+
+New requirement: _"Buffers can be very large, and copying one by accident must be
+impossible; transferring one between components must stay cheap."_
+
+Delete `Buffer`'s copy constructor and copy assignment, and keep the moves. Every
+accidental copy, such as passing a `Buffer` by value without `std::move`, becomes
+a compile error that points at the line, while `std::move` and returning from a
+function keep working. If some code genuinely needs a duplicate, give the class an
+explicit `Buffer clone() const` function, so every expensive copy is visible in
+the source.
+
+<Exercise title="Predict copies and moves" level={3}>
+
+Using the `Buffer` class above, predict which special member function each
+numbered statement calls, if any. `step(n)` just prints `(n)`.
+
+<CodeFromExample example="cpp/copy-move/buffer" file="exercise.cpp" region="exercise" />
+
+<Fragment slot="answer">
+
+<ExampleOutput example="cpp/copy-move/buffer" file="exercise_output.txt" />
+
+1. **Nothing.** `make` returns a temporary, and guaranteed copy elision constructs
+   it directly as `a`.
+2. **Nothing.** `inspect` takes a `const Buffer&`, so no new object is created.
+3. **Copy constructor.** `keep` takes its parameter by value, and `a` is an
+   lvalue.
+4. **Move constructor.** `std::move(a)` makes it an rvalue, so the parameter is
+   move-constructed. `a` is now empty, and is not used again.
+5. **Move assignment.** `b` already exists, and the result of `make` is a
+   temporary.
+6. **Copy constructor.** `c` is an lvalue.
+7. **Copy constructor.** `c` is `const`, so `std::move(c)` is a `const Buffer&&`,
+   which cannot bind to the move constructor.
+8. **Move constructor.** `d` is not `const`. It prints `c` because `d` was
+   copied from `c` in statement 6 and so has the name `c`.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Copying duplicates an object's resources; moving transfers them and leaves the
+  source valid but (unless documented) unspecified.
+- Named objects (lvalues) are copied; temporaries and `std::move`d objects
+  (rvalues) are moved; a returned temporary initializing an object is neither.
+- `std::move` is only a cast. On a `const` object, it results in a copy.
+- After moving from an object, only destroy it or assign to it, unless its type
+  documents more.
+- Make move operations `noexcept`, or containers will copy when they grow.
+
+## Related pages
+
+<RelatedPages />

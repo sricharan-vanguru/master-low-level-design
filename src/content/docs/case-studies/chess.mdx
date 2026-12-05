@@ -1,0 +1,1936 @@
+---
+title: 'Case study: Chess'
+description: A complete design of a chess game in C++, from a vague request to tested code. Pieces as a small value with an enum kind, a board of 64 optional cells, legal moves found by trying each candidate on a copy, castling, en passant, and promotion, refusals that name the rule broken, checkmate and stalemate, undo and redo through a move record, perft counts as a test oracle, and a later change, chess clocks and PGN export.
+pageId: CS-13
+section: case-studies
+difficulty: advanced
+prerequisites: [PAT-14, PAT-18, ADV-04]
+sidebar:
+  label: Chess
+concepts:
+  [
+    piece as a value with an enum kind,
+    board of optional cells,
+    pseudo-legal and legal moves,
+    legality tested on a copy,
+    castling and en passant,
+    move record for undo,
+    game state machine,
+    FEN,
+    perft as a test oracle,
+    injected time source,
+    chess clock with increment,
+    SAN disambiguation,
+    PGN export,
+  ]
+related: [PAT-14, PAT-18, ADV-04, PAT-23, CPP-13, CPP-10, TST-03, CS-07]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources:
+    - title: Perft Results, Chess Programming Wiki
+      url: https://www.chessprogramming.org/Perft_Results
+      note: The published perft counts for the start position, Kiwipete, and positions 3, 4, and 5 that the tests check. The counts were copied into the test file when the example was written and were not fetched again for this page.
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The rules of chess are described as this site understands the FIDE Laws of Chess; where the example simplifies them (the fifty-move rule applied without a claim, loss on time judged by material alone, no threefold repetition), the page says so. The example is examples/case-studies/chess in two steps (30 and 50 tests, demos checked against expected output on gcc-debug, clang-debug, and asan-ubsan; tsan builds it and runs none of its tests, which are single-threaded). The code agent reported a mutation check that killed 24 of 25 mutants and added a test for the survivor; that check was not run again for this page. The six inline sketches compile against the step 1 headers with g++ 11.4 and clang++ 14; two of them were also run on the positions quoted. The sizes were measured with g++ 11.4. The perft timings come from three runs on one machine (g++ 11.4, an AMD EPYC 7H12 server) during the review, are specific to that machine, and are not a benchmark. The exercise answer was checked in a scratch copy of step 1 with extra tests under GCC, Clang, and ASan with UBSan.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to model a board and its pieces as plain **values**: a piece is a
+  colour and a kind from a closed `enum`, and the board is 64 cells that
+  each may hold a piece. You will compare this honestly with a class
+  hierarchy and with a `std::variant`, and see when each one fits.
+- How to find **legal** moves the simple way: generate the moves each
+  piece could make, try each one on a copy of the position, and keep the
+  ones that do not leave the mover's own king attacked. You will see
+  what that costs and why the cost is fine here.
+- How castling, en passant, and promotion fit into the same move
+  generator, and how a refusal names the exact rule a move broke.
+- How checkmate, stalemate, and the fifty-move rule become a small
+  state machine, the `GameState`.
+- How a **move record**, one plain value that holds everything needed
+  to reverse a move, gives undo and redo. It is the
+  <GlossaryTerm id="command-pattern">Command</GlossaryTerm> idea without
+  a class hierarchy, and you will see when a Command class would earn
+  its place.
+- How **perft**, a count of positions reachable in a few moves, serves
+  as a test oracle, and what a matching count proves and does not.
+- How a later change, chess clocks and PGN export, lands: a clock that
+  reads time from an injected source, an undo policy for timed games,
+  and algebraic notation that tells pieces apart using legal moves
+  only.
+
+This page assumes the
+[Command](/patterns/command/) and [Memento](/patterns/memento/) pages,
+and [State machines](/advanced/state-machines/). The order of work
+follows [How to approach a case study](/case-studies/).
+
+## The request
+
+> "We run a small chess club and want our own game program for the club
+> laptops: two people at one screen, or one person checking a line of
+> play. It has to know the rules properly, including the odd ones. Last
+> year we tried a free program that let a pinned bishop move and would
+> not let anyone castle after their rook came back home. And people
+> keep asking for a take-back button."
+
+Two complaints, and both are about rules that depend on more than the
+piece that moves. A pinned bishop may move like a bishop, but not if
+moving it exposes its own king. Castling depends on whether the king or
+the rook has **ever** moved, which the board alone cannot show. A
+take-back has to put back things that a picture of the board does not
+show either. The design has to decide where that hidden information
+lives.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                     | Answer (from the club)                                                                          | What it changes                                                                                                              |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Which rules? Standard chess, or a variant?                   | Standard chess, the FIDE rules, every move.                                                     | Six kinds of piece, fixed for ever: a closed set. Castling, en passant, and promotion are part of move generation.           |
+| How do people enter a move?                                  | Typing it. Two squares, like `e2e4`, is fine; the screen shows a letter grid.                   | Coordinate notation in, with a promotion letter (`e7e8q`). A parser that refuses anything else with a hint.                  |
+| What should happen with a move that is not allowed?          | Say why. "Illegal move" teaches nobody anything.                                                | A `Refusal` enum, one value per rule, and a text that names the squares.                                                     |
+| Which endings must it detect?                                | Checkmate and stalemate. The fifty-move rule would be nice. We do not need repetition for now.  | A `GameState` with wins and draws. Threefold repetition is out of scope, and the page says so.                               |
+| Can people set up a position, say from a puzzle book?        | Yes. Our puzzle files use FEN.                                                                  | Reading and writing FEN, and refusing a FEN that is not a position chess can reach (two kings on one side, and so on).        |
+| How far back can a take-back go?                             | All the way to the start, and forward again if they change their mind.                          | Undo and redo through a history of move records, not one level.                                                              |
+| Does it need to play against people?                         | No. Two humans, or one person looking at lines.                                                 | No engine, no search, no evaluation. Move generation only has to be fast enough for one person's clicks and for the tests.   |
+| Will it run on a server, or one laptop?                      | One laptop, one window.                                                                         | Single process, single thread, stated.                                                                                       |
+
+Two answers decide the shape. "Every move, the FIDE rules" means the set
+of piece kinds is closed and well known, so a value with an `enum` is a
+fair model and a class per piece is not needed. "All the way to the
+start" means each move must leave behind enough to reverse it, including
+the castling rights and the en passant square, which nothing on the
+board shows.
+
+## Scope
+
+**Confirmed:**
+
+- The standard starting position, or any position given as FEN.
+- Every legal move: normal moves and captures, the pawn's double step,
+  castling on both sides, en passant, and promotion to any of the four
+  pieces.
+- Refusing a move with the rule it breaks, and changing nothing.
+- Check, checkmate, stalemate, and the fifty-move rule.
+- Undo to the start and redo, and FEN out at any time.
+
+**Assumed:**
+
+- Two players at one screen. Whoever types the move is the side to move.
+- Moves come in coordinate notation. A friendlier input (clicking, or
+  `Nf3`) can be built on top of the same `Game`.
+- The fifty-move rule ends the game by itself after 100 half-moves
+  without a capture or a pawn move. Under the FIDE rules a player must
+  claim this draw, and only the 75-move rule ends the game without a
+  claim; the club accepted the simpler rule for now.
+
+**Out of scope:**
+
+- Threefold repetition, and draws for insufficient material (a king
+  against a king, say). The [Exercise](#exercise) adds repetition.
+- Draw offers and resignation.
+- A computer opponent, analysis, and opening books.
+- Networked play, saving games to disk, and more than one game at a
+  time.
+
+## Requirements
+
+**Functional requirements.**
+
+- **FR-1 Positions.** The program can start from the standard position
+  or from a FEN string, and can write the current position as FEN. A
+  FEN that describes an impossible position is refused with a reason.
+- **FR-2 Legal moves.** The program knows every legal move in a
+  position, including castling, en passant, and promotion, and no move
+  that would leave the mover's own king attacked.
+- **FR-3 Refusals.** A move that is not legal is refused with the rule
+  it breaks, and the game is unchanged.
+- **FR-4 The end of the game.** The program detects checkmate (a win),
+  stalemate (a draw), and the fifty-move rule (a draw), and accepts no
+  move afterwards.
+- **FR-5 Take-backs.** Any number of moves can be taken back, back to
+  the start, and played again in order. A new move after a take-back
+  forgets the moves that were taken back.
+- **FR-6 Input.** Moves are typed in coordinate notation: two squares,
+  and a letter for a promotion. Anything else is refused with an
+  example of the format.
+
+**Non-functional requirements.**
+
+- **NFR-1 Correct by count.** The number of positions reachable in a
+  few moves from well-known test positions matches the published perft
+  counts.
+- **NFR-2 Testable without a screen.** The rules live in a library with
+  no input or output. The demo program is a thin layer over it.
+- **NFR-3 Positions are values.** A position can be copied and
+  compared, and owns nothing on the heap, so a test can save one and
+  check that undo gets back exactly the same thing.
+- **NFR-4 Single-threaded.** One game is used by one thread at a time.
+  This is stated in the code, not enforced.
+- **NFR-5 Fast enough for people and tests.** Finding the legal moves
+  of one position takes far less time than a person notices. As a
+  rough measure, counting the 197,281 positions four moves deep from
+  the start took 59 to 61 ms in three runs on one machine (g++ 11.4,
+  `-O2`, an AMD EPYC 7H12 server). That figure is specific to that
+  machine and is not a benchmark.
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Set up and read a position.**
+
+- **AC-1.1** The start position has every piece at home, White to move,
+  all four castling rights, and no en passant square.
+- **AC-1.2** FEN read and written again gives the same string, and a
+  FEN that is malformed or impossible is refused.
+- **AC-1.3** Coordinate notation is parsed (`e2e4`, `e7e8q`) and
+  anything else is refused.
+
+**UC-2 Move by the rules.**
+
+- **AC-2.1 to AC-2.4** Perft counts match the published counts for the
+  start position, Kiwipete, a rook-and-pawn endgame with en passant
+  pins, and two positions full of promotions.
+- **AC-2.5** Castling moves the king two squares and the rook to the
+  other side of it, on both sides.
+- **AC-2.6** Castling is refused once the king or that rook has moved,
+  or the rook was captured.
+- **AC-2.7** Castling is refused when a square between the king and
+  the rook is occupied.
+- **AC-2.8** Castling is refused out of check, through an attacked
+  square, or onto one.
+- **AC-2.9** En passant removes the pawn beside, not a pawn on the
+  square the capturer lands on.
+- **AC-2.10** En passant is allowed only on the move straight after
+  the double step.
+- **AC-2.11** En passant is refused when removing both pawns from a
+  rank would expose the king to a rook or queen on that rank.
+- **AC-2.12** A pawn promotes to the piece chosen, including a knight.
+- **AC-2.13** A promotion needs a letter, and only a promotion may have
+  one.
+
+**UC-3 Refuse a move.**
+
+- **AC-3.1** Each refusal names the rule broken.
+- **AC-3.2** A move that leaves the mover's king attacked is refused,
+  whether by a pin, a king step, or ignoring a check.
+- **AC-3.3** A refused move changes nothing.
+
+**UC-4 End the game.**
+
+- **AC-4.1** Scholar's mate is a win for White.
+- **AC-4.2** Fool's mate is a win for Black.
+- **AC-4.3** No legal move without check is stalemate (tested with a
+  well-known ten-move stalemate attributed to Sam Loyd).
+- **AC-4.4** After 100 half-moves without a capture or a pawn move the
+  game is drawn, unless the last move was mate.
+- **AC-4.5** No move is accepted once the game is over.
+- **AC-4.6** A check that can be answered is not mate.
+
+**UC-5 Take back and play again.**
+
+- **AC-5.1** Undo restores the exact position after every kind of
+  move.
+- **AC-5.2** Redo plays the move again; a new move forgets the moves
+  that could have been redone.
+- **AC-5.3** Undo and redo with nothing to do are refused.
+- **AC-5.4** Undoing a mate reopens the game.
+- **AC-5.5** In random games, undo and redo pass through exactly the
+  same positions as the game did.
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 One king each.** Every position has exactly one white and one
+  black king. Kept by `Position::from_fen`, which refuses anything
+  else, and by INV-2: a king is never left where it could be taken, so
+  no move ever captures one.
+- **INV-2 The side that just moved is not in check.** Kept by
+  `Position::legal_moves`, which tries every move on a copy and drops
+  the ones that leave the mover's king attacked, and by `from_fen`,
+  which refuses a position where the side not to move is in check.
+- **INV-3 Undo is exact.** `unmake(make(move))` gives back a position
+  equal, member by member, to the one before. Kept by `MoveRecord`,
+  which stores everything `make` changes that cannot be worked out
+  again.
+- **INV-4 Castling rights only shrink, and are true.** A castling right
+  is never gained back, and a right means the king and that rook are on
+  their home squares. Kept by `from_fen`, which checks the pieces, and
+  by `make`, which removes rights whenever a move starts or ends on a
+  king's or rook's home square.
+- **INV-5 An en passant square is fresh.** It is set only by a pawn's
+  double step, to the square the pawn passed over, and cleared by the
+  next move. Kept by `make`, and checked by `from_fen`.
+- **INV-6 A refused move changes nothing.** Kept by `Game::check`,
+  which is `const`, and by `Game::play`, which changes the position only
+  after `check` accepts.
+- **INV-7 The state matches the position.** `Game::state()` is always
+  what the rules say about the current position. Kept by
+  `update_state`, which runs after the constructor, after every move,
+  and after every undo.
+
+## Entities and relationships
+
+Start with the nouns in the request and the answers: a game, a board,
+pieces, squares, moves, the side to move, a take-back. Then ask which
+of them have an identity that matters over time, and which are only
+values. See [Entities, values, and services](/modeling/entities-values-services/).
+
+- **Square** is a value: a number from 0 to 63, with a file (a to h)
+  and a rank (1 to 8).
+- **Piece** is a value: a colour and a kind. Two white knights are
+  interchangeable. Nothing in the rules asks "which knight", only "a
+  knight on g1".
+- **Move** is a value: two squares, and a kind for a promotion.
+- **Position** is a value: the board, the side to move, the castling
+  rights, the en passant square, and two counters. It is everything the
+  rules need to know about "now". Two positions with the same contents
+  are the same position.
+- **MoveRecord** is a value: a move plus what it destroyed, so that it
+  can be reversed.
+- **Game** is the one entity. It has a history, it changes over time,
+  and it decides whether a request is allowed.
+
+<Diagram
+  id="chess-entities"
+  kind="flowchart"
+  caption="The entity sketch: one Game, made of values"
+  code={`flowchart LR
+  Game["Game (entity)"] -->|"current"| Position["Position (value)"]
+  Game -->|"history, oldest first"| Record["MoveRecord (value)"]
+  Game -->|"moves to play again"| Move["Move (value)"]
+  Position -->|"64 cells, each empty or one"| Piece["Piece (value): colour and kind"]
+  Position -->|"en passant square, if any"| Square["Square (value)"]
+  Record -->|"the move made"| Move
+  Record -->|"what it took, and from where"| Piece
+  Move -->|"from and to"| Square`}
+>
+A Game is the only entity. It holds the current Position, a history of
+MoveRecord values (oldest first), and a list of Move values that can be
+played again. A Position holds 64 cells, each empty or holding one
+Piece (a colour and a kind), and possibly an en passant Square. A
+MoveRecord holds the Move that was made and the Piece it captured, if
+any, with the square it stood on. A Move holds two Squares.
+</Diagram>
+
+Notice what is **not** an entity: the pieces. A beginner's first sketch
+often gives each piece an object with an identity, a position, and a
+`move` method. The rules never need that identity, and the
+[Pieces: enum, hierarchy, or variant?](#pieces-enum-hierarchy-or-variant)
+section shows what it costs.
+
+<Diagram
+  id="chess-classes"
+  kind="uml-class"
+  caption="Classes in step 1. Filled diamond: owns by value"
+  code={`classDiagram
+  class Game {
+    -Position position_
+    -vector~MoveRecord~ history_
+    -vector~Move~ redo_
+    -GameState state_
+    +check(move) Verdict
+    +play(move) Verdict
+    +undo() Verdict
+    +redo() Verdict
+    +legal_moves() vector~Move~
+    +state() GameState
+  }
+  class Position {
+    -optional~Piece~ board_[64]
+    -Color to_move_
+    -CastlingRights castling_
+    -optional~Square~ en_passant_
+    -int halfmove_clock_
+    -int fullmove_number_
+    +start()$ Position
+    +from_fen(text)$ Position
+    +to_fen() string
+    +pseudo_legal_moves() vector~Move~
+    +legal_moves() vector~Move~
+    +is_legal(move) bool
+    +in_check(color) bool
+    +make(move) MoveRecord
+    +unmake(record)
+  }
+  class MoveRecord {
+    +Move move
+    +MoveKind kind
+    +Piece moved
+    +optional~Piece~ captured
+    +Square captured_on
+    +CastlingRights castling_before
+    +optional~Square~ en_passant_before
+    +int halfmove_clock_before
+  }
+  class Move {
+    +Square from
+    +Square to
+    +optional~Kind~ promotion
+  }
+  class Piece {
+    +Color color
+    +Kind kind
+  }
+  class Verdict {
+    +Refusal refusal
+    +string text
+    +accepted() bool
+  }
+  Game *-- Position
+  Game *-- MoveRecord : history
+  Position *-- Piece : 64 cells
+  MoveRecord *-- Move
+  Game ..> Verdict : returns`}
+>
+Game owns, by value, a Position, a vector of MoveRecord values (the
+history), a vector of Move values (the moves that can be redone), and a
+GameState. It offers check, play, undo, redo, legal_moves, and state;
+check, play, undo, and redo return a Verdict, which holds a Refusal and
+a text and says whether the request was accepted. Position owns 64
+optional Piece cells, the side to move, the castling rights, an
+optional en passant square, the half-move clock, and the move number.
+It offers start and from_fen (both static), to_fen, pseudo_legal_moves,
+legal_moves, is_legal, in_check, make (which returns a MoveRecord), and
+unmake. MoveRecord holds the Move, its MoveKind, the piece that moved,
+the captured piece if any and the square it stood on, and the castling
+rights, en passant square, and half-move clock from before the move.
+Move holds two squares and an optional promotion kind. Piece holds a
+colour and a kind.
+</Diagram>
+
+Ownership is the simplest it can be: everything is held by value.
+There is no pointer, no `new`, and no shared state anywhere in step 1.
+A `Game` can be copied, and the copy is a separate game. A `Position`
+is 792 bytes (measured with g++ 11.4; the exact size depends on the
+compiler) and copying it is a `memcpy`-sized job, which matters in a
+moment, when legality is tested on copies.
+
+## Class design
+
+The code is in `examples/case-studies/chess/step-1`. Each block below
+comes from it, and the text after each block explains what to notice.
+
+### Squares and pieces
+
+<CodeFromExample example="case-studies/chess" file="step-1/square.hpp" region="square" />
+
+A `Square` is an index from 0 to 63, `rank * 8 + file`, so a1 is 0, h1
+is 7, a2 is 8, and h8 is 63. The square e5 is file 4, rank 4, so it is
+36. A plain number makes the board an ordinary array, and moving "one
+rank up" is adding 8. The `file()` and `rank()` helpers keep that
+arithmetic in one place, so the rest of the code says what it means.
+
+<CodeFromExample example="case-studies/chess" file="step-1/piece.hpp" region="piece" />
+
+A piece is two small enums. `Kind` is a **closed** set: chess has had
+these six kinds for centuries, and a club program will not grow a
+seventh. The comment in the code gives the reasoning, and the
+[Pieces: enum, hierarchy, or variant?](#pieces-enum-hierarchy-or-variant)
+section compares the alternatives. `Piece` compares with `==`, which
+the castling code uses to ask "is that cell my rook?".
+
+### Moves and coordinate notation
+
+<CodeFromExample example="case-studies/chess" file="step-1/move.hpp" region="move" />
+
+A `Move` is only a request: two squares and a promotion kind. It does
+not say whether it is legal, and it does not know what is on the
+board. That is deliberate. The same `Move` value comes from the parser,
+from the move generator, and from the redo list, and only the position
+can decide what it means.
+
+<div data-pagefind-ignore>
+
+<CodeFromExample example="case-studies/chess" file="step-1/move.hpp" region="parse-move" />
+
+</div>
+
+`parse_move` returns `std::optional<Move>`: either a move or nothing,
+with no exception. Bad typing is an ordinary event at a keyboard, not
+an error in the program. It checks only the shape (two squares on the
+board, and at most one promotion letter from `qrbn`); whether the move is
+allowed is a question for `Game::check`. So `e2e4q` parses, because
+its shape is right, and `check` then refuses it with "only a pawn
+reaching the last rank can promote". `check` also refuses a `Move`
+built in code with a king or pawn as the promotion, which the parser
+can never produce.
+
+### The position
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.hpp" region="position" />
+
+The board is `std::array<std::optional<Piece>, 64>`: 64 cells, each
+empty (`std::nullopt`) or holding a piece. The array lives inside the
+`Position` object, so a copy of a position is a copy of the board, and
+nothing points anywhere else. See
+[Value and reference semantics](/cpp/value-and-reference-semantics/)
+for why that matters.
+
+The rest of the members are the facts the board cannot show:
+
+| Member             | Why the board alone is not enough                                                                 |
+| ------------------ | ------------------------------------------------------------------------------------------------- |
+| `to_move_`         | The same arrangement of pieces is a different position with the other side to move.               |
+| `castling_`        | A king and rook at home may have moved away and back, which takes the right away for good.         |
+| `en_passant_`      | A pawn beside an enemy pawn may capture it en passant only straight after that pawn's double step. |
+| `halfmove_clock_`  | The fifty-move rule counts half-moves since the last capture or pawn move.                         |
+| `fullmove_number_` | FEN and, later, PGN number the moves.                                                             |
+
+These are exactly the six fields of a FEN string, which is no
+accident: FEN was designed to hold everything needed to continue a game
+from a position, apart from the history needed for repetition.
+
+`Position` declares a defaulted `operator==`, so two positions compare
+member by member. The tests lean on this: "undo restores the position"
+becomes one comparison.
+
+<div data-pagefind-ignore>
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="from-fen" />
+
+</div>
+
+`from_fen` throws `std::invalid_argument` with a reason, because a bad
+FEN is a programming or data error, found once when a puzzle is
+loaded, not a move typed at the keyboard. It checks more than the
+format. A position with two white kings, a pawn on the first or last
+rank, a castling right without the king and rook at home, an en
+passant square with no pawn that just made a double step, or the side
+**not** to move in check, cannot happen in a game, and accepting it
+would break INV-1, INV-2, INV-4, or INV-5 for every function after it.
+See [Errors and contracts](/cpp/errors-and-contracts/) for when to
+throw and when to return.
+
+### Generating moves
+
+Move generation has two stages. The first finds **pseudo-legal** moves:
+moves that follow how each piece moves, ignoring whether the mover's
+own king ends up attacked. The second keeps the **legal** ones.
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="attacked" />
+
+`attacked(square, by)` answers "could a piece of colour `by` capture on
+this square?". It looks outwards from the square: along the diagonals
+for a bishop or queen, along files and ranks for a rook or queen, a
+knight's jump away, one step for a king, and the two squares a pawn
+would capture from. Looking outwards from one square is cheaper than
+generating every enemy move, and it is the question that check,
+castling, and legality all ask.
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="pawn-moves" />
+
+Pawns have the most rules of any piece: one step forward onto an empty
+square, two from the home rank if both squares are empty, diagonal
+captures, en passant onto the stored square, and four promotion moves
+instead of one when the pawn reaches the last rank. The generator
+emits a promotion as four separate moves (queen, rook, bishop, knight),
+so perft counts and the legal move list see four choices, as the rules
+do.
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="castling" />
+
+The generator offers castling only when every condition that can be
+seen **before** the move holds: the king on its home square and not in
+check, the right still held, that rook on its corner, the squares
+between empty, and the square the king crosses not attacked. The last
+condition, that the king does not **land** on an attacked square, is
+left to the legality test, which checks every move the same way.
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="legal-moves" />
+
+This is the whole legality rule in six lines: copy the position, make
+the move on the copy, and keep the move if the mover's king is not
+attacked afterwards. One test covers every way a move can be illegal
+because of the king: a pinned piece that moves off the line, a king
+that steps onto an attacked square, a move that ignores a check, a
+castling king that lands on an attacked square, and the rare en
+passant capture that removes two pawns from one rank and opens it to a
+rook. There is no separate pin-finding code to get wrong.
+
+<Walkthrough title="What trying each move on a copy costs">
+
+Take the position after scholar's mate, with Black to move (the step 1
+demo reaches it). These numbers come from running the step 1 code on
+it for this page:
+
+| Step                             | Value                                                              |
+| -------------------------------- | ------------------------------------------------------------------ |
+| Pseudo-legal moves for Black     | 30                                                                 |
+| Copies of the position made      | 30, one per candidate, about 792 bytes each                        |
+| Of those, the king is not attacked | 0, so `legal_moves()` is empty                                   |
+| King moves among the 30          | `e8e7` (onto a square the queen attacks) and `e8f7` (taking the queen, but the bishop on c4 guards f7) |
+| What `update_state` concludes    | no legal move, and Black is in check: checkmate, White wins        |
+
+The copy costs one 792-byte copy and one `make` per candidate, then
+one `attacked` look from the king. For one position that is
+microseconds. The same approach counted the 197,281 positions four
+moves deep from the start in about 60 ms at `-O2`, and about 700 ms
+at `-O0` (three runs each on one server, g++ 11.4; other machines will
+differ). People type one move every few seconds, and the perft tests
+reach about 426,000 leaf positions in each test program, so this is
+fast enough by a wide margin.
+
+When would it not be? A chess **engine** searches millions of positions
+per second, and there the copy, and the vector each `legal_moves` call
+allocates, would matter. Engines make and unmake in place, track pins
+directly, and use bitboards (64-bit masks) instead of an array of
+cells. That is a different program with a different main requirement.
+For this one, the simplest rule that is obviously right wins.
+
+</Walkthrough>
+
+### Making and unmaking a move
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.hpp" region="move-record" />
+
+A `MoveRecord` holds what `make` cannot work out again afterwards. The
+move itself says where the piece went. The record adds the kind of
+move, the piece that moved (a pawn, even if a queen now stands there),
+the captured piece and the square it stood on (which differs from the
+move's target for en passant), and the castling rights, en passant
+square, and half-move clock from before. The move number and the side
+to move are not stored: undoing a move by `moved.color` tells both.
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="make" />
+
+`make` fills the record **first**, while the old values are still
+there, then changes the position. Castling is recognised as "a king
+moving two files", en passant as "a pawn moving sideways onto an empty
+square", and promotion by the move's letter. The rook's hop for
+castling comes from `castling_rook`, one small function shared with
+`unmake`.
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="unmake" />
+
+`unmake` is `make` backwards, using only the record: the piece goes
+back as the piece that moved, the target empties, the captured piece
+(or `std::nullopt`) goes back to `captured_on`, the rook hops back,
+and the three stored facts are put back as they were.
+
+<Walkthrough title="The demo's en passant, e5d6, through make and unmake">
+
+The step 1 demo starts its special moves from
+`r3k2r/1P6/8/3pP3/8/8/8/R3K2R w KQkq d6 0 1`: Black's pawn has just
+gone from d7 to d5, past d6, and White's pawn stands on e5. These
+values come from running the step 1 code on this move for this page.
+
+| Step in `make`                        | Value                                                                  |
+| ------------------------------------- | ---------------------------------------------------------------------- |
+| `record.moved`                        | white pawn                                                             |
+| `record.captured` at first            | `at(d6)`: empty                                                        |
+| `file_change`                         | 3 minus 4 = -1, a pawn moving sideways onto an empty square            |
+| `record.kind`                         | `MoveKind::en_passant`                                                 |
+| `record.captured_on`                  | file of d6, rank of e5: d5 (square 35)                                 |
+| `record.captured`                     | the black pawn on d5                                                   |
+| `castling_before`, `en_passant_before`, `halfmove_clock_before` | KQkq, d6, 0                                  |
+| Cells changed                         | d5 emptied, d6 gets the white pawn, e5 emptied                         |
+| After                                 | en passant square cleared; half-move clock 0 (a pawn moved); Black to move |
+| FEN after                             | `r3k2r/1P6/3P4/8/8/8/8/R3K2R b KQkq - 0 1`                             |
+
+`unmake` with this record puts White to move again, puts the white
+pawn back on e5, empties d6, puts the black pawn back on d5, and
+restores KQkq, d6, and 0. The result compares equal to the starting
+position with `==`. A record that kept only "from e5 to d6" could not
+have done this: nothing in those two squares says that a pawn on d5
+disappeared.
+
+</Walkthrough>
+
+### The game
+
+<CodeFromExample example="case-studies/chess" file="step-1/game.hpp" region="game-state" />
+
+<CodeFromExample example="case-studies/chess" file="step-1/game.hpp" region="refusal" />
+
+`GameState` is the result so far, and `Refusal` is one value per rule a
+request can break. A test checks the enum value (`Refusal::castle_through_check`),
+and a person reads the text that comes with it. The two are separate
+so that a test does not break when the wording improves, and so that a
+caller (a future clickable board, say) can react to the kind of refusal
+without parsing English.
+
+<CodeFromExample example="case-studies/chess" file="step-1/game.hpp" region="game" />
+
+`Game` is the only class with a rule about **requests** rather than
+positions: whose turn it is, whether the game is over, and what a
+take-back means. It holds the position, the history of records, and
+the moves that can be redone.
+
+<div data-pagefind-ignore>
+
+<CodeFromExample example="case-studies/chess" file="step-1/game.cpp" region="check" />
+
+</div>
+
+`check` is `const`, so it cannot change the game, and its order is the
+order a person would want to hear about mistakes: the game is over;
+there is nothing on that square; it is not your piece; then each
+castling condition by name; then "that piece cannot move like that";
+then the promotion letter; and last, "that would leave your king in
+check". Each step is a cheap test, and only the last one uses the copy.
+
+Castling gets its own refusals **before** the general test because
+"the king or that rook has moved" teaches a club player something that
+"a king cannot move from e1 to g1" does not. Those tests repeat what
+the generator checks, on purpose: the generator decides **whether**,
+`check` explains **why not**, and AC-2.6 to AC-2.8 test both together.
+
+<Walkthrough title="Where check stops each refusal in the step 1 demo">
+
+The demo's refusals, and the line of `check` (or `play`) that stops
+each one. The texts are from `expected_output.txt`.
+
+| Request                     | Position                      | Stopped by                                                  | Refusal and text                                                       |
+| --------------------------- | ----------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `"e2x4"`                    | start                         | `parse_move` returns nothing, in `play(string_view)`         | `bad_notation`: "give two squares such as e2e4, …"                     |
+| `e7e5`                      | start                         | the piece on e7 is Black's and White is to move             | `not_your_piece`: "it is White's turn"                                 |
+| `e2e5`                      | start                         | no pseudo-legal move goes from e2 to e5                     | `illegal_for_piece`: "a pawn cannot move from e2 to e5 here"           |
+| `g1g3`                      | start                         | no pseudo-legal move goes from g1 to g3                     | `illegal_for_piece`: "a knight cannot move from g1 to g3 here"         |
+| `e1g1`                      | start                         | castling: the right is held, but f1 is the first square between and is occupied | `castle_path_blocked`: "f1 is between the king and the rook and is not empty" |
+| `e8c8`                      | after `e5d6`                  | castling passes every early test (d8 is not attacked), the generator offers it, and the copy finds c8 attacked by the pawn on b7 | `leaves_king_in_check`: "the king would land on c8, which is attacked" |
+| `b7b8`                      | after `e8g8`                  | a pawn reaching the last rank with no letter                 | `promotion_required`                                                   |
+
+In every row, the position afterwards is the position before:
+`check` is `const` and `play` returns as soon as `check` refuses.
+
+</Walkthrough>
+
+<div data-pagefind-ignore>
+
+<CodeFromExample example="case-studies/chess" file="step-1/game.cpp" region="play" />
+
+</div>
+
+`play` is three steps: check, apply, forget the redo list. Forgetting
+the redo list is FR-5: once a player takes a move back and plays a
+different one, the old line is a different game.
+
+<CodeFromExample example="case-studies/chess" file="step-1/game.cpp" region="undo" />
+
+`undo` pops the last record, unmakes it, and pushes its move onto the
+redo list. `redo` plays that move again through `apply`, without
+`check`: the move was legal in exactly this position a moment ago, and
+INV-3 says the position is exactly the same. Both call `update_state`,
+so undoing a mate reopens the game (AC-5.4).
+
+<CodeFromExample example="case-studies/chess" file="step-1/game.cpp" region="update-state" />
+
+The order of tests encodes a rule: a move that mates on the hundredth
+half-move is still mate. So "no legal move" comes first, and the
+fifty-move count last.
+
+### The state of the game
+
+<Diagram
+  id="chess-game-state"
+  kind="state"
+  caption="GameState in step 1, and what moves it"
+  code={`stateDiagram-v2
+  [*] --> in_progress : start, or a FEN with a legal move
+  in_progress --> white_wins : Black to move, in check, no legal move
+  in_progress --> black_wins : White to move, in check, no legal move
+  in_progress --> draw_by_stalemate : not in check, no legal move
+  in_progress --> draw_by_fifty_moves : 100 half-moves, no capture or pawn move
+  white_wins --> in_progress : undo
+  black_wins --> in_progress : undo
+  draw_by_stalemate --> in_progress : undo
+  draw_by_fifty_moves --> in_progress : undo
+  in_progress --> in_progress : a move, undo, or redo that ends nothing`}
+>
+The game starts in progress (or already over, if a FEN with no legal
+move is loaded; update_state runs in the constructor). From in
+progress: if the side to move has no legal move and is in check, the
+other side wins (white wins when Black is mated, black wins when White
+is mated); with no legal move and no check, the game is drawn by
+stalemate; with 100 half-moves since the last capture or pawn move, it
+is drawn by the fifty-move rule. Every ending goes back to in progress
+on undo. A move, undo, or redo that ends nothing stays in progress. No
+move is accepted in any ending.
+</Diagram>
+
+`GameState` is an `enum`, not a set of state classes. The states hold
+no data of their own and behave the same way (each refuses moves and
+allows undo), so the
+<GlossaryTerm id="state-pattern">State pattern</GlossaryTerm> would add
+six classes to say what one `if` says. Compare the ATM case study,
+where each state holds different data and a variant earns its place;
+[State machines](/advanced/state-machines/) covers both.
+
+### Where each rule lives
+
+| Rule                                      | Where it is decided                                  |
+| ----------------------------------------- | ---------------------------------------------------- |
+| How each piece moves                      | `Position::pseudo_legal_moves` and its helpers       |
+| Is a square attacked                      | `Position::attacked`                                 |
+| A move may not leave the own king attacked | `Position::legal_moves` and `is_legal`, on a copy   |
+| Castling conditions                       | `add_castling` (whether); `Game::check` (why not)    |
+| En passant and promotion effects          | `Position::make`                                     |
+| Castling rights lost                      | `lose_rights`, called by `make`                      |
+| Whose turn it is, and the game is over    | `Game::check`                                        |
+| Checkmate, stalemate, fifty moves         | `Game::update_state`                                 |
+| What undo restores                        | `MoveRecord`, filled by `make`, used by `unmake`     |
+| A new move forgets the redo list          | `Game::play`                                         |
+| A position chess can reach                | `Position::from_fen`                                 |
+
+### Verification trace
+
+Take the last move of the scholar's mate in the step 1 demo: White's
+queen takes on f7. These values come from running the step 1 code on
+this position for this page.
+
+<Diagram
+  id="chess-mate-sequence"
+  kind="sequence"
+  caption='play("h5f7") in the step 1 demo, ending in checkmate'
+  code={`sequenceDiagram
+  participant Demo
+  participant Game
+  participant Position
+  participant Copy as Position copy
+  Demo->>Game: play("h5f7")
+  Game->>Game: parse_move gives h5 to f7
+  Game->>Position: at(h5), to_move()
+  Position-->>Game: white queen, White
+  Game->>Position: pseudo_legal_moves()
+  Position-->>Game: 43 moves, h5f7 among them
+  Game->>Position: is_legal(h5f7)
+  Position->>Copy: copy, make(h5f7), in_check(White)?
+  Copy-->>Position: no
+  Position-->>Game: legal
+  Game->>Position: make(h5f7)
+  Position-->>Game: MoveRecord (took a pawn on f7, clock was 4)
+  Game->>Game: history_.push_back(record)
+  Game->>Position: legal_moves() for Black
+  Position->>Copy: 30 copies, each make, in_check(Black)?
+  Copy-->>Position: yes, all 30
+  Position-->>Game: no legal move
+  Game->>Position: in_check(Black)?
+  Position-->>Game: yes
+  Game->>Game: state_ = white_wins, redo_.clear()
+  Game-->>Demo: accepted, "played h5f7: checkmate, White wins"`}
+>
+The demo calls play with "h5f7". Game parses it into a move from h5 to
+f7, asks the position what stands on h5 (a white queen) and whose turn
+it is (White's), and asks for the pseudo-legal moves (43, including
+h5f7). It asks whether h5f7 is legal; the position makes the move on a
+copy and finds White's king not attacked. Game then makes the move on
+the real position, which returns a MoveRecord saying a black pawn was
+taken on f7 and the half-move clock had been 4, and pushes it onto the
+history. To update the state, Game asks for Black's legal moves; the
+position tries all 30 pseudo-legal moves on copies, and in every one
+Black's king is attacked. With no legal move and Black in check, the
+state becomes white wins. The redo list is cleared, and the demo is
+told "played h5f7: checkmate, White wins".
+</Diagram>
+
+1. **Parse.** `"h5f7"` becomes `Move{h5, f7, nullopt}`.
+2. **Check.** The game is in progress, h5 holds a white queen, and it
+   is White's turn. The move is not castling. It is among White's 43
+   pseudo-legal moves, it is not a promotion, and on a copy White's
+   king on e1 is not attacked afterwards.
+3. **Make.** The record stores the queen as `moved`, the black pawn as
+   `captured` on f7, `KQkq`, no en passant square, and a half-move
+   clock of 4 (`Bc4`, `Nc6`, `Qh5`, and `Nf6` since the last pawn
+   move). The clock becomes 0, because this is a
+   capture. The move number stays 4, because White moved.
+4. **Update.** Black has 30 pseudo-legal moves and 0 legal ones, and
+   is in check: `white_wins`.
+5. **Afterwards.** `a7a6` is refused with "the game is over
+   (checkmate, White wins)", and `undo` gives back the position with a
+   pawn on f7, a clock of 4, and the game in progress, which is what
+   the demo prints next.
+
+## Architecture and patterns
+
+### Pieces: enum, hierarchy, or variant?
+
+This is the question most chess designs in interviews start with, and
+the one where a pattern is most often forced onto the problem.
+
+<Callout kind="bad-solution" title="A class per piece that checks its own moves">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: each piece checks its own move, and sees only two squares.
+class PieceObject {
+public:
+    virtual ~PieceObject() = default;  // deleted through a base pointer, so virtual
+    // Only the from-square and the to-square come in. No board, so no
+    // way to see a piece in the way, a king left in check, or an en
+    // passant square.
+    [[nodiscard]] virtual bool can_move(Square from, Square to) const = 0;
+};
+
+class Rook : public PieceObject {
+public:
+    [[nodiscard]] bool can_move(Square from, Square to) const override {
+        // Along a file or a rank, and not standing still. Says yes to a1a8
+        // even with a pawn on a2, because the rook cannot see a2.
+        return from != to && (from.file() == to.file() || from.rank() == to.rank());
+    }
+};
+
+class Pawn : public PieceObject {
+public:
+    explicit Pawn(Color color) : color_(color) {}
+    [[nodiscard]] bool can_move(Square from, Square to) const override {
+        const int ahead = color_ == Color::white ? 1 : -1;  // White moves up the ranks
+        // One square straight ahead. Whether that square is empty, the
+        // double step, captures, en passant, and promotion all need
+        // something this object does not have.
+        return to.file() == from.file() && to.rank() == from.rank() + ahead;
+    }
+
+private:
+    Color color_;
+};
+
+// The board then owns one heap object per piece, through a base pointer.
+using Board = std::array<std::unique_ptr<PieceObject>, 64>;
+```
+
+It looks object-oriented, and it is the shape the club's free program
+probably had. Each piece "knows how it moves", but the rules of chess
+are not about one piece. A rook's move depends on the squares between;
+a pawn's depends on what stands diagonally ahead and on the last move;
+**every** piece's move depends on where its own king is and what
+attacks it. None of that is in `from` and `to`. The pinned bishop from
+the request passes `can_move` because a bishop moving diagonally is
+fine, as far as a bishop can tell.
+
+The usual repair, passing the board into `can_move`, removes the reason
+for the hierarchy: each override then reads the whole board, and check
+still has to be tested after the move by something that sees both
+kings. The board also stops being a value. Copying it needs a virtual
+`clone` for each piece, and comparing two boards needs another virtual
+function. Trying a move on a copy, the simple legality rule on this
+page, becomes up to 32 heap allocations.
+
+</Callout>
+
+<Callout kind="good-solution" title="A small value with a closed enum, and the rules in the position">
+
+`Piece` is a colour and a `Kind`. The rules that depend on the kind
+live in `Position`, in one function per kind of movement (pawn pushes,
+knight jumps, sliding along lines, king steps, castling), and each
+sees the whole board. Copying a cell copies 12 bytes (an
+`std::optional<Piece>` with g++ 11.4), and a whole position copies with
+no allocation.
+
+The cost is real: adding a seventh kind of piece means visiting every
+`switch` on `Kind`. With `-Wall`, GCC and Clang warn about a `switch`
+on an enum that misses a value and has no `default`, so the compiler
+finds those places. For standard chess that cost is never paid.
+
+</Callout>
+
+A `std::variant` is the third option, and it is worth seeing, because it
+is the right choice in a nearby problem.
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// One empty struct per kind of piece, and a variant that holds one of them.
+struct Pawn {};
+struct Knight {};
+struct Bishop {};
+struct Rook {};
+struct Queen {};
+struct King {};
+using KindOf = std::variant<Pawn, Knight, Bishop, Rook, Queen, King>;
+
+// std::visit calls the lambda with whichever struct the variant holds. The
+// `if constexpr` tests are decided by the compiler for each type.
+int points_of(const KindOf& kind) {
+    return std::visit(
+        [](const auto& piece) {
+            using P = std::decay_t<decltype(piece)>;  // the struct's type, without const&
+            if constexpr (std::is_same_v<P, Knight> || std::is_same_v<P, Bishop>) return 3;
+            else if constexpr (std::is_same_v<P, Rook>) return 5;
+            else if constexpr (std::is_same_v<P, Queen>) return 9;
+            else if constexpr (std::is_same_v<P, King>) return 0;  // never traded
+            else return 1;  // only Pawn is left
+        },
+        kind);
+}
+```
+
+With empty structs, this is an `enum` with more ceremony: every
+question about a piece becomes a visit. The variant pays off when the
+alternatives carry **different data**. In chess they do not: a knight
+and a rook need exactly the same facts, a colour and a square. In the
+[ATM case study](/case-studies/atm/), the session states do carry
+different data (a card, a bank session, an amount), and there a variant
+is the better fit. See
+[Templates and polymorphism](/cpp/templates-and-polymorphism/) and
+[Inheritance and interfaces](/cpp/inheritance-and-interfaces/).
+
+<Callout kind="trade-off" title="Which model fits when">
+
+| Question                                   | `enum` kind in a value                       | Class hierarchy, virtual moves                               | `std::variant` of kinds                                 |
+| ------------------------------------------ | -------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------- |
+| Add a new kind of piece                    | edit each `switch`; the compiler warns       | add one class                                                | add one type; a visit with one overload per type stops compiling until handled, but a catch-all (such as the `else` in `points_of`) silently accepts it |
+| Add a new question (a letter, a value)     | add one function                             | add a virtual function to every class                        | add one visit                                           |
+| Kinds carry different data                 | no                                           | yes                                                          | yes                                                     |
+| Copy and compare a board                   | free, defaulted                              | needs `clone` and a virtual compare; heap per piece          | free, defaulted                                         |
+| Move rules that need the whole board       | natural: they live in the position           | the board must be passed in, which undoes the encapsulation  | the board must be passed into every visit               |
+| A good fit when                            | the set is closed and every kind has the same data (standard chess) | the set is open: fairy pieces loaded from plug-ins, each with its own movement | the set is closed and each kind has its own data |
+
+A chess variant site with dozens of invented pieces might honestly
+choose the hierarchy, with each piece generating its **pseudo-legal**
+moves from a `const Position&`. Even there, "does this leave my king
+in check" stays in the position, because it is about two pieces, not
+one. See [Pattern or not?](/patterns/pattern-or-not/).
+
+</Callout>
+
+### Legal means legal after the move
+
+<Callout kind="bad-solution" title="Check that the king is safe now">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: asks whether the king is safe BEFORE the move, not after it.
+bool legal_if_safe_now(const Position& position, const Move& move) {
+    const std::vector<Move> moves = position.pseudo_legal_moves();
+    // std::find walks the vector; end() means "not found".
+    const bool pseudo_legal = std::find(moves.begin(), moves.end(), move) != moves.end();
+    // The mistake: this looks at the position as it is now. A pinned piece
+    // may still move away (the king is not attacked yet), the king may step
+    // onto an attacked square, and once in check, no move at all passes.
+    return pseudo_legal && !position.in_check(position.to_move());
+}
+```
+
+This sketch was compiled against the step 1 headers and run on three
+positions for this page:
+
+- In `4k3/4r3/8/8/8/8/4B3/4K3 w`, the white bishop on e2 is pinned by
+  the rook on e7. The sketch accepts `e2d3`, which exposes the king.
+- In `4k3/8/8/8/8/8/7r/4K3 w`, the black rook on h2 controls the
+  second rank. The sketch accepts `e1e2`; the real `is_legal` refuses it.
+- In `4k3/8/8/8/8/8/8/r3K2N w`, White is in check from the rook on a1.
+  The sketch accepts **none** of White's moves; the real code finds 3
+  legal moves (the king steps off the rank).
+
+</Callout>
+
+<Callout kind="good-solution" title="Make the move on a copy, then ask">
+
+`legal_moves` asks the question after the move, on a copy, so every
+case above is the same case: is the mover's king attacked in the
+position that results? It needs no list of pins and no special code
+for checks. AC-3.2 tests a pin, a king step, and an ignored check, and
+AC-2.11 tests the en passant case that removes two pawns from one rank.
+
+</Callout>
+
+### What undo has to remember
+
+<Callout kind="bad-solution" title="An undo record with only the two squares">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: an undo record that keeps only the two squares.
+struct ThinRecord {
+    Square from;
+    Square to;
+};
+
+using Cells = std::array<std::optional<Piece>, 64>;  // the board, as in Position
+
+void undo_thin(Cells& board, const ThinRecord& record) {
+    // static_cast<std::size_t>: an array index has no sign, Square's has one.
+    auto& from = board[static_cast<std::size_t>(record.from.index)];
+    auto& to = board[static_cast<std::size_t>(record.to.index)];
+    from = to;   // the piece goes back: a promoted queen goes back as a queen
+    to.reset();  // and a captured piece is simply gone
+    // Not restored: the rook of a castling move, the pawn taken en passant
+    // (it stood on another square), the castling rights, the en passant
+    // square, and the half-move clock. None of them is in the record.
+}
+```
+
+Every bug in this sketch is a fact the board does not show. A capture
+destroys the captured piece, so it must be stored. A promotion changes
+the piece, so the original must be stored. En passant captures on a
+different square from the one moved to. Castling moves two pieces.
+And the castling rights, the en passant square, and the half-move
+clock cannot be worked out from the position afterwards: a king on e1
+may or may not have moved before.
+
+</Callout>
+
+<Callout kind="good-solution" title="A record that holds everything the move destroyed">
+
+`MoveRecord` stores the move and each fact `make` overwrites. AC-5.1
+undoes every kind of move and compares the whole position with `==`,
+and AC-5.5 does it for every move of 20 random games. The comparison
+is what makes the test strong: a forgotten field is a failed test, not
+a subtle bug three moves later.
+
+</Callout>
+
+### The Command idea, without a Command class
+
+The [Command pattern](/patterns/command/) turns a request into an
+object that can be stored, executed, and undone. `MoveRecord` is that
+idea: a stored request (the move) with what it needs to reverse it.
+What is missing is the class hierarchy, a `Command` base with virtual
+`execute` and `undo`, and nothing here needs it. Every undoable action
+in this program is a move, and every move is reversed by the same
+`unmake`. A base class with one subclass is indirection with no
+choice behind it.
+
+<Callout kind="trade-off" title="When a Command class would earn its place">
+
+A hierarchy of commands pays off when the undo stack holds **different
+kinds** of action, each reversed differently. A chess program would
+get there if the club asked for an analysis board where people also
+add comments, draw arrows, set up pieces by hand, and adjust a clock,
+all on one undo stack. Then `MoveCommand`, `CommentCommand`, and
+`PlacePieceCommand` behind one interface would let the stack treat them
+alike. It would also pay off if commands had to be queued, sent over a
+network, or logged and replayed by code that should not know what each
+one does.
+
+The other classic choice is the [Memento](/patterns/memento/): store a
+copy of the whole `Position` before each move and restore it on undo.
+It is simpler and also correct, and here it is cheap: 792 bytes per
+move against 60 for a `MoveRecord` (both measured with g++ 11.4), so a
+200-move game is about 155 KB against 12 KB. The record was chosen
+because `make` and `unmake` are needed anyway, by perft, which walks
+hundreds of thousands of positions in place, and because the history of records is
+also the list of moves that PGN export needs in step 2. A snapshot
+history would be a fine answer in an interview, if you say why.
+
+</Callout>
+
+### Refusals are values, not exceptions
+
+An illegal move is the most ordinary thing that can happen at a chess
+board, so `Game::play` returns a `Verdict` instead of throwing. A
+`bool` would lose the reason, and an exception would make a mistyped
+square look like a broken program. The `Refusal` enum gives tests and
+callers something exact to compare, and the text gives a person
+something to read. `Position::from_fen` does throw, because a broken
+FEN is bad data, found once, and an object that refuses to exist is
+better than a position that breaks the invariants.
+
+### What is not here, and why
+
+- **No `Board` class apart from `Position`.** A board without the side
+  to move, the castling rights, and the en passant square cannot answer
+  any rule question, so it would only be passed around next to the
+  rest.
+- **No piece objects, no identity for pieces.** See above.
+- **No bitboards and no incremental attack tables.** They make an engine
+  fast and a teaching example hard to check. NFR-5 is met without them.
+- **No observer or event for a screen.** The demo prints after each
+  call; a UI can do the same. Add one when something needs to react to
+  a game it did not call.
+- **No threefold repetition and no insufficient-material draw.** Both
+  were out of scope. Repetition needs the history of positions, which
+  the [Exercise](#exercise) adds.
+
+## Building it step by step
+
+The order the code was written in, each stage tested before the next:
+
+1. `Square`, `Piece`, `Move`, and `parse_move`, with their tests
+   (AC-1.3).
+2. `Position` with FEN in and out (AC-1.1, AC-1.2). Every later test
+   sets up positions with FEN, so this came first.
+3. `attacked` and the pseudo-legal generator, then `legal_moves` on a
+   copy, then `make` and `unmake` with the record.
+4. `perft`, checked against the published counts (AC-2.1 to AC-2.4).
+   This is where move-generation bugs show up, and why perft came
+   before the game.
+5. `Game`: `check` with every refusal, `play`, and `update_state`
+   (UC-3, UC-4).
+6. Undo and redo, and the random test (UC-5).
+7. The demo, a thin `main` that only calls `Game`.
+
+## Scenarios
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/chess" file="step-1/main.cpp" region="demo" />
+
+<div data-pagefind-ignore>
+
+<ExampleOutput example="case-studies/chess" file="step-1/expected_output.txt" />
+
+</div>
+
+Reading the output:
+
+- **Refused requests.** A typing mistake that never reaches `check`,
+  then four requests that `check` stops: a piece of the wrong side, a
+  pawn and a knight asked to move in ways they cannot, and a castling
+  with a piece in the way. Each text names the squares and the rule.
+- **Scholar's mate.** Seven accepted moves; the seventh ends the game,
+  and the eighth request is refused because the game is over. The
+  board is printed from White's side.
+- **Undo and redo.** Undoing the mate reopens the game, redoing it ends
+  it again, and a second redo has nothing to play.
+- **Special moves.** En passant, a castling refused because the king
+  would land on an attacked square, castling on the other side, a
+  promotion refused for a missing letter, promotion with a capture, a
+  rook move, and White castling. Undoing all five accepted moves gives
+  back the starting FEN, character for character.
+
+## Tests
+
+The tests are named after the acceptance criteria and use FEN to set up
+each position. Perft carries most of the weight for move generation.
+
+<CodeFromExample example="case-studies/chess" file="step-1/position.cpp" region="perft" />
+
+`perft(position, depth)` counts the positions at the end of every
+sequence of `depth` legal moves, by making each move, counting below
+it, and unmaking it. From the start, there are 20 first moves, 400
+two-move sequences, 8,902 for three, and 197,281 for four. These
+numbers have been computed by many independent programs and are
+published on the Chess Programming Wiki's "Perft Results" page.
+
+<CodeFromExample example="case-studies/chess" file="step-1/tests/test_step1.cpp" region="perft-tests" />
+
+The five positions are the standard set from that page: the start
+(depth 4), "Kiwipete" (depth 3: 48, 2,039, 97,862), a sparse endgame
+built to catch en passant and pin bugs (depth 4: 14, 191, 2,812,
+43,238), and two positions full of promotions (position 4 to depth 3: 6, 264, 9,467; position 5 to depth 3: 44,
+1,486, 62,379).
+
+<Callout kind="trade-off" title="What a matching perft count proves, and what it does not">
+
+A perft count is an **oracle**: an answer known to be right, from
+outside the code under test. A wrong count proves a bug, and
+dividing the count by first move (the usual "divide" technique) leads
+straight to it.
+
+A matching count is strong evidence, not proof:
+
+- Two bugs can cancel: one missing move and one extra move in the same
+  subtree give the right total.
+- It covers only the move kinds these positions reach, at these
+  depths. Position 3 is in the set because it was built to reach en
+  passant captures and pins that shallow searches from the start do
+  not.
+- It counts moves, so it says nothing about **which** promotion letter
+  is applied, the refusal texts, FEN output, the game state, the
+  half-move clock, or notation. Perft ignores the fifty-move rule
+  entirely.
+- It does test `make` and `unmake` indirectly, because a broken undo
+  leaves the next sibling with the wrong position, which usually
+  changes the count. "Usually" is why AC-5.1 and AC-5.5 compare
+  positions directly.
+
+See [Property-based and table-driven tests](/testing/property-and-table-tests/)
+for oracles and properties in general.
+
+</Callout>
+
+<CodeFromExample example="case-studies/chess" file="step-1/tests/test_step1.cpp" region="castling-tests" />
+
+AC-2.8 covers the three castling conditions about attacks: out of
+check, through an attacked square, and onto one. The first two are
+stopped by `check`'s castling tests, the last by the copy, so the test
+checks the `Refusal` value in each case, not only that the move was
+refused. The last game checks the one square that is easy to get
+wrong: on the queen side the king crosses d1 and lands on c1, so an
+attack on b1, which only the rook crosses, does not stop castling.
+
+<CodeFromExample example="case-studies/chess" file="step-1/tests/test_step1.cpp" region="random-undo" />
+
+<Walkthrough title="The random undo test">
+
+1. **A repeatable dice.** `std::mt19937 random(20261128)` is a
+   pseudo-random generator with a fixed seed, so every run plays the
+   same 20 games, and a failure can be replayed exactly.
+2. **Steering towards rare moves.** Castling, en passant, and
+   promotion are rare in random play. When at least one is legal, a
+   coin decides whether to choose among those only. `seen` counts the
+   `MoveKind` of each move played, and the last line checks that every
+   kind came up at least once, so the test cannot pass by never
+   reaching the hard cases.
+3. **Remember every position.** Each game runs until it ends or
+   reaches 150 half-moves, and `positions` keeps a copy of the
+   position after every move, which is cheap because `Position` is a
+   value.
+4. **Back, then forward.** Undo each move and compare with the saved
+   position before it, using the defaulted `==`, which compares every
+   member. One more undo must be refused. Then redo each move and
+   compare again.
+
+</Walkthrough>
+
+The code agent that wrote the example reported a mutation check on a
+scratch copy: 25 deliberate small bugs, of which the tests caught 24;
+it then added a test for the
+survivor, a line-wrapping bug in step 2 (AC-7.10). That check was not
+run again for this page.
+
+## When the requirements change
+
+> "The club loved it. Two things for the next season. We play blitz on
+> it now, so we need chess clocks: three minutes each with two seconds
+> added per move, say. And we want to send our games to the league,
+> which takes PGN files."
+
+Two new rules:
+
+- **FR-7 Clocks.** A game may have a time control: a base time for
+  each side and an increment added after each move. Only the side to
+  move's clock runs. When a side's time reaches zero, that side loses,
+  unless the opponent has no material that could mate, in which case
+  the game is drawn.
+- **FR-8 PGN export.** A game can be written as PGN: the standard tags,
+  the moves in standard algebraic notation (SAN), and the result, in
+  lines short enough for any reader.
+
+Two questions came back from the club, and their answers became rules:
+
+- **What does a take-back do to the clocks?** "Nobody gets thinking
+  time back. But the two seconds for the move that was taken back
+  should go." And a result on time cannot be taken back at all: the
+  flag has fallen.
+- **How exactly is "could mate" judged?** "By what is on the board: a
+  bare king, or a king and one bishop or knight, cannot mate. That is
+  what our arbiters use for blitz." The FIDE rule is stricter: a fallen
+  flag is a draw if the opponent cannot mate by **any** series of legal
+  moves, which depends on the position, not only the material. Two
+  bishops that stand on squares of one colour cannot mate, and neither
+  can a side whose pieces are locked behind pawns, yet this code counts
+  both as able to. The simplification is stated in the code and here.
+
+"Only the side to move's clock runs" decides most of the design. The
+clock belongs to the **game**, because only the game knows when a move
+was accepted, and it reads time from an injected source, because a
+test cannot wait three minutes.
+
+### Use cases for the change
+
+**UC-6 Play with a clock.**
+
+- **AC-6.1** Both sides start with the base time, and only the side to
+  move's clock runs.
+- **AC-6.2** A move charges the mover the time used and adds the
+  increment.
+- **AC-6.3** The flag falls when the time reaches zero, not one
+  millisecond later, and the opponent wins on time.
+- **AC-6.4** A move made after the flag fell is refused, even if nobody
+  asked the clock in between.
+- **AC-6.5** A flag fall is a draw when the opponent cannot mate.
+- **AC-6.6** Undo takes back the undone move's increment, but gives
+  back no thinking time.
+- **AC-6.7** A result on time cannot be undone or redone.
+- **AC-6.8** The clocks stop at mate, and undoing the mate restarts the
+  mover's clock.
+- **AC-6.9** A refused move does not press the clock.
+- **AC-6.10** A base of zero or less, or a negative increment, is
+  refused; a game without a time control has no clock.
+
+**UC-7 Export the game.**
+
+- **AC-7.1** SAN is right for pawn and piece moves, captures, castling,
+  and promotion.
+- **AC-7.2** SAN marks check with `+` and mate with `#`.
+- **AC-7.3** SAN tells two pieces apart by file, then by rank, then by
+  both.
+- **AC-7.4** A pinned piece that cannot really make the move does not
+  cause disambiguation.
+- **AC-7.5** The PGN of a finished game has the tags, the moves, and
+  the result.
+- **AC-7.6** The result tag and the extra tags (time control, a set-up
+  position, a loss on time) follow the game.
+- **AC-7.7** Movetext lines stay under 80 characters.
+- **AC-7.8** Moves that were taken back are left out.
+- **AC-7.9** In random games, every legal move in a position has its
+  own SAN.
+- **AC-7.10** A line that would reach 80 characters is broken before
+  the token, not after.
+
+### What moved
+
+| File              | Change                                                                                                                      |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `clock.hpp`       | new: the `Clock` interface, `SystemClock`, and `ManualClock` for tests                                                      |
+| `chess_clock.*`   | new: `TimeControl` and `ChessClock`, a value holding both sides' time                                                       |
+| `game.*`          | three `GameState` values for time; `Refusal::result_on_time_is_final`; an optional clock and a time source; `check_flag`; the start position is kept |
+| `pgn.*`           | new: `to_san`, `PgnTags`, and `to_pgn`                                                                                      |
+| `position.*`      | unchanged                                                                                                                   |
+| tests             | the step 1 tests run unchanged; twenty new tests for UC-6 and UC-7                                                          |
+
+`Position` did not change at all. Neither change is about the rules of
+movement, and a design that had put the clock in the position (it is
+"part of the game state", after all) would have had to copy it on every
+legality test.
+
+### The clock
+
+<CodeFromExample example="case-studies/chess" file="step-2/clock.hpp" region="clock" />
+
+`Clock` has one function, `now()`. `SystemClock` reads
+`std::chrono::steady_clock`, which never jumps backwards when the
+computer's time is corrected; `ManualClock` is the
+<GlossaryTerm id="test-double">test double</GlossaryTerm>, whose time
+moves only when a test calls `advance`. This is the same
+<GlossaryTerm id="seam">seam</GlossaryTerm> as the ATM's timeout clock.
+See [Test doubles and seams](/testing/test-doubles-and-seams/).
+
+<CodeFromExample example="case-studies/chess" file="step-2/chess_clock.hpp" region="chess-clock" />
+
+`ChessClock` is a value: two remaining times, which side is running
+(none, once stopped), and when that side's turn started. It does not
+hold a `Clock`. Every function that needs the time takes `now` as an
+argument, so the clock is plain arithmetic and can be copied, and the
+question "what time is it" is asked in one place, the `Game`.
+
+<CodeFromExample example="case-studies/chess" file="step-2/chess_clock.cpp" region="clock-arithmetic" />
+
+The stored times change only when a turn ends (`charge_running`). In
+between, `remaining` works out the running side's time from `now`
+without changing anything, so asking the clock is free of side effects.
+`flag_fell` uses `>=`: a side with exactly zero left has lost
+(AC-6.3). `take_back` is the undo policy in one function: charge the
+side that was thinking, remove the undone move's increment from its
+mover, and restart the mover's clock from now.
+
+<Walkthrough title="The step 2 demo's clocks, move by move">
+
+Three minutes each, two seconds' increment. The demo advances a
+`ManualClock` before each move. The values are from
+`expected_output.txt`, except the last row, which the demo does not
+print, and each follows from `press`:
+
+| Event                  | Who was running | Time used | Arithmetic                     | White  | Black  |
+| ---------------------- | --------------- | --------- | ------------------------------ | ------ | ------ |
+| Start                  | White           |           |                                | 3:00.0 | 3:00.0 |
+| `e4`                   | White           | 5 s       | 3:00 − 5 + 2                   | 2:57.0 | 3:00.0 |
+| `e5`                   | Black           | 3 s       | 3:00 − 3 + 2                   | 2:57.0 | 2:59.0 |
+| `Nf3`                  | White           | 12 s      | 2:57 − 12 + 2                  | 2:47.0 | 2:59.0 |
+| `Nc6`                  | Black           | 4 s       | 2:59 − 4 + 2                   | 2:47.0 | 2:57.0 |
+| `Bb5`                  | White           | 20 s      | 2:47 − 20 + 2                  | 2:29.0 | 2:57.0 |
+| `a6`                   | Black           | 7 s       | 2:57 − 7 + 2                   | 2:29.0 | 2:52.0 |
+| undo `a6`              | White           | 2 s       | White 2:29 − 2; Black 2:52 − 2 | 2:27.0 | 2:50.0 |
+| redo `a6`              | Black           | 1 s       | 2:50 − 1 + 2                   | 2:27.0 | 2:51.0 |
+| White thinks 3 minutes | White           | 180 s     | 2:27 left, so the flag falls   | 0:00.0 | 2:51.0 |
+
+The undo row is the policy at work. White had been thinking for 2
+seconds, and those are charged: thinking time stays used. Black's
+increment for `a6` is removed, and Black's clock runs again, because it
+is Black's move once more. The redo is then an ordinary move by Black,
+1 second later, with a new increment. After the flag falls, Black has
+plenty of material, so the result is "White's time ran out, Black
+wins", and both the next move and an undo are refused.
+
+</Walkthrough>
+
+<Callout kind="bad-solution" title="A clock that reads the time itself">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the chess clock asks the computer for the time itself.
+class WallChessClock {
+public:
+    void press() {
+        // system_clock is the wall clock: it jumps when the computer's time
+        // is corrected, and a test cannot move it, only wait for it.
+        const auto now = std::chrono::system_clock::now();
+        left_[running_] -= now - turn_started_;  // time used by the side to move
+        running_ = 1 - running_;  // 0 is White, 1 is Black
+        turn_started_ = now;
+    }
+
+private:
+    std::array<std::chrono::system_clock::duration, 2> left_{std::chrono::minutes(5),
+                                                             std::chrono::minutes(5)};
+    int running_ = 0;
+    std::chrono::system_clock::time_point turn_started_ = std::chrono::system_clock::now();
+};
+```
+
+Two problems, and either is enough. A test of a flag fall would have
+to sleep for the whole base time, and a test of "exactly zero" could
+not be written at all, because nobody can stop the real time at one
+millisecond. And `system_clock` follows the computer's calendar time:
+when the laptop corrects its time by a few seconds, somebody's clock
+gains or loses them mid-game.
+
+</Callout>
+
+<Callout kind="good-solution" title="Inject the time source, and pass now in">
+
+The `Game` holds a `const Clock*` that it does not own, set when a
+timed game is built, and passes `now()` into every `ChessClock` call.
+Tests use `ManualClock` and move time by exact amounts: AC-6.3 stops
+at 9,999 ms, then at exactly 10 s. The demo uses `ManualClock` too, so
+that its output is the same on every run; a program for the club
+laptops would build a `SystemClock` in `main`, the
+<GlossaryTerm id="composition-root">composition root</GlossaryTerm>.
+Either way, the clock must outlive the game that points to it.
+
+</Callout>
+
+### Flag fall and mating material
+
+<CodeFromExample example="case-studies/chess" file="step-2/game.cpp" region="could-mate" />
+
+`could_mate` counts material: a bare king cannot mate, and neither can
+a king with one bishop or one knight **against a bare king**. Against a
+king with any other piece, even one knight can mate in a corner if the
+other side's own piece blocks the king's escape, so the code counts
+that as able to. As said above, this judges material, not the
+position.
+
+<CodeFromExample example="case-studies/chess" file="step-2/game.cpp" region="check-flag" />
+
+A flag falls between calls, while nobody is asking. So every request
+that could change the game, `play`, `undo`, and `redo`, calls
+`check_flag` first, and a move typed after the flag fell is refused
+even if nothing looked at the clock in between (AC-6.4). `check`,
+which is `const`, reports the fallen flag but cannot end the game; only
+a non-`const` call records the result.
+
+### The undo policy
+
+<CodeFromExample example="case-studies/chess" file="step-2/game.cpp" region="undo" />
+
+Three rules, each in one line: a result on time is refused first; the
+position is unmade as in step 1; and `take_back` removes the
+increment. Redo is a new move "now", charged and given a new increment,
+because the time it took to decide to redo was real thinking time.
+
+<Diagram
+  id="chess-game-state-timed"
+  kind="state"
+  caption="GameState in step 2: the three results on time cannot be undone"
+  code={`stateDiagram-v2
+  [*] --> in_progress
+  in_progress --> white_wins : Black is mated
+  in_progress --> black_wins : White is mated
+  in_progress --> draw_by_stalemate : no legal move, no check
+  in_progress --> draw_by_fifty_moves : 100 half-moves
+  in_progress --> white_wins_on_time : Black's flag falls, White could mate
+  in_progress --> black_wins_on_time : White's flag falls, Black could mate
+  in_progress --> draw_on_time : a flag falls, the opponent could not mate
+  white_wins --> in_progress : undo, the mover's clock runs again
+  black_wins --> in_progress : undo
+  draw_by_stalemate --> in_progress : undo
+  draw_by_fifty_moves --> in_progress : undo
+  white_wins_on_time --> [*]
+  black_wins_on_time --> [*]
+  draw_on_time --> [*]`}
+>
+Step 2 keeps the five states of step 1 and adds three results on time.
+From in progress, a fallen flag gives a win on time to the opponent if
+the opponent could mate (White wins on time when Black's flag falls,
+Black wins on time when White's falls), and a draw on time if the
+opponent could not. The four endings from step 1 still go back to in
+progress on undo, and the mover's clock runs again. The three results
+on time are final: undo and redo are refused, and the clocks are
+stopped.
+</Diagram>
+
+### SAN and PGN
+
+<CodeFromExample example="case-studies/chess" file="step-2/pgn.cpp" region="san" />
+
+SAN writes a move from the reader's point of view: the piece letter,
+`x` for a capture, the target square, `=` and the new piece's letter for a promotion (`=N` for a knight), and `O-O`
+or `O-O-O` for castling. When two pieces of the same kind could reach
+the target, it adds just enough of the starting square to tell them
+apart: the file if that is enough, otherwise the rank, otherwise both.
+The check mark comes from the position **after** the move: `+` if the
+other king is attacked, `#` if it is also left with no legal move.
+
+<Walkthrough title="Three queens and one square">
+
+Take `8/7k/8/8/8/Q7/8/Q1Q4K w - - 0 1`: White queens on a1, a3, and
+c1, and all three can reach b2. AC-7.3 checks these three moves, and
+the step 2 code gives:
+
+| Move   | Other queens that can reach b2 | One on the mover's file? | One on the mover's rank? | SAN     |
+| ------ | ------------------------------ | ------------------------ | ------------------------ | ------- |
+| `c1b2` | a1, a3                         | no (file c)              | yes (a1 is on rank 1)    | `Qcb2`  |
+| `a3b2` | a1, c1                         | yes (a1 is on file a)    | no (rank 3)              | `Q3b2`  |
+| `a1b2` | a3, c1                         | yes (a3)                 | yes (c1)                 | `Qa1b2` |
+
+"Other queens" means queens with a **legal** move to b2. The next
+section shows why that word matters.
+
+</Walkthrough>
+
+<Callout kind="bad-solution" title="Telling pieces apart from pseudo-legal moves">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: looks for rival pieces among the PSEUDO-legal moves.
+bool needs_disambiguation(const Position& before, const Move& move) {
+    const std::optional<Piece> piece = before.at(move.from);  // the piece that moves
+    for (const Move& other : before.pseudo_legal_moves()) {  // includes a pinned piece's moves
+        if (other.to == move.to && other.from != move.from && before.at(other.from) == piece) {
+            return true;  // a pinned knight that cannot really go there still counts
+        }
+    }
+    return false;
+}
+```
+
+In `4k3/8/8/b7/8/2N5/8/4K1N1 w`, White has knights on c3 and g1, and
+both could jump to e2. But the knight on c3 is pinned against the king
+by the bishop on a5, so only `g1e2` is legal. Run for this page, the
+sketch says the move needs disambiguation, which would write `Nge2`.
+SAN adds part of the starting square only when another piece of the
+same kind can **legally** make the move, so the right SAN is `Ne2`;
+`Nge2` is not the standard spelling of this move.
+
+</Callout>
+
+<Callout kind="good-solution" title="Rivals come from legal moves">
+
+`to_san` loops over `before.legal_moves()`, so a pinned piece is never
+a rival. AC-7.4 checks this exact position, and AC-7.9 checks, for
+every position of random games, that no two legal moves share a SAN.
+
+</Callout>
+
+<CodeFromExample example="case-studies/chess" file="step-2/pgn.cpp" region="to-pgn" />
+
+`to_pgn` writes the seven required tags (Event, Site, Date, Round,
+White, Black, Result) and then only the tags the game needs:
+`TimeControl` in seconds, as `180+2`; `SetUp` and `FEN` when the game
+did not start from the standard position; and `Termination` for a
+result on time. The moves are replayed from the start position, so SAN is
+always written from the position before each move. Each move number
+comes from that position, with `12...` when the first move is Black's.
+Lines are filled word by word and broken before a token that would
+take the line past 79 characters, so no line reaches 80 (AC-7.7).
+AC-7.10 builds a line of exactly 77 characters, where the next token
+`9.` with its space would make 80, and checks that it goes on the next
+line.
+
+`to_pgn` is a free function reading the game through its public
+interface: `history()`, `start_position()`, `state()`, and
+`time_control()`. `Game` does not know PGN exists, and a second format
+would be a second function, not a change to `Game`. The
+[Visitor](/patterns/visitor/) pattern exists for adding operations
+over a class hierarchy; with no hierarchy here, a free function is the
+whole answer.
+
+### Step 2 tests
+
+<CodeFromExample example="case-studies/chess" file="step-2/tests/test_step2.cpp" region="clock-tests" />
+
+The clock tests move time by exact amounts. AC-6.3 leaves White 1 ms
+and Black exactly zero, and checks both the result and the stopped
+clocks 60 seconds later. AC-6.6 and AC-6.7 check the undo policy in
+both directions: the increment goes, the thinking time stays, and a
+result on time cannot be undone.
+
+<CodeFromExample example="case-studies/chess" file="step-2/tests/test_step2.cpp" region="san-tests" />
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/chess" file="step-2/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/chess" file="step-2/expected_output.txt" />
+
+The first PGN is the game in progress (`*`); the second is the same
+game after White's flag fell, with `0-1` and `Termination "time
+forfeit"`. The undone and replayed `a6` appears once.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                  | What to say                                                                                           |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask which rules, how moves come in, which endings matter, whether there is an engine, and how far take-backs go.             | "Is threefold repetition in scope? It needs the history of positions, not only the current one."      |
+| 5 min       | Sketch `Piece`, `Position`, `Move`, `MoveRecord`, and `Game`. Say that everything but the game is a value.                   | "The set of pieces is closed and they carry the same data, so a kind enum, not a class per piece."    |
+| 10–15 min   | Write `legal_moves` on a copy, then `make` and the record. State INV-2 and INV-3.                                           | "Legal means the king is safe after the move. One test covers pins, checks, and castling into check." |
+| 10 min      | Walk `check` and its refusals, then the game states, then undo through the record. Name perft as the test oracle.            | "A matching perft count is strong evidence; two bugs can still cancel."                               |
+| About 5 min | Take a change: clocks, or PGN.                                                                                              | "The clock reads an injected time source, and only the game decides when a move was accepted."        |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                         |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | A board of 64 cells; pieces with a colour and a kind; moves for each kind; whose turn it is; detecting check; a few tests of single moves.                                                                                                |
+| Mid-level | All of the above, plus: legality after the move, so pins and checks are handled; castling, en passant, and promotion with their conditions; checkmate and stalemate; refusals with reasons; undo through a record of what a move changed. |
+| Senior    | All of the above, plus: a justified choice between enum, hierarchy, and variant; positions as comparable values; perft as an oracle, and its limits; the cost of copy-based legality and when it would stop being fine; a clock behind a seam; SAN from legal moves only. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+**Questions an interviewer may ask**
+
+<details>
+<summary>Why not a `Piece` base class with a virtual `moves()`?</summary>
+
+Because the rules are about the board, not the piece. A piece cannot
+decide alone whether its move is legal: that depends on the squares
+between, on the last move (en passant), and on where its own king is.
+The set of kinds is closed and every kind has the same data, so a
+`Kind` enum with the movement code in `Position` is simpler, and keeps
+the position a copyable value. A hierarchy would fit an open set of
+invented pieces, and even then check would stay in the position.
+
+</details>
+
+<details>
+<summary>Copying the position for every candidate move sounds slow. Is it?</summary>
+
+Measured for this page: four moves deep from the start, 197,281
+positions, in about 60 ms at `-O2` on one server (machine-specific,
+not a benchmark). A person needs one
+position's moves at a time, so it is far below anything noticeable.
+An engine searching millions of positions a second would make and
+unmake in place and track pins directly; that is a different
+requirement, and I would change the design only for it.
+
+</details>
+
+<details>
+<summary>What exactly does undo need to store, and why not just the two squares?</summary>
+
+Everything a move destroys or overwrites that cannot be worked out
+afterwards: the captured piece and the square it stood on (different
+for en passant), the piece that moved (it may have promoted), and the
+castling rights, en passant square, and half-move clock from before.
+The side to move and the move number follow from the colour of the
+piece that moved. The rook's hop for castling follows from the move.
+
+</details>
+
+<details>
+<summary>Is your move record the Command pattern?</summary>
+
+It is the idea, a stored request that can be reversed, without the
+class hierarchy. Every undoable action here is a move, reversed by the
+same `unmake`, so a `Command` base class would have one subclass. I
+would add one if the undo stack had to hold different kinds of action,
+like comments or hand-placed pieces on an analysis board.
+
+</details>
+
+<details>
+<summary>How do you know your move generator is right?</summary>
+
+Perft: count the positions reachable in a few moves from well-known
+positions and compare with the published counts, which many
+independent programs agree on. A mismatch proves a bug, and splitting
+the count by first move finds it. A match is strong evidence, not
+proof: two bugs can cancel, and perft says nothing about notation,
+refusal texts, or game endings, which have their own tests.
+
+</details>
+
+<details>
+<summary>How would you add threefold repetition?</summary>
+
+It needs more than the current position: the game has to remember
+the positions it has passed through, and undo has to keep that memory
+in step with the history. The subtle part is deciding when two
+positions count as the same. The [Exercise](#exercise) works it
+through.
+
+</details>
+
+<details>
+<summary>Where does the clock live, and why not in the position?</summary>
+
+In the game. The position is copied for every legality test and must
+compare equal after undo; time does not belong in either. Only the
+game knows when a move was accepted, so only the game presses the
+clock, and it reads the time from an injected `Clock` so that tests
+can move time exactly.
+
+</details>
+
+## Production limitations
+
+- **Not all the draw rules.** Threefold and fivefold repetition, draws
+  by insufficient material on the board, and draw offers are missing.
+  The fifty-move rule is applied without a claim, where FIDE requires
+  one (only the 75-move rule is automatic).
+- **Loss on time is judged by material alone.** Two bishops on one
+  colour, or a locked position, would be scored as a win on time where
+  the FIDE rules give a draw.
+- **Copy-based legality.** Simple and checked, but too slow for an
+  engine or for analysing many games in bulk. Each `legal_moves` call
+  also allocates a vector.
+- **No engine, no analysis, no opening book.**
+- **Single process, single thread.** A `Game` is not safe to use from
+  two threads, and there is no server, no network play, and no saving
+  to disk. A PGN string is produced, but writing the file is the
+  caller's job.
+- **No PGN import.** Reading PGN means parsing SAN, which needs the
+  same legal-move list in reverse, and handling comments and
+  variations.
+- **Coordinate input only.** SAN is written but not read.
+- **The clock has no delay modes** (such as the "Bronstein" or simple
+  delay used in some events), and it measures time only when the game
+  is called. A real interface would also show the time ticking down.
+
+## Traceability
+
+| Requirement                   | Design element                                                | Code                                   | Tests                                       | Status |
+| ----------------------------- | ------------------------------------------------------------- | -------------------------------------- | ------------------------------------------- | ------ |
+| FR-1 positions                | `Position`, `start`, `from_fen`, `to_fen`                     | step 1 `position.*`                    | `ac_1_1_…`, `ac_1_2_…`                      | Tested |
+| FR-2 legal moves              | pseudo-legal generation, `legal_moves` on a copy, `make`      | step 1 `position.cpp`                  | `ac_2_1_…` to `ac_2_13_…`, `ac_3_2_…`       | Tested |
+| FR-3 refusals                 | `Refusal`, `Verdict`, `Game::check`                           | step 1 `game.*`                        | `ac_3_1_…` to `ac_3_3_…`, `ac_2_6_…` to `ac_2_8_…`, `ac_2_13_…` | Tested |
+| FR-4 the end of the game      | `GameState`, `update_state`                                   | step 1 `game.cpp`                      | `ac_4_1_…` to `ac_4_6_…`                    | Tested |
+| FR-5 take-backs               | `MoveRecord`, `unmake`, `undo`, `redo`                        | step 1 `position.*`, `game.cpp`        | `ac_5_1_…` to `ac_5_5_…`                    | Tested |
+| FR-6 input                    | `parse_move`, `Refusal::bad_notation`                         | step 1 `move.hpp`, `game.cpp`          | `ac_1_3_…`, `ac_3_1_…`                      | Tested |
+| NFR-1 correct by count        | `perft`                                                       | step 1 `position.cpp`                  | `ac_2_1_…` to `ac_2_4_…`                    | Tested |
+| NFR-2 testable without a screen | `Game` with no input or output; a thin `main`               | step 1 `game.*`, `main.cpp`            | every test                                  | Tested |
+| NFR-3 positions are values    | `std::array` of `std::optional<Piece>`, defaulted `==`        | step 1 `position.hpp`                  | `ac_5_1_…`, `ac_5_5_…`                      | Tested |
+| NFR-4 single-threaded         | documented on `Game`                                          | step 1 `game.hpp`                      | none: a statement, not a behaviour          | Stated |
+| NFR-5 fast enough             | copy-based legality, perft depths chosen for test time        | step 1 `position.cpp`                  | measured once for this page, not a test     | Measured |
+| FR-7 clocks                   | `Clock`, `ChessClock`, `check_flag`, `could_mate`, `take_back` | step 2 `clock.hpp`, `chess_clock.*`, `game.*` | `ac_6_1_…` to `ac_6_10_…`              | Tested |
+| FR-8 PGN export               | `to_san`, `to_pgn`, `PgnTags`                                 | step 2 `pgn.*`                         | `ac_7_1_…` to `ac_7_10_…`                   | Tested |
+
+## Exercise
+
+<Exercise title="Add threefold repetition" level={2}>
+
+The club now wants the game drawn when the same position appears for
+the third time (they accept that it ends by itself, without a claim,
+as with the fifty-move rule). Two positions count as the same when the
+same pieces stand on the same squares, the same side is to move, the
+castling rights are the same, and the same en passant captures are
+possible. Work on step 1.
+
+1. What has to be stored, and where? What does undo have to do with
+   it?
+2. Write the function that makes a "same position" key. Be careful with
+   the en passant square: after `e2e4`, FEN always names e3, but if no
+   black pawn can capture there, the position is the same as one
+   without it.
+3. Write three tests: knights out and back until the draw, undo after
+   the draw, and an en passant square that does or does not make a
+   position different.
+
+<Fragment slot="answer">
+
+**What is stored.** A key for every position of the game, in order,
+kept by `Game` next to the history, starting with the first position:
+`std::vector<std::string> keys_`. The constructor pushes the first key,
+`apply` pushes a key after each `make`, and `undo` pops one, so the
+keys always match the history. A new `GameState::draw_by_repetition`
+(with its text in `to_string`) is set by `update_state` when the
+current key appears three times. That test goes after the mate and
+stalemate tests (a mate that repeats a position is still mate) and
+before the fifty-move test.
+
+**The key.** FEN already holds exactly the four facts, plus two
+counters that must be dropped:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// A position's identity for repetition: its FEN without the two counters,
+// and with the en passant square only if a capture there is really legal.
+std::string repetition_key(const Position& position) {
+    std::string fen = position.to_fen();
+    fen.erase(fen.rfind(' '));  // drop the move number
+    fen.erase(fen.rfind(' '));  // and the half-move clock
+    if (const std::optional<Square> ep = position.en_passant()) {
+        const std::vector<Move> moves = position.legal_moves();
+        // Can any pawn of the side to move legally take on that square?
+        const bool can_take = std::any_of(moves.begin(), moves.end(), [&](const Move& m) {
+            return m.to == *ep && position.at(m.from)->kind == Kind::pawn;
+        });
+        // If not, write "-" as if there were no en passant square at all.
+        if (!can_take) fen.replace(fen.rfind(' ') + 1, std::string::npos, "-");
+    }
+    return fen;
+}
+```
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// In update_state, after the mate and stalemate tests:
+} else if (std::count(keys_.begin(), keys_.end(), keys_.back()) >= 3) {
+    state_ = GameState::draw_by_repetition;  // the current position, a third time
+}
+```
+
+Using `legal_moves`, not pseudo-legal moves, matters for the same
+reason as in SAN: a pawn that is pinned cannot take en passant, so its
+presence does not make the position different.
+
+**The tests.** Knights out and back (`g1f3`, `g8f6`, `f3g1`, `f6g8`,
+twice) bring the start position back for the third time on the eighth
+half-move, and the game is drawn; undo reopens it, and redo draws it
+again. After `e2e4`, the e3 square is set, but no black pawn can take
+there, so that position counts the same as the later ones without it.
+From `4k3/8/8/8/1p6/8/P7/4K1N1 w - - 0 1`, after `a2a4` the pawn on
+b4 could take en passant, so that position is different from the same
+pieces later, and the draw comes on the ninth half-move after `a2a4`. With the black
+pawn on b3 instead, no capture is possible, and the same moves draw on
+the eighth.
+
+This answer was checked in a scratch copy of step 1, not in the
+example in the repository. With these changes, the new tests and the
+30 existing step 1 tests passed under GCC and Clang, and under
+AddressSanitizer with UndefinedBehaviorSanitizer.
+
+In step 2, `result_token` in `pgn.cpp` would also need the new state.
+Its `switch` has no `default`, so `-Wall` warns until it is added.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Model pieces as **values**: a colour and a kind from a closed enum.
+  The rules are about the whole board, so they live in the position,
+  not in the pieces.
+- Make the **position a value** that holds everything the rules need:
+  the board, the side to move, the castling rights, the en passant
+  square, and the counters. Copy it and compare it freely.
+- **Legal means safe after the move.** Generate pseudo-legal moves, try
+  each on a copy, and keep those that leave the mover's king
+  unattacked. Measure before calling it slow.
+- A **move record** that stores everything a move destroyed gives exact
+  undo. It is the Command idea; add a Command hierarchy only when the
+  undo stack holds different kinds of action.
+- Refuse with a **reason**: an enum for code, a text for people.
+- Use **perft counts as an oracle**, and know that a match is evidence,
+  not proof.
+- Put the **clock in the game**, read time through an injected source,
+  and write down the undo policy. Write SAN from **legal** moves only.
+
+## Related pages
+
+<RelatedPages />

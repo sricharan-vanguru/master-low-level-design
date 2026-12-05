@@ -1,0 +1,463 @@
+---
+title: From domain concepts to code
+description: How to turn a problem statement into a small model without making a class for every noun, by starting from behaviour and then merging, dropping, or demoting candidate classes to values, fields, and functions, shown as two iterations of a theatre box office.
+pageId: MOD-07
+section: modeling
+difficulty: intermediate
+prerequisites: [MOD-01, MOD-02, MOD-03, MOD-04, MOD-05, MOD-06]
+concepts:
+  [
+    candidate class,
+    noun extraction,
+    demote to value,
+    demote to field,
+    drop a class,
+    merge classes,
+    behaviour-first modeling,
+    iteration,
+  ]
+related: [PRN-13, PAT-30]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Underlining nouns to find candidate classes is a widely taught starting technique; its weaknesses, and the merge, drop, and demote steps, are described here from general knowledge, without quoting any source. Examples are original (examples/modeling/concepts/event-tickets); the first iteration is compiled but never run. No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why "one class per noun" gives a model that looks thorough and works badly.
+- How to test each candidate class against the behaviour it must support.
+- Four ways to shrink a model: **merge**, **drop**, **demote to a value**, and
+  **demote to a field**.
+- When a plain function, a value, or a count is enough, and a class is not.
+
+## The problem statement
+
+> A small theatre sells tickets for its events. Each event has a title, a start
+> time, and a fixed number of seats. Seating is general admission: there are no
+> seat numbers. A customer buys one or more tickets for an event, if enough
+> seats remain, until the event starts. The price per ticket is set per event. A
+> customer can return a ticket, for a full refund, up to 24 hours before the
+> event starts. The box office can show a sales summary for each event.
+
+This lesson builds the model twice. The first iteration follows the nouns. The
+second follows the behaviour. Both compile, and comparing them is the lesson.
+
+## First iteration: a class for every noun
+
+Underline the nouns: _theatre, ticket, event, title, start time, seat,
+customer, price, refund, box office, sales summary_. Make each one a class,
+connect them where the statement mentions them together, and the result is:
+
+<CodeFromExample
+  example="modeling/concepts/event-tickets"
+  file="first_iteration.hpp"
+  region="first"
+/>
+
+<Diagram
+  id="event-tickets-before"
+  kind="flowchart"
+  caption="Before: the first iteration as an entity sketch, one class per noun"
+  code={`flowchart LR
+  Theatre -->|"owns 0..*"| Event
+  BoxOffice -.->|knows 1| Theatre
+  BoxOffice -->|"owns 0..*"| Ticket
+  Event -->|"owns 1..*"| Seat
+  Event -->|owns 1| Price
+  Ticket -.->|knows 1| Event
+  Ticket -.->|knows 1| Seat
+  Ticket -.->|knows 1| Customer
+  Seat -.->|knows 0..1, back| Ticket
+  Customer -.->|"knows 0..*, back"| Ticket
+  Refund -.->|knows 1| Ticket
+  Refund -->|owns 1| Price
+  SalesSummary -.->|knows 1| Event
+  SalesSummary -->|owns 1| Price`}
+>
+  Nine boxes and fourteen arrows. Solid "owns" arrows, each with a count: `Theatre` owns the events;
+  `BoxOffice` owns the tickets; each `Event` owns its seats and a `Price`; `Refund` and
+  `SalesSummary` each own a `Price`. Dashed "knows" arrows, each a raw pointer in the code:
+  `BoxOffice` points to the theatre; each `Ticket` points to its event, its seat, and its customer;
+  `Refund` points to a ticket; `SalesSummary` points to an event. Two dashed arrows point back: from
+  `Seat` to `Ticket` (knows 0..1) and from `Customer` to `Ticket` (knows 0..\*), so two pairs are
+  linked in both directions.
+</Diagram>
+
+It looks complete: every concept in the statement has a home. Now test it
+against the behaviour.
+
+- **Seats.** Seating is general admission. For an event with 300 seats, 300
+  `Seat` objects that are all the same carry one useful fact: how many are taken. The model has turned a count
+  into a collection that must be searched and kept in step with the tickets.
+- **Two-way links.** A ticket points to its customer, and the customer holds a
+  list of pointers back to its tickets. A seat points to its ticket and the
+  ticket to its seat. Every sale and every refund must update both sides of each
+  link, or the model contradicts itself.
+- **Pointers into vectors.** `Seat::ticket` and `Customer::tickets` point into
+  `BoxOffice::tickets_`, a `std::vector`. The next sale may reallocate it, and
+  every one of those pointers then dangles. `Theatre::events` has the same
+  problem for `Ticket::event`.
+- **Classes with no behaviour.** `Price` wraps one number. `Refund` and
+  `SalesSummary` are results of an operation, not things the theatre keeps.
+  `Theatre` holds the events and does nothing else.
+- **Customer.** No behaviour in the statement needs a customer's name, or
+  anything about a customer except "who bought this". The class exists because
+  the word did.
+- **The rules have no home.** Where does "until the event starts" live? "24
+  hours before"? "If enough seats remain"? Not on `Seat`, `Ticket`, or
+  `Customer`. They all end up in `BoxOffice`, which has to reach through
+  pointers into every other class to apply them.
+
+The nouns were a useful list of **candidates**. The mistake was to treat the
+list as the design.
+
+## Start from behaviour instead
+
+The statement describes three operations. For each, list what must be known
+and decided, as in the responsibilities lesson:
+
+1. **Sell _n_ tickets for an event, at time _t_.** Does the event exist? Has it
+   started? Do _n_ seats remain? Then: count the seats as sold, and issue _n_
+   ticket numbers, recording each one's event and buyer.
+2. **Take back a ticket, at time _t_.** Was this ticket issued, and not already
+   returned? Is _t_ at least 24 hours before the event? Then: give one seat
+   back, forget the ticket, and refund the event's price.
+3. **Summarise an event.** Seats sold, seats remaining, revenue.
+
+Now ask of each candidate: **which of these questions does it answer, or which
+of these actions does it carry out?** A candidate that answers none is not a
+class in this model.
+
+## Merge, drop, demote
+
+Four moves shrink the candidate list to a model:
+
+| Candidate      | Move                   | Becomes                                                  | Why                                                                                   |
+| -------------- | ---------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `Seat`         | **Demote to a field**  | `int sold_` in `Event`                                   | Seats are interchangeable. A count answers "do _n_ remain?".                          |
+| `Price`        | **Demote to a field**  | `std::int64_t price_cents_` in `Event`                   | One number with no rules of its own here. (With currencies, `Money` would return.)    |
+| `Customer`     | **Demote to a value**  | `CustomerId`                                             | Only "who bought it" is needed: an identity, with no behaviour.                       |
+| `Ticket`       | **Demote to a value**  | `TicketNumber`, plus a private record of event and buyer | The customer holds a number; the box office holds the facts.                          |
+| `Refund`       | **Demote to a value**  | the `Return` result, with the amount                     | It is the answer to "take back", not something kept.                                  |
+| `SalesSummary` | **Demote to a value**  | a `SalesSummary` struct, computed when asked             | A report, derived from the event's data.                                              |
+| `Theatre`      | **Drop**               | nothing                                                  | It would only hold the events, which the box office already must.                     |
+| `BoxOffice`    | **Merge** with Theatre | `BoxOffice`, owning events and ticket records            | It is where the three operations happen, and where cross-object rules have one owner. |
+| `Event`        | **Keep**               | `Event`                                                  | It knows its start time, capacity, price, and seats sold, and guards the seat count.  |
+
+Two classes with behaviour remain. Everything else became a value, a field, or
+nothing.
+
+## Second iteration: the classes the behaviour needs
+
+<CodeFromExample example="modeling/concepts/event-tickets" file="tickets.hpp" region="values" />
+
+The three IDs are small `struct`s with defaulted comparisons. They are separate
+types, so a ticket number cannot be passed where an event ID is expected.
+`SalesSummary` is a plain `struct` of results. `Hour` is only an alias for
+`int`, so, unlike the IDs, it will not stop a wrong number being passed. Time is
+a plain hour count, which is enough for "24 hours before"; a
+real system would use `std::chrono`.
+
+<CodeFromExample example="modeling/concepts/event-tickets" file="tickets.hpp" region="event" />
+
+<CodeFromExample example="modeling/concepts/event-tickets" file="tickets.cpp" region="event-impl" />
+
+`Event` is an entity with one invariant: sold seats are between zero and the
+capacity. `reserve` either takes all the seats asked for or none, which is the
+"if enough seats remain" rule, kept by the object that knows the count. It also
+refuses a count below 1, and `release_one` does nothing when no seat is sold,
+so no call can move the count out of range.
+
+<CodeFromExample example="modeling/concepts/event-tickets" file="tickets.hpp" region="box-office" />
+
+<CodeFromExample
+  example="modeling/concepts/event-tickets"
+  file="tickets.cpp"
+  region="box-office-impl"
+/>
+
+<Walkthrough title="BoxOffice::sell and BoxOffice::take_back">
+
+Both functions **check first and change second**, so every refusal leaves
+the box office exactly as it was.
+
+**`sell`**, in order:
+
+1. A quantity below 1 throws `std::invalid_argument`: asking for zero
+   tickets is a bug in the caller, not a customer's request.
+2. Look up the event. If there is none, return `no_such_event`.
+3. If `now` is at or after the start hour, return `too_late`.
+4. Ask the event to `reserve` the seats. `reserve` is all or nothing, so a
+   `false` means no seat was taken, and `sell` returns `not_enough_seats`.
+5. Only now, with the seats counted as sold, issue one ticket number per
+   seat. `next_ticket_++` gives out the current number and then adds one, so
+   numbers are never reused, even after a return. Each number is recorded
+   in `tickets_` with its event and buyer, and added to the `Sale`.
+
+**`take_back`**, in order:
+
+1. Look up the ticket number. A number that was never issued, or was already
+   returned, is not in `tickets_`: return `no_such_ticket`.
+2. Find the ticket's event by the `EventId` in its record.
+3. If `now` is after `starts_at() - 24`, return `too_late`. The deadline
+   hour itself is still allowed.
+4. Give one seat back, erase the record (so the same ticket cannot be
+   returned twice), and refund the event's price.
+
+**A trace of the program below.** The event starts at hour 100, has 3 seats,
+and costs 2 500 cents. The return deadline is hour 76.
+
+| Step                           | What decides it                     | Result              | `sold` after | Tickets on record |
+| ------------------------------ | ----------------------------------- | ------------------- | ------------ | ----------------- |
+| customer 7 buys 2 at hour 10   | 10 is before 100; all 3 seats remain | `sold`, tickets 1, 2 | 2           | 1, 2              |
+| customer 8 buys 2 at hour 11   | only 1 seat remains                 | `not_enough_seats`  | 2            | 1, 2              |
+| ticket 1 returned at hour 50   | 50 is not after 76                  | `refunded`, 2 500   | 1            | 2                 |
+| ticket 2 returned at hour 90   | 90 is after 76                      | `too_late`          | 1            | 2                 |
+| customer 8 buys 2 at hour 91   | 91 is before 100; 2 seats remain     | `sold`, tickets 3, 4 | 3           | 2, 3, 4           |
+
+`summary(play)` then reports 3 sold, 0 remaining, and 3 × 2 500 = 7 500
+cents of revenue. The revenue is worked out from the current count, so the
+refunded ticket is not in it.
+
+</Walkthrough>
+
+`BoxOffice` is the coordinator. It owns the events and the ticket records **by
+value, in maps keyed by ID**, so nothing holds a pointer that could dangle: a
+ticket refers to its event by `EventId`, and the customer holds only a
+`TicketNumber`. The time rules (sales close at the start; returns close 24 hours
+before) live here, because they involve a ticket record, an event, and the
+current time together.
+
+`Sale` and `Return` are results: they report what happened and carry what the
+caller needs next, the ticket numbers or the refund amount. That replaces the
+first iteration's `Refund` class.
+
+<CodeFromExample example="modeling/concepts/event-tickets" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/concepts/event-tickets" />
+
+The event starts at hour 100 and has three seats. The first return, at hour 50,
+is more than 24 hours before the start, so it is refunded and the seat comes
+back. Customer 8's first request for two seats failed because only one was
+left, and `reserve` is all or nothing. The second return, at hour 90, is too
+late. That leaves one seat from the first
+sale, plus the two customer 8 then buys: three sold, $25.00 each.
+
+<Diagram
+  id="event-tickets-after"
+  kind="flowchart"
+  caption="After: the second iteration as an entity sketch, two classes and a few values"
+  code={`flowchart LR
+  BoxOffice -->|"owns 0..*, by EventId"| Event
+  BoxOffice -->|"owns 0..*, by TicketNumber"| IssuedTicket["IssuedTicket (private record)"]
+  IssuedTicket -.->|"knows 1, by EventId"| Event
+  BoxOffice -.->|creates and returns| Sale
+  BoxOffice -.->|creates and returns| Return
+  BoxOffice -.->|creates and returns| SalesSummary`}
+>
+  Six boxes. Solid arrows go from `BoxOffice` to `Event`, labelled "owns 0..\*, by EventId", and to
+  `IssuedTicket`, a private record, labelled "owns 0..\*, by TicketNumber". A dashed arrow goes from
+  `IssuedTicket` to `Event`, labelled "knows 1, by EventId": the record holds the event's ID, not a
+  pointer. Dashed arrows labelled "creates and returns" go from `BoxOffice` to the result values
+  `Sale`, `Return`, and `SalesSummary`. There are no other arrows, no pointers, and no connection
+  runs in both directions.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="event-tickets-outline"
+  caption="Class outline of the second iteration: everything is owned by value and referred to by ID"
+  code={`
+class BoxOffice // the coordinator: owns events and sale records; applies the time rules
+- std::map<EventId, Event> events_;
+- std::map<TicketNumber, IssuedTicket> tickets_; // IssuedTicket: a private struct of EventId and CustomerId
+- int next_ticket_ = 1;
+- static constexpr Hour hours_before_start_to_return = 24;
++ void add_event(EventId id, Event event);
++ Sale sell(EventId event, CustomerId customer, int quantity, Hour now);
++ Return take_back(TicketNumber ticket, Hour now);
++ std::optional<SalesSummary> summary(EventId event) const;
+
+class Event // entity: sold* stays between 0 and capacity*
+- std::string title_;
+- Hour starts_at_;
+- int capacity_;
+- std::int64*t price_cents*;
+- int sold_ = 0;
++ Event(std::string title, Hour starts_at, int capacity, std::int64_t price_cents);
++ int remaining() const;
++ bool reserve(int count); // all or nothing
++ void release_one();
+
+struct Sale // result value
+- Result result; // sold, no_such_event, too_late, not_enough_seats
+- std::vector<TicketNumber> tickets; // empty unless sold
+
+struct Return // result value
+- Result result; // refunded, no_such_ticket, too_late
+- std::int64_t refund_cents = 0;
+`}
+/>
+
+Compare the outline's data members with the first iteration's code. Every
+connection that was a pointer is now either a value inside a map
+(`std::map<EventId, Event>`) or an ID (`EventId event` inside the record).
+That is why the only "knows" arrow left is labelled "by EventId": it is an ID,
+not a pointer, and nothing points back.
+
+## Testing the second iteration
+
+<CodeFromExample example="modeling/concepts/event-tickets" file="test_tickets.cpp" region="tests" />
+
+Four tests are one sentence each of the problem statement: a sale is all or
+nothing; sales close at the start; returns are allowed up to exactly 24 hours
+before; a ticket cannot be returned twice. A fifth checks the refusals the
+statement leaves implicit (an unknown event, a quantity below 1, a repeated
+event ID), and a sixth checks that `Event` keeps its seat count in range. Most
+test through `BoxOffice`, the class whose behaviour the statement describes. The first iteration would be hard to test
+this way: there is no operation to call until someone writes `BoxOffice::sell`,
+and then it would need seats, customers, and pointers set up by hand.
+
+`summary_of` copies the summary out of its `std::optional` before checking it.
+An early version of these tests wrote `office.summary(show)->sold` inside a
+check, which refers into a temporary `std::optional` that is destroyed before
+the check reads it. AddressSanitizer reported it as a stack-use-after-scope in
+the site's sanitizer build; the other builds passed silently.
+
+## When a class _is_ needed
+
+The second iteration is not "fewer classes is better". Each move above was
+justified by the behaviour, and a change in behaviour reverses it:
+
+- **Numbered seats** ("customer chooses seat F12") would bring `Seat` back, or
+  at least a seat number per ticket, because seats would no longer be
+  interchangeable.
+- **Customer accounts** ("customers see their past tickets and get e-mails")
+  would make `Customer` an entity with data and behaviour of its own.
+- **Several currencies** would turn `price_cents_` back into a `Money` value.
+- **Several venues** with different rules would give `Theatre` (as `Venue`) a
+  responsibility at last.
+
+A good test for each candidate: **what would break, or become harder, if this
+were a value, a field, or nothing?** If the answer is "nothing", it is not yet a
+class.
+
+<Callout kind="trade-off" title="Too few classes is also a mistake">
+  Pruning can go too far. A `BoxOffice` that also kept the seat count, the price, and the start time
+  for every event in parallel maps would have dropped `Event`, and with it the object that guards
+  the seat-count invariant. Every rule about an event would then be code in the box office. If a
+  candidate has its own data and its own rule, it has earned a class.
+</Callout>
+
+## Common mistakes
+
+- **Taking the noun list as the design.** Nouns are candidates, not classes.
+- **Modelling the real world instead of the problem.** Real theatres have seats;
+  this problem only needs to count them.
+- **Two-way links by default.** Each needs keeping in step. Add the second
+  direction only when an operation needs it, and prefer IDs to pointers for
+  long-lived links.
+- **Classes for the results of operations**, such as `Refund`. A result is
+  usually a returned value.
+- **Stopping at the first iteration.** A first model is a draft. Testing it
+  against each operation, before writing much code, is cheap.
+
+## When a requirement changes
+
+New requirement: _"Members of the theatre's club get 10% off, and can buy
+tickets a week before everyone else."_
+
+Now a customer has a fact the behaviour needs, club membership, so `CustomerId`
+alone is no longer enough. The box office needs to ask "is this customer a club
+member?" That does not necessarily make `Customer` a full entity inside the box
+office. A `MembershipDirectory` that answers that one question by ID may be
+enough. Each event gains a second date, when public sales open, and `sell` gains
+one more check. The price rule could be a small function of the event's price
+and the customer's membership. Each change lands in a few predictable
+places, because each rule has one owner.
+
+<Exercise title="Prune a noun list into a model" level={3}>
+
+> A gym lets members book places in fitness classes. Each class has a name, an
+> instructor's name, a room, a start time, and a maximum number of places. A
+> member may book one place per class, and may hold at most 5 bookings at a
+> time. A member can cancel a booking until 2 hours before the class. When a
+> class is full, members can join a waiting list; when a place is cancelled,
+> the first member waiting gets it automatically.
+
+Candidate nouns: _gym, member, fitness class, name, instructor, room, start
+time, place, booking, waiting list_.
+
+1. For each candidate, choose: keep as a class, merge, drop, demote to a value,
+   or demote to a field. Justify each choice from the behaviour.
+2. Which rules need a coordinator, and which belong to one class?
+
+<Fragment slot="answer">
+
+1. One reasonable model:
+   - **Fitness class: keep** as an entity, `FitnessClass`. It knows its
+     capacity, its bookings, and its waiting list, and guards "no more bookings
+     than places".
+   - **Place: demote to a field.** Places are interchangeable, like the
+     theatre's seats: the class's capacity and its number of bookings are
+     enough.
+   - **Booking: demote to a value** inside the fitness class: the set of
+     `MemberId`s booked. "One place per class" is then "no `MemberId` twice in
+     that set", a rule the fitness class can guard.
+   - **Waiting list: demote to a field** of the fitness class, a
+     `std::deque<MemberId>` (first in, first out). It has a rule (promote the
+     first member on a cancellation), but that rule involves the class's
+     bookings too, so it lives with them.
+   - **Member: demote to a value**, `MemberId`, unless more behaviour appears.
+     But note the 5-booking limit (see question 2).
+   - **Name, instructor, room, start time: fields** of the fitness class.
+     Nothing in the behaviour needs the instructor or room to have behaviour.
+     (A rule like "an instructor cannot teach two classes at once" would change
+     that.)
+   - **Gym: drop**, or **merge** into a `BookingDesk` coordinator that owns the
+     fitness classes.
+2. **One class:** capacity, one place per member per class, the waiting list,
+   and promotion on cancellation all involve only one `FitnessClass`, so it can
+   keep them.
+   **Coordinator:** "at most 5 bookings at a time" involves every class a
+   member has booked, so no single `FitnessClass` can check it. A
+   `BookingDesk` that owns the classes can count a member's bookings (or keep
+   a count per member) before asking a class to book. The 2-hour cancellation
+   rule involves the current time and the class's start time; it could be on
+   `FitnessClass` (given the time) or on the desk. Either is reasonable; the
+   page's box office put its time rules on the coordinator.
+
+   Watch one interaction: promoting a waiting member when a place is cancelled
+   must also respect that member's 5-booking limit. That makes promotion a
+   coordinator decision, not only the fitness class's.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Nouns in a problem statement are candidates, not classes.
+- List the operations the problem needs, and test each candidate against them:
+  which question does it answer, which action does it carry out?
+- Shrink the model by merging, dropping, demoting to a value, or demoting to a
+  field. Keep a class when it has its own data and its own rule.
+- Prefer ownership by value and IDs over webs of pointers, and avoid two-way
+  links until an operation needs them.
+- Every pruning decision depends on the behaviour; when the behaviour changes,
+  revisit it.
+
+## Related pages
+
+<RelatedPages />

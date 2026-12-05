@@ -1,0 +1,659 @@
+---
+title: Interpreter
+description: How the Interpreter pattern represents each rule of a small language as a class, so that a sentence becomes a tree of objects that can be evaluated. Shown with C++ promotion rules such as "member and not heavy or staff", a small recursive-descent parser that builds the tree, and an honest look at when a table, or a real language, is the better choice.
+pageId: PAT-15
+section: patterns
+difficulty: advanced
+prerequisites: [PAT-08]
+concepts:
+  [
+    interpreter pattern,
+    abstract syntax tree,
+    grammar,
+    recursive descent,
+    operator precedence,
+  ]
+related: [PAT-08, PAT-23, PAT-21, CPP-07]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Interpreter is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The boolean-rules example is original (examples/patterns/interpreter/boolean-rules). The before-version (a table of rows), the Expression classes, the parser, RuleSet, and their tests are compiled, run, and tested. The exercise answer (an xor operator) was compiled against copies of the example's expression and parser files in a scratch program in /tmp, not kept in the repo, with GCC 11.4 and AddressSanitizer and UndefinedBehaviorSanitizer; its output is quoted in the answer.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Interpreter pattern is for: a **small language** whose
+  sentences your program must understand, such as rules, filters, or
+  search queries.
+- How each rule of the language becomes a class, so that one sentence
+  becomes a **tree of objects** that can be evaluated.
+- How a small parser turns text into that tree, and why the parser
+  must refuse bad input, including input that is too large.
+- When a table, a library, or a real scripting language is a better
+  choice, and why this pattern is rare in practice.
+
+<Callout kind="prerequisite">
+
+This page builds on [Composite](/patterns/composite/): an Interpreter's
+tree is a composite, where each node is either a leaf or holds child
+nodes behind the same interface. It also uses `std::unique_ptr` for
+ownership of the children; see
+[smart pointers](/cpp/smart-pointers/).
+
+</Callout>
+
+## The problem
+
+An online shop runs promotions. The marketing team writes the rule for
+each promotion in a configuration file, and the program decides which
+promotions apply to an order. An order is described by a set of
+**facts** that are true for it: `member`, `staff`, `first_order`,
+`express`, `heavy`, `gift`, `suspended`.
+
+1. **FR-1** A rule combines facts with `and`, `or`, `not`, and
+   parentheses, for example:
+   `(member or staff) and (express or gift) and not suspended`.
+2. **FR-2** Rules change without rebuilding the program: they are read
+   as text when it starts.
+3. **FR-3** A rule with a mistake, such as a misspelled fact or a
+   missing parenthesis, is refused when it is loaded, with a message
+   that says where the mistake is. It must not quietly evaluate to
+   `false` for every order.
+4. **FR-4** The program can show each rule as it understood it, with
+   the grouping made explicit, so that the team can check it.
+5. **C-1** (constraint) The configuration is written by people, not
+   checked by a compiler: a rule may be very long or deeply nested by
+   mistake, and the program must not crash on it.
+
+## The straightforward solution
+
+Before writing a language, try a table. Each row says "all of these
+facts are true, and none of these are"; a promotion with several rows
+applies if any of its rows does.
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="main.cpp" region="before-usage" />
+
+A table like this is easy to store, to edit in a spreadsheet or an
+admin page, and to check. It can even express **every** rule made of
+`and`, `or`, and `not`: any such rule can be rewritten as "this
+combination, or that one, or that one". So it works. Its problem is
+**size**, and what size does to the people reading it:
+
+- **Rows multiply.** `(member or staff) and (express or gift)` is two
+  choices times two choices, so four rows. Add a third
+  "either of two" condition and it is eight. The short rule the team
+  had in mind is gone; what is left is its expansion.
+- **The rule is spread over rows.** To change "express or gift" to "express or gift or fragile", someone must work out that this means two new rows, one for each of the member and staff choices; to drop `gift`, they must find and delete the two rows that came from it. Either way they edit the expansion, not the rule.
+- **Nothing in the table checks the fact names** (FR-3). A row with
+  `"memebr"` is never true, and nothing says so.
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="test_interpreter.cpp" region="before-tests" />
+
+If your rules are flat ("all of these, none of those") the table is
+the right design, and you should stop here. The rest of this page is
+for rules that nest.
+
+## The pattern
+
+<GlossaryTerm id="interpreter-pattern">Interpreter</GlossaryTerm>
+represents each rule of a small language's grammar as a class. A
+sentence in the language becomes a tree of objects of those classes,
+and the sentence is evaluated by asking the root of the tree, which
+asks its children.
+
+The language here has a **grammar**: the rules that say which
+sentences are valid and how they group. In words: a rule is one or
+more `and`-groups joined by `or`; an `and`-group is one or more
+`not`-terms joined by `and`; a `not`-term is either `not` followed by
+another `not`-term, or a fact, or a whole rule in parentheses. That
+order is what makes `not` bind tightest and `or` loosest, as in most
+programming languages.
+
+Its participants:
+
+- The **abstract expression**: the interface of every node, here
+  `Expression`, with `evaluate`.
+- **Terminal expressions**: the leaves, which hold no other
+  expressions. Here, `Fact`.
+- **Nonterminal expressions**: nodes that combine others, one class
+  per grammar rule that combines. Here, `Not`, `And`, and `Or`.
+- The **context**: the information that evaluation reads. Here, the
+  set of facts that are true for one order.
+- The **client** builds or receives the tree and evaluates it. Here,
+  `RuleSet`, using a parser to build the trees.
+
+The tree is often called an **abstract syntax tree**: "abstract"
+because it keeps the structure of the sentence (what groups with what)
+and drops the spelling (spaces, parentheses).
+
+<Callout kind="trade-off">
+
+The pattern itself says nothing about **parsing**, which is turning
+text into a tree. It starts from the tree. A tree can be built by hand
+in C++, read from a structured format such as JSON, or parsed from
+text, as here. The parser is often the larger and harder part of the
+code.
+
+</Callout>
+
+<Diagram
+  id="interpreter-rules-classes"
+  kind="uml-class"
+  caption="One class per grammar rule; And, Or, and Not own their operands"
+  code={`classDiagram
+  class Expression {
+    <<abstract>>
+    +evaluate(true_facts) bool
+    +describe() string
+  }
+  class Fact {
+    -string name_
+  }
+  class Not {
+    -ExpressionPtr operand_
+  }
+  class And {
+    -ExpressionPtr left_
+    -ExpressionPtr right_
+  }
+  class Or {
+    -ExpressionPtr left_
+    -ExpressionPtr right_
+  }
+  class RuleSet {
+    -Names known_
+    -vector~Rule~ rules_
+    +add(name, text) void
+    +matching(true_facts) vector~string~
+  }
+  Expression <|-- Fact
+  Expression <|-- Not
+  Expression <|-- And
+  Expression <|-- Or
+  Not *-- "1" Expression : operand_
+  And *-- "2" Expression : left_, right_
+  Or *-- "2" Expression : left_, right_
+  RuleSet *-- "0..*" Expression : one tree per rule`}
+>
+A class diagram. Expression is abstract, with evaluate, which takes the
+set of true facts and returns a bool, and describe, which returns a
+string. Four classes derive from it: Fact, which holds a name; Not,
+which holds one operand; and And and Or, which each hold a left and a
+right operand. Filled-diamond lines from Not, And, and Or back to
+Expression show that each owns its operands: one for Not, two for And
+and Or. RuleSet holds the set of known fact names and a vector of
+rules, has add, which takes a name and the rule's text, and matching,
+which takes the true facts and returns the names of the rules that
+apply. A filled-diamond line from RuleSet to Expression shows that it owns one tree per rule, through each Rule.
+</Diagram>
+
+## The C++ implementation
+
+### The nodes
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="expression.hpp" region="expression" />
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="expression.hpp" region="nodes" />
+
+- **`Expression` is an interface for nodes owned through a pointer.**
+  Copying is deleted, so a node cannot be sliced or copied by mistake,
+  and the destructor is virtual, because trees delete nodes through
+  `ExpressionPtr`.
+- **`ExpressionPtr` is `std::unique_ptr<const Expression>`.** Each node
+  owns its children, and the tree is a tree, not a graph: no node has
+  two parents. The `const` means that once a tree is built, nobody can
+  change it.
+- **The context is a parameter, not a member.** `evaluate` takes the
+  true facts each time, so one tree can be evaluated for many orders.
+  It is `const`, and the nodes keep no state that changes, so several
+  threads may evaluate the same tree at the same time, as long as
+  nothing modifies it.
+- **Each concrete class is `final`.** These are the grammar's rules,
+  and nothing should change what `and` means by deriving from `And`.
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="expression.cpp" region="nodes-impl" />
+
+<Walkthrough title="Evaluating one rule for one order">
+
+The rule `free_shipping` is `member and not heavy or staff`. The parser
+turns it into this tree: an `Or` whose left child is
+`And(Fact member, Not(Fact heavy))` and whose right child is
+`Fact staff`. Take the first order in `main.cpp`, whose true facts are
+`member` and `express`.
+
+1. `matching` calls `evaluate` on the root, the `Or`.
+2. `Or::evaluate` asks its left child first: the `And`.
+3. `And::evaluate` asks its left child, `Fact member`. `member` is in
+   the set, so it answers true.
+4. Because the left side was true, `&&` goes on and the `And` asks its
+   right child, the `Not`. The `Not` asks `Fact heavy`, which answers
+   false (`heavy` is not in the set), and flips it to true.
+5. The `And` has true and true, so it returns true to the `Or`.
+6. The `Or`'s left side is true, so `||` stops there: `Fact staff` is
+   never asked. The rule matches.
+
+Now the third order: `express`, `heavy`, `staff`, `suspended`. In step
+3, `Fact member` answers false, so `&&` stops and the `And` returns false
+without asking the `Not`. The `Or` then asks its right side, `Fact staff`,
+which is true. Both orders get free shipping, as the output shows.
+
+Every answer was produced by one small `evaluate` asking its children
+and combining their answers. No node knows the whole rule.
+
+</Walkthrough>
+
+- **Each node does one small thing.** A `Fact` looks itself up; `Not`
+  negates its operand; `And` and `Or` combine their two. The meaning
+  of a whole rule comes from the shape of the tree.
+- **`&&` and `||` stop early.** `And` does not evaluate its right
+  operand if the left one is false. Here that only saves time; in a
+  language whose leaves have effects, it would change behaviour, and
+  you would need to decide whether you want it.
+- **Constructors refuse null operands**, so every tree that exists is
+  complete.
+- **`describe` adds parentheses around every `and` and `or`** (FR-4).
+  It is a second operation over the same tree, which matters for
+  [adding operations](#adding-an-operator-or-adding-an-operation).
+
+### The tree for one rule
+
+<Diagram
+  id="interpreter-gift-wrap-tree"
+  kind="flowchart"
+  caption="The tree for (member or staff) and (express or gift) and not suspended"
+  code={`flowchart TD
+  A2["And"] --> A1["And"]
+  A2 --> N["Not"]
+  N --> S["Fact: suspended"]
+  A1 --> O1["Or"]
+  A1 --> O2["Or"]
+  O1 --> M["Fact: member"]
+  O1 --> ST["Fact: staff"]
+  O2 --> E["Fact: express"]
+  O2 --> G["Fact: gift"]`}
+>
+A tree for the gift-wrap rule. The root is an And node. Its left child
+is another And node, and its right child is a Not node, whose single
+child is the fact suspended. The inner And node has two Or nodes as
+children: the first Or has the facts member and staff, and the second
+has express and gift. Because the parser joins a chain of ands from
+the left, the first two groups are combined first, and the
+not-suspended term is joined to that result at the root.
+</Diagram>
+
+To evaluate the rule for an order, the program calls `evaluate` on the
+root. The root asks its left child, which asks the first `Or` and, only if that is true, the second; each `Or` stops at its first true fact. Then, if the left side was true, the root asks the `Not` node. Each question is answered by one small class.
+
+### The parser
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="parser.hpp" region="parser" />
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="parser.cpp" region="parser-impl" />
+
+<Walkthrough title="Parsing member and not heavy or staff">
+
+Each step names the function that is running, what it reads, and what
+it returns. The depth stays 0 except inside the `not`.
+
+1. `parse_all` calls `parse_rule(0)`, which calls `parse_and(0)`, which
+   calls `parse_not(0)`.
+2. `parse_not(0)`: `accept_word("not")` reads `member`, which is not
+   `not`, so it puts the position back. `parse_primary` finds no `(`,
+   reads the word `member`, checks that it is known, and returns
+   `Fact member`.
+3. Back in `parse_and`: `accept_word("and")` succeeds. It calls
+   `parse_not(0)` for the right side.
+4. This time `accept_word("not")` succeeds, so `parse_not(1)` is
+   called. It reads `heavy` and returns `Fact heavy`. The outer call wraps
+   it: `Not(Fact heavy)`.
+5. `parse_and` builds `And(Fact member, Not(Fact heavy))`, which becomes
+   its new `left`. The next word is `or`, not `and`, so `accept_word`
+   puts the position back and the loop ends. `parse_and` returns the
+   `And` tree.
+6. Back in `parse_rule`: `accept_word("or")` succeeds. It calls
+   `parse_and(0)`, which (through `parse_not` and `parse_primary`)
+   returns `Fact staff`. `parse_rule` builds `Or(And(...), Fact staff)`.
+7. `accept_word("or")` finds the end of the text, so the loop ends and
+   `parse_rule` returns the `Or`.
+8. `parse_all` skips spaces, sees that the position is at the end of
+   the text, and returns the tree.
+
+Its `describe()` is `((member and not heavy) or staff)`, the first rule
+line of the output. The `and` was grouped first only because
+`parse_rule` asked `parse_and` for a whole side before it looked for
+`or`.
+
+An error stops everything at once. In `member and or staff`, step 3
+calls `parse_not` after the `and`. It reads the word `or` at index 11.
+That is a keyword, so `parse_primary` throws `ParseError` with position
+11, and no tree is returned. Any nodes already built are owned by local
+`ExpressionPtr` variables, which free them as the exception passes.
+
+</Walkthrough>
+
+This is a **recursive-descent** parser: one function per line of the
+grammar, each calling the functions for the lines below it.
+
+- **Precedence comes from which function calls which.** `parse_rule`
+  handles `or` and calls `parse_and` for each side, so an `and` is
+  always grouped before the `or` around it. `not` is handled lowest
+  down, so it binds tightest.
+- **Loops make `and` and `or` group from the left.** `a or b or c`
+  becomes `((a or b) or c)`. For `and` and `or` the grouping does not
+  change the answer, but it does change the tree's shape.
+- **Words are matched whole.** `accept_word("or")` reads the whole
+  next word and compares it, so a fact called `order` is never mistaken
+  for `or` followed by `der`.
+- **Fact names are checked against the known list** while parsing
+  (FR-3). A misspelled fact is an error at load time, not a rule that
+  is never true. Because of that check, evaluation can safely treat "not in the set of true facts" as false. (The facts passed to `evaluate` are not checked; that is the caller's job.) A fact name is made of lowercase letters and `_` only, so `Member` and `a2` are refused.
+- **Errors carry a position.** `ParseError::position()` is the zero-based index in the text where the problem was found, and the message includes it.
+
+<Callout kind="warning">
+
+**Every operation on the tree is recursive**, and that includes the
+destructor: destroying the root destroys its children, which destroy
+theirs. A tree tens of thousands of levels deep (fewer, on a thread with a small stack) can overflow the stack while
+being evaluated, described, or simply destroyed. Configuration is not
+trusted code (C-1), so the parser refuses nesting deeper than `max_depth`, where each `not` and each `(` counts as one level, and text longer than `max_length`. The length limit
+matters too: `a or a or a …` needs no nesting in the text, but the loop
+builds a tree one level deeper for each `or`. A thousand characters make about two hundred levels at most, which is far from any default stack limit.
+
+</Callout>
+
+### The client
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="rule_set.hpp" region="rule-set" />
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="rule_set.cpp" region="rule-set-impl" />
+
+- **`add` parses before it changes anything.** If the text is bad,
+  `parse` throws and `rules_` is untouched.
+- **`RuleSet` owns its trees**, inside `Rule`. Because `ExpressionPtr` is a `unique_ptr`, `Rule` is movable but not copyable. `RuleSet` says so explicitly, by deleting its copy operations: without that, the compiler would still declare a copy constructor, and a copy would fail only when used, with an error deep inside the standard library.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="interpreter-rules-outline"
+  caption="The expression nodes, the parser's entry point, and the rule set"
+  code={`class Expression // abstract; owned through ExpressionPtr
++ virtual bool evaluate(const Names& true_facts) const = 0;
++ virtual std::string describe() const = 0; // parenthesises every and/or
++ virtual ~Expression() = default;
+class Fact final // terminal: a leaf
+- std::string name_;
++ explicit Fact(std::string name); // throws std::invalid_argument if empty
++ bool evaluate(const Names& true_facts) const override;
+class Not final // nonterminal
+- ExpressionPtr operand_;
++ explicit Not(ExpressionPtr operand); // throws std::invalid_argument if null
++ bool evaluate(const Names& true_facts) const override;
+class And final // nonterminal; Or is the same shape
+- ExpressionPtr left_;
+- ExpressionPtr right_;
++ And(ExpressionPtr left, ExpressionPtr right); // throws std::invalid_argument if null
++ bool evaluate(const Names& true_facts) const override; // stops early on false
+class RuleSet // the client
+- Names known_; // the facts a rule may name
+- std::vector<Rule> rules_;
++ explicit RuleSet(Names known);
++ void add(std::string name, std::string_view text); // throws ParseError; adds nothing
++ std::vector<std::string> matching(const Names& true_facts) const;
++ std::vector<std::string> descriptions() const;`}
+/>
+
+The outline leaves out `Or` (the same shape as `And`), the `describe`
+overrides, `ParseError`, the free function `parse`, and the `Rule`
+struct.
+
+## Check
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/interpreter/boolean-rules" />
+
+Read the output against the requirements:
+
+- **The descriptions show the grouping** (FR-4). `member and not heavy
+or staff` is understood as `((member and not heavy) or staff)`, which
+  is what the team meant: staff get free shipping even for heavy
+  orders.
+- **Each order gets the promotions its facts allow** (FR-1). The staff
+  order is suspended, so it gets no gift wrap, but free shipping only
+  asks about `member`, `heavy`, and `staff`, so it still applies.
+- **Three bad rules are refused, each with a position** (FR-3): an
+  `or` where a fact should be, a misspelled or unknown fact, and a
+  missing `)` at the end of the text.
+- **The last line compares the two designs.** For all four orders, the
+  table and the parsed rules pick the same promotions; the difference
+  between them is how the rules are written and checked, not what they
+  can express.
+
+The program writes its rules into the source to stay self-contained;
+in the real program they would be read from the configuration file
+(FR-2).
+
+<CodeFromExample example="patterns/interpreter/boolean-rules" file="test_interpreter.cpp" region="tests" />
+
+- `a_tree_built_by_hand_evaluates_like_the_text` builds a tree without
+  the parser: the pattern does not need one.
+- `and_binds_tighter_than_or_and_not_tightest` pins the precedence, and
+  `a_description_parses_back_to_the_same_tree` checks that `describe` and `parse` agree with each other, for rules well inside the limits. A description adds parentheses, so a rule near `max_length` can describe into text the parser refuses.
+- `deep_nesting_and_long_rules_are_refused` checks both limits from the
+  warning above.
+
+## Adding an operator, or adding an operation
+
+The two kinds of change are not equally easy:
+
+- **A new operator** (for example `xor`) is one new class and a few small changes to the parser. No existing node changes. The
+  [exercise](#exercise) does this.
+- **A new operation** (for example "list the facts this rule uses", or
+  "simplify `not not a` to `a`", or "turn this rule into a database
+  query") must be added to **every** node class as a new virtual
+  function. With four classes that is fine. With forty, and with
+  operations added often, it is the problem the [Visitor](/patterns/visitor/) pattern addresses, by moving each operation into one class of its own.
+
+A modern C++ alternative is to make the node a `std::variant` of
+small structs and write each operation as one function that uses
+`std::visit`. Adding an operation is then easy, and adding a node type
+means changing every operation instead: the same trade-off, turned around. The variant does not remove the ownership question: a node that holds other nodes still holds them through a pointer, such as a `std::unique_ptr`, because a type cannot contain itself by value.
+
+## When to use it
+
+- You have a **small language**, with a few rules that nest: filters,
+  permission rules, search queries, simple formulas.
+- Its sentences are **written by people or come from outside** the
+  program, so they cannot be written as C++.
+- You need to evaluate the same sentence **many times** (for many
+  orders), or do several things with it (evaluate, describe, check),
+  so it is worth turning into a tree once.
+
+## When not to use it
+
+- **The rules are flat.** "All of these, none of those" fits in a
+  table, as in the before-version. A table is simpler to store, edit,
+  and check.
+- **The language is not small.** With variables, functions, loops, or
+  dozens of operators, a class per grammar rule becomes a large
+  hierarchy, and a hand-written parser becomes hard to get right. Use
+  a parser generator, or embed an existing scripting language, rather
+  than inventing one.
+- **Speed matters a great deal.** Walking a tree of virtual calls is
+  slow compared with compiled code. Tools that evaluate rules very
+  often usually compile them first into something flatter, such as a
+  list of instructions.
+- **The rules are always known when you compile.** Then they are just
+  C++ functions: `bool free_shipping(const Order&)`.
+
+## Costs
+
+- **A parser to write and test.** Here it is longer than all the nodes
+  together, and most of the bugs in a language are in its parser.
+- **Recursion** in every operation, with the stack limit it brings;
+  hence the limits on depth and length.
+- **A class per grammar rule**, and a virtual call per node visited.
+- **Error messages are your job.** The compiler checks C++; nothing
+  checks your language except the code you write for it.
+
+## Common misuse
+
+- **Evaluating text directly**, by searching strings for `" and "`
+  each time a rule is checked. It is slower, it gets precedence wrong,
+  and it reports errors (if at all) while evaluating, not while
+  loading.
+- **Treating unknown names as false.** A typo then turns a promotion
+  off, silently. Check names when the rule is loaded.
+- **No limits on input.** A rule from a file, a web form, or another
+  program can be any size; an unbounded recursive parser can be made to
+  crash.
+- **Growing the language without a plan.** Each "small" addition
+  (numbers, comparisons, variables) adds node classes, parser code, and
+  error cases. When the list keeps growing, consider an existing
+  language.
+
+## When the requirements change
+
+- **"Add `xor`."** One class and one parser function; see the
+  exercise.
+- **"Rules may compare numbers: `total >= 50`."** The context becomes
+  richer (facts with values, not just a set of names), `evaluate` needs
+  that context, and the parser needs numbers and comparison operators.
+  This is the point at which to ask whether the language is still
+  small.
+- **"Show which facts a rule uses, in the admin page."** A new
+  operation: either add a virtual function to every node, or look at [Visitor](/patterns/visitor/).
+- **"Marketing want to edit rules in a form, not as text."** The form
+  can build the tree directly, through the same node classes, with no
+  parser at all.
+
+## Exercise
+
+<Exercise title="Add an xor operator">
+
+Add `xor` ("exactly one of the two") to the language, so that
+`gift xor express` is true for an order with one of those facts and
+false for an order with both or neither.
+
+1. Which classes and functions must change, and which stay as they
+   are?
+2. Where in the grammar should `xor` go: tighter than `and`, between
+   `and` and `or`, or looser than `or`? Choose one and justify it.
+3. Can `Xor::evaluate` stop early, as `And` and `Or` do?
+4. A fact is called `xor_flag`. Does your change break it?
+
+<Fragment slot="answer">
+
+**1.** Add one class, `Xor`, next to `And` and `Or`, with the same
+shape:
+
+```cpp
+class Xor final : public Expression {
+public:
+    Xor(ExpressionPtr left, ExpressionPtr right);
+    bool evaluate(const Names& true_facts) const override;
+    std::string describe() const override;
+
+private:
+    ExpressionPtr left_;
+    ExpressionPtr right_;
+};
+
+Xor::Xor(ExpressionPtr left, ExpressionPtr right)
+    : left_{require(std::move(left))}, right_{require(std::move(right))} {}
+
+// Exclusive or: true when exactly one side is true. On two bools, != is
+// exactly that. Unlike && and ||, it must always ask both sides.
+bool Xor::evaluate(const Names& true_facts) const {
+    return left_->evaluate(true_facts) != right_->evaluate(true_facts);
+}
+
+std::string Xor::describe() const {
+    return "(" + left_->describe() + " xor " + right_->describe() + ")";
+}
+```
+
+In the parser, add one grammar level and one function, and make
+`parse_rule` call it instead of `parse_and`:
+
+```cpp
+// rule     := xor_rule { "or" xor_rule }
+// xor_rule := and_rule { "xor" and_rule }
+// The same loop as parse_and, one level looser: each side is a whole
+// and_rule, so "and" binds tighter than "xor", and "xor" tighter than "or".
+ExpressionPtr parse_xor(int depth) {
+    ExpressionPtr left = parse_and(depth);
+    while (accept_word("xor")) {
+        left = std::make_unique<Xor>(std::move(left), parse_and(depth));
+    }
+    return left;
+}
+```
+
+Put `Xor`'s functions in expression.cpp, where `require` is. Also add `"xor"` to `is_keyword`, so that it cannot be used as a fact
+name, and to the "expected …" message in `parse_all`. `Fact`, `Not`,
+`And`, `Or`, and `RuleSet` do not change at all.
+
+**2.** Between `and` and `or` is a reasonable choice, and the one made
+here: it matches C++'s bitwise operators, where `^` binds tighter than `|` and looser than `&` (though in C++, `^` binds tighter than both `&&` and `||`). Any of the three is defensible if it is written down; what
+matters is that it is fixed, documented, and tested, and that
+`describe` shows the grouping so nobody has to remember. With this
+choice, `member or gift xor express and member` describes as
+`(member or (gift xor (express and member)))`.
+
+**3.** No. The answer depends on both sides whatever the left one is,
+so both must always be evaluated.
+
+**4.** No. `accept_word` reads the whole word, `xor_flag`, and compares
+it with `xor`, so they never match. What reserving `xor` does break is a fact named exactly `xor`, which can no longer be used: the real compatibility risk of adding a keyword. In a scratch program built from the
+example's files with this change, `gift xor express` evaluated to
+true for an order with only `gift`, false for one with `gift`,
+`express`, and `member`, true for one with only `express`, and false
+for one with no facts; and `xor_flag` parsed as a fact.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Composite:** the tree of expressions is a composite. Interpreter
+  adds the idea that each node class is a rule of a grammar, and that
+  the main operation is evaluating a sentence. See
+  [Composite](/patterns/composite/).
+- **Visitor:** moves operations out of the node classes, so new operations do not change every node. See [Visitor](/patterns/visitor/).
+- **Strategy:** each rule here could also be a `std::function<bool(const
+  Names&)>`, built from lambdas. That is fine when rules are written in
+  C++; Interpreter is for rules that arrive as data. See
+  [Strategy](/patterns/strategy/).
+
+## Summary
+
+- Interpreter represents a small language as one class per grammar
+  rule, so a sentence becomes a tree of objects that evaluates itself.
+- The pattern starts from the tree. A parser (or a form, or a JSON
+  reader) builds it; in practice the parser is the bigger part.
+- In C++, own children with `std::unique_ptr<const Expression>`, pass
+  the context to `evaluate` as a parameter, and keep the tree
+  immutable once built.
+- Refuse bad input when loading: unknown names, bad grammar, and
+  rules too long or too deep for a recursive design.
+- Try a table first. Reach for Interpreter when rules nest, and for an
+  existing language when your language stops being small.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,899 @@
+---
+title: MVC, MVP, and MVVM
+description: Three ways to separate a user interface from the rules it shows, built in C++ over one model and one terminal screen. Covers what the model, view, controller, presenter, and view model each own, who knows whom, how observers keep a screen up to date, how each version is tested, and where each fits in desktop, embedded, and terminal programs.
+pageId: ARC-06
+section: architecture
+difficulty: intermediate
+prerequisites: [ARC-02, PAT-19]
+concepts:
+  [
+    model-view-controller,
+    model-view-presenter,
+    model-view-viewmodel,
+    passive view,
+    data binding,
+    presentation logic,
+    observer,
+  ]
+related: [PAT-19, ARC-02, ARC-04, CPP-16]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Model-View-Controller, Model-View-Presenter, passive view, and Model-View-ViewModel are common names; the history given is limited to widely known facts (MVC was described for Smalltalk in the late 1970s), stated without dates of later variants, and no text is reproduced. Qt and WPF are named only as examples of toolkits with data binding; their APIs are not shown. The example is original (examples/architecture/ui/terminal-mvp), reuses domain::Course from examples/architecture/enrollment/aggregate unchanged, and is compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. Input is a fixed script, not read from a terminal. The "one function does everything" code is illustrative and was not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a user interface's code is made of: **state and rules**, the
+  **words and layout** shown, **input handling**, and **drawing**.
+- How **MVC**, **MVP**, and **MVVM** each divide those four, and
+  **who knows whom** in each.
+- How an **observer** keeps a screen up to date when the model
+  changes, and what that means for object lifetimes in C++.
+- How each version is **tested**: a presenter with a fake view, a view
+  model with no view at all, and an MVC controller through the text it
+  prints.
+- Where each fits in **desktop**, **embedded**, and **terminal**
+  programs, and when none of them is worth it.
+
+<Callout kind="prerequisite">
+  This page builds on [Layered architecture](/architecture/layered/),
+  where the presentation layer sits on top, and on
+  [Observer](/patterns/observer/), which the model uses to announce
+  changes. The model wraps the `Course` aggregate from [DDD building
+  blocks](/architecture/ddd-building-blocks/), unchanged.
+</Callout>
+
+## The problem: a screen that does everything
+
+The registrar wants a small terminal screen for one course: it shows
+who is seated and who is waiting, and accepts `enroll S1` and
+`drop S1`. The first version is one loop.
+
+<Callout kind="flawed-example" title="Flawed: one function reads, decides, and draws">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// Reads lines from the keyboard until input ends, and for each one parses
+// it, changes the course, and prints, all in one place. It works on the
+// caller's course through a reference and owns nothing.
+void run_screen(domain::Course& course) {
+    // Read one whole line at a time; the loop stops when std::getline
+    // fails, such as at the end of input.
+    for (std::string line; std::getline(std::cin, line);) {
+        // Parsing: everything after the first space is taken as the id.
+        // With no space, find returns std::string::npos (the largest
+        // size_t), and npos + 1 wraps round to 0, so the id is the whole
+        // line: "list" is parsed as the id "list". It happens to be refused
+        // below, but only by accident.
+        const std::string id = line.substr(line.find(' ') + 1);
+        const auto student = domain::StudentId::parse(id);
+        // rfind(text, 0) == 0 is a common way to ask "does the line start
+        // with this text?". A good command with a bad id, such as
+        // "enroll s9", falls through to the "?" branch, so the user is
+        // not told which part was wrong.
+        if (line.rfind("enroll ", 0) == 0 && student) {
+            // Rules and words mixed together: only a seat gets a reply.
+            // Waitlisted and already_in_course print nothing at all.
+            if (course.enroll(*student) == domain::JoinResult::seated) std::cout << "seated\n";
+        } else if (line.rfind("drop ", 0) == 0 && student) {
+            // The answer (left a seat, left the waitlist, not in the
+            // course) is thrown away, so the user never hears it.
+            course.drop(*student);
+        } else {
+            std::cout << "?\n";
+        }
+        // Drawing: the "screen" is redrawn only here, after this loop's
+        // own input. A change made anywhere else is not shown until the
+        // user types again. It shows a count, not who is seated or waiting.
+        std::cout << course.code().text() << ": " << course.seated().size() << " seated\n";
+    }
+}
+```
+
+</Callout>
+
+It works, and for a one-off tool it may be enough. Its problems show
+when the screen grows:
+
+- **It cannot be tested without a terminal.** Checking what the screen
+  says after a drop means feeding `std::cin` and reading `std::cout`.
+- **Every concern is on every line.** Parsing, the rules' answers, the
+  words, and the drawing are interleaved, so changing the wording
+  means reading the parsing.
+- **It only redraws after its own input.** If another part of the
+  program changes the course, this screen shows old data until the
+  user types something.
+- **A second toolkit means a rewrite.** Moving from a terminal to a
+  window, or to a small LCD with buttons, changes every line.
+
+## Step 1: classify a screen's code
+
+Sort what the loop does into four kinds:
+
+| Kind              | In this screen                                 | Changes when             |
+| ----------------- | ---------------------------------------------- | ------------------------ |
+| State and rules   | the course, its seats, its waitlist            | the registrar's rules change |
+| Presentation logic | "1 of 2 seats taken", "S3 is waiting, position 1" | the wording or layout changes |
+| Input handling    | turning `enroll S1` into "enroll this student" | the controls change      |
+| Drawing           | writing lines to the terminal                  | the toolkit changes      |
+
+All three patterns put **state and rules in a model** that knows
+nothing about screens, and **drawing in a view**. They differ in
+where presentation logic and input handling go, and in which objects
+know about which:
+
+- **MVC**: the view reads the model and draws itself; a **controller**
+  handles input.
+- **MVP**: a **presenter** handles input and does all presentation
+  logic; the view is passive and only draws what it is told.
+- **MVVM**: a **view model** holds the screen's state as properties
+  and offers commands; the view binds to it, and the view model never
+  calls the view.
+
+The example builds all three over the same model and the same words,
+types the same script into each, and checks that they print the same
+text.
+
+## The shared parts
+
+The model is the course, plus a way to announce changes:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="model/roster.hpp"
+  region="roster"
+/>
+
+It announces a change only when the course really changed. A repeated
+enroll, or a drop of someone absent, says nothing, so no screen
+redraws:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="model/roster.cpp"
+  region="roster-rules"
+/>
+
+The course still records its domain events, as on the DDD page;
+`Roster` takes them and drops them, because this screen only needs
+to know that something changed, not what. A program that also sends
+notifications would publish them, as the registry on that page does.
+
+The announcement is an observer, in a smaller form than on the
+[Observer page](/patterns/observer/):
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="ui/signal.hpp"
+  region="signal"
+/>
+
+<Walkthrough title="Signal and Subscription: who owns the slots">
+
+**The table.** A `Signal` owns one `detail::Slots` object through a
+`std::shared_ptr`: a `std::map` from a number to a function, and the
+next number to hand out, starting at 1.
+
+1. **Connecting.** The MVP presenter's `start` calls
+   `roster_->on_change(lambda)`, which calls `changed_.connect(lambda)`.
+   `connect` takes number 1 (and sets `next_id` to 2), stores the lambda
+   under key 1, and returns a `Subscription` holding a `std::weak_ptr`
+   to the table and the number 1. The presenter keeps that
+   `Subscription` in its `subscription_` member.
+2. **Emitting.** When `Roster::enroll` changes the course, it calls
+   `changed_.emit()`. `emit` walks the map in key order and calls each
+   function. Here that is the presenter's lambda, which calls
+   `show_roster`. All of this happens before `emit`, and so `enroll`,
+   returns.
+3. **Disconnecting.** When the presenter is destroyed, its
+   `subscription_` is destroyed, and its destructor calls `cancel`.
+   `lock()` finds the table still alive, so `erase(1)` removes the
+   lambda. A later `emit` calls nobody, so the destroyed presenter is
+   never reached.
+4. **If the signal goes first.** If the roster (and its `Signal`) were
+   destroyed while a `Subscription` still existed, the table would be
+   destroyed with it, because the subscriptions only hold `weak_ptr`s.
+   `lock()` then returns an empty pointer, the `if` is false, and
+   `cancel` erases nothing. That is what "may outlive the signal" means.
+
+**Who owns what.** The signal owns the table and the functions in it.
+Each subscription owns only its right to remove one entry. Nobody
+owns the presenter or view through the signal: the lambda captures a
+plain `this`, which is why the subscription must be destroyed no later
+than the object `this` points at.
+
+</Walkthrough>
+
+
+- **`connect` returns a `Subscription`**, and destroying it
+  disconnects. A view that is destroyed therefore stops being called,
+  without remembering to unsubscribe.
+- **The subscription holds the slots weakly**, through a
+  `std::weak_ptr`, so it may outlive the signal; cancelling then does
+  nothing.
+- **`connect` is `const`.** Subscribing to a roster does not change
+  the roster, so a view that holds a `const model::Roster&` may
+  subscribe. This compiles because the slots live behind a
+  `std::shared_ptr`, whose pointee a `const` signal may still change.
+- **It is simpler than the Observer page's list**: while a slot is
+  being called, it must not connect, cancel, or destroy a subscription
+  to the same signal, nor destroy the object that owns the signal.
+  Destroying a subscription erases its slot, and erasing the slot
+  that is running is undefined behaviour. None of the screens here do
+  any of these.
+
+The words on the screen are plain functions, shared so the outputs
+can be compared:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="text/screen_text.hpp"
+  region="text"
+/>
+
+Which class calls these functions is exactly what differs between the
+three versions.
+
+## MVC: the view observes the model
+
+<Diagram
+  id="arc-mvc-components"
+  kind="component"
+  caption="MVC: the controller handles input and changes the model; the view observes the model and reads it to draw itself; the model knows neither"
+  code={`flowchart LR
+  In["typed line"]
+  C["RosterController<br/>input handling"]
+  M["model Roster<br/>state and rules"]
+  V["mvc RosterView<br/>reads the model and draws"]
+  Out["terminal"]
+  In --> C
+  C -->|enroll, drop| M
+  C -->|show_message| V
+  M -.->|on_change| V
+  V -->|reads course| M
+  V --> Out`}
+>
+A component diagram with five boxes. A typed line goes to the
+RosterController, which handles input. The controller calls enroll and
+drop on the model, a Roster holding state and rules, and calls
+show_message on the view. The model notifies the view through
+on_change, shown as a dashed arrow, and the view, an mvc RosterView,
+reads the course from the model and draws it to the terminal. The
+model has no arrow to the controller and knows neither class.
+</Diagram>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvc/mvc.hpp"
+  region="view"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvc/mvc.cpp"
+  region="view-rules"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvc/mvc.hpp"
+  region="controller"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvc/mvc.cpp"
+  region="handle"
+/>
+
+<Walkthrough title="One request through MVC: enroll S3">
+
+At this point in the script, S1 and S2 hold both seats of CS101 and
+nobody is waiting. `type_script` prints `> enroll S3`, then calls the
+lambda from `run_mvc`, which calls `controller.handle("enroll S3")`.
+
+1. **Controller, input handling.** `text::split` gives
+   `{"enroll", "S3"}`. The command is known, and
+   `domain::StudentId::parse("S3")` returns an id, so neither early
+   return is taken.
+2. **Controller to model.** `roster_->enroll(S3)` calls
+   `Course::enroll`. Both seats are taken, so S3 joins the waitlist
+   and the answer is `waitlisted`. `Roster` discards the recorded
+   events and, because the answer is not `already_in_course`, calls
+   `changed_.emit()`.
+3. **Model to view, through the observer.** `emit` calls the lambda
+   the view registered in its constructor, which calls `render`.
+   `render` reads the course and prints the three lines
+   `CS101 Software Design, 2 of 2 seats taken`, `  seated:  S1 S2`,
+   and `  waiting: S3`. Only now does `emit` return, then
+   `Roster::enroll`, handing `waitlisted` back to the controller.
+4. **Controller to view, the message.** `text::enrolled` finds S3 at
+   position 1 of the waitlist, and `show_message` prints
+   `-- S3 is waiting, position 1`.
+
+**Who owns what.** `run_mvc` owns the roster, the stream, the view,
+and the controller, as local variables. The view and the controller
+hold only pointers. **Where the boundary is.** The model never names
+a view or a controller: in step 3 it calls a `std::function` it was
+given, without knowing whose it is. The controller calls both the
+model and the view; the view only reads the model.
+
+</Walkthrough>
+
+
+How the work is divided:
+
+- **The view knows the model** and decides how to show it: it calls
+  `text::screen` itself. When the model changes, the view's
+  subscription calls `render`.
+- **The controller knows the model and the view.** It parses the
+  typed line and checks the id, calls the model, and adds the message
+  that the screen alone does not show, such as "S2 is already in
+  CS101".
+- **The model knows neither.** A second view, such as a count on
+  another screen, can subscribe without the model changing.
+
+On lifetimes: the view's subscription holds a lambda that captures
+`this`. A copy would not compile anyway, because `Subscription` is
+move-only. The danger is a **move**: the compiler would generate a
+move constructor, and the moved-to view would own a subscription
+whose lambda still calls the old object. Declaring the copy
+operations `= delete` also stops the compiler from declaring the
+move operations, so the view can be neither copied nor moved. The
+subscription is the **last member**, so it is destroyed first and
+the model cannot call a half-destroyed view.
+
+<Callout kind="advanced" title="MVC means several things">
+
+MVC was described for Smalltalk in the late 1970s, where each widget
+had its own view and controller over a shared model. Later desktop
+toolkits often merged view and controller into one widget class. Web
+frameworks use the name for something else again: a controller
+handles one HTTP request, and a "view" is a template rendered once.
+When someone says MVC, ask which they mean. This page shows a
+division close to the original, in which the view observes the
+model; its controller also chooses the messages, which leans towards
+MVP.
+
+</Callout>
+
+## MVP: the presenter decides, the view obeys
+
+<Diagram
+  id="arc-mvp-components"
+  kind="component"
+  caption="MVP with a passive view: the view reports gestures to the presenter; the presenter calls and observes the model, and tells the view exactly what to show through an interface"
+  code={`flowchart LR
+  In["typed line"]
+  TV["TerminalRosterView<br/>draws, forwards input"]
+  VI["mvp RosterView<br/>interface"]
+  P["RosterPresenter<br/>presentation logic"]
+  M["model Roster<br/>state and rules"]
+  Out["terminal"]
+  In --> TV
+  TV -->|enroll_requested, drop_requested, unknown_command| P
+  P -->|show_screen, show_message| VI
+  TV -.->|implements| VI
+  P -->|enroll, drop, reads course| M
+  M -.->|on_change| P
+  TV --> Out`}
+>
+A component diagram with six boxes. A typed line goes to the
+TerminalRosterView, which draws and forwards input. It calls
+enroll_requested, drop_requested, and unknown_command on the
+RosterPresenter, which holds
+the presentation logic. The presenter calls show_screen and
+show_message on the mvp RosterView interface, which the
+TerminalRosterView implements, shown as a dashed arrow. The presenter
+calls enroll and drop on the model Roster and reads its course, and the
+model notifies the presenter through on_change, also dashed. The
+terminal view draws to the terminal. The view has no arrow to the
+model.
+</Diagram>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvp/mvp.hpp"
+  region="view-interface"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvp/mvp.hpp"
+  region="presenter"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvp/mvp.cpp"
+  region="presenter-rules"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvp/mvp.hpp"
+  region="terminal-view"
+/>
+
+<Walkthrough title="One request through MVP: drop S1">
+
+At this point S1 and S2 are seated and S3 is waiting. `run_mvp`'s
+lambda calls `view.typed("drop S1")` on the `TerminalRosterView`.
+
+1. **View, input only.** `typed` checks that a presenter is attached,
+   splits the line into `{"drop", "S1"}`, and calls
+   `presenter_->drop_requested("S1")`. The view decides only which
+   gesture this was; it does not check the id.
+2. **Presenter, presentation logic.** `drop_requested` parses `"S1"`
+   into an id, then calls `roster_->drop(S1)`.
+3. **Model.** `Course::drop` finds S1 in a seat, removes them, and
+   promotes S3, the first student waiting, into the free seat. The
+   answer is `left_seat`, so `Roster` calls `changed_.emit()`.
+4. **Model to presenter, through the observer.** The lambda from
+   `start` calls `show_roster`, which builds the lines with
+   `text::screen` and calls `view_->show_screen(lines)`. `view_` is a
+   `RosterView*`, so this is a virtual call; it lands in
+   `TerminalRosterView::show_screen`, which prints
+   `CS101 Software Design, 2 of 2 seats taken`, `  seated:  S2 S3`,
+   and `  waiting: none`.
+5. **Presenter to view, the message.** Back in `drop_requested`,
+   `text::dropped` gives `S1 left CS101`, and `view_->show_message`
+   prints `-- S1 left CS101`.
+
+**Where the boundary is.** The view calls three presenter functions
+and implements two interface functions; it never sees a `Course`.
+The presenter sees the view only as a `RosterView`, which is why the
+tests can pass a `FakeView` instead. **Who owns what.** `run_mvp` owns
+the view and the presenter; they point at each other, and both point
+at the roster, which `run_mvp` declared first.
+
+</Walkthrough>
+
+
+How the work is divided:
+
+- **The view is passive.** It has two output functions and no
+  decisions beyond "which control was used", and it never reads the
+  model. (Here the interface shares a header with the presenter, for
+  brevity; in a larger program it would have its own header, so a view
+  could be compiled without the domain.)
+- **The presenter does all presentation logic**: it checks the typed
+  id, calls the model, chooses the words, and observes the model so
+  that a change made elsewhere is shown too.
+- **The presenter knows the view only through `RosterView`**, an
+  interface, so a test can pass a fake that records what it was told.
+- **The link is two-way.** The presenter needs the view to show
+  things, and the view needs the presenter to report input. The
+  example builds the view first, then the presenter, and then calls
+  `attach`. A larger program often gives the view an interface for the
+  presenter's side too, so the view does not depend on the concrete
+  presenter.
+
+This form is often called **passive view**. A variant called
+**supervising controller** lets the view bind simple fields to the
+model directly, and keeps only harder logic in the presenter: less
+code, but less of the screen is covered by presenter tests.
+
+## MVVM: the view binds to a view model
+
+<Diagram
+  id="arc-mvvm-components"
+  kind="component"
+  caption="MVVM: the view writes typed text into the view model's properties and calls its commands, and redraws when the properties change; the view model calls and observes the model, and never calls the view"
+  code={`flowchart LR
+  In["typed line"]
+  TV["mvvm TerminalRosterView<br/>binds and draws"]
+  VM["RosterViewModel<br/>properties and commands"]
+  M["model Roster<br/>state and rules"]
+  Out["terminal"]
+  In --> TV
+  TV -->|sets student_text, calls enroll, drop, unknown_command| VM
+  VM -.->|screen and message changed| TV
+  VM -->|enroll, drop, reads course| M
+  M -.->|on_change| VM
+  TV --> Out`}
+>
+A component diagram with five boxes. A typed line goes to the mvvm
+TerminalRosterView, which binds and draws. It sets the student_text
+property of the RosterViewModel and calls its enroll, drop, and
+unknown_command commands. The view model holds properties and commands. When its
+screen and message properties change, the view is notified, shown as a
+dashed arrow. The view model calls enroll and drop on the model Roster
+and reads its course, and the model notifies the view model through
+on_change, also dashed. The view draws to the terminal. The view model
+has no arrow that calls the view.
+</Diagram>
+
+A property is a value that announces its changes:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="ui/observable.hpp"
+  region="observable"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvvm/mvvm.hpp"
+  region="view-model"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvvm/mvvm.cpp"
+  region="view-model-rules"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvvm/mvvm.hpp"
+  region="binding"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="mvvm/mvvm.cpp"
+  region="binding-rules"
+/>
+
+<Walkthrough title="One request through MVVM: enroll S2 again">
+
+S2 already has a seat, and the message property still holds
+`S3 is waiting, position 1` from the previous line. `run_mvvm`'s lambda
+calls `view.typed("enroll S2")`.
+
+1. **View writes a property.** `typed` splits the line and calls
+   `student_text().set("S2")`. The value changes (it was `"S3"`), but
+   nothing is bound to `student_text`, so nothing is printed.
+2. **View runs a command.** `typed` calls `view_model_->enroll()`.
+   From here on, the view model never calls the view; it only sets
+   properties, and the view's bindings react.
+3. **Clear the message.** `message_.set("")` is a change, so the
+   message binding runs, reads an empty text, and prints nothing.
+4. **Call the model.** `parse("S2")` succeeds, and
+   `roster_->enroll(S2)` answers `already_in_course`. `Roster` does
+   not emit, so the view model's subscription does not run, the screen
+   property is untouched, and the screen is not redrawn.
+5. **Set the message.** `message_.set("S2 is already in CS101")` is a
+   change, so the binding prints `-- S2 is already in CS101`.
+
+| Step | `student_text`  | `message`                     | Printed                       |
+| ---- | --------------- | ----------------------------- | ----------------------------- |
+| 0    | `S3`            | `S3 is waiting, position 1`   |                               |
+| 1    | `S2`            | unchanged                     | nothing                       |
+| 3    | `S2`            | empty                         | nothing                       |
+| 4    | `S2`            | empty                         | nothing (no change to course) |
+| 5    | `S2`            | `S2 is already in CS101`      | `-- S2 is already in CS101`   |
+
+**Who owns what.** The view model owns its three properties; the view
+owns its two bindings; `run_mvvm` owns the roster, the view model,
+and the view, declared in that order so they are destroyed in the
+reverse order. **Where the boundary is.** The chain of calls on a
+change runs model, then view model, then the property's listeners:
+neither the model nor the view model holds a pointer to a view.
+
+</Walkthrough>
+
+
+How the work is divided:
+
+- **The view model is the screen's state**, as values: the lines to
+  show, the message, and the text the user typed. Its commands, such
+  as `enroll`, read that text and update the properties.
+- **The view model holds no reference to a view.** It does not know
+  whether zero, one, or three views are bound to it. The view
+  subscribes to the properties, so the only calls into the view are
+  its own bindings, made when a property changes.
+- **The view does the binding by hand** here: two subscriptions, and
+  a property write before each command. Toolkits with data binding,
+  such as Qt's QML or WPF, do this wiring from a declaration; in
+  plain C++ it is written out, which is the pattern's main cost here.
+- **"Only when it changes" has a side effect.** Showing the same error
+  twice would not notify, because the message is unchanged. The
+  commands first clear the message, and the view ignores an empty
+  one. Rules like this are typical of binding, and need tests.
+
+## Running it
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="main.cpp"
+  region="script"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="main.cpp"
+  region="wiring"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/ui/terminal-mvp" />
+
+Reading the output:
+
+- The first three lines are the **first paint**, before any input:
+  `render` in MVC, `start` in MVP, and the binding's constructor in
+  MVVM.
+- A change to the course **redraws the screen first, then shows the
+  message**: the model's change reaches the view through the observer
+  while `enroll` is still running, and the message is added after it
+  returns.
+- `enroll S2` a second time, `enroll s9`, `drop S7`, and `list` change
+  nothing, so **only a message** appears. The model did not announce a
+  change, so nothing redrew.
+- Dropping S1 promotes S3 from the waitlist, and the redrawn screen
+  shows it, although no code in any of the three versions mentions
+  promotion: the screen simply reads the course again.
+- The last two lines compare the whole MVC and MVVM output with MVP's.
+
+In each `run_` function, the model is declared first and the screen's
+objects after it, so they are destroyed before the model. Every
+object holds the ones it uses by non-owning pointer, and each class
+that subscribes cannot be copied or moved, for the reason given under
+MVC.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-ui-outline"
+  caption="The three versions over one model; shared parts first, members summarized"
+  code={`class model::Roster // the model, shared
++ const domain::Course& course() const;
++ domain::JoinResult enroll(const domain::StudentId& student); // announces a change
++ domain::LeaveResult drop(const domain::StudentId& student);
++ ui::Subscription on_change(std::function<void()> listener) const;
+- domain::Course course_;
+- ui::Signal changed_;
+class mvc::RosterView // reads the model, draws itself
++ void render() const;
++ void show_message(const std::string& text) const;
+- const model::Roster* roster_; // non-owning
+- ui::Subscription subscription_; // calls render
+class mvc::RosterController // input to model calls
++ void handle(std::string_view line);
+- model::Roster* roster_; // non-owning
+- const RosterView* view_; // non-owning
+interface mvp::RosterView // passive
++ virtual void show_screen(const std::vector<std::string>& lines) = 0;
++ virtual void show_message(const std::string& text) = 0;
+class mvp::RosterPresenter // all presentation logic
++ void start();
++ void enroll_requested(std::string_view typed); // and drop_requested
++ void unknown_command(std::string_view typed);
+- model::Roster* roster_; // non-owning
+- RosterView* view_; // non-owning, any implementation
+- ui::Subscription subscription_;
+class mvp::TerminalRosterView // final, implements mvp::RosterView
++ void attach(RosterPresenter& presenter);
++ void typed(std::string_view line);
+- RosterPresenter* presenter_; // non-owning, set by attach
+class mvvm::RosterViewModel // properties and commands, no view
++ const ui::Observable<std::vector<std::string>>& screen() const;
++ const ui::Observable<std::string>& message() const;
++ ui::Observable<std::string>& student_text(); // written by the view
++ void enroll(); // and drop
++ void unknown_command(std::string_view typed);
+- model::Roster* roster_; // non-owning
+- ui::Observable<std::vector<std::string>> screen_;
+- ui::Observable<std::string> message_;
+- ui::Observable<std::string> student_text_;
+- ui::Subscription subscription_; // last
+class mvvm::TerminalRosterView // binds and draws
++ void typed(std::string_view line);
+- RosterViewModel* view_model_; // non-owning
+- ui::Subscription screen_binding_; // and message_binding_`}
+/>
+
+## Testing each version
+
+**The presenter**, with a fake view that records what it was told.
+No terminal is involved, and the checks are on the exact lines and
+messages:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="tests/test_presenter.cpp"
+  region="fake-view"
+/>
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="tests/test_presenter.cpp"
+  region="presenter-tests"
+/>
+
+**The view model**, with no view at all. A test sets a property, runs
+a command, and reads the properties back, as a view would:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="tests/test_view_model.cpp"
+  region="view-model-tests"
+/>
+
+**The MVC controller**, through the real view. The view is a concrete
+class that writes to a stream, so the test reads the text it printed.
+That works here because the screen is a few lines of text; with a
+window toolkit, it would mean inspecting widgets, which is why MVP
+and MVVM are often chosen for testability:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="tests/test_mvc.cpp"
+  region="mvc-tests"
+/>
+
+What none of these tests cover is the **drawing** itself, such as
+whether a real window lays out the lines readably. The patterns make
+that part as thin as possible, so the untested part is small; it is
+checked by looking at it, or by a few slow end-to-end tests.
+
+## Comparing the three
+
+| Question                  | MVC                         | MVP (passive view)              | MVVM                                 |
+| ------------------------- | --------------------------- | ------------------------------- | ------------------------------------ |
+| Who handles input?        | the controller              | the view forwards to the presenter | the view writes properties, calls commands |
+| Who formats what is shown? | the view formats the screen; the controller chooses the messages | the presenter                   | the view model                       |
+| Does the view know the model? | yes, it reads it       | no                              | no                                   |
+| Who calls the view?       | the model's observer, the controller | the presenter, through an interface | only its own bindings; the view model holds no reference to it |
+| Tested without a screen?  | the model only, or through the view's output | the presenter, with a fake view | the view model, with no view |
+| Extra machinery           | an observer on the model    | a view interface and a two-way link | observable properties and binding |
+
+## Where each fits
+
+- **Desktop applications** with a toolkit that has **data binding**,
+  such as Qt's QML or WPF: MVVM fits, because the toolkit does the
+  binding, and the view model can be tested without the view, although
+  it still uses the toolkit's property and notification mechanism.
+- **Desktop or embedded screens without binding**, such as widgets
+  drawn by hand or a small LCD with a few buttons: MVP fits. The view
+  interface can be a thin driver over the display, the presenter runs
+  in host-side tests without the hardware, and nothing needs a
+  property system.
+- **Toolkits built around widgets that observe data**, and programs
+  with several live views of one model, such as a chart and a table of
+  the same numbers: MVC's "views observe the model" is natural.
+- **Terminal programs** that keep a screen up to date: MVP is a good
+  default. It needs no property system, and the presenter is easy to
+  test; MVVM is about as much code here, and as testable.
+
+<Callout kind="trade-off" title="When none of them is worth it">
+
+A command-line tool that reads arguments, does one thing, and prints
+a result has no screen that changes over time, nothing to observe,
+and nothing a presenter would decide. A function that returns the
+text, tested directly, and a `main` that prints it, is enough. The
+patterns pay off when a screen **stays open**, **changes as the data
+does**, and has **logic worth testing**.
+
+</Callout>
+
+## Common mistakes
+
+- **The model knows the screen.** A `Course::print_roster()` or a
+  model that calls a view puts the words in the rules' class, and a
+  second screen must then change the model. The model should only
+  announce that it changed.
+- **A fat view.** Checking ids or choosing messages in an MVP view or
+  an MVVM view moves logic back to the one place without tests. If a
+  view has an `if` about the domain, it probably belongs in the
+  presenter or view model.
+- **A view model that holds a widget.** Once the view model calls the
+  view, it is MVP with extra steps, and its tests need a fake view.
+- **Forgetting the lifetime of observers.** A view that subscribes and
+  is destroyed without unsubscribing leaves the model calling freed
+  memory. Hold the subscription as a member, last, and make the class
+  neither copyable nor movable.
+- **Redrawing from the controller or presenter after each command,
+  instead of observing.** Changes made elsewhere are then not shown
+  until the next command.
+  The example's `a_change_made_elsewhere_still_redraws` test guards
+  this.
+- **Calling it MVC without saying which.** As the callout above notes,
+  the name covers several divisions; describe who knows whom.
+
+## When the requirements change
+
+- **A second screen of the same course**, such as a seat counter.
+  MVC adds a view that subscribes; MVP adds a presenter and a view;
+  MVVM adds a view, and a count property or a small view model for it.
+  The model does not change in any of them.
+- **A window replaces the terminal.** In MVP, write a new class that
+  implements `mvp::RosterView`; the presenter and its tests do not
+  change. In MVVM, write a new view that binds to the same view model.
+  In MVC, both the view and the controller are tied to the terminal,
+  so both are rewritten.
+- **The words are translated.** All three call the `text` functions
+  by name, so a translated `screen_text.cpp`, chosen at build time,
+  changes no screen class. Choosing the language at run time means
+  passing the text functions in, which changes every constructor that
+  uses them. The presenter's and view model's tests then check one
+  language, or the ids of the messages.
+- **The model changes on another thread**, for example when a server
+  pushes an update. `ui::Signal` is not thread-safe, and most toolkits
+  allow drawing only on one thread. The change must be passed to the
+  screen's thread, typically through a queue the toolkit offers, and
+  the observer called there. A planned page on threads covers safe
+  hand-offs.
+
+## Exercise
+
+<Exercise title="Test a presenter" level={2}>
+
+Using the `FakeView` above, write two tests for
+`RosterPresenter::drop_requested`:
+
+1. In a course of **one** seat with S1 seated and S2 waiting,
+   dropping S1 must show a new screen in which S2 is seated and no one
+   is waiting, and the message `S1 left CS101`.
+2. Dropping S7, who is not in the course, must show **no new screen**
+   and the message `S7 is not in CS101`.
+
+Then answer: why does the first test set up the roster **before**
+calling `start`, and what would change if it did so after?
+
+<Fragment slot="answer">
+
+These tests are in the example and pass:
+
+<CodeFromExample
+  example="architecture/ui/terminal-mvp"
+  file="tests/test_presenter.cpp"
+  region="exercise-answer"
+/>
+
+The roster is set up before `start`, which is when the presenter
+subscribes, so the setup's two changes are not recorded: after `start`, the fake holds exactly one
+screen, and the test's checks are about the drop alone. If S1 and S2
+were enrolled after `start`, the presenter would observe both changes
+and the fake would hold three screens before the drop, so the test
+would check `screens[3]` and `screens.size() == 4`. That still works,
+but couples the test to setup it is not about.
+
+The tests also never print anything, and need no terminal: that is
+what the view interface buys.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A screen's code is **state and rules**, **presentation logic**,
+  **input handling**, and **drawing**. All three patterns put the
+  first in a **model** that knows no screen, and the last in a
+  **view**.
+- **MVC**: the view observes and reads the model and draws itself; a
+  controller handles input.
+- **MVP**: a presenter handles input and does all presentation logic;
+  a passive view, behind an interface, shows what it is told. The
+  presenter is tested with a fake view.
+- **MVVM**: a view model holds the screen's state as observable
+  properties and offers commands, and never calls a view. It is tested
+  with no view at all; binding is the cost.
+- Observers keep a screen up to date even when **someone else**
+  changes the model; in C++, hold the subscription as the **last
+  member** and make the class neither copyable nor movable.
+- For a program with no screen that stays open, **none of them is
+  needed**.
+
+## Related pages
+
+<RelatedPages />

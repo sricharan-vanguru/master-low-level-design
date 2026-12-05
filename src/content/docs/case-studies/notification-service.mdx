@@ -1,0 +1,1752 @@
+---
+title: 'Case study: notification service'
+description: A complete design of a notification service in C++, from a vague request to tested code. Email, SMS, and push as adapters over three different provider libraries, templates checked before anything is sent, user preferences, retries that are scheduled instead of slept, one delivery per event and channel however often the caller repeats itself, and a later change, quiet hours and rate limits.
+pageId: CS-06
+section: case-studies
+difficulty: intermediate
+prerequisites: [PAT-06, PAT-19, ADV-09]
+sidebar:
+  label: Notification service
+concepts:
+  [
+    notification channel,
+    adapter,
+    message template,
+    user preferences,
+    idempotency key,
+    retry with backoff,
+    scheduled retry,
+    at-least-once delivery,
+    quiet hours,
+    sliding-window rate limit,
+  ]
+related: [PAT-06, PAT-19, ADV-09, ARC-07, ARC-04, TST-03, CS-04, CS-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, the three provider libraries, and all code are original to this site. The example is examples/case-studies/notification-service in two steps (29 and 44 tests, demos checked against expected output on gcc-debug, clang-debug, and asan-ubsan; tsan builds it and runs none of its tests, which are single-threaded). Mutation checks in a scratch copy killed 16 of 17 step 1 mutants (the survivor only skips freeing a final message) and 18 of 20 step 2 mutants after two tests were added (the survivors are a prune at exactly one window and keeping an empty log, neither visible from outside). A one-loop notify that sends as it renders failed ac_1_3 and ac_6_2. The Observer sketch and the sleeping retry compile against the step 1 headers with g++ and clang++ and were not run. The exercise answer was checked in a scratch copy of step 2 with four extra tests under GCC, Clang, and ASan with UBSan. Independent Opus review applied (2026-11-19).
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to keep three providers with three different libraries (one
+  returns status codes, one throws, one returns an enum) out of your
+  code, behind one small interface with one adapter each.
+- How to turn "the order shipped" into an email, a push, and maybe a
+  text, from templates, and why every message is rendered **before**
+  the first one is sent.
+- How a user's choices (a channel turned off, no phone number) become
+  recorded outcomes, and why some kinds of message ignore them.
+- How to make a caller's repeat harmless: one delivery per event and
+  channel, keyed by an id the caller chooses.
+- How to retry a provider that is down without a thread that sleeps,
+  and how to test retries to the second without waiting.
+- Where "exactly once" stops: why a lost reply means one email but two
+  texts, and how the tests pin that down.
+- How a change (quiet hours and rate limits) lands as two small classes
+  and one new check before each attempt.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[Adapter](/patterns/adapter/), [Observer](/patterns/observer/), and
+[Idempotency, retries, and duplicate handling](/advanced/idempotency-and-retries/).
+The idempotency page builds a retry loop and an idempotency key for one
+call to one service; this page puts them to work in a service that
+calls three providers for every event, and has to remember what each
+one did.
+
+## The request
+
+> "We send order emails straight from the order code, and texts from
+> the payments code, with two different SMS libraries. Now we want push
+> too. Can you build one thing that sends our notifications? People
+> complain about getting the same message twice, and about getting
+> nothing when the email provider has a bad day."
+
+Three complaints hide in the request. The sending code is spread over
+the product and tied to each provider. Some users get duplicates. And a
+provider's outage loses messages instead of delaying them.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                                  | Answer (from the team)                                                                                                         | What it changes                                                                                                   |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| Which channels, and which providers?                                      | Email, SMS, and push, one provider each for now. We have changed SMS provider twice in two years.                              | One interface for a channel, with one adapter per provider. Changing provider changes one class.                  |
+| What do callers send: finished text, or "this happened"?                  | "This happened": an order shipped, a payment failed. Wording is owned by the product team, not by the order code.              | A caller names a **kind** and gives fields; the service owns the templates.                                       |
+| Does every kind go out on every channel?                                  | No. Each kind lists its channels. Shipping is email and push; a failed payment is all three.                                   | A kind maps channels to texts.                                                                                    |
+| Can users turn things off?                                                | Yes, per kind and channel: "no texts about shipping." Some have no phone number or no app.                                     | Preferences, checked per channel. A skipped channel is recorded, not silently dropped.                             |
+| Is anything not optional?                                                 | Password reset codes. Users ask for those, so they go out even on a channel turned off.                                        | A kind can be **required**.                                                                                       |
+| Why do people get duplicates today?                                       | The order code times out talking to us and tries again, and both calls send.                                                   | An idempotency key from the caller. A repeat of the same event sends nothing new.                                 |
+| What do the providers do when they fail?                                  | Sometimes "busy, try later", sometimes "that number is not a mobile". The email provider can also time out after it accepted. | Two kinds of failure: retry later, or never. A retry must not send a second email.                                |
+| How long may a message be late?                                           | A few minutes is fine for all of these. After that, give up and record why.                                                   | A limited number of attempts with growing waits, then a final failure with the reason.                            |
+| Must a caller wait while we retry?                                        | No. The order code must not wait minutes because the push service is down.                                                    | The first attempt happens in the call; retries happen later, from a timer, not in the caller's thread.            |
+| Do we need to know what happened to each message?                         | Support asks "did the customer get the shipping email?" every day.                                                             | A record per notification and channel: the outcome, the attempts, the last reason.                                |
+| One thread or many?                                                       | One worker thread calls the service for now.                                                                                   | Step 1 is single-threaded and says so.                                                                            |
+
+Three answers decide the shape. "We changed SMS provider twice" makes
+each provider an [Adapter](/patterns/adapter/) behind a `Sender`
+interface. "The order code tries again" makes the caller's id the
+<GlossaryTerm id="idempotency">idempotency</GlossaryTerm> key of a
+record. "Must not wait minutes" makes retries a schedule that something
+else runs, not a loop that sleeps.
+
+## Scope
+
+**Confirmed:**
+
+- Kinds of notification, each with a template per channel, and a flag
+  for required kinds.
+- Email, SMS, and push, each through its own provider library.
+- Per-user contact details, and per-user, per-kind, per-channel opt-out.
+- One record per notification id and channel, and a repeat of an id
+  sends nothing new.
+- Retries of failures that may pass, with growing waits and a limit.
+- A record of what happened, readable by support.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- The caller makes the id from the event, not from the call:
+  `order-1001-shipped`, not a fresh random number per attempt. The id
+  must be unique per event and user.
+- Callers check nothing about users; the service looks up addresses and
+  preferences itself.
+- The service runs as one process with its records in memory; a store
+  that survives restarts is a later step (see
+  [Production limitations](#production-limitations)).
+
+**Out of scope:** the providers' real network protocols (the example
+uses fake libraries that behave like them), HTML email, translations,
+scheduling a message for later, and marketing campaigns to many users.
+Quiet hours and rate limits arrive as a change, below.
+
+## Requirements
+
+**Functional requirements.**
+
+- **FR-1 Send by kind.** `notify` takes an id, a user, a kind, and
+  fields. It renders the kind's template for each of its channels and
+  sends each message to the user's address on that channel.
+- **FR-2 All or nothing up front.** If any template needs a field that
+  was not given, or the kind is unknown, or a channel has no sender,
+  `notify` fails and nothing is sent or recorded, on any channel.
+- **FR-3 Preferences.** A channel the user turned off for this kind is
+  skipped and recorded as `turned off`, unless the kind is required. A
+  channel the user has no address for is skipped and recorded as
+  `no address`.
+- **FR-4 Retries.** A failure that may pass (busy, down, no answer) is
+  tried again after a wait that doubles each time, up to a limit on
+  attempts; then the delivery fails with the last reason. A failure
+  that will never pass (a bad number) fails at once.
+- **FR-5 Once per event and channel.** A second `notify` with an id
+  already handled on a channel sends nothing on that channel and
+  reports `duplicate`, with what happened the first time.
+- **FR-6 Records.** For each id and channel, the service keeps the
+  outcome, the number of attempts, the last reason, and when it last
+  changed.
+
+**Non-functional requirements.**
+
+- **NFR-1 Providers are replaceable.** No code outside one adapter class
+  knows a provider's library. Adding or changing a provider changes no
+  line of the notifier.
+- **NFR-2 The caller does not wait for retries.** `notify` makes one
+  attempt per channel and returns. Later attempts are made by
+  `run_due`, which the service calls from a timer.
+- **NFR-3 Testable time.** The time comes from an injected clock, so the
+  tests check every wait to the second without sleeping.
+- **NFR-4 Not thread-safe, on purpose.** One thread calls the notifier,
+  and the documentation says so.
+
+FR-5 is the team's "same message twice" complaint, and FR-4 is "nothing
+when the provider has a bad day". The two pull against each other: a
+retry is exactly how a message gets sent twice. Most of this design is
+about making them agree.
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Send a notification.**
+
+- **AC-1.1** A notification goes out on every channel of its kind, and
+  only those.
+- **AC-1.2** The templates are filled from the fields.
+- **AC-1.3** If one channel's template needs a missing field, the whole
+  call fails, nothing is sent or recorded, and the same id can be used
+  again once the field is given.
+- **AC-1.4** An unknown kind, an empty id, or an empty user is an error.
+- **AC-1.5** Each channel uses the user's own address for it.
+- **AC-1.6** A field value is inserted as it is, never expanded again.
+
+**UC-2 Respect the user's choices.**
+
+- **AC-2.1** A channel turned off for this kind is skipped and recorded
+  as `turned off`; the other channels still go.
+- **AC-2.2** A required kind goes out on a channel turned off.
+- **AC-2.3** A channel with no address is skipped and recorded as
+  `no address`.
+- **AC-2.4** A user with no contact details gets nothing, and every
+  channel is recorded as `no address`.
+- **AC-2.5** A channel turned back on is used again.
+
+**UC-3 Talk to each provider.**
+
+- **AC-3.1** Email status codes become results: 2xx is sent; 429, 503,
+  and 504 are retry later; anything else is rejected.
+- **AC-3.2** SMS errors become results by the error's own "retryable"
+  flag.
+- **AC-3.3** Push results become results: an unknown device is
+  rejected; an unavailable service is retry later.
+- **AC-3.4** An email carries the notification id as the provider's
+  deduplication key.
+
+**UC-4 A provider fails.**
+
+- **AC-4.1** A failure that may pass is tried again after the wait, and
+  not one second before.
+- **AC-4.2** The waits are 30 s, then 60, 120, 240, and so on, never
+  more than 600 s.
+- **AC-4.3** After the last attempt, the delivery fails, and the record
+  says why and after how many attempts.
+- **AC-4.4** A rejected message is not tried again.
+- **AC-4.5** A sender that throws is treated as "retry later".
+- **AC-4.6** One channel failing does not stop the others.
+
+**UC-5 The caller repeats itself.**
+
+- **AC-5.1** The same notification twice is sent once per channel; the
+  second call reports `duplicate` with the first outcome.
+- **AC-5.2** A repeat while a retry is waiting sends nothing new.
+- **AC-5.3** An email whose provider reply was lost, and is retried,
+  arrives once.
+- **AC-5.4** A text whose provider reply was lost, and is retried,
+  arrives **twice**. This is a documented limit, not a goal.
+
+**UC-6 Setting up.**
+
+- **AC-6.1** The notifier rejects a null sender, two senders for one
+  channel, and a retry policy with no attempts or with bad waits.
+- **AC-6.2** A kind that uses a channel with no sender is an error, and
+  then nothing is sent.
+- **AC-6.3** The catalog rejects malformed templates, a kind added
+  twice, a kind with no name or no channels, and an SMS with a subject.
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 One record per id and channel.** A record, once made, is
+  never replaced; a repeat changes nothing. Kept by `Notifier::notify`,
+  the only code that adds records, which checks for an earlier one
+  first.
+- **INV-2 Pending means scheduled.** A delivery is `pending` exactly
+  when one entry for it waits in the schedule, `due_`. Kept by
+  `Notifier::attempt`, which either finishes a delivery or schedules it
+  again, and `run_due`, which removes an entry before attempting it.
+- **INV-3 Attempts are bounded.** A delivery is never attempted more
+  than `max_attempts` times. Kept by `attempt`, which counts first and
+  gives up at the limit.
+- **INV-4 Final is final.** `sent`, `failed`, `turned off`, and
+  `no address` never change. Kept by INV-2: only a scheduled delivery is
+  attempted, and only a pending one is scheduled.
+
+The random test makes 3,000 random steps, then checks INV-2 and INV-3
+at the end of the run, and
+compares the count of `sent` records on each channel with what each
+fake provider actually delivered.
+
+## Entities and relationships
+
+The nouns from the answers: _notification, event, kind, channel,
+provider, template, field, user, address, preference, attempt, failure,
+retry, record, duplicate, timer_. Filtered:
+
+- **Notification** is what a caller asks for: an id, a user, a kind, and
+  fields. A plain struct, `Notification`.
+- **Message** is one rendered text for one channel and address, ready
+  for a provider. A plain struct, `Message`.
+- **Channel** is one of three values. An `enum class Channel`.
+- **Provider** has its own library, which we do not control. Each gets
+  an adapter, `EmailSender`, `SmsSender`, and `PushSender`, behind the
+  interface `Sender`.
+- **Kind** and **template** are configuration: a `Kind` names its
+  channels and has a `Template` pair for each; a `Catalog` holds them.
+- **User**, **address**, and **preference** become `Contact` and
+  `Preferences`.
+- **Record** becomes `Delivery`: one per notification id and channel,
+  with an `Outcome`.
+- **Failure** becomes `SendResult`, with a `SendStatus` that says
+  whether to try again.
+- **Retry**, **attempt**, and **timer** become the `Notifier`'s
+  schedule, `run_due`, and a `RetryPolicy`. The time comes from a
+  `Clock`.
+- **Event** stays outside: it is how the caller learns that an order
+  shipped. See [Who calls notify?](#who-calls-notify).
+
+<Diagram
+  id="notify-classes"
+  kind="uml-class"
+  caption="Classes in step 1. Filled diamond: owns. Plain arrow: uses, not owned"
+  code={`classDiagram
+  class Sender {
+    <<interface>>
+    +channel() Channel*
+    +send(const Message&) SendResult*
+  }
+  class EmailSender {
+    -acme_mail Client* client_
+    -string from_
+  }
+  class SmsSender {
+    -textly Gateway* gateway_
+  }
+  class PushSender {
+    -pushy Api* api_
+  }
+  class Notifier {
+    -map~Channel, unique_ptr~Sender~~ senders_
+    -map~Key, Record~ records_
+    -multimap~TimePoint, Key~ due_
+    -RetryPolicy retry_
+    +notify(const Notification&) vector~Delivery~
+    +run_due() size_t
+    +find(id, Channel) const Delivery*
+    +pending() size_t
+  }
+  class Catalog {
+    +add(Kind)
+    +find(string_view) const Kind*
+  }
+  class Preferences {
+    +contact(user) const Contact*
+    +is_off(user, kind, Channel) bool
+  }
+  class Clock {
+    <<interface>>
+    +now() TimePoint*
+  }
+  Sender <|.. EmailSender
+  Sender <|.. SmsSender
+  Sender <|.. PushSender
+  Notifier *-- "0..3" Sender : senders_ (owns)
+  Notifier --> Catalog : reads
+  Notifier --> Preferences : reads
+  Notifier --> Clock : reads`}
+>
+Sender is an interface with channel and send. EmailSender, SmsSender,
+and PushSender implement it; each holds a pointer to its provider's
+client, which it does not own. Notifier owns up to three senders, one
+per channel, in a map from Channel to unique_ptr of Sender. It also
+owns its records, a map from a key (notification id and channel) to a
+record, and its schedule, a multimap from a time to a key, and a
+RetryPolicy. It offers notify, run_due, find, and pending. Notifier
+reads a Catalog (add, find), a Preferences (contact, is_off), and a
+Clock (now), none of which it owns.
+</Diagram>
+
+Ownership has two rules worth saying out loud. The notifier **owns**
+its senders, because a sender is part of how it works and nothing else
+should call one. It **refers** to the catalog, the preferences, the
+clock, and (through the adapters) the provider clients, which are
+owned by whoever builds the service, the
+<GlossaryTerm id="composition-root">composition root</GlossaryTerm>.
+Each of those must outlive the notifier. The demo declares them first,
+so they are destroyed last.
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1
+… FR-6. Quiet hours and rate limits are added in
+[When the requirements change](#when-the-requirements-change).
+
+### What a caller sends, and what a provider gets
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/message.hpp" region="message" />
+
+`Notification` is the caller's view: something happened to a user. A
+`Message` is the provider's view: a text and an address. Keeping them
+apart means the caller never builds text, and a provider never sees a
+kind or a field. The id travels into the `Message` for one reason: an
+email provider can use it to drop a repeat (AC-3.4).
+
+The comment on `Notification::id` carries the most important rule on
+this page. The id **names the event**, so a caller that is unsure
+whether its call worked can call again with the same id. If the caller
+made a new id for every call, the service could not tell a repeat from
+a second event, and FR-5 would be impossible to keep.
+
+### One interface for every provider
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/sender.hpp" region="sender" />
+
+A `Sender` answers one question: did it go, and if not, is it worth
+trying again? `SendStatus` has three values because the notifier needs
+three different actions: stop, schedule a retry, or record a failure.
+A `bool` would lose the difference between "the number is not a
+mobile" and "the gateway is busy", which is the difference between
+giving up and trying in 30 seconds.
+
+A failure is a **value**, not an exception, because it is an expected
+answer: providers are busy every day. The notifier still catches
+exceptions from `send`, so an adapter with a bug (or a `std::bad_alloc`)
+delays a message instead of losing the whole call (AC-4.5).
+
+The copy operations are protected, as on the
+[Strategy](/patterns/strategy/) page, so a `Sender&` cannot be copied
+by accident into a slice of itself.
+
+### The providers, and their adapters
+
+The example's three provider libraries are fakes, written to behave
+like real ones in the ways that matter here
+(`step-1/providers.hpp`):
+
+- `acme_mail::Client::submit` takes an `Envelope` and returns an HTTP
+  status code. It accepts a deduplication key: a second envelope with
+  the same key is accepted and not delivered again.
+- `textly::Gateway::send_text` returns nothing and **throws**
+  `textly::Error`, which has a `retryable()` flag.
+- `pushy::Api::push` returns an `enum`: `ok`, `unregistered_device`,
+  or `unavailable`.
+
+Each fake records what it delivered and can be told to fail its next
+call, including the nastiest case: failing **after** delivering, as a
+timeout does when the reply is lost.
+
+The adapters turn those three styles into one:
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/adapters.hpp" region="adapters" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/adapters.cpp" region="adapters-impl" />
+
+Each adapter is a short translation, and each translation holds a
+decision the notifier should not have to know:
+
+- **Email** decides which status codes are worth retrying. 429 (too
+  many requests), 503 (unavailable), and 504 (timeout) may pass; 400
+  will not. It also passes `message.id` as the deduplication key, which
+  is why an email retried after a lost reply arrives once (AC-5.3).
+- **SMS** catches the library's own exception type and nothing else.
+  Any other exception is not a provider answer, so it goes up to the
+  notifier, which treats it as "retry later".
+- **Push** maps an enum to an enum. The final `return` after the
+  `switch` is for a value outside the enum, which a newer library
+  version might add.
+
+An adapter refers to a client it does not own (`client_` is a pointer,
+so the adapter stays assignable and the "not owned" is visible in the
+type). See [Adapter: ownership and lifetime](/patterns/adapter/#ownership-and-lifetime).
+
+### Templates
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/catalog.hpp" region="template" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/catalog.cpp" region="render" />
+
+<Walkthrough title="Template: checking and rendering">
+
+Both functions walk the text with an index, `at`, and both rely on the
+helper `placeholder_end(text, open)`: given the index of a `{`, it
+returns the index of the `}` that closes a well-formed name, or
+`std::string::npos` (the standard "no position") if there is none.
+
+**The constructor** looks at every character once.
+
+1. A `}` on its own is an error. The only way to reach a `}` that does
+   close a placeholder is from its `{`, and the loop jumps over those.
+2. Any character other than `{` is plain text: `continue` moves on.
+3. At a `{`, `placeholder_end` must find a name and a `}`, or the
+   constructor throws. If it does, `at = end` puts the loop on the `}`,
+   and the loop's own `++at` steps past it.
+
+So a `Template` that exists has only well-formed placeholders, which is
+why `render` can call `placeholder_end` without checking for `npos`.
+
+**`render`** copies pieces of the text into `out`. A worked example,
+with the email subject `Your order {order} has shipped` (30 characters)
+and the field `order` set to `1001`:
+
+| Turn | `at` | `open` (next `{`) | What is appended                                    | `at` afterwards |
+| ---- | ---- | ----------------- | --------------------------------------------------- | --------------- |
+| 1    | 0    | 11                | `Your order ` (11 characters), then the value `1001` | 18              |
+| 2    | 18   | `npos`            | the rest, ` has shipped`; then `break`              | (loop left)     |
+
+On turn 1, `placeholder_end` returns 17, the index of the `}`. The name
+starts at `open + 1` = 12 and is `end - open - 1` = 5 characters long:
+`order`. The result is `Your order 1001 has shipped`.
+
+The key line is `at = end + 1`: the scan continues in the **template**,
+after the `}`. The value that was just appended is never scanned, so a
+value of `{tracking}` stays as those ten characters.
+
+</Walkthrough>
+
+A template is checked once, when it is made: a stray `}`, an empty
+`{}`, or a name with a space is a mistake in configuration, and the
+service should refuse to start rather than send broken text later
+(AC-6.3). That leaves `render` with one way to fail, a missing field,
+and it names the field in the error.
+
+The value is appended as it is and the scan continues **after** the
+placeholder, so a value is never read as a template. That matters
+because values come from users: a customer whose name is `{tracking}`
+gets `Hi {tracking}`, not someone else's tracking link (AC-1.6).
+
+### Kinds and the catalog
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/catalog.hpp" region="catalog" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/setup.hpp" region="kinds" />
+
+`Catalog::find` returns a pointer, `nullptr` for an unknown kind. The
+pointer stays valid as other kinds are added, because a `std::map` never
+moves its elements; the comment says so, since a `std::vector` of kinds
+would not keep that promise. The map uses `std::less<>`, so `find` can
+take a `std::string_view` without building a `std::string`.
+
+### Preferences
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/preferences.hpp" region="preferences" />
+
+An empty address means "none", which keeps `Contact` a plain struct.
+`contact` returns a pointer into the map. The pointer stays valid,
+because nothing erases a contact and a `std::map` never moves its
+elements, but its comment warns that a later `set_contact` for the same
+user changes the value it points to. The notifier reads it at once, in
+`notify`, and keeps the address it needs in the `Message`.
+
+### The notifier
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/notifier.hpp" region="delivery" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/notifier.hpp" region="notifier" />
+
+The notifier keeps two structures:
+
+- `records_`, every delivery ever decided, by (id, channel). This is
+  the idempotency store and support's answer to "did it go?".
+- `due_`, the schedule: for each pending delivery, when to try again.
+  A `std::multimap` keeps it sorted by time, so the next one due is
+  always at `begin()`, and two retries due at the same second can both
+  be there.
+
+The `Record` keeps the `Message` until the outcome is final, so a retry
+sends exactly the text the first attempt sent, even if the catalog or
+the user's address has changed since.
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/notifier.cpp" region="notify" />
+
+<Walkthrough title="Notifier::notify">
+
+1. **Refuse a bad call at once.** An empty id or user, or a kind the
+   catalog does not know, throws before anything else happens.
+   `contact` may be `nullptr`; that is not an error, it just means
+   every channel will be "no address".
+2. **First loop: one `Record` per channel, in a local vector.** For
+   each channel of the kind it renders the subject and body (this
+   throws for a missing field), checks that a sender exists (this
+   throws if not), and then picks **one** outcome, the first that fits:
+   - a record for (id, channel) already exists: `duplicate`, with the
+     earlier outcome in the detail;
+   - the kind is not required and the user turned this channel off:
+     `turned_off`;
+   - no contact, or an empty address on this channel: `no_address`;
+   - otherwise the address is copied into the message, the message is
+     moved into the record, and the outcome stays `pending`.
+
+   If anything throws during this loop, `decided` is a local variable
+   and is simply destroyed. `records_` and `due_` were only read.
+3. **Second loop: store, then try.** A duplicate is moved into the
+   result and not stored, so the first record is untouched. Any other
+   record is moved into `records_`; `emplace(...).first->second` is a
+   reference to the stored copy. Only a `pending` record gets a first
+   `attempt`. The result gets a **copy** of the stored `Delivery`, as
+   it is after that attempt.
+
+**A worked example: the demo's "payment failed".** Robin has all three
+addresses and has turned off texts for `payment-failed`; no earlier
+record has the id `order-1002-payment`.
+
+| Channel | Earlier record? | Turned off? | Address?            | Decided    | After the second loop |
+| ------- | --------------- | ----------- | ------------------- | ---------- | --------------------- |
+| email   | no              | no          | `robin@example.com` | pending    | sent, 1 attempt       |
+| sms     | no              | yes         | (not checked)       | turned off | turned off, stored    |
+| push    | no              | no          | `device-7`          | pending    | sent, 1 attempt       |
+
+That is the three lines the demo prints under `payment failed:`. The
+verification trace below follows `order-1001-shipped` through the same
+code, including the repeat.
+
+</Walkthrough>
+
+`notify` works in two loops, and the split is the point. The first loop
+**decides** every channel and can throw: render, check that a sender
+exists, check for an earlier record, check preferences and address.
+Nothing is changed yet. The second loop **acts**: it stores the
+records and makes the first attempts, and nothing in it can fail for a
+reason the caller could fix. So when `notify` throws for a missing
+field, no message has gone out and no record exists, and the caller can
+fix the field and call again with the same id (AC-1.3).
+[Render everything first](#render-everything-first) shows the version
+that gets this wrong.
+
+The order of the checks in the first loop is also a decision. A
+duplicate is checked before preferences, so a repeat reports what
+happened the first time, even if the user has since turned the channel
+off. A required kind skips the opt-out check, but not the address
+check: a reset code cannot go to a phone number the user never gave.
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/notifier.cpp" region="attempt" />
+
+<Walkthrough title="Notifier::attempt and run_due">
+
+**`attempt`, one try:**
+
+1. Read the time once, take a reference to the stored `Delivery`, and
+   add one to `attempts`.
+2. Call the channel's sender inside `try`. Whatever happens, `result`
+   ends up holding an answer: the sender's own, or `retry_later` with
+   the exception's message if the sender threw.
+3. Move the provider's reason into the delivery's `detail`, and set
+   `updated` to the time.
+4. Act on the status. `sent` and `rejected` are final. `retry_later`
+   with attempts left goes back into `due_` at `now + backoff(...)` and
+   **returns early**, keeping the message for the next try. With no
+   attempts left it becomes `failed`, with "gave up after" in front of
+   the last reason.
+5. Every final outcome reaches the last line, which replaces the
+   message with an empty one: it will never be sent again.
+
+**`run_due`, the timer's call.** `due_` is sorted by time, so
+`due_.begin()` is always the earliest entry. The loop keeps taking it
+while its time is at or before `now`: copy the key, erase the entry,
+then attempt. A retry it schedules is for a time after `now`, so the
+same loop never picks it up again.
+
+**A trace: AC-4.3.** Four failures are queued for the push, the
+default policy allows four attempts, and the first attempt is made by
+`notify` at 09:00:00.
+
+| When     | Who calls `attempt` | `attempts` | Answer        | Outcome | Next entry in `due_`         |
+| -------- | ------------------- | ---------- | ------------- | ------- | ---------------------------- |
+| 09:00:00 | `notify`            | 1          | `retry_later` | pending | 09:00:30 (backoff 30 s)      |
+| 09:00:30 | `run_due`           | 2          | `retry_later` | pending | 09:01:30 (backoff 60 s)      |
+| 09:01:30 | `run_due`           | 3          | `retry_later` | pending | 09:03:30 (backoff 120 s)     |
+| 09:03:30 | `run_due`           | 4          | `retry_later` | failed  | none: 4 is not less than 4   |
+
+The last detail is `gave up after 4 attempts: push service unavailable`,
+which is what the test checks, and `pending()` is 0.
+
+</Walkthrough>
+
+`attempt` counts the attempt **first**, so the count is right whatever
+`send` does. Every way out of `attempt` either finishes the delivery
+(and drops the message) or schedules it again, which is how INV-2 is
+kept. The schedule time is `now + backoff(...)`, and every delay is at
+least `first_delay`, which the constructor checks is positive; that is
+why the loop in `run_due` ends, as its comment says.
+
+`run_due` erases the entry from `due_` **before** calling `attempt`.
+That keeps INV-2 simple: while `attempt` runs, the delivery has no
+entry, and it adds at most one. It also means `run_due` holds no
+iterator into `due_` across a call that changes `due_`.
+
+<Diagram
+  id="notify-delivery-states"
+  kind="state"
+  caption="The outcome of one delivery, and what changes it"
+  code={`stateDiagram-v2
+  [*] --> turned_off : notify, channel off, kind not required
+  [*] --> no_address : notify, no address on this channel
+  [*] --> pending : notify, attempt made
+  pending --> pending : retry later, attempts left, scheduled
+  pending --> sent : provider accepted
+  pending --> failed : rejected
+  pending --> failed : retry later, no attempts left
+  turned_off --> [*]
+  no_address --> [*]
+  sent --> [*]
+  failed --> [*]`}
+>
+A delivery starts in one of three outcomes when notify decides it:
+turned off (the user turned the channel off and the kind is not
+required), no address (the user has no address on the channel), or
+pending, with the first attempt made at once. From pending, an attempt
+that the provider accepts moves it to sent; a rejection moves it to
+failed; a "retry later" keeps it pending and schedules another attempt
+while attempts are left, and moves it to failed when none are. Turned
+off, no address, sent, and failed are final. Duplicate is not a state:
+it is what notify reports for a repeat, and the record keeps its first
+outcome.
+</Diagram>
+
+### Where each rule lives
+
+| Rule                                                | Where it lives                                                 |
+| --------------------------------------------------- | -------------------------------------------------------------- |
+| Which provider calls to make                        | one adapter per provider                                       |
+| Which provider answers are worth retrying           | each adapter, as a `SendStatus`                                |
+| A missing field sends nothing                       | `notify`'s first loop, before anything is stored               |
+| A repeat sends nothing new                          | `notify`'s check of `records_`                                 |
+| Opt-out, required kinds, addresses                  | `notify`'s first loop, using `Preferences`                     |
+| How long to wait, and how often                     | `RetryPolicy` and `backoff`                                    |
+| When to try again                                   | `due_`, filled by `attempt`, emptied by `run_due`              |
+| Templates are well formed                           | the `Template` constructor                                     |
+| What happened                                       | `records_`, read by `find`                                     |
+
+### Verification trace
+
+Take the step 1 demo: the push service fails once, and a caller sends
+`order-1001-shipped` for user `u-7` at 09:00.
+
+<Diagram
+  id="notify-sequence"
+  kind="sequence"
+  caption="One notification, a failed push, a repeat from the caller, and the retry"
+  code={`sequenceDiagram
+  participant O as order code
+  participant N as Notifier
+  participant E as EmailSender
+  participant P as PushSender
+  participant T as timer
+  O->>N: notify(order-1001-shipped)
+  N->>N: render email and push, check records and preferences
+  N->>E: send(email)
+  E-->>N: sent, status 202
+  N->>P: send(push)
+  P-->>N: retry later, push service unavailable
+  N->>N: schedule push at 09:00:30
+  N-->>O: email sent, push pending
+  O->>N: notify(order-1001-shipped) again
+  N-->>O: email duplicate, push duplicate
+  T->>N: run_due() at 09:00:30
+  N->>P: send(push), the same message
+  P-->>N: sent
+  N-->>T: 1 attempt made`}
+>
+The order code calls notify with order-1001-shipped. The notifier
+renders the email and the push, and checks the records and the
+preferences. It sends the email through EmailSender, which reports sent
+with status 202, and the push through PushSender, which reports retry
+later because the push service is unavailable. The notifier schedules
+the push for 09:00:30 and returns: email sent, push pending. The order
+code calls notify again with the same id, and gets duplicate for both
+channels; nothing is sent. At 09:00:30 the timer calls run_due; the
+notifier sends the same push message again, PushSender reports sent,
+and run_due returns 1.
+</Diagram>
+
+Step by step, in the code:
+
+1. `catalog_->find("order-shipped")` finds a kind with email and push.
+   `contact("u-7")` finds Robin's details.
+2. The first loop renders both messages, finds a sender for both, finds
+   no earlier record, sees neither channel turned off, and finds both
+   addresses. `decided` holds two pending records with their messages.
+3. The second loop stores the email record and calls `attempt`:
+   attempts 1, `EmailSender` returns `sent` with `status 202`, the
+   message is dropped.
+4. It stores the push record and calls `attempt`: attempts 1,
+   `PushSender` returns `retry_later`. One attempt is less than four, so
+   the record stays `pending` and `due_` gets 09:00:30 → (id, push).
+5. The repeat: both `records_.find` calls succeed, so both channels are
+   `duplicate`, with the detail `already sent` and `already pending`.
+   Nothing is stored or sent.
+6. At 09:00:30, `run_due` finds 09:00:30 ≤ now, erases it, and calls
+   `attempt` on the push record: attempts 2, `sent`.
+
+## Architecture and patterns
+
+<Diagram
+  id="notify-components"
+  kind="component"
+  caption="Who knows whom: only the adapters touch a provider library"
+  code={`flowchart LR
+  subgraph Callers["callers"]
+    OC["order code"]
+    PC["payments code"]
+  end
+  subgraph Service["notification service"]
+    N["Notifier<br/>records, schedule"]
+    C["Catalog<br/>kinds, templates"]
+    PR["Preferences<br/>contacts, opt-outs"]
+    CL["Clock"]
+    subgraph Adapters["adapters: Sender"]
+      ES["EmailSender"]
+      SS["SmsSender"]
+      PS["PushSender"]
+    end
+  end
+  subgraph Providers["provider libraries"]
+    AM["acme_mail"]
+    TX["textly"]
+    PU["pushy"]
+  end
+  TM(["timer"])
+  OC -->|"notify"| N
+  PC -->|"notify"| N
+  TM -->|"run_due"| N
+  N --> C
+  N --> PR
+  N --> CL
+  N --> ES
+  N --> SS
+  N --> PS
+  ES --> AM
+  SS --> TX
+  PS --> PU`}
+>
+Callers, the order code and the payments code, call notify on the
+Notifier. A timer calls run_due. Inside the notification service, the
+Notifier, which keeps the records and the schedule, reads the Catalog
+(kinds and templates), the Preferences (contacts and opt-outs), and the
+Clock, and sends through three adapters that implement Sender:
+EmailSender, SmsSender, and PushSender. Only the adapters depend on the
+provider libraries: EmailSender on acme_mail, SmsSender on textly, and
+PushSender on pushy.
+</Diagram>
+
+### Where does provider code live?
+
+<Callout kind="bad-solution" title="The notifier calls every provider itself">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// inside Notifier::attempt
+// Flawed: the notifier holds a client for every provider (mail_,
+// texts_, push_) and makes each provider's own call itself.
+switch (message.channel) {
+    case Channel::email: {
+        // acme_mail's envelope, sender address, and status codes, all
+        // spelled out inside the notifier.
+        const int status = mail_->submit({"shop@example.com", message.to, message.subject, message.body, message.id});
+        if (status == 429 || status == 503 || status == 504) { /* schedule a retry */ }
+        else if (status < 200 || status >= 300) { /* record a failure */ }
+        break;
+    }
+    case Channel::sms:
+        // A second, different way to fail: textly throws. Its error type
+        // and retryable() flag now leak into the notifier too.
+        try {
+            texts_->send_text(message.to, message.body);
+        } catch (const textly::Error& error) {
+            if (error.retryable()) { /* schedule a retry */ } else { /* record a failure */ }
+        }
+        break;
+    case Channel::push:
+        // And a third: pushy's enum, mapped here as well.
+        switch (push_->push(message.to, message.subject, message.body)) { /* three more cases */ }
+        break;
+}
+// Every new provider, or change of provider, means another case in
+// this switch, in the class that also owns the records and the retry
+// schedule.
+```
+
+The notifier now includes three provider libraries, holds three
+clients, and mixes three ways of failing with its own retry logic.
+Changing the SMS provider, which the team has done twice, means editing
+and testing the class that also holds the records and the schedule.
+And no test can run the notifier without all three libraries.
+
+</Callout>
+
+<Callout kind="good-solution" title="One Sender per provider">
+
+The notifier knows only `Sender`, and each provider gets a class of
+twenty lines that turns its answers into `SendStatus` (the code is
+above). This is [Adapter](/patterns/adapter/)
+(<GlossaryTerm id="adapter-pattern">Adapter</GlossaryTerm>): the
+notifier's interface is fixed, and each adapter makes a provider fit
+it. A new SMS provider is a new `SmsSender`-like class, passed in when
+the service starts; the notifier and its tests do not change (NFR-1).
+The tests use the same seam to put in a sender that throws.
+
+</Callout>
+
+The interface is the notifier's, not any provider's. It has no
+"envelope", no status code, no device token type: only what the
+notifier needs to decide what to do next. That is what keeps provider
+details from leaking in, the
+<GlossaryTerm id="leaky-abstraction">leaky abstraction</GlossaryTerm>
+that a thin wrapper around one provider's library usually becomes. The
+same shape appears, at the scale of a whole application, as the ports
+and adapters of [Hexagonal architecture](/architecture/hexagonal/).
+
+### Who calls notify?
+
+Someone has to turn "order 1001 shipped" into a `Notification`. If the
+order code builds it, the order code knows notification kinds and
+template fields, and every new kind means editing it.
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// What the order code publishes. It knows nothing about notifications.
+struct OrderShipped {
+    std::string order_id;
+    std::string customer;
+    std::string customer_name;
+    std::string tracking_url;
+};
+
+// Subscribed to the order events when the service starts. It turns an
+// event into a notification, and takes the id from the event, so an
+// event that is delivered twice is still one notification.
+class ShippingNotifications {
+public:
+    explicit ShippingNotifications(Notifier& notifier) : notifier_(&notifier) {}
+
+    // Called once per OrderShipped event. It builds the Notification in
+    // place: {id, user, kind, fields}. The deliveries notify returns are
+    // not needed here, so static_cast<void> discards them on purpose.
+    // A missing field would throw std::invalid_argument up to whoever
+    // delivered the event.
+    void on_shipped(const OrderShipped& event) {
+        static_cast<void>(notifier_->notify({"order-" + event.order_id + "-shipped",
+                                             event.customer,
+                                             "order-shipped",
+                                             {{"name", event.customer_name},
+                                              {"order", event.order_id},
+                                              {"tracking", event.tracking_url}}}));
+    }
+
+private:
+    Notifier* notifier_;  // not owned; must outlive this subscriber
+};
+```
+
+The order code publishes what happened, and a small subscriber turns
+it into a notification. That is [Observer](/patterns/observer/)
+(<GlossaryTerm id="observer-pattern">Observer</GlossaryTerm>) inside one
+process, or an event bus between processes; see
+[Event-driven architecture](/architecture/event-driven/). The example
+leaves the subscriber out, because the notifier does not care who calls
+it, but one line in it matters: the id comes from the event. Event
+buses usually deliver **at least once**, so the subscriber will see
+some events twice, and the notifier's idempotency turns that into one
+message. (This sketch was compiled against the step 1 headers, not run.)
+
+### Retrying: sleep, or schedule?
+
+<Callout kind="bad-solution" title="Sleep between attempts">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Tries up to max_attempts times and returns the last answer.
+SendResult send_with_retries(Sender& sender, const Message& message, const RetryPolicy& policy) {
+    SendResult result;
+    for (int attempt = 1; attempt <= policy.max_attempts; ++attempt) {
+        result = sender.send(message);
+        if (result.status != SendStatus::retry_later) return result;  // sent or rejected: done
+        // Flawed: sleep_for blocks the calling thread for the whole wait
+        // (30 s, then 60 s, then 120 s by default), so the caller of
+        // notify, and every message queued behind it, waits too.
+        if (attempt < policy.max_attempts) std::this_thread::sleep_for(backoff(policy, attempt));
+    }
+    return result;  // still retry_later after the last attempt
+}
+```
+
+This is the loop most people write first, and it is correct for one
+message. In the notifier it means the caller's thread waits 30 + 60 +
+120 = 210 seconds when the push service is down, which is exactly what
+the team said must not happen. The email for the next order waits
+behind it. A test of "gives up after four attempts" either sleeps for
+three and a half minutes or needs a way to replace the sleep. (This
+function compiles with the step 1 headers; it was not run, because
+what is wrong with it is the waiting.)
+
+</Callout>
+
+<Callout kind="good-solution" title="Record when to try again, and let a timer ask">
+
+`attempt` puts a failed delivery in `due_` with the time of its next
+attempt and returns. `run_due` makes the attempts whose time has come;
+the service calls it from a timer, say once a second. The caller of
+`notify` waits for one attempt per channel, never for a retry (NFR-2).
+In tests, `ManualClock::advance(29s)` and `run_due()` show that nothing
+happens one second early, and `advance(1s)` shows that it happens on
+time (AC-4.1), with no sleep anywhere.
+
+</Callout>
+
+The schedule is **data**, which is the deeper advantage. A sleeping
+loop keeps its state on a thread's stack, where nothing else can see
+it, count it, or save it. A `due_` entry can be counted (`pending()`),
+printed for support, and, in a later version, written to a database so
+that a restart does not forget it. See
+[Retrying: which, how often, how long to wait](/advanced/idempotency-and-retries/#retrying-which-how-often-how-long-to-wait)
+for the backoff itself, and for jitter, which this example leaves out
+because it has one user and one clock.
+
+### Render everything first
+
+<Callout kind="bad-solution" title="Send each channel as soon as it is rendered">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+for (const auto& [channel, text] : kind->channels) {
+    Message message{n.id, channel, "", text.subject.render(n.fields), text.body.render(n.fields)};
+    // ...check for a duplicate, the preferences, and the address, and set message.to...
+    // (a sketch: the skipped channels are left out)
+    // Flawed: this stores and sends the channel at once, before the next
+    // channel is rendered. If a later render throws, this message has
+    // already gone and its record already exists.
+    attempt(records_.emplace(Key{n.id, channel}, Record{/* ... */ std::move(message)}).first->second);
+}
+```
+
+One loop looks simpler. But when the second channel's template needs a
+field the caller forgot, the first channel's message has already gone,
+and its record exists. The caller sees an exception, fixes the field,
+and calls again with the same id, and gets `duplicate` for the email
+and a push. The email had gone and its record exists, yet the caller
+saw an exception, and from the outside it cannot tell which channels
+went. With more channels, a retry of the call would report some as
+duplicates and send the rest, so the result depends on where the first
+call failed.
+
+This was checked: a version of `notify` that attempts each channel
+inside the first loop failed `ac_1_3_a_missing_field_fails_the_whole_call_and_sends_nothing`,
+whose kind needs a field only on its last channel, and
+`ac_6_2_a_kind_on_a_channel_with_no_sender_is_an_error`, where the email
+went out before the missing push sender was found.
+
+</Callout>
+
+<Callout kind="good-solution" title="Decide everything, then act">
+
+The step 1 `notify` renders and checks every channel into a local
+`decided` vector, and only then stores and sends. Everything that can
+fail because of the caller's input happens before anything that cannot
+be undone. It is the same idea as the strong exception guarantee on the
+[cache case study](/case-studies/cache-eviction/), applied to messages
+that leave the building: a sent message cannot be rolled back, so it
+must come last.
+
+</Callout>
+
+### What "once" means here
+
+<Callout kind="trade-off" title="Idempotent per (id, channel), and at least once per provider">
+
+The record is keyed by **(id, channel)**, not by id alone. A
+notification is several deliveries, and each can be at a different
+stage: the email sent, the push still waiting. A repeat must report
+each one, and must not resend the push while its retry waits
+(AC-5.2).
+
+What the record cannot do is see inside a provider. When a provider
+accepts a message and the reply is lost, the notifier sees a timeout,
+which is "retry later", and sends again. Then:
+
+- the email provider gets the same deduplication key twice and
+  delivers once (AC-5.3);
+- the SMS provider has no deduplication key, and the user gets the text
+  twice (AC-5.4).
+
+So the service is idempotent towards its callers, and **at least once**
+towards users on SMS. No design on this side can fix that: the only
+alternatives are never to retry a timeout (and lose messages when the
+provider really did fail) or a provider that deduplicates. The team
+chose duplicates over losses for texts, and the test pins down the
+limit so that no one mistakes it for exactly once. See
+[Duplicates on the receiving side](/advanced/idempotency-and-retries/#duplicates-on-the-receiving-side).
+
+</Callout>
+
+### What is not here, and why
+
+- **No Observer between the notifier and its senders.** A `Sender` is
+  chosen by channel and asked a question that needs an answer. That is
+  a call, not a broadcast.
+- **No Factory for senders.** The service builds three senders once, in
+  `main`. A factory would be one more class for one line of code.
+- **No Strategy for retry policies.** One policy, a struct of three
+  numbers, covers every channel the team named. A second policy for
+  some kind would be a field in `Kind`, not a class hierarchy.
+- **No message queue inside the notifier.** `due_` is a schedule, not a
+  queue: it holds only retries, in time order. A real queue between
+  services is the caller's choice, upstream.
+
+## Building it step by step
+
+The example has two steps, each a complete program with its own tests:
+
+- **Step 1** is the design above: the adapters, templates, kinds,
+  preferences, and the notifier with its records and schedule.
+- **Step 2** is the change: quiet hours and rate limits. See
+  [When the requirements change](#when-the-requirements-change).
+
+The order inside step 1 is worth copying. The fake providers came
+first, with their failure switches, because every later test needs
+them. Then `Sender` and the three adapters, tested on their own against
+the fakes (AC-3). Then templates and the catalog, then a notifier that
+sent once with no retries, then the schedule and `run_due`, and last
+the duplicate check, with the repeat tests written before it.
+
+## Scenarios
+
+### The step 1 demo
+
+The demo builds a shop with the three kinds above, for one user, Robin,
+who has turned off texts about failed payments and about password
+resets. The push service fails once at the start.
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/notification-service" file="step-1/expected_output.txt" />
+
+Read the output against the rules:
+
+- **order shipped** goes out by email at once; the push fails and waits.
+- **sends it again**: both channels are duplicates, and each reports
+  what happened the first time. Nothing is sent.
+- **30 s later**, the retry makes the second push attempt, and it goes.
+- **payment failed** skips SMS, which Robin turned off for this kind.
+- **password reset** is required, so the text goes even though Robin
+  turned texts off for it too.
+- **providers delivered** counts what the fakes delivered: three emails
+  (shipping, payment, reset), one text (the reset), and two pushes
+  (shipping, on its second attempt, and payment).
+
+## Tests
+
+The tests are named after the acceptance criteria and run against the
+real notifier and adapters, with the fake providers. A `World` builds
+everything a test needs, in the order the notifier needs it.
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="world" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="basic-tests" />
+
+`ac_1_3` adds a kind whose **last** channel needs a field that only it
+uses. A missing field on the first channel would fail early in both
+the right and the flawed `notify`; only a field missing on a later
+channel tells them apart. The test then gives the field and calls again
+with the same id, which must not be a duplicate.
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="preference-tests" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="adapter-tests" />
+
+The adapter tests use each fake on its own, without a notifier: an
+adapter is a translation, and a table of inputs and expected results is
+the whole specification. See
+[Property-based and table-driven tests](/testing/property-and-table-tests/).
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="retry-tests" />
+
+The retry tests move a `ManualClock` by hand. `ac_4_3` checks every
+wait twice: one second before it, `run_due` must make no attempt; at
+it, exactly one. A test that only checked that each attempt happened
+eventually would pass a backoff that waits 30, 30, 60 instead of 30,
+60, 120. `ac_4_5` uses a `ThrowingSender`, a
+<GlossaryTerm id="test-double">test double</GlossaryTerm> that throws on
+its first call, for the failure that no fake provider produces: a bug
+in an adapter.
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="idempotency-tests" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="setup-tests" />
+
+**A random run.** The last test makes 3,000 random steps: notifications
+whose ids repeat often, provider failures of both kinds, and time
+passing. Then it lets time run until nothing is pending, and checks the
+invariants and the providers' own counts.
+
+<CodeFromExample example="case-studies/notification-service" file="step-1/tests/test_step1.cpp" region="random-test" />
+
+The last three checks are the strongest in the file: the number of
+`sent` records on each channel equals the number of messages the fake
+provider delivered. A duplicate that was sent, or a sent record with
+no delivery, breaks one of them.
+
+**Checking the tests.** The tests were checked by 17 hand-written
+mutations of the step 1 code, applied one at a time by a script to a
+scratch copy (the script is not part of the example); 16
+made at least one test fail. The one that survives removes the line in
+`attempt` that drops the message once a delivery is final. That changes
+only memory use: nothing reads a final record's message, so no test
+can see it.
+
+## When the requirements change
+
+> "Customers on the east coast get our 'payment failed' texts at 4 in
+> the morning. And when our batch job retries a hundred payments, one
+> customer can get ten texts in a minute. Can texts and pushes wait
+> until morning, and can we cap how many one person gets?"
+
+Two new rules, asked in one breath:
+
+- **FR-7 Quiet hours.** A user may set a daily quiet period in their
+  own time, which may cross midnight. A text or push of a kind that is
+  not required waits until the period ends. Email is not held: it waits
+  in the inbox anyway.
+- **FR-8 Rate limits.** Each channel may have a limit, such as three
+  texts per user per hour. A message over the limit waits until the
+  window has room. A required message is never held, but it counts.
+- **FR-9 A hold is not an attempt.** Waiting for the morning must not
+  use up a retry.
+
+**UC-7 Quiet hours.**
+
+- **AC-7.1** A text or push in quiet hours waits until they end, and
+  the wait uses no attempt; email goes at once.
+- **AC-7.2** Quiet hours may cross midnight.
+- **AC-7.3** Quiet hours may lie within one day.
+- **AC-7.4** Quiet hours are in the user's own time, at their offset
+  from UTC.
+- **AC-7.5** A required kind ignores quiet hours.
+- **AC-7.6** A retry that falls in quiet hours waits without using an
+  attempt.
+- **AC-7.7** Bad quiet hours are rejected: a start equal to the end, a
+  time outside the day, or an offset beyond 14 hours.
+
+**UC-8 Rate limits.**
+
+- **AC-8.1** A text over the limit waits until the window has room.
+- **AC-8.2** The window slides: it is the last hour, not the clock hour.
+- **AC-8.3** Limits are per user and per channel.
+- **AC-8.4** A required kind is not held, but it counts.
+- **AC-8.5** Only messages sent count, not one rejected or one waiting to retry.
+- **AC-8.6** Texts held through quiet hours meet the limit when the
+  period ends.
+- **AC-8.7** Bad limits are rejected: a max below one, or a window that
+  is not positive.
+- **AC-8.8** The log stays in order if the clock is set back.
+
+
+### What moved
+
+| File               | Change                                                                                    |
+| ------------------ | ----------------------------------------------------------------------------------------- |
+| `quiet_hours.hpp`  | new: `QuietHours` and `quiet_until`                                                       |
+| `rate_limiter.hpp` | new: `RateLimit`, `RateLimits`, and `RateLimiter`                                         |
+| `preferences.hpp`  | quiet hours per user: `set_quiet_hours`, `clear_quiet_hours`, `quiet_hours`               |
+| `notifier.hpp`     | the constructor takes `RateLimits`; a `Record` remembers its user and whether it is required |
+| `notifier.cpp`     | `attempt` asks `held_until` first; a sent message is recorded in the limiter; `run_due` counts only real attempts |
+| tests              | the step 1 tests pass a `RateLimits{}` (no limits), and are otherwise unchanged           |
+
+The adapters, the providers, the templates, and the catalog did not
+change. That is the payoff of keeping each rule in one place: both new
+rules are about **when** to attempt, so they land in the one function
+that decides when, `attempt`.
+
+### Quiet hours
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/quiet_hours.hpp" region="quiet-hours" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/quiet_hours.cpp" region="quiet-until" />
+
+<Walkthrough title="quiet_until">
+
+1. **Shift to the user's clock.** `local = at + utc_offset`. The
+   result is not a real moment; it is a time whose date and time of day
+   read as the user's. With an offset of −5 hours, 09:00 UTC becomes
+   04:00.
+2. **Split it.** `floor<days>(local)` rounds down to that day's
+   midnight (`today`). What is left, rounded down to whole minutes, is
+   `time_of_day`.
+3. **Pick the case.** If `start < end`, the period lies within one day,
+   and it is quiet only from `start` up to (not including) `end`.
+   Otherwise the period crosses midnight: from `start` on, it is the
+   evening part, ending at `end` **tomorrow**; before `end`, it is the
+   morning part, ending at `end` today; in between, it is not quiet.
+4. **Shift back.** `end` was built on the user's clock, so subtracting
+   the offset turns it back into UTC.
+
+**Worked examples from AC-7.4**, quiet hours 22:00 to 07:00 (`start`
+1320 minutes, `end` 420), with Monday 2 March 2026 as the UTC date:
+
+| UTC time     | Offset | Their time     | `time_of_day` | Case                    | Returns (UTC)     |
+| ------------ | ------ | -------------- | ------------- | ----------------------- | ----------------- |
+| Monday 09:00 | −5 h   | Monday 04:00   | 240           | morning: 240 < 420      | Monday 12:00      |
+| Monday 02:00 | −5 h   | Sunday 21:00   | 1260          | neither: not quiet      | `std::nullopt`    |
+| Monday 17:00 | +5:30  | Monday 22:30   | 1350          | evening: 1350 ≥ 1320    | Tuesday 01:30     |
+
+The first row is the step 2 demo's start: Robin's text waits until
+07:00 their time, 12:00 UTC. In the third, the end is Tuesday 07:00
+their time, and 07:00 minus 5 hours 30 minutes is 01:30.
+
+</Walkthrough>
+
+The function answers one question with a time: if now is quiet, when
+does it stop? It shifts the UTC time by the user's offset, so that
+`floor<days>` finds the user's date and the rest is their time of day.
+Three cases follow:
+
+- a period within a day, such as 13:00 to 14:00, ends today;
+- a period across midnight, such as 22:00 to 07:00, ends **tomorrow**
+  if it is evening, and today if it is early morning;
+- otherwise it is not quiet.
+
+The start minute is quiet and the end minute is not, so a period from
+22:00 to 07:00 holds a message sent at 22:00 and lets one at 07:00 go.
+The tests pin each edge (AC-7.2, AC-7.3).
+
+<Callout kind="warning" title="A fixed offset is not a time zone">
+
+`utc_offset` is a number, such as −5 hours. New York is −5 in winter
+and −4 in summer, so for half the year this user's quiet hours run an
+hour off until something updates the offset. The real fix is a time
+zone name and the zone rules (`std::chrono::zoned_time` in C++20),
+which the example's compilers, GCC 11 and Clang 14, do not provide.
+The limit is in [Production limitations](#production-limitations).
+
+</Callout>
+
+### Rate limits
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/rate_limiter.hpp" region="rate-limiter" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/rate_limiter.cpp" region="next-slot" />
+
+<Walkthrough title="RateLimiter::next_slot and record">
+
+**`next_slot`**, step by step:
+
+1. No limit for this channel, or no log for this user and channel:
+   the answer is `now`.
+2. Drop from the front every time at or before `now - per`. The log is
+   sorted, so the old times are all at the front, and the loop stops at
+   the first time still inside the window.
+3. If that empties the log, erase it and answer `now`.
+4. If fewer than `max` times remain, there is room: `now`.
+5. Otherwise, answer `times[size - max] + per`, the moment that time,
+   and every time before it, will have left the window.
+
+**`record`** adds a time only for a limited channel, at the place that
+keeps the log sorted.
+
+**A trace: the step 2 demo**, three texts an hour. Times are UTC, with
+Robin's own time in brackets; each row shows the log as `next_slot`
+leaves it, and the log after the text is sent and recorded.
+
+| Now           | Text             | Log after pruning       | Answer                            | Log afterwards          |
+| ------------- | ---------------- | ----------------------- | --------------------------------- | ----------------------- |
+| 09:00 (04:00) | reset (required) | not asked               | (not held)                        | 09:00                   |
+| 12:00 (07:00) | payment 1002     | empty, so erased        | now                               | 12:00                   |
+| 12:10 (07:10) | payment 1003     | 12:00                   | now: 1 < 3                        | 12:00, 12:10            |
+| 12:10 (07:10) | payment 1004     | 12:00, 12:10            | now: 2 < 3                        | 12:00, 12:10, 12:10     |
+| 12:10 (07:10) | payment 1005     | 12:00, 12:10, 12:10     | `times[0] + 1h` = 13:00, held     | unchanged               |
+| 13:00 (08:00) | payment 1005     | 12:10, 12:10            | now: 2 < 3                        | 12:10, 12:10, 13:00     |
+
+**When required messages overfill the log (AC-8.4).** With a limit of
+one an hour, the log can hold 09:00 and 09:10, because required texts
+are never held. At 09:20, `size - max` is 1, so the answer is
+`times[1] + 1h` = 10:10. At 10:10, pruning drops both times (each is at
+or before 09:10), the log is erased, and the text goes.
+
+</Walkthrough>
+
+The limiter keeps a **sliding-window log**: for each user and channel,
+the times of the messages sent in the last window. To answer "when may
+the next one go?" it first drops the times that have left the window.
+If fewer than `max` remain, the answer is now. Otherwise the window has
+room when enough of the oldest times have left it, which is the time
+`size - max` places from the front, plus the window.
+
+When the log holds exactly `max` times, that is the front: the oldest
+message's time plus an hour. It only differs when required messages
+have pushed the log past the limit (AC-8.4): with a limit of one an
+hour and two reset codes at 09:00 and 09:10, the next text that is not
+required may go at 10:10, when **both** have left the window, not at
+10:00.
+
+<Callout kind="trade-off" title="A log, a counter per fixed window, or a token bucket">
+
+A **fixed window** keeps one counter per user per clock hour. It is
+smaller, but lets six texts through in two minutes: three at 09:59 and
+three at 10:00. A **token bucket** keeps two numbers and allows short
+bursts by design. The **log** keeps up to `max` times per user and
+channel and gives the exact rule the team asked for, "never more than
+three in any hour". For limits of a few messages per user, a few times
+per user is a small price for a rule that is easy to explain to
+support.
+
+</Callout>
+
+`record` inserts in order instead of appending, because the clock is
+wall-clock time, and a wall clock can be set back. With an append, a
+time from before the change would sit after a later one, and pruning
+from the front would stop too early (AC-8.8).
+
+### The check before each attempt
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/notifier.cpp" region="attempt" />
+
+<Walkthrough title="What changed in attempt, held_until, and run_due">
+
+Compared with step 1:
+
+1. **A check comes first.** For a kind that is not required, `attempt`
+   asks `held_until`. If it returns a time, the delivery goes back into
+   `due_` for that time, and `attempt` returns `false` **before**
+   `++delivery.attempts`. The outcome stays `pending`, the count stays
+   the same, and only the detail changes, to say why it waits.
+2. **`held_until` asks two questions, in order.** For a text or a push
+   (never an email): does the user have quiet hours, and is now inside
+   them? If so, the answer is the end of the period. Then, for any
+   channel: does `next_slot` name a time after now? If so, that time.
+   Otherwise `std::nullopt`, and the attempt goes ahead exactly as in
+   step 1.
+3. **A sent message is recorded in the limiter**, required or not, so
+   required messages use up room in the window even though they are
+   never held.
+4. **`attempt` returns `bool`.** `run_due` counts only the calls that
+   returned `true`, so a delivery that is held again is not counted.
+   `notify` does not need the answer and discards it with
+   `static_cast<void>`.
+
+**A trace: AC-7.6**, quiet hours 10:00 to 11:00 UTC, no rate limits.
+
+| When     | Called from | `held_until`           | `attempts` | Result                               |
+| -------- | ----------- | ---------------------- | ---------- | ------------------------------------ |
+| 09:59:50 | `notify`    | not quiet: `nullopt`   | 1          | push unavailable: due 10:00:20       |
+| 10:00:20 | `run_due`   | quiet until 11:00      | 1          | held: due 11:00, `run_due` returns 0 |
+| 11:00:00 | `run_due`   | 11:00 is not quiet     | 2          | sent, `run_due` returns 1            |
+
+The retry that falls inside quiet hours costs no attempt: the push is
+sent on attempt two, as if quiet hours had never delayed it.
+
+</Walkthrough>
+
+`attempt` now asks `held_until` first, unless the kind is required. A
+hold schedules the delivery again, at the end of the quiet period or at
+the next free slot, and returns **before** counting an attempt (FR-9).
+The two checks run in a fixed order: quiet hours first, then the limit.
+So texts held through quiet hours meet the limit when the period
+ends, and only the first three go (AC-8.6 holds five texts until 10:00
+and checks that).
+
+The schedule needed no change. A hold is one more reason to put a
+delivery in `due_`, and `run_due` already runs whatever is due. Its
+loop still ends, because a hold is always for a time after now:
+`quiet_until` returns the end of a period that contains now, and
+`held_until` holds for a slot only when it is later than now.
+
+Preferences are now read at **two** times, on purpose. Opt-out is
+decided once, in `notify`: a user who turns texts back on does not get
+last week's skipped messages. Quiet hours are read at each attempt: a
+user who changes them gets the change on deliveries that are still
+waiting. A delivery already held keeps its time, though; if the user
+clears their quiet hours, a held text still waits until the old period
+ends.
+
+`run_due` now returns the number of attempts it actually made, so a
+delivery held again is not counted. The step 2 tests use that to tell
+a hold from an attempt.
+
+### Step 2 tests
+
+The step 1 tests run unchanged against step 2, except for the new
+constructor argument. Then:
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/tests/test_step2.cpp" region="quiet-tests" />
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/tests/test_step2.cpp" region="rate-tests" />
+
+`ac_7_6` is the interaction that a design review would miss: a retry
+of a failed push comes due at 10:00:20, inside quiet hours. It must be
+held without using up an attempt, and then made at 11:00 as attempt
+two.
+
+The random test gives the user quiet hours across midnight at UTC−5
+and limits on texts and pushes, and makes 3,000 random steps in which
+time moves by up to two hours at a time, so the run crosses many
+nights:
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/tests/test_step2.cpp" region="random-test" />
+
+It checks the two new rules from the records alone: no text or push of
+a kind that is not required was sent in quiet hours, and no window of
+the limit's length holds more than `max` of them.
+
+**Checking the tests.** 20 mutations of the step 2 code were run the
+same way. The first run left four alive. Two exposed missing tests,
+which were then added: an offset below −14 hours was accepted, and the
+limiter's answer when required messages fill the window was never
+checked directly (through the notifier, a hold that is too short just
+holds again). The other two cannot be seen from outside. Pruning a time
+that is exactly one window old, or not, gives the same answer, because
+a time at the boundary yields a slot of exactly now. Not erasing an
+empty log changes only memory. With the two new checks, 18 of the 20
+fail at least one test.
+
+### The step 2 demo
+
+Robin is at UTC−5, with quiet hours from 22:00 to 07:00, and texts are
+limited to three an hour. The times printed are Robin's.
+
+<CodeFromExample example="case-studies/notification-service" file="step-2/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/notification-service" file="step-2/expected_output.txt" />
+
+- At **04:00** the payment email goes, and the text and push wait for
+  07:00. The reset code is required, so its text goes at once.
+- At **07:00** both held deliveries go, each as its first attempt.
+- At **07:10** three more payments fail. The reset text from 04:00 has
+  left the window, so the window holds only the 07:00 text; two more
+  fit, and the third is held until 08:00, an hour after the 07:00 text.
+- At **08:00** the held text goes.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                                      | What to say                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask which channels and providers, who owns the wording, what users can turn off, what is required, why duplicates happen, how late is too late. | "When the caller times out and tries again, is that the same notification?"                                 |
+| 5 min       | Sketch `Notification`, `Message`, `Sender` with three adapters, `Catalog`, `Preferences`, and the `Notifier`. Say who owns what.               | "The notifier owns its senders; it only refers to the catalog and preferences, which outlive it."          |
+| 10–15 min   | Write `Sender` and one adapter, then `notify` in two loops, then `attempt` with its three outcomes. State INV-1 and INV-2.                       | "Render everything first: a message that has gone cannot be taken back."                                    |
+| 10 min      | Retries as a schedule and `run_due`, a clock you can move, and the idempotency key. Walk the trace with a failed push and a repeat.            | "The id names the event, so a repeat is a duplicate. A lost SMS reply still means two texts."               |
+| About 5 min | Take a change: quiet hours, rate limits, or a fallback channel.                                                                                | "Both are about when to attempt, so they go in front of the attempt, and a hold does not use up a retry." |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                         |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | An interface for channels with one class per channel; templates with placeholders; skipping a channel the user turned off; a retry for a failed send; a few tests with fake channels.                                                    |
+| Mid-level | All of the above, plus: retryable and permanent failures kept apart; a limit on attempts with growing waits; an idempotency key from the caller; a record per channel; preferences and required kinds; time from an injected clock.          |
+| Senior    | All of the above, plus: rendering before sending, and why; retries as a schedule, not a sleep; idempotency per (id, channel); where exactly once stops, and the provider's deduplication key; quiet hours across midnight; a rate limit and its algorithm; persistence of records and the schedule. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's rubric.
+
+## Production limitations
+
+- **Records live in memory.** A restart forgets every record and every
+  scheduled retry: pending messages are lost, and a caller's repeat
+  after the restart is sent again. A real service writes the record
+  (with the message) to a database **before** the first attempt, in the
+  same transaction as anything else it decides, and reads the schedule
+  back on start-up.
+- **Records are never removed.** Every id ever sent stays in
+  `records_`. A real store keeps records for as long as a repeat is
+  plausible (days, not years), and a caller must not reuse an id after
+  that.
+- **SMS is at least once.** A lost reply means a second text
+  (AC-5.4). The fix is on the provider's side.
+- **One thread.** `Notifier` is not thread-safe, and each provider's
+  client is called on the caller's thread, so a slow provider still
+  slows `notify` for its first attempt. A busy service would give each
+  channel its own worker and queue.
+- **Wall-clock time.** Retries and holds are scheduled in wall-clock
+  time. If the clock is set forward, retries come early; set back, they
+  come late. The quiet hours need wall-clock time; the retry delays
+  would be better measured on `std::chrono::steady_clock`.
+- **Fixed UTC offsets.** Quiet hours drift by an hour across daylight
+  saving time changes, as the warning above says.
+- **Rate-limit logs for quiet users.** A log is removed only when it is
+  next checked and found empty, so a user who stops receiving messages
+  leaves up to `max` times behind per channel.
+- **No jitter.** Many deliveries that failed in the same second retry
+  in the same second. With many users, add random jitter to `backoff`,
+  as [Why jitter?](/advanced/idempotency-and-retries/#why-jitter)
+  explains.
+- **The fakes are kind.** Real providers also time out without
+  answering at all, and an adapter needs a deadline on each call. The
+  fakes always return at once.
+
+## Traceability
+
+| Requirement                   | Design element                                         | Code                                   | Tests                                                                                                       | Status |
+| ----------------------------- | ------------------------------------------------------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ------ |
+| FR-1 send by kind             | `Catalog`, `Template::render`, `Notifier::notify`      | step 1 `catalog.*`, `notifier.cpp`     | `ac_1_1_…`, `ac_1_2_…`, `ac_1_5_…`, `ac_1_6_…`                                                              | Tested |
+| FR-2 all or nothing up front  | `notify`'s two loops                                   | step 1 `notifier.cpp`                  | `ac_1_3_…`, `ac_1_4_…`, `ac_6_2_…`                                                                          | Tested |
+| FR-3 preferences              | `Preferences`, `Kind::required`, the first loop        | step 1 `preferences.hpp`, `notifier.cpp` | `ac_2_1_…` to `ac_2_5_…`                                                                                  | Tested |
+| FR-4 retries                  | `SendStatus`, `RetryPolicy`, `backoff`, `due_`, `run_due` | step 1 `sender.hpp`, `notifier.*`   | `ac_3_1_…` to `ac_3_3_…`, `ac_4_1_…` to `ac_4_6_…`, random test                                             | Tested |
+| FR-5 once per event and channel | `records_` keyed by (id, channel); email dedupe key  | step 1 `notifier.cpp`, `adapters.cpp`  | `ac_3_4_…`, `ac_5_1_…` to `ac_5_4_…`, random test                                                           | Tested |
+| FR-6 records                  | `Delivery`, `find`                                     | step 1 `notifier.hpp`                  | most tests read records through `find`                                                                      | Tested |
+| NFR-1 providers replaceable   | `Sender` and three adapters                            | step 1 `sender.hpp`, `adapters.*`      | `ac_4_5_…` puts in a different sender; nothing else in the notifier names a provider                       | Tested |
+| NFR-2 caller does not wait    | one attempt in `notify`, the rest in `run_due`         | step 1 `notifier.cpp`                  | `ac_4_1_…`, `ac_5_2_…`                                                                                      | Tested |
+| NFR-3 testable time           | `Clock`, `ManualClock`                                 | step 1 `clock.hpp`                     | every retry test; none sleeps                                                                               | Tested |
+| NFR-4 not thread-safe         | documented on each class                               | step 1 headers                         | none: a statement, not a behaviour                                                                          | Stated |
+| FR-7 quiet hours              | `QuietHours`, `quiet_until`, `held_until`              | step 2 `quiet_hours.*`, `notifier.cpp` | `ac_7_1_…` to `ac_7_7_…`, step 2 random test                                                                | Tested |
+| FR-8 rate limits              | `RateLimiter`, `held_until`, `record` on sent          | step 2 `rate_limiter.*`, `notifier.cpp` | `ac_8_1_…` to `ac_8_8_…`, step 2 random test                                                               | Tested |
+| FR-9 a hold is not an attempt | `attempt` returns before counting                      | step 2 `notifier.cpp`                  | `ac_7_1_…`, `ac_7_6_…`, `ac_8_1_…`                                                                          | Tested |
+
+## Exercise
+
+<Exercise title="Tell others when a delivery ends" level={2}>
+
+Support wants an audit log of every final outcome, and the metrics team
+wants a count of failures per channel. Neither should be part of the
+notifier, and the notifier should not know they exist. Add a way for
+other code to hear about each delivery when its outcome becomes final.
+Start from step 2.
+
+1. What should the notifier know about the audit log and the metrics?
+   What is the type of the thing it calls?
+2. Which outcomes are reported, and from which two places in the code?
+   Should a duplicate be reported? A hold?
+3. Write it.
+4. What should happen if a listener throws?
+5. May a listener call `notify`? Look at what `attempt` and `run_due`
+   hold while a listener runs.
+
+<Fragment slot="answer">
+
+1. **Nothing but a function to call.** This is
+   [Observer](/patterns/observer/): the notifier publishes "this
+   delivery is final", and listeners subscribe. With one event and no
+   need to unsubscribe, a `std::function<void(const Delivery&)>` is
+   enough; an interface with one virtual function would also do, and
+   would suit a listener with several events. The notifier keeps the
+   functions in a vector. A `std::function` owns what it captures by
+value, but not what it refers to by reference or pointer: a
+   listener that captures a reference to the audit log needs the log to
+   outlive the notifier.
+
+2. **The four final outcomes, once each.** `sent` and `failed` become
+   final in `attempt`, at the end, where the message is dropped.
+   `turned off` and `no address` are final from the start, in `notify`'s
+   second loop. A duplicate is not a new outcome, so it is not
+   reported; a hold or a retry is not final, so neither is reported.
+
+3. One way, in `notifier.hpp`:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // Called once for each delivery whose outcome becomes final: sent,
+   // failed, turned off, or no address. Not for a duplicate, a hold, or
+   // a retry. The Delivery is valid only during the call. A listener
+   // must not call on_final; it may call notify with an id other than
+   // the one being reported. Register listeners
+   // before the first notify.
+   using Listener = std::function<void(const Delivery&)>;
+   void on_final(Listener listener) { listeners_.push_back(std::move(listener)); }
+   [[nodiscard]] std::size_t listener_failures() const noexcept { return listener_failures_; }
+
+   // private:
+   void report(const Delivery& delivery) noexcept;
+   std::vector<Listener> listeners_;
+   std::size_t listener_failures_ = 0;
+   ```
+
+   and in `notifier.cpp`, in `notify`'s second loop and at the end of
+   `attempt`:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // in notify
+   if (stored.delivery.outcome == Outcome::pending) {
+       static_cast<void>(attempt(stored));
+   } else {
+       report(stored.delivery);  // turned off, or no address: final already
+   }
+
+   // at the end of attempt
+   record.message = Message{};  // the outcome is final: the text is no longer needed
+   report(delivery);
+   return true;
+
+   // A listener that throws must not stop or undo a delivery: the state is
+   // already updated, and the caller of notify or run_due could not tell
+   // which channels went out.
+   void Notifier::report(const Delivery& delivery) noexcept {
+       for (const Listener& listener : listeners_) {
+           try {
+               listener(delivery);
+           } catch (...) {
+               ++listener_failures_;
+           }
+       }
+   }
+   ```
+
+4. **Catch it, count it, and carry on.** By the time a listener runs,
+   the message has gone and the record says so. If the exception left
+   `notify`, the caller would see a failure for a call that sent
+   messages, and the channels after this one would be neither stored
+   nor sent; a retry with the same id would then send those and report
+   the rest as duplicates. If it left `run_due`, the remaining due
+   deliveries would wait for the next tick. Neither is what an audit
+   log's bad day should cause. So `report` catches everything, counts
+   it in `listener_failures()` for the metrics, and calls the remaining
+   listeners. Making `report` `noexcept` documents that nothing escapes.
+
+5. **Yes, with a different id, and it is worth checking why.** A listener runs inside
+   `attempt`, which holds a reference to a `Record` in `records_`, and
+   inside `run_due`'s loop. A nested `notify` adds to `records_` and
+   `due_`. A `std::map` and a `std::multimap` never move their elements
+   on insert, so the reference stays valid. `run_due` holds no iterator
+   while it calls `attempt`: it copies the key and erases the entry
+   first, and reads `begin()` again on each turn. With a `std::vector`
+   of records, the same nested call could reallocate it and leave
+   `attempt` holding a dangling reference. What a listener must **not**
+   do is call `on_final`: `push_back` can reallocate `listeners_` while
+   `report` iterates over it, and destroy the very function that is
+   running. The comment says so.
+
+   The id matters too. A listener for a `turned off` delivery runs
+   inside `notify`'s second loop, before the later channels of the same
+   notification are stored. If it called `notify` with **that** id, the
+   nested call would store and attempt those channels, and the outer
+   loop would then find its `emplace` refused and attempt the stored
+   record a second time: a stray entry in `due_` and a second report.
+   So the comment allows `notify` only with another id. A listener that
+   wants a fallback (a text when a push fails for good) makes one, such
+   as `"fallback-" + delivery.id`. A sturdier notifier would treat a
+   refused `emplace` in the second loop as a duplicate.
+
+This answer was checked in a scratch copy of step 2; it is not part of
+the example in the repository. With these changes, four new tests (each
+final outcome reported once, holds not reported and a failure reported,
+a throwing listener that stops nothing, and a listener that calls
+`notify` with a new id for a fallback text) passed along with the other
+step 2 tests under GCC, Clang, and AddressSanitizer with
+UndefinedBehaviorSanitizer. A reviewer also reproduced the problem with
+a nested `notify` for the same id.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Put each provider behind **an adapter** that turns its own way of
+  failing into one small answer: sent, retry later, or rejected.
+- Let callers say **what happened** (a kind and fields), and own the
+  wording in templates that are checked when they are made.
+- **Decide and render every channel before sending any.** A message
+  that has gone cannot be taken back, so it must come after everything
+  that can fail.
+- The caller's **id names the event**. Keyed by (id, channel), records
+  make a repeat harmless and tell support what happened.
+- **Schedule retries; do not sleep.** A schedule is data that can be
+  counted, tested with a manual clock, and later saved.
+- Exactly once ends at the provider. With a **deduplication key**, a
+  lost reply means one email; without one, two texts. Test the limit
+  and write it down.
+- Rules about **when** to send, such as quiet hours and rate limits,
+  go in front of the attempt, and a hold must not use up a retry.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,1789 @@
+---
+title: 'Case study: cache with eviction policies'
+description: A complete design of a bounded in-memory cache in C++, from a vague request to tested code. LRU, LFU, and FIFO eviction as interchangeable strategies, each O(1), a put that can never evict the key it is adding, a strong exception guarantee, a model that checks every victim, and a later change, entries that expire and a cache that many threads share.
+pageId: CS-05
+section: case-studies
+difficulty: advanced
+prerequisites: [ADV-10, PAT-21, CPP-12]
+sidebar:
+  label: Cache with eviction policies
+concepts:
+  [
+    bounded cache,
+    eviction policy,
+    LRU,
+    LFU,
+    FIFO,
+    strategy at run time,
+    strong exception guarantee,
+    model-based testing,
+    time to live,
+    thread-safe wrapper,
+  ]
+related: [ADV-10, PAT-21, CPP-12, ADV-12, ADV-02, ADV-05, CS-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The example is examples/case-studies/cache-eviction in two steps; each step compiles on its own with GCC 11 and Clang 14 at C++20 with warnings as errors, and its tests and demo pass under the gcc-debug, clang-debug, and asan-ubsan presets. Both test suites carry the concurrency label and pass under the tsan preset, and were run ten times in a row with no race reported. The three flawed variants on the page were run against the tests (insert then evict failed the LFU tests including ac_3_4, a shared lock in get produced ThreadSanitizer race reports and a crash, and loading under the lock hung ac_8_2 until a timeout). The tests were checked by 34 hand-written mutations applied one at a time by a script; 33 made at least one step 2 test fail, and the one that survives (an emptied LFU bucket left in place) is explained on the page. The dedicated LRU sketch was compiled with GCC and Clang and run. The exercise answer was applied to a copy of step 2 with a one-load test and a failing-load test; it passed with GCC, under AddressSanitizer and UndefinedBehaviorSanitizer, and ten times under ThreadSanitizer, and the one-load test fails against the step 2 code. An independent review on 2026-11-19 checked the code, the claims, and the page; its corrections were applied (const on contains does not reach the policy, the argument for the surviving mutation was completed, the exercise answer no longer erases another thread's entry after a failed put and warns about load cycles, and several costs, guarantees, and wordings were stated exactly).
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to separate **what a cache stores** from **what it throws away**,
+  so that LRU, LFU, and FIFO are three small classes behind one
+  interface, chosen by name when the program starts.
+- How each policy finds its victim in O(1): a list and a map for LRU
+  and FIFO, and a list of frequency buckets for LFU.
+- Why the victim must be chosen **before** the new key is added, and the
+  test that catches the version that gets it wrong.
+- How to make every operation leave the cache as it was if anything
+  throws, and how to test that with a policy that fails on purpose.
+- How to check thousands of evictions against a slow, obviously correct
+  model instead of working out each expected victim by hand.
+- How a change (entries that expire, and a cache shared by many
+  threads) lands, and why `get` needs an exclusive lock even though it
+  looks like a read.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[Cache policies and invalidation](/advanced/caching/), which covers
+when to cache and how stale a copy may be,
+[Strategy](/patterns/strategy/), and
+[Containers and complexity](/cpp/containers-and-complexity/). This page
+answers the question that the caching page leaves open: once the cache
+is full, which entry goes, and how to find it fast.
+
+## The request
+
+> "Building a product page takes us 40 ms. We want to keep built pages
+> in memory, but memory is limited, and we can't agree on what to throw
+> out when it's full. Can we try a few rules and keep the best?"
+
+"Try a few rules" is the important part. The team does not want one
+eviction rule; it wants to swap rules without changing the code that
+uses the cache, and to compare them on its own traffic.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                                | Answer (from the team)                                                                                                  | What it changes                                                                                       |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Which rules do you want to try?                                         | Least recently used, least frequently used, and first in first out as a baseline.                                       | Three policies behind one interface.                                                                  |
+| When is the rule chosen?                                                | When the service starts, from its configuration. We want to switch without rebuilding.                                  | The policy is chosen at run time, by name. A template parameter would not do.                         |
+| How is "full" measured: entries or bytes?                               | Entries. Pages are roughly the same size; a few thousand fit.                                                           | Capacity is a count of entries.                                                                       |
+| How fast must a lookup be?                                              | A lookup happens on every request. It must not get slower as the cache grows.                                           | Every operation O(1) on average, eviction included. No scanning for the victim.                       |
+| What does a cache miss do?                                              | Our code builds the page and puts it in the cache.                                                                      | The cache stores and evicts. In step 1 it does not load anything itself.                              |
+| Can a page change?                                                      | Yes, when an editor saves. The editor's code then puts the new page in, or erases the old one.                          | `put` overwrites; `erase` removes. Neither counts as an eviction.                                     |
+| How will you compare the rules?                                         | Hit and miss counts, and how many pages were evicted.                                                                   | The cache keeps those counts.                                                                         |
+| Does looking at the cache from a health check count as using a page?    | No. A health check must not change what gets evicted.                                                                   | `contains` does not tell the policy.                                                                  |
+| What if the cache runs out of memory in the middle of a `put`?          | The request may fail, but the cache must still be usable afterwards.                                                    | The strong exception guarantee: a failed operation leaves the cache as it was.                        |
+| One thread or many?                                                     | One thread per cache for now. We may share one later.                                                                   | Step 1 is single-threaded and says so. Sharing arrives as a change.                                   |
+
+Two answers shape most of the design. "Switch without rebuilding" makes
+the policy an object chosen at run time, which is
+[Strategy](/patterns/strategy/). "It must not get slower as the cache
+grows" rules out the easy way to find a victim, looking at every entry,
+and asks each policy to keep a structure where its victim is always at
+one end.
+
+## Scope
+
+**Confirmed:**
+
+- A cache from keys to values with a fixed capacity in entries.
+- `get`, `put` (add or overwrite), `erase`, and `contains`, which
+  looks without counting as a use.
+- Three eviction policies, LRU, LFU, and FIFO, chosen by name when the
+  cache is made.
+- Hit, miss, and eviction counts.
+- A failed operation leaves the cache unchanged.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- Keys are cheap to copy and hash (page identifiers, short strings).
+- A value is copied out of the cache on every hit. For pages that are
+  large, the value type can be a `std::shared_ptr<const Page>`, so the
+  copy is a pointer.
+
+**Out of scope:** limits in bytes, loading on a miss, entries that
+expire, sharing between threads (the last three arrive as a change,
+below), and caches spread over several machines.
+
+## Requirements
+
+**Functional requirements.**
+
+- **FR-1 Store and read.** `put(key, value)` stores a value; `get(key)`
+  returns a copy of it, or nothing. `put` on a key that is there
+  replaces the value.
+- **FR-2 Bounded.** The cache never holds more than its capacity. A
+  `put` of a new key into a full cache first evicts one entry, chosen by
+  the policy, and returns the evicted key.
+- **FR-3 Policies.** LRU evicts the entry unused for longest. LFU evicts
+  the entry used least often, and among those, the one unused for
+  longest. FIFO evicts the entry added longest ago, however much it is
+  used. A `get` that hits and a `put` that overwrites both count as a
+  use.
+- **FR-4 Chosen at run time.** A policy is chosen by name (`"lru"`,
+  `"lfu"`, `"fifo"`) when the cache is made. An unknown name is an
+  error.
+- **FR-5 Erase and look.** `erase(key)` removes an entry and is not an
+  eviction. `contains(key)` reports whether a key is there without
+  counting as a use.
+- **FR-6 Counts.** The cache counts hits, misses, and evictions.
+
+**Non-functional requirements.**
+
+- **NFR-1 O(1).** `get`, `put`, `erase`, and `contains` take O(1) time
+  on average, independent of the number of entries, for every policy.
+- **NFR-2 Policies are separate.** A policy never sees a value, so one
+  policy class works for every value type. Adding a policy changes no
+  line of the cache.
+- **NFR-3 Exception safety.** Every operation gives the strong
+  guarantee: if it throws, the entries, the policy's order, and the
+  counts are as they were. See
+  [Exception safety](/advanced/exception-safety/).
+- **NFR-4 Not thread-safe, on purpose.** Step 1 is for one thread at a
+  time, and its documentation says so.
+
+NFR-1 is a statement about how the work grows, not a timing. This page
+has no benchmarks; the
+[Performance](/advanced/performance/) page explains how to measure one
+honestly.
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Store and read a page.**
+
+- **AC-1.1** `get` returns what `put` stored.
+- **AC-1.2** A `get` for a key that is not there returns nothing and is
+  counted as a miss.
+- **AC-1.3** A `put` on a key that is there replaces the value and
+  never evicts, even when the cache is full.
+- **AC-1.4** `erase` removes the entry and is not counted as an
+  eviction.
+
+**UC-2 A full cache under LRU.**
+
+- **AC-2.1** LRU evicts the entry unused for longest.
+- **AC-2.2** A `get` makes a key the most recently used, which protects
+  it.
+- **AC-2.3** `contains` does not count as a use.
+
+**UC-3 The other policies.**
+
+- **AC-3.1** FIFO evicts in the order keys were added, whatever was
+  read or overwritten.
+- **AC-3.2** LFU evicts the key used least often.
+- **AC-3.3** Among keys used equally often, LFU evicts the one unused
+  for longest.
+- **AC-3.4** The key being added is never its own victim.
+- **AC-3.5** An overwrite counts as a use, under LRU and under LFU.
+- **AC-3.6** A policy is chosen by name; an unknown name is an
+  exception.
+
+**UC-4 Edges and setup.**
+
+- **AC-4.1** A cache of one keeps only the latest key, under every
+  policy.
+- **AC-4.2** A capacity of zero, or no policy, is an exception when the
+  cache is made.
+
+**UC-5 Comparing the rules.**
+
+- **AC-5.1** The counts are exact: hits, misses, and evictions, and an
+  `erase` is none of them.
+- **AC-5.2** The value `get` returns is a copy, still good after the
+  entry is evicted.
+
+**UC-6 Something fails.**
+
+- **AC-6.1** If the policy throws while a new key is added, nothing is
+  evicted and the new key is not there.
+- **AC-6.2** If the policy throws on an overwrite or a hit, the old
+  value is still there and nothing is counted.
+- **AC-6.3** If copying a value out throws, the `get` did not count as
+  a use.
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 Bounded.** The cache holds at most `capacity` entries. Kept
+  by `Cache::put`, the only place that adds an entry, which picks a
+  victim whenever the cache is full.
+- **INV-2 The policy tracks exactly the cache's keys.** Every key in the
+  cache is tracked by the policy once, and the policy tracks nothing
+  else. Kept by `Cache`, which calls `on_insert`, `on_access`, and
+  `on_erase` at every change, and undoes its own change when the policy
+  throws.
+- **INV-3 The victim is at one end.** Each policy keeps its keys in an
+  order where the next victim is at the back of a list: least recently
+  used last (LRU), oldest insert last (FIFO), and the last key of the
+  lowest-count bucket (LFU). Kept by each policy's `on_insert` and
+  `on_access`.
+- **INV-4 LFU buckets.** The buckets are in strictly increasing order of
+  count, and none is empty. Kept by `LfuPolicy::on_insert` and
+  `on_access`, which add a bucket only when the one they need is
+  missing, and by `on_access` and `on_erase`, which erase a bucket they
+  empty.
+
+INV-1 and INV-2 are checked after every operation in the model test,
+through `invariants_hold`. INV-3 is checked indirectly: the model test
+compares every victim with one chosen by looking at all entries.
+[Tests](#tests) explains why the "none is empty" half of INV-4 is not
+checked by any test.
+
+## Entities and relationships
+
+The nouns from the answers: _page, key, value, cache, capacity, rule,
+use, hit, miss, eviction, count, configuration, health check_.
+Filtered:
+
+- **Cache** stores values by key, up to a capacity. Becomes
+  `Cache<K, V>`.
+- **Rule** decides what leaves. It has its own data (an order, or
+  counts), and the team wants to swap it. Becomes the interface
+  `EvictionPolicy<K>` with `LruPolicy`, `LfuPolicy`, and `FifoPolicy`.
+- **Use** is an event the cache reports to the rule: a key was added,
+  read, overwritten, or removed. Becomes the policy's `on_insert`,
+  `on_access`, and `on_erase`.
+- **Count** (hit, miss, eviction) becomes `CacheStats`, a plain struct.
+- **Configuration** names a rule. Becomes `PolicyKind`, `policy_kind`,
+  which reads a name, and `make_policy`, which builds the policy.
+- **Page**, **key**, **value**: the caller's types, `K` and `V`.
+- **Health check**: a caller of `contains`.
+
+<Diagram
+  id="cache-classes"
+  kind="uml-class"
+  caption="Classes in step 1. Filled diamond: owns. Dashed arrow: makes"
+  code={`classDiagram
+  class EvictionPolicy~K~ {
+    <<interface>>
+    +on_insert(const K&) void*
+    +on_access(const K&) void*
+    +on_erase(const K&) void*
+    +victim() const K&*
+    +size() size_t*
+  }
+  class LruPolicy~K~ {
+    -list~K~ order_
+    -unordered_map where_
+  }
+  class FifoPolicy~K~ {
+    -list~K~ order_
+    -unordered_map where_
+  }
+  class LfuPolicy~K~ {
+    -list~Bucket~ buckets_
+    -unordered_map where_
+  }
+  class Cache~K,V~ {
+    -size_t capacity_
+    -unique_ptr~EvictionPolicy~ policy_
+    -unordered_map~K,V~ entries_
+    -CacheStats stats_
+    +get(const K&) optional~V~
+    +put(const K&, V) optional~K~
+    +erase(const K&) bool
+    +contains(const K&) bool
+    +stats() CacheStats
+  }
+  class make_policy {
+    <<function>>
+    +make_policy(PolicyKind) unique_ptr~EvictionPolicy~
+  }
+  EvictionPolicy <|.. LruPolicy
+  EvictionPolicy <|.. FifoPolicy
+  EvictionPolicy <|.. LfuPolicy
+  Cache *-- "1" EvictionPolicy : policy_ (owns)
+  make_policy ..> EvictionPolicy : makes`}
+>
+EvictionPolicy of K is an interface with on_insert, on_access,
+on_erase, victim, and size. LruPolicy and FifoPolicy implement it with a
+list of keys and a map from each key to its node in the list. LfuPolicy
+implements it with a list of buckets and a map from each key to its
+bucket and its node. Cache of K and V owns exactly one EvictionPolicy
+through a unique_ptr, and owns its entries in an unordered_map, its
+capacity, and its counts. It offers get, put, erase, contains, and
+stats. The function make_policy takes a PolicyKind and makes one of the
+three policies.
+</Diagram>
+
+Ownership is a short tree: whoever makes the cache owns it; the cache
+owns its entries and its policy; the policy owns its lists and maps. No
+object refers to another it does not own, so there is no lifetime rule
+to state in step 1. (Step 2 adds one: the clock.)
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1
+… FR-6. Expiry and threads are added in
+[When the requirements change](#when-the-requirements-change).
+
+### The policy interface
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/eviction_policy.hpp" region="policy" />
+
+The interface is a conversation in two directions. The cache **tells**
+the policy what happened (a key was added, used, or removed), and
+**asks** it one question: which key goes next? It never asks the policy
+to remove anything. `victim()` only names a key; the cache then removes
+it from its own map and tells the policy with `on_erase`, the same call
+an `erase` makes. Each change has one path through the code.
+
+The comment above the class is the real contract, and both sides lean
+on it. The cache promises never to insert a key twice, never to use or
+erase a key the policy does not track, and never to ask for a victim of
+an empty policy. In return, each policy can skip those checks (it only
+`assert`s them), and the cache can rely on `on_erase` and `victim` never
+throwing, which matters below. The tests wrap each policy in a
+`CheckedPolicy` that counts every broken promise; see [Tests](#tests).
+
+`victim()` returns a reference, and the contract says how long it is
+good for: until the policy next changes. That is not an academic
+detail. `put` is about to call `on_insert`, which changes the policy,
+so it copies the key first.
+
+A policy never sees a value (NFR-2). `LruPolicy<std::string>` serves a
+cache of pages, a cache of prices, and a cache of images alike. The
+cost is that the cache and the policy each keep their own copy of every
+key; see [A dedicated LRU](#a-dedicated-lru-or-a-strategy).
+
+The copy operations are `protected`, so a policy cannot be copied
+through a base-class reference, which would slice it; see
+[Inheritance and interfaces](/cpp/inheritance-and-interfaces/).
+
+### The cache
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/cache.hpp" region="cache" />
+
+- **`get` copies first, then tells the policy.** Copying a value may
+  throw (a `std::string` allocates). If it does, nothing has been
+  recorded, so a failed `get` is not a use (AC-6.3). The order matters
+  the other way too: `on_access` may throw (LFU may need a new bucket),
+  and then the copy is simply discarded.
+- **`get` returns a copy, not a reference.** The next `put` may evict
+  the entry, and a reference to it would dangle (AC-5.2). For large
+  values, `V` can be a `std::shared_ptr<const Page>`; then the copy is a
+  pointer, and a page that is evicted while a request still uses it
+  lives until that request lets go.
+- **`contains` does not tell the policy** (AC-2.3). It is `const`, but
+  that alone would not stop it: `const` on a member function protects
+  `entries_` and `stats_`, not the policy behind the `std::unique_ptr`,
+  because a `unique_ptr`'s `const` does not reach the object it points
+  to. What keeps the rule is the code, which never calls the policy
+  there, and the test `ac_2_3`.
+- **`erase` is `noexcept`.** It calls only `on_erase`, which the
+  contract says does not throw, and `unordered_map::erase`, which does
+  not throw when hashing and comparing keys do not.
+- **No copy or move is written by hand.** The members are a
+  `std::unique_ptr` and standard containers, so the cache is movable and
+  not copyable. That is right for this design: a copy would need a
+  second policy with the same order and counts, and the interface has
+  no way to copy a policy. See
+  [The rule of zero and the rule of five](/cpp/rule-of-zero-and-five/).
+
+### `put`: choose the victim first
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/cache.hpp" region="put" />
+
+A `put` of a new key into a full cache does four things, in an order
+chosen so that a failure at any step leaves the cache as it was:
+
+1. **Copy the victim's key**, while the new key is not yet in the
+   policy. The new key cannot be chosen, because the policy has not
+   heard of it.
+2. **Add the entry** to the map. This may throw (it allocates); nothing
+   else has changed yet.
+3. **Tell the policy** with `on_insert`. If that throws, erase the entry
+   just added: the cache is as it was, and nothing was evicted (AC-6.1).
+4. **Evict the victim.** `on_erase` and `unordered_map::erase` do not
+   throw, so the eviction cannot be left half done.
+
+For a short while, during steps 2 and 3, the map holds one entry more
+than the capacity. INV-1 is stated for the moments between operations,
+which is when a caller can look.
+
+Two requirements on the types follow from this order, and the comment
+on the class states them. `V`'s move assignment must not throw, because
+the overwrite path tells the policy first (which may throw) and then
+move-assigns the value, which must not fail after the use has been
+recorded. `V`'s move constructor must not throw, because `get` returns
+its copy, a local `std::optional<V>`, after the use has been recorded,
+and returning it may move it. `K`'s move must not throw, because `put`
+returns the victim by value after the eviction has happened.
+
+<Callout kind="bad-solution" title="Add first, then evict whatever the policy says">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Step 1: add the new entry and tell the policy about it.
+const auto added = entries_.try_emplace(key, std::move(value)).first;
+policy_->on_insert(key);
+// Step 2: one entry too many, so ask the policy for a victim. The flaw is
+// here: the policy now knows the new key, so it is free to name it.
+if (entries_.size() > capacity_) {
+    const K victim = policy_->victim();  // may be the key just added
+    // If it did, these lines remove the entry this put just stored.
+    policy_->on_erase(victim);
+    entries_.erase(victim);
+    ++stats_.evictions;
+}
+// Also: if on_insert above throws, the new entry stays in the map, but
+// the policy does not know it; nothing undoes the add.
+```
+
+This reads naturally (add, and if there are too many, remove one) and
+it is right for LRU and FIFO, where a new key goes to the front and the
+victim comes from the back. It is wrong for LFU. A new key has one use;
+if every other key has been used twice, the new key is alone in the
+lowest bucket, and it is the victim. The `put` "succeeds", returns its
+own key, and the page is gone at once. On a busy cache where every
+entry has been read a few times, LFU would refuse every new page.
+
+This exact change was tried against the step 1 tests: the LRU and FIFO
+tests passed, and the LFU tests failed, including `ac_3_4`, which was
+written for this case.
+
+</Callout>
+
+<Callout kind="good-solution" title="Choose the victim before the new key exists">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Ask while the policy has not heard of the new key, so it cannot name it.
+std::optional<K> victim;
+if (entries_.size() == capacity_) victim.emplace(policy_->victim());  // a copy
+// ...add the entry and call on_insert, undoing the add if it throws...
+// Only then remove the victim, with steps that cannot throw.
+if (victim) {
+    policy_->on_erase(*victim);
+    entries_.erase(*victim);
+    ++stats_.evictions;
+}
+```
+
+The policy is asked while the new key is not yet in it, so the new key
+cannot be named. The full version is `Cache::put` above. Choosing first
+also means that a failed insert has evicted nothing, which the other
+order cannot promise without putting the victim back.
+
+</Callout>
+
+### LRU: a list and a map into it
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/lru_policy.hpp" region="lru" />
+
+<Walkthrough title="LruPolicy, call by call">
+
+The policy holds two structures that must always agree: the list
+`order_`, and the map `where_` from each key to that key's node in the
+list.
+
+1. **`on_insert(key)`** pushes a new node holding the key onto the front
+   of the list, then records `order_.begin()` (the new node) in the map.
+   If the map insert throws, `pop_front` removes the node again, so the
+   two structures still agree.
+2. **`on_access(key)`** looks the key up in `where_`, which gives the
+   node directly, and `splice`s that node to the front. Nothing is
+   copied or allocated, and every saved iterator still points at its
+   own node. Splicing the front node to the front changes nothing.
+3. **`on_erase(key)`** erases the node through the saved iterator, then
+   the map entry. The map entry goes last, because the iterator is
+   stored inside it.
+4. **`victim()`** is the back node, the key that has waited longest
+   since its last insert or use.
+
+**A worked example.** The LRU cache in the step 1 demo has room for 3.
+The list is written front first.
+
+| Request    | Calls to the policy                                       | `order_` after           |
+| ---------- | --------------------------------------------------------- | ------------------------ |
+| put home   | `on_insert(home)`                                         | home                     |
+| put cart   | `on_insert(cart)`                                         | cart, home               |
+| put deals  | `on_insert(deals)`                                        | deals, cart, home        |
+| get home   | `on_access(home)`                                         | home, deals, cart        |
+| get home   | `on_access(home)`: already at the front                   | home, deals, cart        |
+| get cart   | `on_access(cart)`                                         | cart, home, deals        |
+| put help   | full: `victim()` is deals; `on_insert(help)`; `on_erase(deals)` | help, cart, home   |
+| get deals  | none: a miss never reaches the policy                     | help, cart, home         |
+| put faq    | full: `victim()` is home; `on_insert(faq)`; `on_erase(home)`   | faq, help, cart    |
+
+The evicted keys are deals and then home, and the cache ends holding
+cart, help, and faq: the first line of the demo's output, shown in
+[Scenarios](#the-step-1-demo).
+
+</Walkthrough>
+
+
+LRU needs two things fast: the key unused for longest, and a way to
+move any key to "just used". A list ordered by use gives the first (the
+back of the list) but finding a key in it is O(n). A map from key to
+the key's **list node** gives the second. Together, every operation is
+a hash lookup and a pointer change:
+
+- `on_access` finds the node through `where_` and `splice`s it to the
+  front. `splice` moves a node from one place in a list to another
+  without copying the key or allocating, and it does not throw.
+- `victim` is `order_.back()`.
+- `on_erase` finds the node, erases it from the list, and erases the map
+  entry.
+
+This only works because a `std::list` node never moves in memory: the
+iterators stored in `where_` stay valid while other nodes are added,
+moved, and removed. A `std::vector` or `std::deque` would invalidate
+them. See [Containers and complexity](/cpp/containers-and-complexity/).
+
+`on_insert` is the one place that can throw twice: `push_front`
+allocates a node, and `emplace` allocates a map entry. If the second
+throws, it pops the node it just pushed, so the policy is unchanged.
+
+<Diagram
+  id="cache-lru-structure"
+  kind="flowchart"
+  caption="LruPolicy after put home, put cart, put deals, get home"
+  code={`flowchart LR
+  subgraph map ["where_ (unordered_map from key to list node)"]
+    mh["home"]
+    mc["cart"]
+    md["deals"]
+  end
+  subgraph list ["order_ (list, most recently used first)"]
+    direction LR
+    nh["home"] --> nd["deals"] --> nc["cart"]
+  end
+  mh -.-> nh
+  md -.-> nd
+  mc -.-> nc
+  nc -. "victim: the back" .- V["next to go"]`}
+>
+The list order_ holds the keys with the most recently used first: home,
+then deals, then cart. The map where_ has an entry for each of the three
+keys, and each entry points straight at that key's node in the list. The
+get of home moved home's node from the back to the front, without
+searching. The victim is the back of the list, cart.
+</Diagram>
+
+### LFU: buckets of equal counts
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/lfu_policy.hpp" region="lfu" />
+
+<Walkthrough title="LfuPolicy, call by call">
+
+The policy keeps a list of buckets. Each bucket has a count, `uses`,
+and a list of the keys with exactly that count, most recently used
+first. Along the list of buckets the counts strictly increase, and no
+bucket is empty. `where_` maps each key to a `Place`: which bucket it
+is in, and which node of that bucket's list is its own.
+
+1. **`on_insert(key)`** first builds the key's node in a small local
+   list, `node`. If the first bucket is not the one for count 1 (or
+   there are no buckets), it pushes a new bucket for count 1 onto the
+   front. It records the key's `Place` in the map, and if that throws,
+   it removes the bucket it made. Last, it splices the node into the
+   front of the first bucket, which cannot throw.
+2. **`on_access(key)`** finds the key's bucket, `from`, and looks at
+   the bucket after it, `to`. If `to` is missing or is not for
+   `from->uses + 1`, a new bucket for that count is inserted between
+   them. Then the key's node is spliced to the front of `to`, the
+   `Place` is updated, and `from` is erased if it is now empty.
+3. **`on_erase(key)`** erases the key's node, then its bucket if that is
+   now empty, then the map entry.
+4. **`victim()`** is the back of the first bucket: the lowest count,
+   and among keys with that count, the one used longest ago.
+
+**A worked example.** The LFU cache in the step 1 demo, room for 3.
+Each bucket is written as count, then its keys front first.
+
+| Request   | What happens in the policy                                                   | Buckets after                     |
+| --------- | ---------------------------------------------------------------------------- | --------------------------------- |
+| put home  | no buckets yet: a bucket for 1 is made                                       | 1: home                           |
+| put cart  | the first bucket is for 1: no new bucket                                     | 1: cart, home                     |
+| put deals | the same                                                                     | 1: deals, cart, home              |
+| get home  | after bucket 1 there is none: a bucket for 2 is inserted                     | 1: deals, cart / 2: home          |
+| get home  | after bucket 2 there is none: a bucket for 3 is inserted; bucket 2 is empty and erased | 1: deals, cart / 3: home |
+| get cart  | after bucket 1 comes 3, not 2: a bucket for 2 is inserted between them       | 1: deals / 2: cart / 3: home      |
+| put help  | full: `victim()` is deals; help joins bucket 1; deals is erased              | 1: help / 2: cart / 3: home       |
+| get deals | a miss: no call to the policy                                                | 1: help / 2: cart / 3: home       |
+| put faq   | full: `victim()` is help; faq joins bucket 1; help is erased                 | 1: faq / 2: cart / 3: home        |
+
+The state before `put help` is the one in the diagram below, and the
+evictions, deals and then help, are the second line of the demo's
+output.
+
+</Walkthrough>
+
+
+LFU is harder, because "used least often" seems to need a search or a
+heap, and a heap makes each use O(log n). The trick is that a count
+only ever goes up by one. So keys with the same count share a
+**bucket**, the buckets are kept in increasing order of count, and a
+use moves a key from its bucket to the very next one:
+
+- If the next bucket has count + 1, the key moves into it.
+- If not (the next bucket has a higher count, or there is none), a new
+  bucket for count + 1 is inserted right after the current one. Nothing
+  is searched and nothing is sorted.
+- A bucket that becomes empty is erased, so the first bucket always
+  holds the keys with the lowest count.
+
+Within a bucket the keys are most recently used first, as in LRU. A key
+enters a bucket at the moment of its latest use, so the back of the
+first bucket is the key with the fewest uses and, among those, the
+oldest last use: exactly the tie rule in FR-3 (AC-3.3).
+
+`where_` maps each key to two iterators, its bucket and its node in the
+bucket, so `on_access` and `on_erase` start at the right place. Every
+key moves with `splice`, so the iterators stay valid. `on_insert` builds
+the key's node in a one-element list first, before anything changes,
+then splices it in; `on_access` inserts the new bucket (the only step
+that allocates) before it moves anything. If either throws, the policy
+is as it was.
+
+<Diagram
+  id="cache-lfu-structure"
+  kind="flowchart"
+  caption="LfuPolicy in the step 1 demo, just before put help"
+  code={`flowchart LR
+  subgraph b1 ["bucket: 1 use"]
+    k1["deals"]
+  end
+  subgraph b2 ["bucket: 2 uses"]
+    k2["cart"]
+  end
+  subgraph b3 ["bucket: 3 uses"]
+    k3["home"]
+  end
+  b1 --> b2 --> b3
+  k1 -. "victim: back of the first bucket" .- V["next to go"]`}
+>
+Three buckets in increasing order of count. The bucket for one use holds
+deals, which was put once and never read. The bucket for two uses holds
+cart, put once and read once. The bucket for three uses holds home, put
+once and read twice. The victim is the last key of the first bucket,
+deals. A get of deals would move it into the bucket for two uses, in
+front of cart, and the bucket for one use, now empty, would be erased.
+</Diagram>
+
+### FIFO, and choosing a policy by name
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/fifo_policy.hpp" region="fifo" />
+
+FIFO is LRU with `on_access` doing nothing. It still needs `where_`,
+not for uses but for `on_erase`: an `erase` can remove a key from the
+middle of the order, and without the map that would be a search.
+
+The two classes share most of their code. They are kept apart on
+purpose: merging them would mean a flag that `on_access` checks, which
+is the kind of branch the interface exists to remove, and each class is
+short enough to read in one look. A shared base class for "list plus
+map" is reasonable once a third policy needs the same structure.
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/make_policy.hpp" region="make-policy" />
+
+`make_policy` is the one function that knows every policy. The service
+reads its configuration, calls `policy_kind("lfu")`, and passes the
+result to `make_policy`; the cache, and every caller of it, never names
+a concrete policy. Adding a policy means a class, an enumerator, and a
+case here. Because the `switch` has no `default`, the compiler warns
+(`-Wswitch`, part of `-Wall`) if an enumerator is added without a case.
+The `throw` after the `switch` is reached only by a value outside the
+enumeration, which a cast could make.
+
+### Where each rule lives
+
+| Rule                                                   | Where it lives                                                  |
+| ------------------------------------------------------ | --------------------------------------------------------------- |
+| Never more than `capacity` entries                     | `Cache::put`, the only place that adds an entry                 |
+| The new key is never its own victim                    | `Cache::put`, which asks for the victim first                   |
+| A hit and an overwrite are uses; `contains` is not     | `Cache::get`, `Cache::put`, and `Cache::contains`, which never calls the policy |
+| Which key goes                                         | each policy's `victim`, kept at one end by `on_insert`, `on_access` |
+| A failure leaves the cache as it was                   | the order of steps in `get` and `put`, and each policy's rollback |
+| An unknown policy name is an error                     | `policy_kind`                                                   |
+| Counts                                                 | `Cache::get` (hits, misses) and `Cache::put` (evictions)        |
+
+### Verification trace
+
+Take the step 1 demo's LFU cache of 3 (shown in
+[Scenarios](#scenarios)), just after `put home`, `put cart`,
+`put deals`, two reads of `home`, and one of `cart`. The buckets are as
+in the diagram above. Now `put help`:
+
+1. `entries_.find("help")` fails: a new key.
+2. The cache is full (3 of 3), so `victim()` returns the back of the
+   first bucket, `deals`, and `put` copies it.
+3. `try_emplace` adds `help`; the map holds 4 entries for a moment.
+4. `on_insert("help")`: the first bucket has count 1, so no new bucket
+   is needed; `help` is spliced to the front of it. The bucket now holds
+   `help`, then `deals`.
+5. `on_erase("deals")` removes `deals` from the bucket, which still
+   holds `help`, so the bucket stays. `entries_.erase("deals")` brings
+   the map back to 3. Evictions: 1.
+6. `put` returns `"deals"`.
+
+Then `get deals` misses, and `put faq` evicts `help`: it is alone in
+the bucket for one use. Under LFU, a key that has just arrived is the
+easiest to evict, which is the policy's well-known weakness; see
+[LFU's memory](#lfus-memory-of-old-popularity).
+
+## Architecture and patterns
+
+### Where does the eviction rule live?
+
+<Callout kind="bad-solution" title="One cache class with a switch in every member">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+template <typename K, typename V>
+class Cache {
+public:
+    std::optional<V> get(const K& key) {
+        // ...find the entry, copy the value...
+        // The flaw: the cache itself decides what each policy does, so
+        // this switch is repeated in every member that touches the order.
+        switch (kind_) {
+            case PolicyKind::lru: move_to_front(key); break;
+            case PolicyKind::lfu: add_use(key); break;
+            case PolicyKind::fifo: break;
+        }
+        // ...
+    }
+    // put, erase, and the victim choice each have the same switch.
+
+private:
+    PolicyKind kind_;              // which policy this cache follows
+    // The data for all three policies, though each cache uses one set.
+    std::list<K> order_;           // LRU and FIFO only
+    std::unordered_map<K, typename std::list<K>::iterator> where_;  // LRU and FIFO only
+    std::list<Bucket> buckets_;    // LFU only
+    // ...LFU's own map...
+};
+```
+
+Every member has a `switch`, and the class holds the data of all three
+policies while using one. Adding a policy means editing `get`, `put`,
+`erase`, and the victim choice, and testing the cache again for the
+policies that did not change. Nothing stops `get` from touching
+`buckets_` under LRU.
+
+</Callout>
+
+<Callout kind="good-solution" title="The policy as an object behind an interface">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// The name from the configuration picks the policy object, once.
+Cache<std::string, std::string> pages(3000, make_policy<std::string>(policy_kind(config.eviction)));
+
+// inside Cache::get, after the copy:
+policy_->on_access(key);  // LRU moves the key; LFU adds a use; FIFO does nothing
+```
+
+Each policy's data lives in its own class, and the cache has one line
+per event. A new policy is a new class, tested on its own and against
+the model, and the cache does not change (NFR-2). This is
+[Strategy](/patterns/strategy/): the variation is a whole algorithm
+with its own state, chosen at run time from configuration. The `switch`
+still exists, once, in `make_policy`, which is the right place: it is
+where a name becomes a class.
+
+</Callout>
+
+One difference from the textbook Strategy: the cache **owns** its
+policy (`std::unique_ptr`) and the policy has state that must match the
+cache's entries exactly (INV-2). So a policy cannot be swapped on a
+cache that is in use; a new policy would not know the keys. The team's
+"try a few rules" means one cache per rule, or a restart with a
+different configuration. That is a fact worth saying to the team, not a
+flaw to design around. See
+[Strategy, State, and Template Method compared](/patterns/compare-strategy-state-template/).
+
+### A run-time policy or a template parameter?
+
+<Callout kind="trade-off" title="virtual calls, or Cache<K, V, Policy>">
+
+The policy could be a template parameter instead:
+`Cache<std::string, std::string, LruPolicy<std::string>>`. Then there is
+no `virtual` call, the compiler can inline `on_access`, and the policy
+can be a member rather than a separate allocation. That is
+[policy-based design](/advanced/generic-programming/)
+(<GlossaryTerm id="policy-based-design">policy-based design</GlossaryTerm>).
+
+The price is that the policy is fixed when the program is compiled, and
+each choice is a different type. Choosing from configuration (FR-4)
+would mean a `switch` that builds one of three different cache types,
+and every function that receives a cache would have to be a template or
+take a type-erased wrapper. The team asked to switch without
+rebuilding, so a run-time policy fits.
+
+The cost of the `virtual` call is small next to what a cache does
+anyway: two hash lookups and a copy of the value per hit. This page has
+no measurement to back a number; if a profiler showed the call
+mattered, the template version is a contained change, because the
+policy interface would stay the same.
+
+</Callout>
+
+### A dedicated LRU, or a strategy?
+
+Many LRU caches are written as one class: a list of key and value
+pairs, and a map from key to node.
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Capacity must be at least 1.
+template <typename K, typename V>
+class LruCache {
+public:
+    explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
+
+    std::optional<V> get(const K& key) {
+        const auto found = where_.find(key);
+        if (found == where_.end()) return std::nullopt;
+        // Move the entry's node to the front: it is now the most recent.
+        order_.splice(order_.begin(), order_, found->second);  // one lookup, then O(1)
+        // found->second is the list iterator; ->second is the value in
+        // the key and value pair it points at. Returned as a copy.
+        return found->second->second;
+    }
+
+    void put(const K& key, V value) {
+        // An overwrite: replace the value in place and make it the most
+        // recent. No eviction, since the number of entries is unchanged.
+        if (const auto found = where_.find(key); found != where_.end()) {
+            found->second->second = std::move(value);
+            order_.splice(order_.begin(), order_, found->second);
+            return;
+        }
+        if (order_.size() == capacity_) {  // evict first: the new key cannot be the victim
+            // Erase the map entry first, using the key in the back node,
+            // then the node itself. In the other order, back() would
+            // already be a different node, and the wrong key would go.
+            where_.erase(order_.back().first);
+            order_.pop_back();
+        }
+        order_.emplace_front(key, std::move(value));
+        where_.emplace(key, order_.begin());  // if this throws, the cache is left inconsistent
+    }
+
+private:
+    using Order = std::list<std::pair<K, V>>;  // key and value together, most recent first
+    std::size_t capacity_;
+    Order order_;
+    std::unordered_map<K, typename Order::iterator> where_;
+};
+```
+
+It is leaner: one hash lookup per `get` instead of two (the cache's map
+and the policy's map), and each key is stored twice instead of three
+times (the cache's map, the policy's list, and the policy's map). For a
+cache that will only ever be LRU, it is a good answer, and in an
+interview it is often the expected one.
+
+It is also weaker in ways that are easy to miss. It evicts before it
+inserts, so if the insert then throws, an entry was lost for nothing
+(the basic guarantee, not the strong one). If `where_.emplace` throws,
+the list has a node the map does not know, and a later `put` of the same
+key adds a second node. Fixing both takes the same care as
+`Cache::put`. And it answers only one of the team's three questions.
+This case study keeps the policies separate because the request was to
+compare them; the price is one extra lookup and one extra copy of each
+key, stated here rather than hidden.
+
+### LFU's memory of old popularity
+
+LFU never forgets. A page read ten thousand times last month keeps its
+count after nobody wants it, while today's popular page starts at one
+and, as the trace showed, is the first to go. Common remedies, none
+built here:
+
+- **Age the counts.** Every so often (every N operations), halve every
+  count. With buckets, that means rebuilding the bucket list, an O(n)
+  step paid once per N operations.
+- **Count only recent uses.** Keep counts for a window of recent
+  requests only.
+- **Protect new keys.** Give a new key a short period in which it
+  cannot be evicted, or admit a new key only if it has been asked for
+  before.
+
+Which one fits depends on the traffic, which is why the team's plan, to
+compare the policies on its own request log, is the right one. The
+[caching page](/advanced/caching/#step-3-what-to-throw-away-when-the-cache-is-full)
+makes the same point: there is no best policy.
+
+### What is not here, and why
+
+- **No `get_or_load` in step 1.** The team's code builds the page on a
+  miss. A loading cache is easy to add, and step 2 adds one, because it
+  is what makes sharing between threads interesting.
+- **No limit in bytes.** Pages are about the same size. A byte limit
+  would need a size function for `V`, and a `put` that can evict several
+  entries.
+- **No iteration over entries.** No one asked, and an iterator would
+  have to say whether visiting an entry counts as a use.
+- **No resize.** Changing the capacity of a running cache is a small
+  change (evict until the size fits), but no one asked.
+
+## Building it step by step
+
+The example has two steps, each a complete program with its own tests:
+
+- **Step 1** is the design above: the cache, the three policies, the
+  factory, and the counts.
+- **Step 2** is the change: entries that expire, and a wrapper that
+  lets many threads share a cache. See
+  [When the requirements change](#when-the-requirements-change).
+
+The order inside step 1 is worth copying. The interface and its
+contract came first, then `LruPolicy` and the cache, tested together
+with the LRU tests. Then the model test, before LFU existed, so that
+LFU was checked against the model from its first run. Then LFU and
+FIFO, then the failure tests with a policy that throws on purpose.
+
+## Scenarios
+
+### The step 1 demo
+
+The demo sends the same nine requests to three caches of 3, one per
+policy: `put home`, `put cart`, `put deals`, `get home`, `get home`,
+`get cart`, `put help`, `get deals`, `put faq`.
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/cache-eviction" file="step-1/expected_output.txt" />
+
+Read each line against the policy:
+
+- **LRU** evicts `deals` for `help`, because `deals` was last touched
+  before the three reads, then evicts `home` for `faq`. The `get deals`
+  in between misses.
+- **LFU** evicts `deals` (one use) for `help`, and then `help` itself
+  (by then alone in the one-use bucket) for `faq`.
+  `home` and `cart`, read earlier, survive.
+- **FIFO** evicts in arrival order, `home` and then `cart`, and ignores
+  the reads. It keeps `deals`, so `get deals` hits: four hits and no
+  miss, the best of the three on this sequence.
+
+FIFO winning on nine requests says nothing about real traffic. It is a
+reminder of the team's own plan: compare the policies on a recording of
+real requests, with these counts.
+
+## Tests
+
+The tests are named after the acceptance criteria and run against the
+real cache and the real policies, with no mocks. See
+[Testing basics](/cpp/testing-basics/).
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/tests/test_step1.cpp" region="basic-tests" />
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/tests/test_step1.cpp" region="policy-tests" />
+
+Each policy test sets up the smallest state that tells the policies
+apart. `ac_3_2` reads `cart` last, so a policy that evicted by
+recency instead of count would choose `home` and fail. `ac_3_4` makes
+every existing key reach two uses, so that a new key with one use would
+be the lowest, which is exactly the state the flawed insert-then-evict
+`put` gets wrong.
+
+**Failures on purpose.** A `FlakyPolicy` wraps an `LruPolicy` and throws
+`std::bad_alloc` from `on_insert` or `on_access` when told to, and a
+`Fragile` value throws when copied. These are
+<GlossaryTerm id="test-double">test doubles</GlossaryTerm> for the one
+thing a real run rarely shows: memory running out at the worst moment.
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/tests/test_step1.cpp" region="failure-tests" />
+
+**Checking the contract.** A policy trusts the cache to keep its
+contract, and in a release build it does not check. `CheckedPolicy`
+wraps a real policy and counts every break: a key inserted twice, a key
+used or erased that is not tracked, a victim asked of an empty policy.
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/tests/test_step1.cpp" region="checked-policy" />
+
+**Checking every victim.** Working out the expected victim by hand is
+fine for ten operations and hopeless for ten thousand. The `Model` is
+the slowest correct cache anyone could write: each entry remembers when
+it was inserted, when it was last used, and how many times, and the
+victim is found by looking at all of them.
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/tests/test_step1.cpp" region="model" />
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-1/tests/test_step1.cpp" region="model-test" />
+
+<Walkthrough title="The model and the model test">
+
+**How the model picks a victim.** `choose_victim` walks over every
+entry and keeps the best so far, `best`. The lambda `first(a, b)`
+answers "should `a` go before `b`?" for this model's policy. Whenever
+the entry being looked at should go before `best`, it becomes the new
+`best`. Every insert and every use takes the next value of `tick_`, so
+two entries never have the same last use or the same insert time.
+
+For example, suppose an LFU model (these entries are made up) holds key
+3 with 2 uses, last used at tick 7; key 5 with 1 use, last used at tick
+9; and key 8 with 1 use, last used at tick 4. A `std::map` visits keys
+in order:
+
+| Entry looked at | Compared with `best` | Result                                 | `best` after |
+| --------------- | -------------------- | -------------------------------------- | ------------ |
+| 3               | 3 (itself)           | not before itself                      | 3            |
+| 5               | 3                    | 1 use is fewer than 2                  | 5            |
+| 8               | 5                    | same uses; tick 4 is older than tick 9 | 8            |
+
+So key 8 is the victim. That one line of comparison is all of FR-3; the
+buckets in `LfuPolicy` must reach the same answer by a faster route.
+
+**How the test uses it.** For each policy, the test builds a real cache
+of 5 (its policy wrapped in a `CheckedPolicy`) and a model of 5. Then,
+20,000 times:
+
+1. Draw a key from 0 to 11 and an operation: get (half the time), put
+   (four times in ten), or erase (one time in ten).
+2. Do the same operation on both, and compare what they return: the
+   value for a get, the evicted key for a put, and true or false for an
+   erase. Any difference adds one to `disagreements`.
+3. Compare their sizes, and check the cache's invariants.
+
+At the end, there must be no disagreement, no broken promise to the
+policy, and more than 1,000 evictions. With 12 keys and room for 5, the
+cache is often full, so many puts of a new key evict, and every one of
+those victims is checked against the model.
+
+</Walkthrough>
+
+
+The model test runs 20,000 random operations per policy on a cache of 5
+with 12 keys, so the cache is nearly always full and evicts often (the
+test checks that it evicted more than 1,000 times, so a change that
+stopped evicting would not pass quietly). After every operation, the
+real cache and the model must return the same value or the same victim,
+have the same size, and the invariants must hold; and the
+`CheckedPolicy` must have seen no broken promise. The seed is fixed, and
+`std::mt19937`'s output is fixed by the standard, so a failure repeats
+exactly. This is a simple form of
+<GlossaryTerm id="property-based-test">property-based testing</GlossaryTerm>:
+the property is "behaves like the model".
+
+The model is only useful because it is obviously right. Its tie rule
+for LFU, `a.uses != b.uses ? a.uses < b.uses : a.last_use < b.last_use`,
+is FR-3 in one line; the buckets are FR-3 in fifty. If the model were
+as clever as the policies, it could share their bugs.
+
+**Did the tests check enough?** The step 2 code (which contains all of
+step 1) was changed in 34 small ways. The changes were written by hand;
+a script applied them one at a time to a copy of the code and ran the
+step 2 tests after each. They included: a hit that is not a use, a use
+recorded before the copy, each count left out, an entry returned after
+its deadline or removed one tick late, a `put` that evicts before it
+removes expired entries, a zero time to live accepted, an overwrite
+that keeps the old deadline or is not a use, evicting one entry early,
+a failed insert that leaves the entry or the deadline behind, a removal
+that forgets the deadline or the policy, `contains` ignoring expiry,
+`erase` counted as an eviction, LRU not moving a key or evicting the
+newest, LFU breaking ties the wrong way, not counting a use, skipping a
+count, or making a second bucket for one use, FIFO moving keys on
+access, `put` or `get` without the lock (built with ThreadSanitizer),
+and a loaded value that is not kept or ignores its time to live.
+
+The last one survived the first run: no test passed a time to live to
+`get_or_load`. `ac_8_5` was added for it. After that, 33 of the 34
+changes made at least one test fail (four by crashing, and the two lock
+changes by a race report).
+
+One change still passes every test: an `LfuPolicy::on_erase` that leaves
+an emptied bucket in the list. The cache cannot see the difference, for
+two reasons. First, `on_access` never leaves an empty bucket at the
+front: a key leaving the bucket before an empty one either moves into
+it (if its count is one higher) or into a new bucket inserted before
+it. So an empty first bucket can only come from `on_erase`, an
+eviction, or an expiry, and each of those leaves the cache with room.
+Second, `victim()` is only asked when the cache is full again, which
+takes at least one `put` of a new key, and that `put`'s `on_insert`
+puts a non-empty bucket for one use at the front. A random test that
+compared this change with the real policy over millions of operations,
+run during the review of this page, found no difference. The harm is
+memory: a
+long-running cache would collect empty buckets. Catching it would need
+a test that looks inside the policy (a bucket count for tests), and
+this example does not add one. A change that survives is either a
+missing test or a rule whose effect cannot be seen from outside; this
+one is the second, and the comment "never empty" in `LfuPolicy` is the
+only thing that holds it.
+
+Run the tests with:
+
+```sh
+cd examples
+cmake --preset gcc-debug
+cmake --build --preset gcc-debug
+ctest --preset gcc-debug -R cs_cache
+```
+
+## When the requirements change
+
+Two months later, the team comes back with two requests:
+
+> "Some of what we cache now is login sessions. A session must vanish
+> 30 minutes after it was stored, even if the cache has room. And we
+> want one cache per process, shared by all our request threads."
+
+### What moved
+
+**New requirements.**
+
+- **FR-7 Time to live.** `put` may give an entry a time to live. Once it
+  has passed, `get` and `contains` treat the entry as absent. An entry
+  without one never expires. An overwrite replaces the old time to live,
+  or removes it.
+- **FR-8 Expired before live.** When a `put` needs room, expired entries
+  are removed first; a live entry is evicted only if the cache is still
+  full.
+- **FR-9 Shared.** A wrapper lets many threads use one cache.
+- **FR-10 Loading.** `get_or_load(key, load)` returns the cached value,
+  or calls `load(key)`, caches the result, and returns it. A slow load
+  must not hold up other keys.
+- **NFR-5 Testable time.** The cache reads the time from a `Clock`
+  passed in, so the tests move time by hand and nothing sleeps.
+
+| File                                | Change                                                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------------------------ |
+| `clock.hpp`                         | new: `Clock`, `SteadyClock`, and `ManualClock` for tests                                   |
+| `cache.hpp`                         | a deadline per entry, a map of deadlines, `remove_expired`, expirations in `CacheStats`    |
+| `synchronized_cache.hpp`            | new: `SynchronizedCache`, one mutex around a `Cache`, and `get_or_load`                   |
+| the three policies, `make_policy`   | unchanged                                                                                  |
+| the step 1 tests                    | unchanged, except that every cache now takes a clock                                       |
+
+The policies did not change at all. Expiry is a second reason for an
+entry to leave, and the cache tells the policy with the same `on_erase`
+it already used for `erase` and eviction. That is the interface earning
+its keep.
+
+### Time comes from a clock
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/clock.hpp" region="clock" />
+
+This is the same `Clock` as on the
+[caching page](/advanced/caching/). It is a steady clock, which never
+goes back, so a change to the computer's date cannot make an entry
+expire early or live for ever. The cache holds a `const Clock&`, which
+adds the first lifetime rule to this design: **the clock must outlive
+the cache**. In `main`, that is the order of two declarations; in a
+test, the `ManualClock` is a local declared before the cache.
+
+### Deadlines in time order
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/cache.hpp" region="put" />
+
+<Walkthrough title="Cache::put with deadlines">
+
+The order of the steps is what gives the guarantee, so here it is with
+what each step can do if it fails.
+
+| Step                                         | Can it throw?          | What is undone if it does                    |
+| -------------------------------------------- | ---------------------- | -------------------------------------------- |
+| 1. Check the ttl                             | yes, for 0 or less     | nothing has changed yet                      |
+| 2. `remove_expired(now)`                     | no                     | (expired entries are gone for good)          |
+| 3. Add the new deadline, if there is a ttl   | yes, it allocates      | nothing else has changed yet                 |
+| 4a. Overwrite: `on_access`                   | yes                    | `drop_deadline` removes the new deadline     |
+| 4b. Overwrite: store the value and deadline  | no                     | (none needed)                                |
+| 5a. New key: copy the victim, add the entry  | yes                    | `drop_deadline`                              |
+| 5b. New key: `on_insert`                     | yes                    | erase the entry, then `drop_deadline`        |
+| 5c. New key: evict the victim                | no                     | (none needed)                                |
+
+Two details make this work. Step 2 comes before everything else, so
+once it is done, every entry left is live: an overwrite never brings an
+expired entry back, and a cache that is still full is full of live
+entries, so only then is a live one evicted (FR-8). And the new deadline
+is made at step 3, early, because it is the one step that can fail
+before any entry changes; every later failure removes it with the same
+small lambda, `drop_deadline`.
+
+**A worked example: the step 2 demo's `put s-102`.** The cache has room
+for 2 and holds `s-101` (deadline 30 minutes) and `config` (no
+deadline). The clock reads exactly 30 minutes.
+
+1. The ttl, 30 minutes, is positive.
+2. `remove_expired`: the first deadline is 30 minutes, which is not
+   after now, so `s-101` is removed from the policy, the deadlines, and
+   the entries, and counted as an expiration. No deadlines are left, so
+   the loop stops.
+3. The new deadline, 60 minutes for `s-102`, is added.
+4. `s-102` is a new key. The cache holds 1 entry of 2, so no victim is
+   chosen. The entry is added, and `on_insert` succeeds.
+5. `victim` is empty, so nothing is evicted, and `put` returns
+   `std::nullopt`: the demo prints "evicted nothing".
+
+</Walkthrough>
+
+
+Each entry with a time to live has a **deadline**, `now + ttl`. The
+deadlines are kept in a `std::multimap` from time to key, in time
+order, so the expired entries are always at its front, and removing
+them is a loop that stops at the first deadline still in the future. A
+`multimap`, because two entries may share a deadline. Each entry keeps
+an iterator to its own deadline, so removing an entry removes its
+deadline without a search; an entry with no time to live holds
+`deadlines_.end()`, meaning "never".
+
+This is the structure the caching page asks for when entries have
+different lifetimes: its cache could use one list in write order only
+because every entry there had the same time to live.
+
+<Diagram
+  id="cache-deadlines-structure"
+  kind="flowchart"
+  caption="Entries and their deadlines in the step 2 demo, just before put s-102"
+  code={`flowchart LR
+  subgraph entries ["entries_ (unordered_map from key to Entry)"]
+    e1["s-101: token-a"]
+    e2["config: dark-mode"]
+  end
+  subgraph deadlines ["deadlines_ (multimap from time to key, earliest first)"]
+    d1["30 min: s-101"]
+  end
+  e1 -. "deadline" .-> d1
+  e2 -. "deadline is end(): never" .-> N["no deadline"]`}
+>
+The map entries_ holds two entries. s-101 holds token-a and an iterator
+to its deadline, 30 minutes, which is the only entry in the multimap
+deadlines_. config holds dark-mode and the multimap's end iterator,
+which means it never expires. The multimap is in time order, so an
+expired deadline is always at its front.
+</Diagram>
+
+How the rules above turned into code:
+
+- **`put` removes expired entries first** (FR-8): `remove_expired(now)`
+  is its first step after checking the time to live. Each entry is
+  removed once, so the cost of these loops over the life of the cache
+  is at most one removal per entry ever added. This narrows the strong
+  guarantee a little, and the comment on the class says so: a `put`
+  that throws may already have removed expired entries and counted them
+  as expirations. No caller could have read those entries, but `size`
+  and the counts can show that they went.
+- **The new deadline is made first, and dropped if a later step
+  throws.** `deadlines_.emplace` allocates, so it may throw; doing it
+  before anything else means that a failure leaves nothing to undo, and
+  every later failure undoes it with `drop_deadline` (AC-7.7).
+- **`get` of an expired entry removes it** and counts a miss and an
+  expiration. `contains` cannot remove anything (it is `const`), so it
+  only reports `false`.
+- **`size` counts expired entries not yet removed**, and the comment
+  says so. `remove_expired()` is public, for a caller that wants to
+  sweep, say, once a minute.
+- **The cache is neither copyable nor movable.** Every entry without a
+  deadline holds `deadlines_.end()`. Moving a `std::multimap` keeps its
+  elements (and iterators to them) but not its `end()`, so a moved
+  cache would hold `end()` iterators of the wrong map. Rather than fix
+  them up in a hand-written move, step 2 deletes the copy operations,
+  which also removes the moves. A `std::optional` iterator, with
+  `nullopt` for "never", would have let the cache be move-constructed
+  (not move-assigned: the `const Clock&` member already rules that out),
+  at the cost of a slightly bigger entry.
+
+NFR-1 changes with this: a `put` with a time to live adds a multimap
+insert, which is O(log n); removing a deadline through its iterator is
+amortized O(1).
+Entries without a time to live cost what they did in step 1.
+
+The invariants gain one:
+
+- **INV-5 Deadlines match.** Every deadline names an entry whose own
+  deadline iterator points back at it, and each entry has at most one.
+  Kept by `put`, `remove`, and the rollback in `put`; checked in
+  `invariants_hold`, which is O(n) in step 2.
+
+### One lock, and `get` is not a read
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/synchronized_cache.hpp" region="synchronized" />
+
+<Walkthrough title="get_or_load, lock by lock">
+
+Every other member holds the lock for one `Cache` call. `get_or_load`
+takes it twice, and lets it go in between.
+
+1. **Look, under the lock.** The first `lock_guard` lives in its own
+   pair of braces. On a hit, the function returns from inside them, and
+   the lock is released as `lock` is destroyed. On a miss, the closing
+   brace releases it.
+2. **Load, with no lock.** `std::invoke(load, key)` calls the load
+   function. Other threads may use the cache meanwhile, for any key. If
+   the load throws, the exception leaves the function here and nothing
+   is stored.
+3. **Store, under the lock again.** The second `lock_guard` is held to
+   the end of the function. `put` stores a copy of the value; the
+   original is returned to the caller.
+
+**Two threads missing the same key**, as in the test `ac_8_3`. This is
+one possible order:
+
+| Time | Thread A                         | Thread B                         | The cache               |
+| ---- | -------------------------------- | -------------------------------- | ----------------------- |
+| 1    | locks, misses home, unlocks      | waits for the lock, or is not yet running | misses: 1      |
+| 2    | loading                          | locks, misses home, unlocks      | misses: 2               |
+| 3    | locks, puts home, unlocks        | loading                          | home stored             |
+| 4    | returns                          | locks, puts home (an overwrite), unlocks | home stored again |
+
+Both threads did the work of loading. The answer is still right: both
+return the loaded value, and the cache holds one entry for home. The
+two puts can happen in either order; the test's gate only makes sure
+that both threads have missed and started loading before either load
+ends.
+
+</Walkthrough>
+
+
+`SynchronizedCache` owns a `Cache` and a mutex, and every member locks
+the mutex for the whole call. The single-threaded cache stays as it
+was, and as simple as it was; the wrapper adds the lock in one place.
+See [Thread safety](/advanced/thread-safety/).
+
+<Callout kind="bad-solution" title="A reader-writer lock with get as a read">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+[[nodiscard]] std::optional<V> get(const K& key) {
+    // A shared lock lets any number of threads hold it at the same time.
+    // That is only safe for code that changes nothing, and the flaw is
+    // that cache_.get does change things: on a hit it calls on_access,
+    // which moves list nodes, and it adds to stats_.hits. Two threads can
+    // be in here at once, changing the same lists: a data race.
+    const std::shared_lock lock(mutex_);  // many readers at once
+    return cache_.get(key);
+}
+// put and erase take std::unique_lock (one thread at a time)
+mutable std::shared_mutex mutex_;
+```
+
+A cache is read far more than it is written, so a
+`std::shared_mutex`, with `get` taking the shared side, looks like the
+obvious speed-up. But `get` is not a read. A hit calls `on_access`,
+which splices a list node under LRU and moves a key between buckets
+under LFU, and it adds to `stats_.hits`. Two hits at once change the
+same lists with no lock between them, which is a
+<GlossaryTerm id="data-race">data race</GlossaryTerm>.
+
+This change was built with ThreadSanitizer and run against the step 2
+tests: `ac_8_1` produced race reports in `LruPolicy::on_access` and
+`Cache::get`, and the run then crashed inside the policy's map.
+
+</Callout>
+
+<Callout kind="good-solution" title="A plain mutex, held for every call">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+[[nodiscard]] std::optional<V> get(const K& key) {
+    // One thread at a time: the lock is held until the return value is
+    // built, and released when `lock` is destroyed at the closing brace.
+    const std::lock_guard lock(mutex_);  // a hit changes the policy, so it is a write
+    return cache_.get(key);
+}
+mutable std::mutex mutex_;
+```
+
+Every call changes something, so every call takes the one lock. A
+shared lock would only help a cache whose hits change nothing, such as
+FIFO with no counts, or a design that records uses somewhere else and
+applies them later, which some production caches do. Neither is worth
+the complexity until a profiler shows the lock is the bottleneck.
+
+</Callout>
+
+### Load outside the lock
+
+`get_or_load` is where the lock is easiest to get wrong. The natural
+version holds the lock from the miss to the `put`:
+
+<Callout kind="bad-solution" title="Load while holding the lock">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+V get_or_load(const K& key, Load load, std::optional<Ttl> ttl = std::nullopt) {
+    // The lock is taken here and held to the end of the function.
+    const std::lock_guard lock(mutex_);
+    if (std::optional<V> hit = cache_.get(key)) return std::move(*hit);
+    // The flaw: the load runs with the lock still held, so every other
+    // call on this cache, for any key, waits until it finishes.
+    V value = std::invoke(load, key);  // 40 ms, and every other thread waits
+    cache_.put(key, value, ttl);
+    return value;
+}
+```
+
+It is correct, in the sense that nothing races, and it means that while
+one page is being built, no thread can read any other page, even one
+that is in the cache. A cache meant to make requests faster makes every
+request wait for the slowest build.
+
+This change was run against the step 2 tests: `ac_8_2`, which builds a
+page that waits on a gate while the test stores and reads another key,
+never finished, and the run was stopped by a timeout.
+
+</Callout>
+
+The step 2 version, shown above, locks to look, unlocks to load, and
+locks again to store. The price is stated in its comment and tested:
+two threads that miss the same key at the same time both load it
+(AC-8.3), and the second `put` overwrites the first. For pages, that is
+wasted work, not a wrong answer. Under LFU, the key starts with two
+uses instead of one, because the second `put` is an overwrite. Loading
+each key only once is the exercise at the end of this page.
+
+`load` is a template parameter, constrained so that its result converts
+to `V`. It is called with no lock held, so it may itself use the cache,
+for another key, without a deadlock. If it throws, nothing is cached and
+the exception reaches the caller (AC-8.4).
+
+### Step 2 tests
+
+The step 1 tests run again, unchanged except that every cache now gets
+`still_clock`, a `ManualClock` that is never advanced. Then:
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/tests/test_step2.cpp" region="ttl-tests" />
+
+No test sleeps. `ManualClock::advance` moves time, and `ac_7_1`
+checks both sides of the deadline: alive at 99 ms, gone at exactly 100.
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/tests/test_step2.cpp" region="ttl-model-test" />
+
+The model gained a clock of its own and deadlines, and removes expired
+entries the slow way, by checking every entry. The test checks that
+both ways of leaving happened often (more than 2,000 evictions and more
+than 300 expirations per policy), so a change that broke either one
+could not hide behind the other.
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/tests/test_step2.cpp" region="thread-tests" />
+
+The thread tests avoid sleeping too. `ac_8_2` uses a `Gate`: the load
+enters it and waits, the test waits until it has entered, and only then
+stores and reads another key, so "the load is running now" is a fact, not a hope.
+`ac_8_3` waits until both loads have entered before opening the gate,
+which proves both threads missed. `ac_8_1` is a stress test: eight
+threads doing 5,000 random operations each, under all three policies,
+then a check of the invariants and of the total lookups. It finds real
+bugs only with ThreadSanitizer watching; the tests carry the
+`concurrency` label, so the `tsan` preset runs them, and they were run
+ten times in a row with no report. ThreadSanitizer reports races in the
+runs it watches; a clean run is evidence, not a proof.
+
+`ManualClock` is not safe to advance while other threads read it, and
+the thread tests do not try. `still_clock` is never advanced, so many
+threads may read it, and `ac_8_5`, which does advance its clock, uses
+one thread.
+
+**AC for the change.**
+
+- **AC-7.1** An entry expires when its time to live has passed: alive
+  just before its deadline, gone at it, and the `get` that finds it
+  expired removes it.
+- **AC-7.2** An entry without a time to live never expires.
+- **AC-7.3** An overwrite replaces the time to live, or removes it.
+- **AC-7.4** Expired entries are removed before a live one is evicted.
+- **AC-7.5** An expired entry is not `contains`, still counts in
+  `size` until removed, and `remove_expired` removes it.
+- **AC-7.6** A time to live of zero or less is an exception, and changes
+  nothing.
+- **AC-7.7** A failed `put` leaves no deadline behind, and does not
+  remove the old one.
+- **AC-8.1** Many threads can share one cache under every policy, and
+  the invariants hold afterwards.
+- **AC-8.2** A slow load does not hold up other keys.
+- **AC-8.3** Two misses for one key at the same time both load.
+- **AC-8.4** A failed load caches nothing, and the exception reaches the
+  caller.
+- **AC-8.5** A loaded value keeps the time to live it was given.
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/main.cpp" region="demo-ttl" />
+
+<CodeFromExample example="case-studies/cache-eviction" file="step-2/main.cpp" region="demo-threads" />
+
+<ExampleOutput example="case-studies/cache-eviction" file="step-2/expected_output.txt" />
+
+The session demo shows FR-8 at work. At 29 minutes, reading `s-101`
+makes `config` the least recently used entry. At 30 minutes the cache
+is full and `put s-102` needs room. Without FR-8, LRU would evict
+`config`, a live entry that never expires. Instead, `put` first removes
+`s-101`, whose time is up, and then has room: it evicts nothing. The
+expired session is counted as an expiration, not an eviction.
+
+The thread demo prints only what does not depend on timing. Every one
+of the 400 `get_or_load` calls is exactly one hit or one miss, and 50
+keys fit in 64 entries; how many of the 400 were misses depends on how
+the threads ran, so the demo does not print it.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                                   | What to say                                                                                                  |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| About 5 min | Ask what is cached, how full is measured, which rules, chosen when, how fast, one thread or many, and what a failure may do. Write FR-1 … FR-6. | "Do you want one rule, or to compare several? Chosen at start-up or at compile time?"                        |
+| 3–5 min     | Sketch `Cache`, `EvictionPolicy` with its three events and one question, and the three policies. Say why the policy never sees values.                         | "The cache tells the policy what happened and asks one question: who goes next."                            |
+| 10–15 min   | Write LRU: the list, the map of iterators, `splice`. Then `get` and `put`, choosing the victim first. State INV-1 and INV-2.                  | "A list node never moves, so the map's iterators stay valid; `splice` moves a node in O(1)."               |
+| 10 min      | LFU with buckets, or the exception-safety order of `put`, whichever the interviewer prefers. Show the trace.                                 | "A count only goes up by one, so a key only ever moves to the next bucket."                                 |
+| About 5 min | Take a change: time to live, or sharing between threads.                                                                                     | "A hit changes the policy's order, so `get` needs the exclusive lock."                                      |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                           |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | A working LRU with a list and a map, in O(1); `get` that counts as a use; eviction when full; a few tests that show which key is evicted.                                                                                 |
+| Mid-level | All of the above, plus: the policy behind an interface, chosen at run time; LFU or FIFO as a second policy; the victim chosen before the insert; `contains` that is not a use; counts; edge cases (capacity 1 and 0). |
+| Senior    | All of the above, plus: LFU in O(1) with buckets; the strong exception guarantee and its order of steps; a model test; the run-time versus template trade-off; time to live; why a shared lock is wrong for `get`; loading outside the lock and its cost. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's rubric.
+
+## Production limitations
+
+- **Capacity is in entries, not bytes.** A cache of large and small
+  values cannot promise a memory limit.
+- **One lock for everything.** Every thread waits on one mutex. A busy
+  service would split the cache into shards, each with its own lock and
+  a share of the capacity, at the cost of an eviction order that is per
+  shard, not global.
+- **Duplicate loads.** Two threads that miss the same key both load it.
+  The exercise below removes that.
+- **No sweep in the shared cache.** `SynchronizedCache` does not offer
+  `remove_expired`, so expired entries are removed only by a `put` or
+  by a `get` of that key. Many expired entries can sit in memory, each
+  counted in `size`, until the next `put`.
+- **LFU forgets nothing.** Counts never age, and new keys are easy to
+  evict. See [LFU's memory](#lfus-memory-of-old-popularity).
+- **Each key is stored three times** under LRU and FIFO, and each hit
+  costs two hash lookups instead of the one a dedicated LRU needs. For
+  long string keys, the copies are real memory.
+- **LFU's empty buckets are not tested.** The rule that keeps them from
+  piling up is held only by the code and its comment; see
+  [Tests](#tests).
+- **No statistics over time.** The counts are totals since the cache was
+  made. Comparing policies in production also needs hit rates per
+  minute, which belong in the service's metrics; see
+  [Observability](/advanced/observability/).
+
+## Traceability
+
+| Requirement                   | Design element                                           | Code                                  | Tests                                                                                              | Status |
+| ----------------------------- | -------------------------------------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------- | ------ |
+| FR-1 store and read           | `Cache::get`, `Cache::put`                               | step 1 `cache.hpp`                    | `ac_1_1_…`, `ac_1_2_…`, `ac_1_3_…`, `ac_5_2_get_returns_a_copy_that_outlives_the_entry`             | Tested |
+| FR-2 bounded                  | `Cache::put`, victim first                               | step 1 `cache.hpp`                    | `ac_2_1_…`, `ac_3_4_the_key_being_added_is_never_its_own_victim`, `ac_4_1_…`, model test           | Tested |
+| FR-3 policies                 | `LruPolicy`, `LfuPolicy`, `FifoPolicy`                   | step 1 `*_policy.hpp`                 | `ac_2_1_…` to `ac_3_5_…`, `inv_every_policy_matches_the_model`                                     | Tested |
+| FR-4 chosen at run time       | `EvictionPolicy`, `make_policy`, `policy_kind`           | step 1 `make_policy.hpp`              | `ac_3_6_a_policy_is_chosen_by_name`, `ac_4_2_a_cache_needs_room_and_a_policy`                       | Tested |
+| FR-5 erase and look           | `Cache::erase`, `Cache::contains`                        | step 1 `cache.hpp`                    | `ac_1_4_…`, `ac_2_3_contains_does_not_count_as_a_use`                                              | Tested |
+| FR-6 counts                   | `CacheStats`                                             | step 1 `cache.hpp`                    | `ac_5_1_stats_count_hits_misses_and_evictions`, and the counts in most tests                       | Tested |
+| NFR-1 O(1)                    | list plus map; LFU buckets                               | step 1 `*_policy.hpp`                 | none: argued from the structures on this page, not measured                                        | Argued |
+| NFR-2 policies separate       | `EvictionPolicy<K>` never sees `V`                       | step 1 `eviction_policy.hpp`          | the same policies serve `Cache<std::string, std::string>`, `<int, int>`, and `<std::string, Fragile>` | Compiled |
+| NFR-3 exception safety        | the order of steps in `get` and `put`; policy rollbacks  | step 1 `cache.hpp`, `*_policy.hpp`    | `ac_6_1_…`, `ac_6_2_…`, `ac_6_3_a_failed_copy_is_not_a_use`                                         | Tested |
+| FR-7 time to live             | deadlines in a `multimap`, `expired`                     | step 2 `cache.hpp`                    | `ac_7_1_…` to `ac_7_7_…`, `inv_every_policy_matches_the_model_with_expiry`                          | Tested |
+| FR-8 expired before live      | `remove_expired` first in `put`                          | step 2 `cache.hpp`                    | `ac_7_4_expired_entries_go_before_a_live_one_is_evicted`, step 2 demo                               | Tested |
+| FR-9 shared                   | `SynchronizedCache`, one mutex                           | step 2 `synchronized_cache.hpp`       | `ac_8_1_many_threads_share_one_cache`; tsan preset                                                  | Tested |
+| FR-10 loading                 | `get_or_load`, load outside the lock                     | step 2 `synchronized_cache.hpp`       | `ac_8_2_…` to `ac_8_5_a_loaded_value_keeps_its_ttl`                                                 | Tested |
+| NFR-5 testable time           | `Clock`, `ManualClock`                                   | step 2 `clock.hpp`                    | every step 2 time test; none sleeps                                                                 | Tested |
+
+## Exercise
+
+<Exercise title="Load each key only once" level={3}>
+
+Two threads that miss the same key both build the page (AC-8.3). Change
+`get_or_load` so that while one thread is loading a key, other threads
+that ask for the same key wait for that load and get its result,
+without holding the cache's lock while they wait. Other keys must still
+not wait (AC-8.2).
+
+1. What must the cache remember while a load is running, and what type
+   lets several threads wait for one result?
+2. Write the new `get_or_load`.
+3. What should the waiting threads get if the load throws, and what
+   should the next call for that key do?
+4. How would you test "loaded once" without sleeping? The test for
+   AC-8.3 waits for both loads to enter a gate, which will now never
+   happen.
+5. What new way to deadlock does this add?
+
+<Fragment slot="answer">
+
+1. **The keys being loaded, each with a shared result.** A map from key
+   to `std::shared_future<V>`, guarded by the same mutex as the cache.
+   The thread that loads holds the matching `std::promise<V>`. A
+   `std::future` can be waited on by one thread only; a
+   `std::shared_future` can be copied, and every copy waits for the same
+   result.
+
+2. One way:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   V get_or_load(const K& key, Load load, std::optional<Ttl> ttl = std::nullopt) {
+       if (ttl && *ttl <= Ttl::zero()) throw std::invalid_argument("a ttl must be positive");
+       std::optional<std::promise<V>> mine;  // made only if this thread loads
+       std::shared_future<V> theirs;         // used only if another thread loads
+       {
+           const std::lock_guard lock(mutex_);
+           if (std::optional<V> hit = cache_.get(key)) return std::move(*hit);
+           if (const auto found = loading_.find(key); found != loading_.end()) {
+               theirs = found->second;  // another thread is loading it
+           } else {
+               mine.emplace();
+               // share() turns the promise's one-reader future into a
+               // shared_future that any number of waiters can copy.
+               loading_.emplace(key, mine->get_future().share());  // may throw: nothing has changed
+           }
+       }
+       if (!mine) return theirs.get();  // waits; rethrows the loader's exception
+
+       std::optional<V> value;
+       try {
+           value.emplace(std::invoke(load, key));
+       } catch (...) {
+           {
+               const std::lock_guard lock(mutex_);
+               loading_.erase(key);  // still ours: no one adds a key that is there
+           }
+           // std::current_exception() is the exception being handled
+           // here; every waiter's get() will throw it too.
+           mine->set_exception(std::current_exception());
+           throw;
+       }
+       {
+           const std::lock_guard lock(mutex_);
+           loading_.erase(key);           // in one lock with the put, so a later caller
+           cache_.put(key, *value, ttl);  // finds the load or the value, never neither
+       }
+       mine->set_value(*value);  // wakes the waiters, outside the lock
+       return std::move(*value);
+   }
+
+   // a new member, guarded by mutex_:
+   std::unordered_map<K, std::shared_future<V>> loading_;  // keys being loaded now
+   ```
+
+   The waiting thread copies the `shared_future` under the lock and
+   waits for it after unlocking, so it holds up no one. The loader
+   removes its key from `loading_` and stores the value under one lock,
+   so a thread that arrives later finds either the entry being loaded or
+   the cached value, never neither. `set_value` happens after that, with
+   no lock held, and wakes the waiters.
+
+   Three details are easy to get wrong. The promise is made only on the
+   loading path, so a hit costs no allocation. Only the `load` is inside
+   the `try`: a `put` that failed there would be followed by a second
+   `erase` in the `catch`, after the lock had been let go, which could
+   remove another thread's newer entry. And the time to live is checked
+   first, so the `put` cannot throw for a bad one. It can still throw
+   `std::bad_alloc`, and copying `V` in `set_value` may throw. In either
+   case the promise is destroyed unfulfilled, and each waiter gets a
+   `std::future_error` (a broken promise): a failure, though in the
+   second case the value was cached. With `V` a `std::shared_ptr<const
+   Page>`, the copy cannot throw.
+
+3. **The same exception, and a fresh load.** `set_exception` makes every
+   waiter's `get()` throw the loader's exception, so each caller learns
+   that its page could not be built. The key is removed from `loading_`
+   and nothing is cached, so the next call loads again rather than
+   inheriting a failure. Caching failures for a short while ("negative
+   caching") is a separate decision with its own risks.
+
+4. **Wait for the second miss, not for a second load.** The first thread
+   enters the gate as before. Then start the second thread and wait
+   until `stats().misses` is 2. The second thread's miss and its finding
+   the running load happen under one lock, so once the count is 2, it
+   is committed to waiting. Then open the gate, join both, and check
+   that the load ran once and that both threads got the value:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   std::jthread first([&] { static_cast<void>(cache.get_or_load("home", load)); });
+   gate.wait_until_entered(1);  // the first thread is loading
+   std::jthread second([&] { second_got = cache.get_or_load("home", load); });
+   // Spin, giving up the processor each time round, until the second
+   // thread has missed: from then on it is bound to wait for the first load.
+   while (cache.stats().misses < 2) std::this_thread::yield();
+   gate.open();
+   ```
+
+   A second test does the same with a load that throws, and checks that
+   both threads get the exception, nothing is cached, and the next call
+   loads.
+
+5. **A load that depends on its own key.** If `load("home")` calls
+   `get_or_load("home", …)` on the same thread, it finds its own load
+   running and waits for a result only it can produce, for ever. The
+   same happens through other keys: if loading `A` asks for `B` and
+   loading `B` asks for `A`, the two loads wait for each other, on one
+   thread or two. The step 2 version would have recursed without end
+   instead; now the program silently stops. Say it in the comment:
+   `load` must not depend, directly or through other keys, on the key it
+   is loading. A load that asks for unrelated keys is fine, since no
+   lock is held while it runs.
+
+This answer was checked: with these changes, a version of AC-8.3 that
+expects one load, and the failing-load test, passed along with the
+other step 2 tests under GCC, AddressSanitizer, and ThreadSanitizer (ten
+runs), and the one-load test fails against the step 2 code, which loads
+twice.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Keep **what is stored** and **what goes** apart: the cache owns the
+  values and tells a policy about each event; the policy owns an order
+  and names a victim.
+- **LRU and FIFO in O(1)** are a list in the order that matters and a
+  map from key to list node; `splice` moves a node without copying it,
+  and list nodes never move, so the map's iterators stay valid.
+- **LFU in O(1)** uses buckets of equal counts in increasing order,
+  because a count only ever grows by one.
+- **Choose the victim before adding the key**, or LFU can evict the key
+  you are adding.
+- The strong guarantee comes from **ordering the steps**: do everything
+  that can fail before anything that cannot be undone, and undo your own
+  change when a later step throws.
+- A **model** that is slow and obviously right can check tens of
+  thousands of victims that no one could work out by hand.
+- Mutation shows what tests miss, and also what **cannot be seen** from
+  outside; say which is which.
+- With threads, **`get` is a write** when a hit changes the order, and a
+  **slow load must happen outside the lock**, at the price of duplicate
+  loads, unless you make other callers wait for the first.
+
+## Related pages
+
+<RelatedPages />

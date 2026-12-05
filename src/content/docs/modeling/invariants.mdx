@@ -1,0 +1,407 @@
+---
+title: Invariants and encapsulation
+description: How to state the rules that must always be true of an object, enforce them in its constructor and in every function that changes it, check them in tests, and avoid getters and setters that let callers break them, using a basic bank account.
+pageId: MOD-06
+section: modeling
+difficulty: beginner
+prerequisites: [MOD-02, CPP-14]
+concepts:
+  [
+    invariant,
+    encapsulation,
+    class invariant,
+    constructor validation,
+    mutator,
+    getter and setter,
+    redundant state,
+    assert,
+  ]
+related: [REQ-08, ADV-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Class invariants and encapsulation are standard object-oriented design ideas, described here from general knowledge, without quoting any source. Examples are original (examples/modeling/invariants/bank-free-account, examples/flawed/modeling/public-setters). The flawed example's result (a negative balance, exit status 1) was observed by running it once by hand with GCC 11.4; it is not run as a test. The account is educational, not a model of real banking rules. No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a class **invariant** is, and how to write one down.
+- How the constructor makes an invariant true, and how every member function
+  keeps it true.
+- Why "a getter and a setter for every field" lets callers break the rules.
+- How to test invariants, including after refused operations.
+
+## What an invariant is
+
+An <GlossaryTerm id="invariant">invariant</GlossaryTerm> is a rule about an
+object that is true **whenever code outside the class can look at it**: after
+the constructor finishes, and before and after every public member function.
+Earlier lessons have used invariants without much ceremony: a `Money` amount
+cannot be confused with a count of days; an `EmailAddress` always holds one `@`;
+a placed order has at least one line. This lesson makes them the centre of the
+design.
+
+Invariants matter because every other piece of code can **rely** on them. If
+the balance is never negative, no caller has to check it. If the history always
+adds up to the balance, any report built from the history is right. Each rule
+that the class guarantees is a check that its users never write, and so can
+never forget.
+
+<GlossaryTerm id="encapsulation">Encapsulation</GlossaryTerm> is what makes the
+guarantee possible. The data is `private`, so only the class's own member
+functions can change it. If those functions keep the rules, the rules hold,
+whatever any caller does. If the data were public, the rules would hold only
+while every caller in the program behaved.
+
+## The example: a basic bank account
+
+A basic account, with no overdraft and no fees. The owner deposits and withdraws
+money. There is a limit on how much can be withdrawn in one day. The account can
+be closed only when it is empty, and a closed account accepts nothing more.
+
+### Step 1: write the invariants down
+
+<CodeFromExample example="modeling/invariants/bank-free-account" file="account.hpp" region="account" />
+
+The header comment lists five invariants, numbered so that the code can refer
+to them. Writing them down is the most useful step on this page. Each one
+turns a vague expectation ("the account should be consistent") into a sentence
+that is either true or false, and that a test can check.
+
+Notice where each invariant comes from:
+
+- **2, 4, and 5** are **business rules**: no overdraft, a daily limit, closed
+  means closed.
+- **3** is about the **data**: the history reads as a timeline, so a statement
+  printed from it is in order, and a withdrawal cannot be back-dated.
+- **1** exists because of a **design choice**. The balance could be computed by
+  adding up the history every time it is asked for. Storing it separately makes
+  `balance_cents()` fast, and creates a rule that the two must agree. **Every
+  piece of stored data that could be worked out from other stored data creates
+  an invariant.** Sometimes that is worth it; sometimes computing the value is
+  simpler.
+
+### Step 2: the constructor makes the invariants true
+
+<CodeFromExample example="modeling/invariants/bank-free-account" file="account.cpp" region="constructor" />
+
+A new account has no history and a zero balance, so invariants 1 to 5 are true
+as soon as the members are initialised, except for one thing the constructor
+must check: a daily limit of zero or less would make every withdrawal fail,
+which is surely a caller's mistake. The constructor refuses it with an
+exception, so an `Account` object with a useless limit never exists. That is
+the rule from the errors lesson: if a constructor cannot make the invariants
+true, it throws.
+
+### Step 3: every change keeps them true
+
+<CodeFromExample example="modeling/invariants/bank-free-account" file="account.cpp" region="withdraw" />
+
+<Walkthrough title="Account::withdraw and close, call by call">
+
+Each call goes through its checks from the top, and the first one that fails
+decides the result. Only a call that passes them all reaches the line that
+changes anything: `record` for a deposit or withdrawal, `open_ = false` for
+`close`.
+
+Here are the eight calls the example program makes below, on an account with a
+daily limit of $200.00 (amounts in the code are in cents, so $200.00 is
+`20'000`).
+
+| Call                    | Open? | More than the balance?   | Today's total + amount over $200? | Result               | Balance after |
+| ----------------------- | ----- | ------------------------ | --------------------------------- | -------------------- | ------------- |
+| deposit $300.00, day 1  | yes   | (not checked)            | (not checked)                     | `done`               | $300.00       |
+| withdraw $150.00, day 2 | yes   | $150 vs $300: no         | $0 + $150 = $150: no              | `done`               | $150.00       |
+| withdraw $100.00, day 2 | yes   | $100 vs $150: no         | $150 + $100 = $250: **yes**       | `over_daily_limit`   | $150.00       |
+| withdraw $200.00, day 3 | yes   | $200 vs $150: **yes**    | (not reached)                     | `insufficient_funds` | $150.00       |
+| close                   | yes   | balance is not zero      |                                   | `still_has_money`    | $150.00       |
+| withdraw $150.00, day 3 | yes   | $150 vs $150: no (equal) | $0 + $150 = $150: no              | `done`               | $0.00         |
+| close                   | yes   | balance is zero          |                                   | `done`, now closed   | $0.00         |
+| deposit $10.00, day 4   | no    | (not reached)            | (not reached)                     | `account_closed`     | $0.00         |
+
+Three details are worth noticing:
+
+- **The order of the checks.** The day-3 withdrawal of $200.00 is within the
+  daily limit, but the balance check comes first, so the answer is
+  `insufficient_funds`.
+- **"Today's total" counts only successful withdrawals.** The refused $100.00 on
+  day 2 was never recorded, so it does not count against any later limit. On
+  day 3 the total starts again at $0.
+- **Arguments are checked before the account is.** `check_arguments` runs first,
+  so a negative amount throws `std::invalid_argument` even on a closed account,
+  instead of returning `account_closed`. The last deposit has a good amount and
+  day 4 is not earlier than day 3, so it gets as far as the "open?" check.
+
+</Walkthrough>
+
+`deposit` and `withdraw` each do three things in order (`close` does the
+same, with no arguments to check):
+
+1. **Reject caller mistakes**, a non-positive amount or a day earlier than the
+   last one, by throwing `std::invalid_argument`, before anything changes.
+2. **Check the business rules** that this change could break (first: is the
+   account still open?), and refuse with an `Outcome` if it would. A refusal changes nothing, so the invariants are
+   still true.
+3. **Make the change**, and only then.
+
+Refusals that are a normal part of using an account (not enough money, over the
+limit) return an `Outcome`. Caller mistakes (a negative amount) throw. That is
+the split the errors lesson described.
+
+<CodeFromExample example="modeling/invariants/bank-free-account" file="account.cpp" region="record" />
+
+`record` is the **only** function that changes the balance or the history. So
+invariant 1, "the balance equals the history's sum", is kept in one small
+function. If deposits, withdrawals, and some future interest payment each
+updated the two fields themselves, one of them would eventually update only
+one.
+
+`record` also orders its two changes carefully. `push_back` can throw (if memory
+runs out). If it does, the balance has not been changed yet, so the invariant
+still holds. Changing the balance first would leave a balance with no matching
+history entry.
+
+### Step 4: a check for tests and debug builds
+
+<CodeFromExample example="modeling/invariants/bank-free-account" file="account.cpp" region="check" />
+
+`invariants_hold` checks every invariant from scratch, without trusting the
+stored balance. Tests call it after every operation. Each changing function also
+calls it inside `assert`, so in a debug build a bug that broke an invariant
+stops the program at the operation that broke it, not much later where the
+wrong number is noticed. In a release build (compiled with `NDEBUG`), the
+`assert`s disappear and cost nothing.
+
+This check is slow: for every transaction, it scans the whole history for that
+day's withdrawals, so its cost grows with the square of the history's length. Because debug
+builds run it after every change, building up a history of _n_ transactions
+costs on the order of _n_³ steps in total.
+That is acceptable for tests and debug builds of an example, and it is the
+reason the check is not run in release builds. A real account with years of
+history would need a cheaper check, or one run only in tests.
+
+<CodeFromExample example="modeling/invariants/bank-free-account" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/invariants/bank-free-account" />
+
+The second withdrawal on day 2 would take the day's total to $250.00, over the
+$200.00 limit. On day 3, $200.00 is within the limit but more than the $150.00
+left, so it is refused for that reason. Closing is refused until the balance is
+zero. After closing, the deposit is refused, and the history still holds only
+the three transactions that succeeded.
+
+## Getters, setters, and broken rules
+
+Here is a simplified version of the same account, written another way. It compiles without warnings:
+
+<CodeFromExample example="flawed/modeling/public-setters" file="public_setters.cpp" region="flawed" />
+
+Every field is `private`, yet the rules are not protected at all. A
+`set_balance_cents` that accepts any number is the same as a public
+`balance_cents_`: it gives every caller the power to break the rules, and the
+duty to keep them. `history()` returns a non-const reference, so any caller can
+also rewrite the history. The rules now live in the callers:
+
+- `withdraw` is careful: it checks the balance and that the account is open,
+  and updates both fields.
+- `charge_card_fee`, written later, forgets the overdraft rule. The balance goes
+  to −400. (Run once by hand while writing this page, the program returned 1:
+  the balance was negative.)
+- `close` forgets that an account with money, or debt, should not be closed.
+- `main`'s "deposit" sets the balance directly, so the history no longer
+  matches it.
+
+None of these is a crash. Each is a wrong number that someone finds later, far
+from the line that caused it.
+
+**Private data is not encapsulation by itself.** Encapsulation means the class
+offers **operations of the domain**, deposit, withdraw, close, which keep the
+rules, instead of access to its fields. Ask of each member function: _could a
+caller use it to break an invariant?_ If so, either it should check the rule,
+or it should not exist.
+
+<Callout kind="trade-off" title="Getters are usually fine; setters need a reason">
+Read-only access (`balance_cents()`, a `const` reference to the history) cannot
+break an invariant, so it is usually safe. It does couple callers to the class's
+data, which makes the data harder to change later, so offer what callers need,
+not every field. A setter is different: it can only be safe if it checks every
+invariant the field takes part in. Then it is not really a setter but an
+operation, and deserves a domain name: `rename`, `change_limit`, `close`.
+For a plain value with no rules between its fields, such as a `struct` of
+settings, public fields are honest and fine.
+</Callout>
+
+## Testing invariants
+
+<CodeFromExample example="modeling/invariants/bank-free-account" file="test_account.cpp" region="tests" />
+
+The tests follow the invariants:
+
+- **Each rule at its edge.** Withdrawing exactly the balance succeeds; one cent
+  more is refused. The day's withdrawals reach the limit exactly; one cent more
+  is refused; the next day starts again.
+- **Each refusal changes nothing.** After the overdraft, daily-limit, and
+  bad-argument refusals, the tests check that the balance or the history is
+  unchanged, and every test ends by checking `invariants_hold()`.
+- **The constructor refuses** a limit that would make the account useless.
+- **The lifecycle** (open, then closed), which is also an invariant: a closed
+  account is empty and frozen.
+
+## What an invariant is not
+
+- **Not a precondition.** A precondition is a rule about a function's
+  **arguments**, such as "the amount is positive", which the caller must meet. An
+  invariant is a rule about the **object**, which the class itself must keep.
+  The account checks its preconditions and throws, but no caller can break its
+  invariants.
+- **Not necessarily true inside a member function.** In the middle of `record`,
+  after `push_back` but before the balance is updated, invariant 1 is briefly
+  false. That is fine, as long as no outside code can see the object at that
+  moment and the function finishes by restoring it, even when something throws.
+  With threads, that "no outside code can see it" needs a lock, which the
+  concurrency lessons cover.
+- **Not a rule across several objects.** "Every loan's copy is not on the shelf"
+  involves two objects. A single class cannot guarantee that alone. It needs a
+  coordinator that owns both changes, like the loan desk in the responsibilities
+  lesson.
+
+## Common mistakes
+
+- **Invariants that live only in someone's head.** If they are not written
+  down, the next person to change the class cannot keep them.
+- **A setter for every field**, or a non-const reference to internal data.
+- **A constructor that leaves the object invalid** and an `init()` function
+  that must be called next. Until then, every invariant is false.
+- **Updating related fields in several places**, so that one day one of them is
+  forgotten. Funnel each change through one function, as `record` does.
+- **Changing the state before checking the rule**, then trying to undo it when
+  the check fails.
+- **Testing only successful operations.** Refusals must leave the invariants
+  true too.
+
+## When a requirement changes
+
+New requirement: _"Premium accounts may go overdrawn by up to $100.00."_
+
+Invariant 2 changes from "balance ≥ 0" to "balance ≥ −overdraft limit", where
+the overdraft limit is 0 for basic accounts. Because the rule was written down
+and numbered, the places to change are easy to find: the comment, the
+withdrawal check that keeps rule 2, `close` (can an overdrawn account close?
+The bank must decide, and the code must say), and `invariants_hold`. Callers do
+not change at all, because no caller ever checked the balance itself. With the
+setter version, every caller that withdraws money would need finding and
+changing, and the compiler would not help find them.
+
+<Exercise title="List the invariants, then protect them" level={2}>
+
+A library's `HoldQueue` class keeps, for one title, the members waiting for it,
+in the order they asked:
+
+```cpp
+// The members waiting to borrow one title. Every field is public, so any
+// code holding a HoldQueue can change any of them, in any way.
+class HoldQueue {
+public:
+    std::vector<MemberId> waiting;  // first in line at the front
+    int max_holds = 20;             // the most members that may wait at once
+    // Either holds one MemberId or is empty: a copy is kept for this member.
+    std::optional<MemberId> kept_for;
+};
+```
+
+1. Write down the invariants this class should have. Think about duplicates, the
+   limit, and how `kept_for` relates to `waiting`.
+2. Rewrite the class so that callers cannot break them. Which operations does it
+   need?
+
+<Fragment slot="answer">
+
+1. **Invariants** (one reasonable set):
+   1. No member appears in `waiting` twice.
+   2. `waiting.size() <= max_holds`.
+   3. `max_holds` is at least 1.
+   4. A member who has a copy kept for them is no longer waiting: if `kept_for`
+      has a value, it is not in `waiting`.
+   5. At most one copy is kept at a time (a single `std::optional` already says
+      so, by its type).
+
+   Invariant 4 is a choice. A design could also keep the member at the front of
+   `waiting` while the copy is kept. Either works, but the class must pick one
+   and write it down.
+
+2. **Private data, and domain operations instead of fields:**
+
+   ```cpp
+   class HoldQueue {
+   public:
+       // Throws std::invalid_argument if max_holds < 1 (invariant 3).
+       // Starts with nobody waiting and no copy kept.
+       explicit HoldQueue(int max_holds);
+
+       enum class PlaceResult { placed, already_waiting, copy_already_kept, queue_full };
+       // Refuses duplicates (1), a full queue (2), and the member a copy is
+       // already kept for (4).
+       [[nodiscard]] PlaceResult place(MemberId member);
+       // Returns false if the member was not waiting. Removing a member
+       // cannot break any invariant, so cancel needs no refusals.
+       bool cancel(MemberId member);
+
+       // A copy came back: keep it for the first member waiting, and remove
+       // them from the queue (4). Returns who it is kept for, or nothing if
+       // nobody is waiting or a copy is already kept (5).
+       std::optional<MemberId> keep_copy_for_next();
+       // The kept copy was collected, or the hold expired.
+       void release_kept_copy() noexcept;
+
+       // Read-only views: const references, so callers cannot change them.
+       [[nodiscard]] const std::vector<MemberId>& waiting() const noexcept;
+       [[nodiscard]] const std::optional<MemberId>& kept_for() const noexcept;
+       [[nodiscard]] bool invariants_hold() const;
+
+   private:
+       std::vector<MemberId> waiting_;
+       int max_holds_;
+       std::optional<MemberId> kept_for_;
+   };
+   ```
+
+   There is no way to set `waiting_` or `kept_for_` directly. Each operation
+   keeps the invariants it could break: `place` checks for duplicates, the
+   limit, and the member already holding the kept copy; `keep_copy_for_next` moves the first member out of `waiting_` and into
+   `kept_for_` in one step, so invariant 4 is never false outside the class.
+   `max_holds` has no setter. If the limit must change later, a
+   `change_limit(int)` operation must decide what happens to members already
+   beyond the new limit, which is a business question, not a coding one.
+
+   The tests would call each operation, including the refused ones, and check
+   `invariants_hold()` after each.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- An invariant is a rule about an object that is true whenever outside code can
+  see it. Write each one down, in the class's header comment.
+- The constructor makes the invariants true, or throws. Every public function
+  keeps them true: check arguments, check rules, then change.
+- Funnel related changes through one private function, and order changes so
+  that an exception leaves the invariants true.
+- Private data with a setter for every field is not encapsulation. Offer domain
+  operations that keep the rules; read-only getters are usually fine.
+- Test the edges of each rule, and check the invariants after refused operations
+  too.
+
+## Related pages
+
+<RelatedPages />

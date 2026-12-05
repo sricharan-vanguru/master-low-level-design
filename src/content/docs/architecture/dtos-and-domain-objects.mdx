@@ -1,0 +1,660 @@
+---
+title: DTOs, domain objects, and persistence records
+description: Giving each boundary of a C++ program its own data shape. Covers data transfer objects for clients as plain structs, domain objects that keep their rules private, versioned persistence records for storage, mapping functions that turn one shape into another, rebuilding domain objects from records through their roots and the limits of doing so, a view that shows counts and hides student ids, CMake libraries that keep the shapes apart, what the mapping costs, and when one type is enough.
+pageId: ARC-11
+section: architecture
+difficulty: intermediate
+prerequisites: [ARC-10]
+concepts:
+  [
+    data transfer object,
+    domain object,
+    persistence record,
+    mapping,
+    schema versioning,
+    view model,
+    boundary,
+  ]
+related: [ARC-12, ARC-10, ARC-09, MOD-06]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The term data transfer object is commonly associated with Martin Fowler's Patterns of Enterprise Application Architecture (2002), where it describes an object that carries data between processes; it is used here in the wider, common sense of a plain shape for a boundary. No text from any source is reproduced. The example is original (examples/architecture/enrollment/mapping), reuses the domain library of examples/architecture/enrollment/aggregate unchanged, and is compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The requests imitate HTTP lines but no network code is involved, and the JSON is written by hand for the example's few fields. The "one struct for everything" code is illustrative and was not compiled. The exercise's scenarios are invented; the answers are judgements, not measurements.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why the data a client sends, the data the domain works with, and the
+  data storage keeps are often **three different shapes**.
+- How to write each one in C++: **plain structs** for clients and
+  storage, a **class with private data** for the domain.
+- How **mapping functions** turn one shape into another, so that
+  only they, and the code that calls them, know two shapes.
+- How a **versioned record** lets a new program read rows an old one
+  wrote.
+- What all this costs, and when **one type is enough**.
+
+<Callout kind="prerequisite">
+  This page uses the `Course` aggregate from [DDD building
+  blocks](/architecture/ddd-building-blocks/), unchanged, and the idea
+  of storage behind an interface from [Repository and Unit of
+  Work](/architecture/repository-and-unit-of-work/). It does not need
+  that page's code.
+</Callout>
+
+## The problem: three audiences for one course
+
+The enrollment program gains a web front end. Three parts of the
+program now deal with a course, and each wants something different:
+
+- **Clients** send "enroll S2 in CS101" as text, and ask for a
+  course's details. They should see how full a course is, but not the
+  ids of the students in it.
+- **The domain** needs a `Course` whose seats and waitlist can only
+  change through `enroll` and `drop`, so its rules hold.
+- **Storage** keeps rows. Some rows were written by last year's
+  program, before waitlists existed, and must still be read.
+
+The tempting answer is one type for all three.
+
+<Callout kind="flawed-example" title="Flawed: one struct for everything">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// Used by the web layer, the domain, and the database code alike.
+// One struct, three audiences: whatever one of them needs, all of them get.
+struct Course {
+    std::string code;
+    std::string title;
+    int capacity = 0;
+    // Public members: any code can push_back a student here, so "no more
+    // seated students than capacity" is a hope, not a rule the type keeps.
+    std::vector<std::string> seated;   // sent to clients as is
+    std::vector<std::string> waiting;
+};
+
+// Writes every field, so the seated students' ids reach every client, and
+// any field added for storage shows up in the JSON too.
+std::string to_json(const Course& course);      // writes every field
+// Reads every field of today's row format. A row written before
+// `waiting` existed has nowhere to go but special cases inside the type
+// the domain and the clients also use.
+Course from_row(const std::string& row);        // reads every field
+```
+
+Four things go wrong, each from a different audience:
+
+- **Clients see every field**, including the seated students' ids,
+  because the JSON writer writes what the struct has.
+- **The rules are optional.** `seated` is public, so any code can push
+  a fifth student into a four-seat course.
+- **A storage change reaches clients.** Splitting `seated` into its
+  own table changes the struct, and with it what `to_json` writes,
+  unless every storage change is also patched in the JSON writer. The
+  struct can only change as fast as its most cautious audience allows.
+- **Old rows cannot be read** without adding "version 1" special cases
+  to the type the domain and the clients also use.
+
+</Callout>
+
+## Step 1: one shape per boundary
+
+| Shape                  | Who uses it               | C++ form                         | Rules inside?   | Changes when                 |
+| ---------------------- | ------------------------- | -------------------------------- | --------------- | ---------------------------- |
+| **Request and reply**  | clients and the API code  | `struct`, public members         | no              | the API's contract changes   |
+| **View**               | clients                   | `struct`, public members         | no              | what clients may see changes |
+| **Domain object**      | the domain and use cases  | `class`, private members         | yes, invariants | the business rules change    |
+| **Persistence record** | storage code              | `struct`, flat, with a version   | no              | the storage format changes   |
+
+The "rules inside?" column decides the C++ form. A shape with no rules
+of its own is a **`struct` with public members**: it has no invariant
+to protect, so code may set its fields freely. Whether the values make
+sense is checked when they are turned into domain values. A record can
+still have **format** limits: this one's row format cannot hold a `|`
+in a title, and `write_row` does not check that, so a real store would
+escape separators or refuse such titles. A shape with invariants is a **class with private
+data**, changed only through member functions.
+
+The "changes when" column is the reason for separate shapes. Each
+changes for a different reason, so each can change without the others.
+
+<Diagram
+  id="arc-dto-flow"
+  kind="flowchart"
+  caption="Data flow for one enroll request: text becomes a request DTO, the stored row becomes a record and then a Course, the domain decides, and the changed Course goes back to a record and a row while the result becomes a reply"
+  code={`flowchart LR
+  Wire["request text<br/>student=S2&course=CS101"]
+  Request["EnrollRequest<br/>DTO"]
+  Id["StudentId<br/>domain value"]
+  Row["stored row<br/>version 1 or 2"]
+  Record["CourseRecord<br/>persistence record"]
+  Course["Course<br/>domain object"]
+  NewRecord["CourseRecord"]
+  NewRow["row, version 2"]
+  Reply["EnrollReply<br/>DTO"]
+  Json["JSON reply"]
+  Wire -->|parse_enroll_request| Request
+  Request -->|StudentId::parse| Id
+  Row -->|read_row| Record
+  Record -->|to_domain| Course
+  Id -->|enroll| Course
+  Course -->|to_record| NewRecord
+  NewRecord -->|write_row| NewRow
+  Course -->|to_reply| Reply
+  Reply -->|to_json| Json`}
+>
+A data-flow diagram for one enroll request, left to right. The request
+text "student=S2&course=CS101" is parsed into an EnrollRequest DTO,
+and its student field is parsed into a StudentId domain value by
+StudentId::parse. The
+stored row, in version 1 or 2 of the format, is read into a
+CourseRecord, and to_domain turns the record into a Course domain
+object. The student id is passed to Course enroll. The changed Course
+is turned back into a CourseRecord by to_record, and written as a
+version 2 row by write_row. The enroll result and the course become
+an EnrollReply DTO through to_reply, which to_json writes as the JSON
+reply. Each arrow is one named function.
+</Diagram>
+
+## The client shapes
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="api/dto.hpp"
+  region="dtos"
+/>
+
+These are **data transfer objects** (DTOs): plain structs that carry
+data across a boundary. The term is commonly associated with Martin
+Fowler's _Patterns of Enterprise Application Architecture_; it is used
+here in its common, wider sense.
+
+Three choices are deliberate:
+
+- `EnrollRequest` holds **text**, not a `StudentId`. A request is what
+  the client sent, which may be wrong; turning it into domain values is
+  a separate step that can refuse it.
+- `CourseView` holds **counts**, not the students. What a client may
+  see is a decision about the API, made here once, not a side effect of
+  what `Course` happens to store.
+- None of them includes a domain header. The API library compiles
+  without the domain, as the CMake section shows.
+
+Reading and writing the wire format belongs with the client shapes:
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="api/dto.hpp"
+  region="wire"
+/>
+
+The JSON is written by hand for these few fields, which is enough for
+the example; a real service would use a JSON library.
+
+## The stored shape
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="persistence/record.hpp"
+  region="record"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="persistence/record.cpp"
+  region="read-row"
+/>
+
+The record is flat, uses only text and numbers, and carries a
+**version**. Version 1 rows, written before waitlists, have one field
+fewer; `read_row` reads both and fills an empty waitlist for version
+1. `write_row` always writes the current version, so old rows are
+upgraded the next time they are saved. Neither the domain nor the
+clients know that version 1 ever existed.
+
+`read_row` checks the **format** only: the right number of fields, a
+number where a number belongs. It does not check that `"S1"` is a valid
+student id or that the seats fit the capacity. Those are domain
+questions, answered in the next step.
+
+## The domain shape, and the mapping
+
+The domain shape is the DDD page's `Course`, unchanged: private seats,
+a private waitlist, and `enroll` and `drop` as the only ways to change
+them. The mapping functions sit between it and the other shapes:
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="mapping/mapping.hpp"
+  region="mapping"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="mapping/mapping.cpp"
+  region="mapping-rules"
+/>
+
+<Walkthrough title="mapping::to_domain, replaying a stored course">
+
+`to_domain` has three stages: check what the constructor would refuse,
+build an empty course, then replay the stored students through
+`enroll`. The helper `replay` (outside the snippet) loops over one list,
+parses each id with `StudentId::parse`, calls `course.enroll`, and
+throws `std::runtime_error` if the answer is not the one it expects.
+
+1. **The code.** `CourseCode::parse(record.code)` gives an empty
+   optional for text such as `cs101`; that throws.
+2. **The capacity.** A capacity below 1 throws `std::runtime_error`
+   here, before the `Course` constructor could throw
+   `std::invalid_argument`. Only `std::runtime_error` is caught by
+   `EnrollmentApi::handle`.
+3. **An empty course.** The constructor builds a course with the code,
+   title, and capacity, and no students yet.
+4. **The seated list**, each expected to answer `seated`.
+5. **The waiting list**, each expected to answer `waitlisted`.
+6. **The events** recorded by every `enroll` are taken and dropped.
+7. **The course is returned** by value to the caller, who now owns it.
+
+**A record that passes.** The row `2|CS101|Software Design|2|S1,S2|S3`,
+which the example's table ends with:
+
+| Step                    | `enroll` answers | Expected     | Seated, waiting    |
+| ----------------------- | ---------------- | ------------ | ------------------ |
+| replay seated, `S1`     | `seated`         | `seated`     | `S1`; none         |
+| replay seated, `S2`     | `seated`         | `seated`     | `S1`, `S2`; none   |
+| replay waiting, `S3`    | `waitlisted`     | `waitlisted` | `S1`, `S2`; `S3`   |
+
+**A record that is refused.** The row `2|CS101|Software Design|1|S1,S2|`
+from the application test: one seat, two seated students. `S1` is
+seated; `S2` finds no free seat, so `enroll` answers `waitlisted`, which
+is not the `seated` the record claims, and `replay` throws. The same
+check catches a student stored as waiting while a seat was free (the
+answer is `seated`, not `waitlisted`) and an id listed twice (the answer
+is `already_in_course`).
+
+Each `enroll` searches both lists for the student first, so replaying
+100 students costs thousands of comparisons, growing with the square of
+the number of students: the quadratic cost the
+text below mentions.
+
+</Walkthrough>
+
+`to_record` and `to_view` read the course through its `const`
+functions. `to_domain` cannot set private members, so it builds the
+course the way any other code must: through the constructor and
+`enroll`, replaying the seated students and then the waiting ones.
+The root applies its rules as it goes, and `to_domain` refuses the
+record with an exception when the result differs from what the record
+claims, or when an id does not parse. A record with two students in a
+one-seat course is refused because the root waitlists the second one,
+although the record says seated; an id like `student1` is refused by
+`StudentId::parse`. The replay records events, which `to_domain`
+discards, because loading a course is not news.
+
+One check is in `to_domain` itself: a capacity below 1. The `Course`
+constructor already refuses that, but with `std::invalid_argument`,
+which signals a caller's bug. A stored course with no seats is bad
+data, not a bug, so `to_domain` checks first and throws
+`std::runtime_error`, the type `handle` catches. That is a duplicated
+precondition, translated into another error type, not a new rule.
+
+Replay has limits. It applies **today's rules to yesterday's data**: if
+the capacity of a course is lowered, or a new rule is added, old rows
+that were valid when written may now be refused. It only works when
+the public functions can reach every state worth storing. And it is
+slower than copying, here quadratic in the number of students, because
+each `enroll` searches the lists. When those limits matter, a common
+alternative is a restricted factory such as `Course::restore(...)` that
+takes the stored state and checks the invariants directly, without
+replaying the history.
+
+These functions **only convert**. None of them decides who may enroll.
+If a mapping function starts to contain an `if` about business rules,
+the rule has leaked out of the domain.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-dto-outline"
+  caption="The shapes of the mapping example: plain structs at the boundaries, the domain class between them, and the mapping functions; members are summarized"
+  code={`struct api::EnrollRequest // DTO, what the client sent
++ std::string student;
++ std::string course;
+struct api::CourseView // DTO, what a client may see
++ std::string code;
++ std::string title;
++ int capacity;
++ std::size_t seats_taken;
++ std::size_t waiting;
+struct api::EnrollReply // DTO, what the client is told
++ std::string status;
++ std::size_t position;
+struct persistence::CourseRecord // stored shape, versioned
++ static constexpr int current_version = 2;
++ std::string code;
++ std::string title;
++ int capacity;
++ std::vector<std::string> seated;
++ std::vector<std::string> waiting;
+class domain::Course // domain object, from the DDD page
+- std::vector<StudentId> seated_; // size() <= capacity_
+- std::deque<StudentId> waitlist_; // empty while a seat is free
++ JoinResult enroll(const StudentId& student);
+namespace mapping // turns one shape into another
++ persistence::CourseRecord to_record(const domain::Course& course);
++ domain::Course to_domain(const persistence::CourseRecord& record);
++ api::CourseView to_view(const domain::Course& course);
++ api::EnrollReply to_reply(domain::JoinResult result, const domain::Course& course);`}
+/>
+
+## The application, one boundary at a time
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="app/enrollment_api.hpp"
+  region="api"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="app/enrollment_api.cpp"
+  region="post"
+/>
+
+<Walkthrough title="One POST request through every shape">
+
+The second request in `main` is `POST /enroll student=S2&course=CS101`,
+and the table holds CS101 as the version 1 row
+`1|CS101|Software Design|2|S1`. Here is who calls whom, and what each
+step holds.
+
+1. **`handle`** (application) sees that the text starts with
+   `POST /enroll `, and calls `post_enroll` with the rest,
+   `student=S2&course=CS101`, inside its `try` block.
+2. **`api::parse_enroll_request`** (API shape) splits the text and
+   returns an `EnrollRequest` holding the strings `"S2"` and `"CS101"`.
+   Nothing has been checked yet beyond "both fields are there".
+3. **`domain::StudentId::parse("S2")`** (domain value) accepts the text:
+   `S` followed by one to six digits. With `s4` it would give an empty optional, and
+   the reply would be `bad_request`.
+4. **`rows_.find("CS101")`** finds the row. With `PH101` the reply would
+   be `not_found`.
+5. **`persistence::read_row`** (stored shape) sees five fields starting
+   with `1`, a version 1 row, and returns a `CourseRecord`: capacity 2,
+   seated `{"S1"}`, waiting empty.
+6. **`mapping::to_domain`** builds a `domain::Course` and replays `S1`
+   into its one taken seat. This `Course` is a local variable of
+   `post_enroll`: the application owns it, only for this request.
+7. **`course.enroll`** (the domain decides) finds 1 of 2 seats taken
+   and answers `seated`.
+8. **`mapping::to_record`** and **`persistence::write_row`** turn the
+   course back into text, `2|CS101|Software Design|2|S1,S2|`, and the
+   assignment to `row->second` replaces the row in the table: the old
+   row is upgraded to version 2.
+9. **`mapping::to_reply`** gives `EnrollReply{"seated"}`, and
+   **`api::to_json`** writes `{"status":"seated"}`, which is what
+   `handle` returns.
+10. When `post_enroll` returns, the local `Course` and `CourseRecord`
+    are destroyed. Only the row in `rows_` and the JSON reply remain.
+
+The boundary between the API shapes and the domain is crossed in steps
+2 and 3, the one between storage and the domain in steps 5, 6, and 8,
+and every crossing is one named function. The order also decides what a
+failure leaves behind: each refusal returns before step 8, so nothing
+is written, and `to_domain` can only throw in step 6, also before step 8.
+
+</Walkthrough>
+
+Each comment names one crossing: wire to request, request to domain
+values, row to record to domain object, and back. The application is
+the one place that sees every shape, because it calls the mapping
+functions in order; it does not convert anything itself beyond
+parsing one id. The course text is
+used directly as the table's key, so an unknown or badly formed code
+gives `not_found`. A row that `read_row` cannot read gives
+`stored_row_unreadable`. A record that cannot be turned into a
+`Course` makes `to_domain` throw; `handle` catches that and replies
+`stored_row_invalid`, so a bad row does not end the program.
+
+The two kinds of failure are reported differently on purpose. A bad
+request is expected now and then, so parsing it gives a
+`std::optional`, checked on the spot. A stored row that breaks the
+rules means the data is corrupt, which should not happen, so it is an
+exception, caught once at the top. The [errors and contracts
+page](/cpp/errors-and-contracts/) explains that choice.
+
+A refused enrollment returns before the row is written, so the row is
+left as it was, in whatever version it had.
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="app/enrollment_api.cpp"
+  region="get"
+/>
+
+## Running it
+
+The table starts as an older program left it: CS101 is a version 1
+row.
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/enrollment/mapping" />
+
+The first request reads the version 1 row and shows it as a view with
+`"waiting":0`. The first successful enrollment rewrites CS101 as a
+version 2 row, as the stored rows at the end show. The views never
+contain a student id, although the rows do. `student=S4` with no
+course is a `bad_request` because the request shape is incomplete;
+`student=s4` is a `bad_request` because the text is not a student id;
+`PH101` is `not_found`. MA101 was never changed, so its row is still
+the one the table started with. Which of these checks belongs where is
+the subject of the next page, on [API contracts and
+validation](/architecture/api-contracts-and-validation/).
+
+## Keeping the shapes apart with CMake
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="CMakeLists.txt"
+  lang="cmake"
+/>
+
+`arch_map_api` and `arch_map_persistence` link nothing: in their
+sources, a plain `#include "course.hpp"` does not compile, because the
+domain's include directory is not on their include path. (A relative
+path to the file would still work; include paths guide, they do not
+lock.) The domain library is the DDD page's, and it knows neither
+shape. `arch_map_mapping` links all three. `arch_map_app` links the
+mapping privately, so it sees every shape, but code that uses the
+application does not inherit them. No test here
+checks the include paths; the [clean architecture
+page](/architecture/clean-architecture/) shows such a check.
+
+## Testing each shape
+
+**The record**, alone: round trips, the old version, and rows in
+neither format:
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="tests/test_record.cpp"
+  region="record-tests"
+/>
+
+**The mapping**: a course survives the trip to a record and back with
+every field, a record that breaks a rule is refused, the view has
+counts and no ids, and the reply says where the student went:
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="tests/test_mapping.cpp"
+  region="mapping-tests"
+/>
+
+**The application**: old rows are rewritten in the new version, a
+refusal leaves the row alone, and a bad stored row gives an error
+reply:
+
+<CodeFromExample
+  example="architecture/enrollment/mapping"
+  file="tests/test_api.cpp"
+  region="api-tests"
+/>
+
+## What the mapping costs
+
+The separation is not free. Adding one field, such as a course's
+credits, now touches:
+
+| Place                         | Change                                    |
+| ----------------------------- | ----------------------------------------- |
+| `domain::Course`              | a member, a constructor parameter, a getter |
+| `persistence::CourseRecord`   | a field, and a new row version            |
+| `read_row` and `write_row`    | the new field, and reading the older version |
+| `api::CourseView`             | a field, if clients should see it         |
+| `to_record`, `to_domain`, `to_view` | one line each                      |
+| tests                         | the round trip, the old version           |
+
+One struct would have needed one change. The separate shapes need
+several, and a field forgotten in one mapping function is silently
+dropped; a round-trip test that compares every field, like the
+mapping test above, is what catches that. Each request also
+copies data between shapes. For a few fields that is cheap; for large
+collections, map only what the request needs.
+
+In return, the table's format, the API's contract, and the domain's
+rules can each change without the other two. Whether that is worth
+these edits per field depends on how often each of them changes on its
+own.
+
+## When one type is enough
+
+- **The shapes really are the same, and change together.** An internal
+  tool whose only client is the same team, storing exactly what it
+  shows, gains nothing from three copies of one struct.
+- **The data has no rules.** A settings record that is read, shown,
+  and saved can be one struct; there is no domain object to protect.
+- **Read-only reports.** A query that reads rows straight into the
+  view struct, skipping the domain object, is simpler and faster; the
+  domain object exists to guard changes, and a report changes nothing.
+
+A reasonable path is to start with fewer shapes and split at the
+boundary that starts changing for its own reasons: usually the client
+contract first, when other teams depend on it, and storage when its
+format must evolve.
+
+## Common mistakes
+
+- **Rules in a DTO.** A request struct that checks capacity, or a view
+  with an `enroll` function, mixes the boundary with the domain. DTOs
+  carry data; the domain decides.
+- **A domain object that knows its formats.** `Course::to_json()` or
+  `Course::from_row()` makes the domain depend on the API and the
+  storage. Put the functions in the mapping.
+- **Mapping that decides.** A `to_domain` that silently drops a
+  student who does not fit hides corrupt data. Refuse instead, as the
+  replay does.
+- **Exposing the record through the API.** Returning `CourseRecord` as
+  the JSON reply ties every client to the storage format; the next
+  column rename breaks them.
+- **A DTO per class, by habit.** A shape that matches another field for
+  field, and always changes with it, is a copy to maintain, not a
+  boundary.
+
+## When the requirements change
+
+- **Clients want the waitlist position of the asking student.** That
+  is a new field on a new view, such as `MyEnrollmentView`, built by a
+  new mapping function from the course and the student's id. `Course`
+  already has the data.
+- **Storage moves to a database with a separate seats table.** The
+  record splits into `CourseRow` and `SeatRow`, and `read_row` and
+  `write_row` become database code. The domain and the API do not
+  change.
+- **Administrators may see the ids.** Add an `AdminCourseView` with the
+  lists, mapped by its own function, and choose the view by the
+  caller's role. The ordinary view keeps hiding them.
+- **The API needs a second version.** Keep `CourseView` for version 1
+  and add `CourseViewV2`; both are mapped from the same `Course`, so the
+  domain serves both.
+
+## Exercise
+
+<Exercise title="Decide whether to add a DTO" level={2}>
+
+For each situation, decide whether a separate shape is worth it, and
+which boundary it would sit on.
+
+1. A command-line tool for the registrar's own team reads a list of
+   rooms from a file and prints it. Nobody else uses the file.
+2. A mobile app shows a student's timetable. The domain's `Course`
+   gains fields every term; the app is released twice a year.
+3. The billing service receives a message each time a student is
+   seated. It needs the student id, the course code, and the credits.
+4. A course's title is shown on the website and stored in the table,
+   with exactly the same text.
+
+<Fragment slot="answer">
+
+1. **No.** One struct read from the file and printed is enough. There
+   is one audience, no rules, and the format changes with the tool. A
+   second shape would be a copy with nothing to protect.
+2. **Yes, a view DTO for the app.** The app's contract must stay
+   stable while `Course` changes every term. A `TimetableView` with the
+   fields the app shows lets the domain grow without breaking app
+   versions already installed.
+3. **Yes, a message DTO,** such as `StudentSeatedMessage`, built from
+   the `StudentSeated` domain event plus the course's credits, which
+   the event does not carry, so the mapping looks them up. Another service depends on it, so it is a
+   contract; it should not be the domain event type itself, which may
+   change with the domain.
+4. **No new shape for that.** The same text in two shapes is not a
+   reason to merge them, nor to split one. Whether the title gets
+   separate shapes depends on the rest of each shape, as in situations
+   2 and 3. A field that is the same everywhere is simply copied by the
+   mapping.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Clients, the domain, and storage often need **different shapes** of
+  the same data, because each changes for different reasons.
+- Shapes without rules, **DTOs and records**, are plain structs with
+  public members. The **domain object** keeps its data private and
+  guards its invariants.
+- **Mapping functions** convert one shape into another; they do not
+  decide. Only they, and the code that calls them, know two shapes.
+- By default, **rebuild domain objects through their roots**, so a bad
+  record is refused, not loaded. When replay is too slow, or today's
+  rules would refuse yesterday's valid data, use a restricted factory
+  that checks the invariants on the stored state.
+- A **version** in the stored record lets a new program read old rows
+  and upgrade them on the next write.
+- A **view** decides what clients may see, independently of what the
+  domain stores.
+- The separation costs several edits per field and some copying. Use
+  **one type** when the shapes are the same and change together, when
+  the data has no rules, or for read-only reports.
+
+## Related pages
+
+<RelatedPages />

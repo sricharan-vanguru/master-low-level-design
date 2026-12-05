@@ -1,0 +1,8 @@
+add_library(patterns_iterator_lib STATIC before.cpp)
+target_include_directories(patterns_iterator_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_iterator SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_iterator PRIVATE patterns_iterator_lib)
+
+lld_add_test(patterns_iterator_tests SOURCES test_ring_buffer.cpp)
+target_link_libraries(patterns_iterator_tests PRIVATE patterns_iterator_lib)

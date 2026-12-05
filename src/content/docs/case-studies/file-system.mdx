@@ -1,0 +1,1726 @@
+---
+title: 'Case study: In-memory file system'
+description: A small file system kept in memory, designed end to end with the five steps of the delivery framework. One node type holding a std::variant of a file or a directory, a tree of unique_ptr with a non-owning pointer back to the parent, path resolution with dot, dot-dot, and repeated slashes, mkdir, ls, write, read, mv, and rm that check everything before they change anything, and a later change, directory sizes and quotas, and search by name.
+pageId: CS-17
+section: case-studies
+difficulty: intermediate
+prerequisites: [CS-00, PAT-08]
+sidebar:
+  label: In-memory file system
+concepts:
+  [
+    tree of unique_ptr,
+    non-owning parent pointer,
+    std::variant node,
+    Composite or variant,
+    path resolution,
+    validate before changing,
+    map node handles,
+    Result type,
+    cached directory sizes,
+    quotas,
+    search with an explicit stack,
+  ]
+related: [PAT-08, PAT-23, CS-15, CS-16, MOD-11]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The commands borrow their names and rough meaning from common shell commands, but the rules here (absolute paths only, mv never replaces, a quota per directory) are this example's own, stated as such. The example is examples/case-studies/file-system in two steps (34 and 53 tests; each demo is checked against its expected output), built and run on gcc-debug, clang-debug, and asan-ubsan; tsan builds it and runs none of its tests, which are single-threaded. The mutation check (24 of 25 mutants made a test fail; the one that survived is in consistent(), which only the tests use) was reported by the agent that wrote the code and was not rerun for this page. The six flawed sketches were compiled syntax-only with g++ 11.4 and clang++ 14 (no errors or warnings) and not run. The exercise answer was built in a scratch copy of step 2 and its new test passed with the existing ones under g++ and clang++ with ASan and UBSan. Independent review 2026-11-28 (a '*' in a pattern now always acts as a wildcard, with a regression check in ac_11_1).
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to hold files and directories as **one node type** with a
+  `std::variant`, why that fits this problem better than the
+  <GlossaryTerm id="composite-pattern">Composite pattern</GlossaryTerm>,
+  and when Composite would be the better choice.
+- How a tree **owns** its nodes: each directory holds its children in a
+  sorted `std::map` of `std::unique_ptr`, and each node points back to
+  its parent with a plain pointer that owns nothing.
+- How a path such as `/docs//notes/./2026/../../plan.txt` is
+  **resolved one part at a time**, why `..` must be resolved by walking
+  the tree and not by cutting text, and why `..` at the root is refused.
+- How every operation **checks everything before it changes anything**,
+  so that a refusal leaves the tree exactly as it was.
+- How `mv` moves a whole directory without copying it, with a commit
+  step that allocates nothing, using a map's node handle, and how it
+  refuses to put a directory inside itself.
+- How a change (sizes, quotas, and search by name) lands: a cached
+  total in every directory, a quota check on the way up to the root,
+  and a search that is a plain loop rather than a Visitor.
+
+This page follows the five steps of the delivery framework from
+[How to approach a case study](/case-studies/), the same way as
+[Connect Four](/case-studies/connect-four/). It assumes
+[Composite](/patterns/composite/), and it uses
+[Smart pointers](/cpp/smart-pointers/) and
+[Errors and contracts](/cpp/errors-and-contracts/) throughout.
+
+<Callout kind="warning" title="A model for learning, not a real file system">
+
+A real file system stores blocks on a disk, has permissions, links,
+several users at once, and survives a power cut. None of that is here.
+This is the part of a file system that interviewers usually ask about,
+the tree of names and what each command does to it, kept in memory so
+that the design questions stand out. The limits are listed in
+[Production limitations](#production-limitations).
+
+</Callout>
+
+## The request
+
+> "We need a small file system that lives in memory, for a sandbox
+> where people try out shell commands without touching a real disk. It
+> should have directories and files, and the usual commands: make a
+> directory, list it, write a file, read it, move or rename things, and
+> delete them. Paths should work the way people expect."
+
+"The way people expect" hides most of the work. What does `..` mean at
+the top? What happens to `mv` when the destination exists? What does a
+half-finished command leave behind? Each of those is a question to ask
+before any class is drawn.
+
+## Step 1 of the framework: Requirements
+
+The first step turns the request into a numbered list that the rest of
+the design can point to, and says what is left out.
+
+### Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                                | Answer (from the team)                                                                             | What it changes                                                                                         |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Is there a current directory, so that `docs/a.txt` means something?     | No. Every command gets a full path from `/`. The sandbox's shell keeps its own current directory.  | Only absolute paths. A path without a leading `/` is refused.                                           |
+| Are `.` and `..` allowed in paths?                                      | Yes, anywhere in the path.                                                                         | The path must be resolved against the tree, part by part.                                               |
+| What does `/..` mean?                                                   | Some shells quietly treat it as `/`. We would rather tell the user.                                | `..` at the root is refused with `invalid_path`.                                                        |
+| Are `//` and a trailing `/` errors?                                     | No, ignore them.                                                                                   | Empty parts between slashes are skipped.                                                                |
+| What kinds of thing are there?                                          | Files and directories. No links, devices, or special files.                                        | Two kinds, and they are not expected to grow (this matters for Composite or variant).                   |
+| What is in a file?                                                      | Bytes. The tests use text.                                                                         | A `std::string` of bytes. No encodings.                                                                 |
+| What does `mv` do when the destination exists?                          | Refuse. People lose work when a move quietly replaces a file.                                      | `mv` never replaces anything, file or directory.                                                        |
+| Can a directory be moved into itself?                                   | It must be refused.                                                                                | `mv` checks that the new parent is not the directory or below it.                                       |
+| May `rm` remove a directory that has things in it?                      | Only when asked to, like `rm -r`.                                                                  | A `Recursive` flag.                                                                                     |
+| Should `mkdir` create missing parents?                                  | Only when asked to, like `mkdir -p`.                                                               | A `Parents` flag.                                                                                       |
+| What should a refused command say?                                      | A kind of error the shell can react to, and a sentence the user can read.                          | Every refusal is an `Error` code and a reason.                                                          |
+| What if a command fails half way?                                       | It must not. A command does all of its work or none of it.                                         | Every operation checks first and changes last.                                                          |
+| One user at a time?                                                     | Yes. One sandbox, one thread.                                                                      | No locks. The documentation says it is not thread-safe.                                                 |
+| Does it need to survive a restart?                                      | No. The sandbox starts empty each time.                                                            | No persistence.                                                                                         |
+
+Three answers decide the shape. "Paths with `.` and `..`" means the
+path has to be read against the tree, not as text. "`mv` must refuse
+when the destination exists, and never move a directory into itself"
+means `mv` does most of its work in checks. And "all of its work or
+none of it" puts every check before the first change, in every
+operation.
+
+### Scope
+
+**Confirmed:**
+
+- One tree under `/`, of directories and files.
+- Absolute paths with `.`, `..`, repeated slashes, and a trailing
+  slash.
+- `mkdir` (with and without parents), `ls`, `write` (overwrite and
+  append), `read`, `mv` (rename and move), and `rm` (empty only, or
+  recursive).
+- A code and a reason for every refusal, and no change when a command
+  refuses.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- `ls` sorts names in byte order, so `B` comes before `a` and `10`
+  before `9`. A shell that sorts for people would choose differently.
+- A name may hold any byte except `/` and the zero byte, and may not be
+  empty, `.`, or `..`. There is no length limit.
+- `ls` of a file lists the file itself, as a shell does.
+
+**Out of scope:** a current directory and relative paths, permissions
+and owners, links, times, more than one thread, persistence, and the
+shell that parses command lines. Sizes, quotas, and search by name
+arrive as a change, in
+[Step 5 of the framework: Extensibility](#step-5-of-the-framework-extensibility).
+
+### Requirements
+
+**Functional requirements.**
+
+- **FR-1 Paths.** Every path is absolute. `.` stays, `..` goes to the
+  parent, and repeated or trailing slashes are ignored. `..` at the
+  root is refused, and a file has nothing below it, not even `.` or
+  `..`.
+- **FR-2 mkdir.** Creates an empty directory whose parent exists and
+  whose name is free. With parents, it creates every missing directory
+  on the way and accepts a directory that already exists.
+- **FR-3 ls.** Lists a directory's children sorted by name, marking
+  which are directories, or lists a file by itself.
+- **FR-4 write and read.** `write` creates a file, replaces its bytes,
+  or appends to them; its parent must exist. `read` returns a file's
+  bytes.
+- **FR-5 mv.** Renames or moves a file or a directory with everything
+  below it. It never replaces an existing entry, and never moves a
+  directory into itself or below itself. The root cannot be moved.
+- **FR-6 rm.** Removes a file or an empty directory, or, when asked, a
+  directory with everything below it. The root cannot be removed.
+- **FR-7 Refusals.** Every refusal has an error code and a reason in
+  words, and a refused command changes nothing.
+
+**Non-functional requirements.**
+
+- **NFR-1 Clear ownership.** Every node is owned by exactly one
+  directory (the root by the file system). Nothing leaks, and there are
+  no cycles of owners.
+- **NFR-2 All or nothing.** No command leaves a partial change, even if
+  memory runs out part way.
+- **NFR-3 A fixed order.** `ls` (and, in step 2, search) give the same
+  order every time.
+- **NFR-4 Not thread-safe, on purpose.** One thread uses the file
+  system at a time, and the documentation says so.
+- **NFR-5 Testable on its own.** The tree can be checked as a whole
+  (`consistent`), and a path's resolution can be seen step by step
+  (`trace`).
+
+FR-7 and NFR-2 together are the rule that shapes every function on
+this page: **check everything, then change**.
+
+### Use cases and acceptance criteria
+
+The tests are named after these criteria (`ac_1_1_…` is AC-1.1). See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+The tests start from a small tree: `/docs/a.txt` holding `alpha`,
+`/docs/notes/b.txt` holding `beta`, and an empty `/tmp`.
+
+**UC-1 Resolve a path.**
+
+- **AC-1.1** A path that is empty, does not start with `/`, or holds a
+  zero byte is refused (`invalid_path`).
+- **AC-1.2** Repeated and trailing slashes are ignored:
+  `//docs///a.txt` reads `alpha`.
+- **AC-1.3** `.` stays and `..` goes to the parent:
+  `/docs/./notes/../a.txt` reads `alpha`, and `ls /docs/..` lists
+  `docs/ tmp/`.
+- **AC-1.4** `..` above the root is refused (`invalid_path`), as in
+  `/..` and `/docs/../../docs/a.txt`.
+- **AC-1.5** A file has no parts below it: `/docs/a.txt/x`,
+  `/docs/a.txt/..`, and `/docs/a.txt/.` are refused
+  (`not_a_directory`). A missing name is reported first:
+  `/docs/missing/..` is `not_found`.
+- **AC-1.6** A name is not empty, not `.` or `..`, and holds neither
+  `/` nor a zero byte. `...` is a valid name.
+- **AC-1.7** A change must name its entry with a real name: `mkdir
+  /docs/..`, `write /docs/notes/..`, `rm /docs/notes/..`, and `mv` from
+  or to a path ending in `.` are refused, and the tree does not change.
+- **AC-1.8** `trace` shows each part read and where it led, or the
+  reason it stopped.
+
+**UC-2 Make a directory.**
+
+- **AC-2.1** `mkdir /docs` creates an empty directory.
+- **AC-2.2** A name that is taken, by a directory or a file, is refused
+  (`already_exists`), and so is `mkdir /`.
+- **AC-2.3** Without parents, a missing parent is refused (`not_found`,
+  "'x' does not exist in /"), and a file as the parent is
+  `not_a_directory`.
+- **AC-2.4** With parents, every missing directory is created, and `..`
+  works through the new ones.
+- **AC-2.5** With parents, a directory that exists is fine (even `/`),
+  and a file that exists is `already_exists`.
+- **AC-2.6** With parents, a refusal changes nothing, including when the
+  missing part of the path holds `.` or `..`.
+
+**UC-3 List.**
+
+- **AC-3.1** `ls` is sorted by name in byte order:
+  `10 9 B a a-c b c/`.
+- **AC-3.2** `ls` of a file lists that file; `ls` of an empty directory
+  lists nothing.
+- **AC-3.3** `ls` of a missing path is refused with a reason that names
+  the missing part and where it was looked for.
+
+**UC-4 Write and read.**
+
+- **AC-4.1** `write` creates a file, and `read` returns its bytes, also
+  for an empty file.
+- **AC-4.2** `write` replaces the bytes, and append adds to them.
+- **AC-4.3** Append to a missing file creates it.
+- **AC-4.4** `write` to a directory (or `/`) is `is_a_directory`; a
+  missing parent is `not_found`; a file as the parent is
+  `not_a_directory`. Nothing changes.
+- **AC-4.5** `read` of a directory is `is_a_directory`; of a missing
+  file, `not_found`.
+
+**UC-5 Move or rename.**
+
+- **AC-5.1** `mv` renames a file or a directory in place.
+- **AC-5.2** `mv` moves a directory with everything below it, and `..`
+  from it now leads to its new parent.
+- **AC-5.3** `mv` moves up and across the tree.
+- **AC-5.4** A directory into itself or below it is refused
+  (`into_itself`), however the path is written, and nothing changes.
+- **AC-5.5** `mv` never replaces: a file, a directory, the source
+  itself, or `/` as the destination is `already_exists`.
+- **AC-5.6** A missing source or destination directory, a file as the
+  destination's parent, the root as the source, and relative paths are
+  refused, and nothing changes.
+
+**UC-6 Remove.**
+
+- **AC-6.1** `rm` removes a file and an empty directory; the recursive
+  flag is fine on a file.
+- **AC-6.2** A directory that is not empty is refused (`not_empty`)
+  without the flag.
+- **AC-6.3** With the flag, everything below goes too.
+- **AC-6.4** The root (`/` or `//`) is `is_root`; a missing entry is
+  `not_found`.
+
+**UC-7 The whole tree.**
+
+- **AC-7.1** Every refusal has a code other than `none` and a reason
+  that is not empty; a command that worked has `none` and no reason.
+- **AC-7.2** After a mixed run of `mkdir`, `write`, `mv`, and `rm`, the
+  tree is consistent and holds exactly what it should.
+
+### Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 A tree of owners.** Every node except the root is owned by
+  exactly one `std::unique_ptr`, in its parent directory's map. The
+  root is a member of `FileSystem`. Kept by the types: a `unique_ptr`
+  cannot be copied, so a node cannot end up in two maps.
+- **INV-2 Parent pointers are right.** Every child's `parent` points at
+  the directory whose map holds it, and only the root's is `nullptr`.
+  Kept by `mkdir` and `write`, which build each node with its parent,
+  and by `mv`, which sets it. Checked by `consistent`.
+- **INV-3 Names are valid, and stored once.** Every key in every map is
+  a valid name, and a node does not store its own name. Kept by
+  `target` and `mkdir`, which check with `is_valid_name`.
+- **INV-4 No directory is inside itself.** Kept by the climb in `mv`.
+- **INV-5 A refusal changes nothing.** Kept by the order inside each
+  operation: every check, then the change. Tested by comparing a
+  snapshot of the whole tree before and after each refusal.
+
+## Step 2 of the framework: Entities and relationships
+
+The nouns from the answers: _file system, path, root, directory, file,
+name, bytes, parent, child, command, refusal, reason_. Filtered:
+
+- **File system** is the `FileSystem` class: it owns the root and
+  offers the commands.
+- **Directory** and **file** are the two kinds of **node**. Both have a
+  parent and live in a directory under a name, so they share one
+  `Node` type, and what differs (children or bytes) is a
+  `std::variant<File, Directory>`.
+- **Name** is the key under which a directory holds a child. It is not
+  stored in the node, so a rename changes one string in one place.
+- **Path** is a string that is split into names and walked; it is not
+  stored anywhere. **Root** is the one node with no parent.
+- **Bytes** are a `std::string` in a `File`.
+- **Command** is a member function of `FileSystem`. **Refusal** and
+  **reason** are a `Failure` (an `Error` code and a sentence) inside a
+  `Result`.
+
+<Diagram
+  id="fs-entities"
+  kind="flowchart"
+  caption="Entity sketch for step 1. Solid arrow: owns. Dashed arrow: knows without owning"
+  code={`flowchart TD
+  FS["FileSystem"] -->|"owns 1 (the root)"| N["Node"]
+  N -->|"owns 1 of"| F["File"]
+  N -->|"owns 1 of"| D["Directory"]
+  F -->|"owns 1"| B["bytes (std::string)"]
+  D -->|"owns 0..* by name"| N
+  N -.->|"knows 0..1 (its parent)"| N`}
+>
+There are five boxes. FileSystem owns one Node, the root. A Node owns
+exactly one of a File or a Directory. A File owns its bytes, a
+std::string. A Directory owns zero or more Nodes, each under a name. A
+Node knows zero or one other Node, its parent, without owning it: the
+root has no parent, and every other node's parent is the directory
+that owns it.
+</Diagram>
+
+Read the arrows as the rules of ownership. Every solid arrow points
+**down** the tree, so destroying a directory destroys everything below
+it. The only arrow that points **up** is dashed: a node knows its
+parent but does not keep it alive. That one choice is what makes the
+tree free of ownership cycles (NFR-1), and the first flawed design
+below shows what happens without it.
+
+## Step 3 of the framework: Class design
+
+The design below is step 1 of the example, the complete answer to FR-1
+… FR-7. Sizes, quotas, and search are added in
+[Step 5](#step-5-of-the-framework-extensibility).
+
+### What each class must remember
+
+| Requirement                           | Class        | What it must remember                                                                 |
+| ------------------------------------- | ------------ | ------------------------------------------------------------------------------------- |
+| FR-1 `..` goes to the parent          | `Node`       | `Node* parent`, the directory above it (`nullptr` for the root)                       |
+| FR-2, FR-3 directories and their names | `Directory`  | `Children children`, a `std::map` from name to `std::unique_ptr<Node>`, sorted by name |
+| FR-4 files hold bytes                 | `File`       | `std::string data`                                                                    |
+| a node is a file or a directory       | `Node`       | `std::variant<File, Directory> content`                                               |
+| one tree under `/`                    | `FileSystem` | `Node root_`, a member                                                                |
+| FR-7 a code and a reason              | `Failure`    | `Error error`, `std::string reason`                                                   |
+
+Notice what is **not** remembered. A node has no name field and no
+path field: its name is the key in its parent's map, and its path is
+found by climbing parent pointers. Each fact is stored once, so a
+rename or a move cannot leave two copies that disagree.
+
+### What each class must do
+
+| Need                                          | Member function                                                    |
+| --------------------------------------------- | ------------------------------------------------------------------ |
+| make a directory, with or without parents     | `Status FileSystem::mkdir(std::string_view, Parents)`              |
+| list a directory                              | `Result<std::vector<Entry>> FileSystem::ls(std::string_view) const` |
+| write or append bytes                         | `Status FileSystem::write(std::string_view, std::string_view, WriteMode)` |
+| read bytes                                    | `Result<std::string> FileSystem::read(std::string_view) const`     |
+| rename or move                                | `Status FileSystem::mv(std::string_view, std::string_view)`        |
+| remove                                        | `Status FileSystem::rm(std::string_view, Recursive)`               |
+| see how a path resolves (NFR-5)               | `std::vector<Step> FileSystem::trace(std::string_view) const`      |
+| check the whole tree (NFR-5)                  | `bool FileSystem::consistent() const`                              |
+| shared by all: follow a path through the tree | private `walk`                                                     |
+| shared by changes: the parent and the new name | private `target`                                                   |
+| say whether it worked, and why not           | `Result<T>::ok`, `error`, `reason`, `value`                        |
+
+Every command takes a `std::string_view`, so a caller can pass a string
+literal or a `std::string` without a copy, and gives back a `Result`.
+None of them throws for a refusal: a missing file is an ordinary
+answer in a file system, not an exceptional one. (An out-of-memory
+`std::bad_alloc` can still be thrown, and the design makes sure it
+leaves the tree unchanged.)
+
+### Class outlines
+
+<ClassOutline
+  id="fs-outline-step1"
+  caption="Class outlines for step 1. A minus sign marks a data member and a plus sign a member function; data members are private unless the outline says public"
+  code={`struct Node // one type for files and directories
+- Node* parent = nullptr; // public; non-owning; nullptr only for the root
+- std::variant<File, Directory> content; // public
+struct File
+- std::string data; // public; the bytes
+struct Directory
+- Children children; // public; std::map<std::string, std::unique_ptr<Node>, std::less<>>
+class FileSystem // cannot be copied or moved
+- Node root_; // a member: its children point back at it
++ Status mkdir(std::string_view path, Parents parents = Parents::must_exist);
++ Result<std::vector<Entry>> ls(std::string_view path) const;
++ Status write(std::string_view path, std::string_view data, WriteMode mode = WriteMode::overwrite);
++ Result<std::string> read(std::string_view path) const;
++ Status mv(std::string_view from, std::string_view to);
++ Status rm(std::string_view path, Recursive recursive = Recursive::no);
++ std::vector<Step> trace(std::string_view path) const;
++ bool consistent() const; // for tests
++ Result<Reached> walk(const std::vector<std::string>& parts, OnMissing missing, std::vector<Step>* trace) const; // private
++ Result<Target> target(std::vector<std::string> parts); // private
+class Result<T> // a value or the reason there is none
+- std::variant<T, Failure> outcome_;
++ bool ok() const noexcept;
++ Error error() const noexcept; // Error::none when it worked
++ std::string reason() const; // empty when it worked
++ const T& value() const&;
++ T value() &&; // a temporary hands its value over
+struct Failure
+- Error error; // public
+- std::string reason; // public
+enum class Error
+none
+invalid_path
+not_found
+not_a_directory
+is_a_directory
+already_exists
+not_empty
+into_itself
+is_root`}
+/>
+
+`Status` is `Result<Done>`, for commands that have nothing to return
+but success. `Entry` (a name and a `Kind`) is one line of `ls`, and
+`Step` (a part and where it led) is one line of `trace`.
+
+### The node
+
+<CodeFromExample example="case-studies/file-system" file="step-1/node.hpp" region="node" />
+
+Three decisions sit in this short header.
+
+**One node type with a variant, not a class hierarchy.** The comment
+gives the reasons; here they are side by side with the alternative.
+
+| Question                                  | One `Node` holding `std::variant<File, Directory>`          | Composite: a `Node` base with `File` and `Directory` derived  |
+| ----------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------- |
+| Add an operation (sizes, search)          | One more function that looks at the alternatives            | Often one more virtual function in every class                |
+| Add a kind of node (links, devices)       | Every function that looks at the alternatives must change   | One more derived class; existing classes stay as they are     |
+| Ask "is this a directory?"                | `std::get_if<Directory>`, checked, no cast                  | A virtual query or a `dynamic_cast`                           |
+| Behaviour shared by both kinds            | Little here: most commands want one kind or the other       | Shines when every kind answers the same few questions         |
+| Where a node's parent lives               | Once, in `Node`                                             | Once, in the base class                                       |
+| Memory                                    | One allocation per node, sized for the larger alternative   | One allocation per node, sized for its own class              |
+
+This problem has a fixed, short list of kinds and a growing list of
+operations, which is the case a variant handles well. The team said
+"no links, devices, or special files". If that answer were "yes, and
+more later", each new kind would touch every function that switches
+on the variant, and Composite, with each kind's behaviour kept in its
+own class, would be the better fit. The
+[Composite](/patterns/composite/) page builds exactly that version,
+and also shows a value tree with `std::variant`, so the two can be
+compared.
+
+**Children in a sorted `std::map` of `std::unique_ptr`.** The map keeps
+names sorted, so `ls` is in a fixed order (NFR-3) with no sorting step.
+The `unique_ptr` makes the directory the one owner of each child
+(INV-1). And because each child lives on the heap, its address does
+not change when the map rebalances, or when `mv` hands it to another
+map, so the parent pointers held by **its** children stay valid.
+
+**A plain `Node*` back to the parent.** It is non-owning: a child
+never keeps its parent alive. It is `nullptr` only for the root, which
+is how `walk` knows that `..` at the root has nowhere to go. A raw
+pointer is right here because the parent always outlives the child (it
+owns it); the cost is that every operation that moves a node must set
+it, and only `mv` does.
+
+<Callout kind="bad-solution" title="Children by shared_ptr, and the parent by shared_ptr too">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: shared ownership in both directions.
+struct SharedNode {
+    // The parent is held by shared_ptr, so a child keeps its parent alive.
+    std::shared_ptr<SharedNode> parent;
+    // The children are held by shared_ptr, so a parent keeps its children alive.
+    std::map<std::string, std::shared_ptr<SharedNode>> children;
+};
+
+void make_and_forget() {
+    auto docs = std::make_shared<SharedNode>();   // docs: 1 owner (this variable)
+    auto notes = std::make_shared<SharedNode>();  // notes: 1 owner (this variable)
+    notes->parent = docs;                         // docs: 2 owners
+    docs->children.emplace("notes", notes);      // notes: 2 owners
+    // Leaving the function drops the two local owners. Each node still has
+    // one owner, the other node, so neither count reaches zero and neither
+    // node is ever destroyed. The memory leaks, and so does everything below.
+}
+```
+
+Each node keeps the other alive, so the pair is never freed: a cycle
+of owners. `rm` would remove `notes` from the map and still leak it if
+anything below pointed up at it. It also says the wrong thing about
+the design: a parent does not need its children to keep it alive.
+
+</Callout>
+
+<Callout kind="good-solution" title="Own downwards, point upwards">
+
+Each directory owns its children with `std::unique_ptr`, and each node
+points to its parent with a plain `Node*` that owns nothing. Destroying
+a directory destroys its map, which destroys each `unique_ptr`, which
+destroys each child, all the way down. If some code really needed
+shared ownership from outside (an open file handle that keeps a node
+alive after `rm`, say), the upward link would be a
+<GlossaryTerm id="weak-ptr">`std::weak_ptr`</GlossaryTerm>, never a
+`std::shared_ptr`. Nothing in this design needs that.
+
+</Callout>
+
+### Errors and results
+
+<CodeFromExample example="case-studies/file-system" file="step-1/result.hpp" region="error" />
+
+<CodeFromExample example="case-studies/file-system" file="step-1/result.hpp" region="result" />
+
+<Walkthrough title="Result and its three value() overloads">
+
+1. **One of two things.** A `Result<std::string>` holds a
+   `std::variant<std::string, Failure>`: either the bytes that `read`
+   found, or the reason it did not. `ok()` asks which one is there.
+2. **Two ways to read a refusal.** `error()` gives the code (a test or
+   a shell can `switch` on it), and `reason()` the sentence for a
+   person. Both are safe to call on a success: they give
+   `Error::none` and an empty string.
+3. **Why `value()` has three versions.** The `&`, `const&`, and `&&`
+   after the parentheses choose a version by what the `Result` is.
+   For a named `Result`, the first two lend a reference to the value
+   inside. For a temporary, such as the one `fs.read("/a.txt")` returns
+   when it is used straight away, `&&` is chosen, and it **moves** the
+   value out and returns it by value.
+4. **What that prevents.** Without the `&&` version,
+   `const std::string& text = fs.read("/a.txt").value();` would bind
+   `text` to a string inside a temporary that is destroyed at the end of
+   the line, leaving a
+   <GlossaryTerm id="dangling-reference">dangling reference</GlossaryTerm>.
+   With it, `value()` returns a `std::string` by value, and binding a
+   `const&` to that returned temporary extends its life to match
+   `text`. The same idea is why `reason()` returns a copy.
+5. **`[[nodiscard]]` on the class.** Every function that returns a
+   `Result` is then `[[nodiscard]]` by itself: writing `fs.rm("/x");`
+   and ignoring the answer makes the compiler warn, which is how
+   refusals usually get lost.
+
+</Walkthrough>
+
+C++23 adds `std::expected`, which does the same job; the examples on
+this site use C++20, so this small stand-in is built on `std::variant`.
+See [Errors and contracts](/cpp/errors-and-contracts/) for when to
+return an error and when to throw.
+
+### The file system
+
+<CodeFromExample example="case-studies/file-system" file="step-1/file_system.hpp" region="file-system" />
+
+The class comment states the rule that every function below keeps:
+check, build, then change. The other note is easy to miss. The root is
+a **member**, not a heap node, so every child of the root points at
+memory inside the `FileSystem` object. Copying or moving the object
+would leave those pointers aimed at the old object, so both are
+deleted. A caller that needs a movable file system can hold it in a
+`std::unique_ptr<FileSystem>`.
+
+## Step 4 of the framework: Implementation
+
+Every command has the same shape, and it is worth seeing once before
+the details:
+
+1. Split the path into names (`split_path`). A bad path stops here.
+2. Walk the tree to the directory the command works in (`walk`, or
+   `target` for a change). A missing or wrong node stops here.
+3. Check every other rule of the command (a name is free, a directory
+   is empty, a directory is not moving into itself).
+4. Build anything that needs memory (a new node, a new name).
+5. Change the tree, with steps that cannot fail.
+
+A refusal can happen in steps 1 to 4, and none of them has changed the
+tree. That is the whole of FR-7 and NFR-2.
+
+### Splitting a path
+
+<CodeFromExample example="case-studies/file-system" file="step-1/path.hpp" region="path" />
+
+`split_path` only cuts text. It refuses what is wrong without looking
+at the tree (an empty path, a relative path, a zero byte), drops the
+empty parts that `//` and a trailing `/` make, and keeps `.` and `..`
+as parts. It cannot do more, because what `..` means depends on the
+tree: `/docs/..` is the root only if `/docs` exists and is a
+directory.
+
+### Walking the tree
+
+<CodeFromExample example="case-studies/file-system" file="step-1/file_system.cpp" region="walk" />
+
+<Walkthrough title="FileSystem::walk on the demo's path">
+
+The step 1 demo has made `/docs`, `/docs/notes/2026`, and the file
+`/docs/plan.txt`, and then asks for the trace of
+`/docs//notes/./2026/../../plan.txt`. `split_path` drops the empty part
+between `//`, so `walk` gets seven parts. `at` starts at the root.
+
+| `i` | Part       | `at` before        | Rule used                   | `at` after         |
+| --- | ---------- | ------------------ | --------------------------- | ------------------ |
+| 0   | `docs`     | `/`                | 4: a child's name           | `/docs`            |
+| 1   | `notes`    | `/docs`            | 4: a child's name           | `/docs/notes`      |
+| 2   | `.`        | `/docs/notes`      | 2: stay                     | `/docs/notes`      |
+| 3   | `2026`     | `/docs/notes`      | 4: a child's name           | `/docs/notes/2026` |
+| 4   | `..`       | `/docs/notes/2026` | 3: go to `parent`           | `/docs/notes`      |
+| 5   | `..`       | `/docs/notes`      | 3: go to `parent`           | `/docs`            |
+| 6   | `plan.txt` | `/docs`            | 4: a child's name           | `/docs/plan.txt`   |
+
+1. **Rule 1 runs first, every time.** At the top of each pass,
+   `std::get_if<Directory>` checks that the node reached so far is a
+   directory. Here every `at before` is one. The last node reached is
+   a file, which is fine: rule 1 only applies when there is another
+   part to read.
+2. **`.` and `..` are rules, not names.** They are never looked up in
+   the map, so a file called `..` cannot exist (and `is_valid_name`
+   refuses to make one).
+3. **`..` uses the parent pointer.** Passes 4 and 5 follow
+   `at->parent`. That pointer is why a `Node` has one.
+4. **The trace line** is added after each part, with `path_of(*at)`,
+   which climbs the parent pointers to spell out the path. That climb
+   costs time, so it only happens when a trace was asked for, or when a
+   refusal needs to name the place where it stopped.
+5. **The result** is `Reached{node, 7}`: the node, and that all seven
+   parts were used.
+
+The second trace in the demo, `/docs/../..`, goes `/` to `/docs`, then
+`..` back to `/`, and then meets `..` at the root: `at->parent` is
+`nullptr`, so `refuse` adds the error line to the trace and returns
+`invalid_path`.
+
+</Walkthrough>
+
+<Diagram
+  id="fs-path-trace"
+  kind="flowchart"
+  caption="Resolving /docs//notes/./2026/../../plan.txt, one part at a time (from the step 1 demo's output)"
+  code={`flowchart TD
+  S0["/"] -->|"docs"| S1["/docs"]
+  S1 -->|"notes"| S2["/docs/notes"]
+  S2 -->|"."| S3["/docs/notes (stays)"]
+  S3 -->|"2026"| S4["/docs/notes/2026"]
+  S4 -->|".. (parent)"| S5["/docs/notes"]
+  S5 -->|".. (parent)"| S6["/docs"]
+  S6 -->|"plan.txt"| S7["/docs/plan.txt (a file)"]`}
+>
+The walk starts at the root. Reading docs leads to /docs, and notes to
+/docs/notes. The dot stays at /docs/notes. Reading 2026 leads to
+/docs/notes/2026. The first dot-dot follows the parent pointer back to
+/docs/notes, and the second to /docs. Reading plan.txt leads to the
+file /docs/plan.txt, where the walk ends because there are no more
+parts. The empty part between the two slashes after docs was dropped
+by split_path before the walk began.
+</Diagram>
+
+The demo prints the same steps, from `fs.trace`:
+
+| Path                                   | Trace printed by the step 1 demo                                                                                   |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `/docs//notes/./2026/../../plan.txt`   | `/`, `docs` to `/docs`, `notes` to `/docs/notes`, `.` to `/docs/notes`, `2026` to `/docs/notes/2026`, `..` to `/docs/notes`, `..` to `/docs`, `plan.txt` to `/docs/plan.txt` |
+| `/docs/../..`                          | `/`, `docs` to `/docs`, `..` to `/`, `..` to "error: '..' at / would go above the root, which has no parent"       |
+
+The tests add three more cases to the trace (AC-1.8): a missing name
+(`/docs/nope/x` stops at `nope` with "'nope' does not exist in
+/docs"), `..` below a file (`/docs/a.txt/..` stops with "/docs/a.txt
+is a file, so it has no '..'"), and a relative path, which stops in
+`split_path` before the walk.
+
+<Callout kind="bad-solution" title="Resolve .. by cutting text">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: treats ".." as "cut the last name off the text", without the tree.
+std::string normalise(std::string_view path) {
+    std::vector<std::string> kept;  // the names still in the path
+    // value() on the temporary Result moves the parts out; it throws
+    // std::bad_variant_access if split_path refused the path.
+    for (const std::string& part : split_path(path).value()) {
+        if (part == ".") continue;  // "." changes nothing
+        if (part == "..") {
+            // Drop the last name kept. At the top there is nothing to drop,
+            // so "/.." quietly becomes "/": the refusal the team asked for is lost.
+            if (!kept.empty()) kept.pop_back();
+            continue;
+        }
+        kept.push_back(part);
+    }
+    std::string out;
+    for (const std::string& name : kept) out += "/" + name;  // glue the names back together
+    return out.empty() ? "/" : out;
+}
+```
+
+Read against paths like those in the tests, it is wrong three ways. `/docs/a.txt/..`
+becomes `/docs`, so a path that goes **through a file** is accepted.
+`/nope/../docs/a.txt` becomes `/docs/a.txt`, so a name that **does not
+exist** is skipped over. And `/..` becomes `/` with no word to the
+user. Each case is a rule from the clarifying answers that the text
+alone cannot see. With links (out of scope here), it would also give
+a different directory from the one the tree reaches.
+
+</Callout>
+
+<Callout kind="good-solution" title="Walk the tree, one part at a time">
+
+`walk` reads `..` by following the parent pointer of the node it is
+at, after checking that the node is a directory. Every rule (a file
+has nothing below it, a name must exist, the root has no parent) is
+checked at the place in the tree where it applies, and the refusal can
+say where that was.
+
+</Callout>
+
+### The last part: target
+
+<CodeFromExample example="case-studies/file-system" file="step-1/file_system.cpp" region="target" />
+
+Every command that changes the tree (`mkdir`, `write`, `mv`, `rm`)
+needs two things: the directory that holds the entry, and the entry's
+name. `target` cuts the last part off and walks to the rest. The last
+part must be a **real name**: `mkdir /docs/..` would otherwise mean
+"make the root", and `rm /docs/notes/..` would mean "remove `/docs`",
+which nobody typing it would expect (AC-1.7). Paths that only **read**
+(`ls`, `read`) may end in `.` or `..`, because they never need a name.
+
+The name is returned as a `std::string` that `target` built, for a
+reason that only shows up in `mv`: building a string can need memory,
+and `mv` wants every allocation done before its first change.
+
+### mkdir and mkdir -p
+
+<CodeFromExample example="case-studies/file-system" file="step-1/file_system.cpp" region="mkdir" />
+
+Without parents, `mkdir` is check, build, insert. With parents, the
+idea is the same but the build is longer.
+
+<Walkthrough title="mkdir -p /docs/notes/2026 in the step 1 demo">
+
+The tree holds only `/docs`, which the demo made a line earlier.
+
+1. **Walk as far as the tree goes.** `walk` with `OnMissing::stop`
+   finds `docs`, then does not find `notes`, and returns
+   `Reached{/docs, 1}`: it stopped at `/docs` after using one part.
+2. **Everything from `used` on is new.** `all[1]` is `notes` and
+   `all[2]` is `2026`. Both must be plain names: a directory that does
+   not exist yet has no `.` or `..` inside it, so `mkdir -p
+   /new/./y` is refused (AC-2.6), before anything is built.
+3. **Build the chain off the tree.** `top` is a new directory `notes`
+   whose parent pointer already names `/docs`. The loop makes `2026`
+   with `bottom` (`notes`) as its parent, and puts it in `notes`'s
+   map. Nothing in the tree has changed: the chain hangs from `top`, a
+   local `std::unique_ptr`.
+
+   | Variable | Points at                 | In the tree? |
+   | -------- | ------------------------- | ------------ |
+   | `parent` | `/docs`                   | yes          |
+   | `top`    | the new `notes`           | not yet      |
+   | `bottom` | the new `2026`, in `notes` | not yet     |
+
+4. **Commit with one insertion.** `emplace("notes", std::move(top))`
+   links the whole chain into `/docs`. If it throws (out of memory),
+   the map is unchanged and `top` still frees the chain; if it works,
+   the chain is in the tree. There is no moment at which `/docs/notes`
+   exists without `2026`.
+5. **`Node* next = child.get()`** is read before `std::move(child)`,
+   because after the move `child` is empty. The node itself has not
+   moved: only who owns it has.
+
+</Walkthrough>
+
+The flag changes one more rule. With parents, a directory that already
+exists is fine (`mkdir -p /docs` twice does nothing the second time),
+but a **file** at the full path is still `already_exists` (AC-2.5).
+
+### write and read
+
+<CodeFromExample example="case-studies/file-system" file="step-1/file_system.cpp" region="write" />
+
+A new file is built whole, bytes and all, and then inserted. An
+existing file is changed by one `std::string` call, and the standard
+library promises that `assign` and `append` leave the string as it was
+if they throw. So both paths are all or nothing without any extra
+code. `read` is `locate` and then a `std::get_if<File>`: a directory is
+`is_a_directory`, and the bytes are returned as a copy, which the
+caller then owns.
+
+### mv
+
+<CodeFromExample example="case-studies/file-system" file="step-1/file_system.cpp" region="mv" />
+
+<Walkthrough title="FileSystem::mv in the step 1 demo">
+
+**`mv /docs/notes /archive`.** The tree is `/docs` (holding `notes`
+and `plan.txt`) and `/docs/notes/2026`.
+
+1. Both paths split. Neither is the root.
+2. `target` on the source gives `/docs` and `notes`. The entry exists;
+   `node` is the `notes` node.
+3. `target` on the destination gives `/` and `archive`. The root has
+   no `archive`, so the name is free.
+4. **The climb.** `up` starts at the new parent, `/`. It is not
+   `notes`, and its parent is `nullptr`, so the climb ends: `notes` is
+   not moving into itself.
+5. **Commit.** `extract` unlinks the map entry and hands it over as a
+   node handle; the `Node` object does not move in memory.
+   `handle.key()` is renamed to `archive` (moving the string that
+   `target` built, so no allocation), `node->parent` is set to the
+   root, and `insert` puts the handle into the root's map. Inserting a
+   node handle reuses its memory, so it cannot run out of memory. The
+   child `2026` still points at the same `notes` node, now called
+   `archive`, so its parent pointer is right without being touched.
+
+**`mv /archive /archive/2026/old`.** The source is `archive` in `/`.
+The destination's directory is `/archive/2026`, and `old` is free
+there. The climb starts at `/archive/2026`, which is not the source,
+then goes to `/archive`, which **is** the source: refused with
+`into_itself`. Had it gone ahead, `archive` would own `2026`, which
+would own `archive`: a cycle of owners that nothing could reach or
+free.
+
+**`mv /docs/plan.txt /archive`.** The root already has `archive`, so
+`already_exists`. The shell's `mv` would put `plan.txt` inside the
+directory; this one never replaces and never guesses (AC-5.5).
+
+</Walkthrough>
+
+The order of checks is part of the design. "The destination exists" is
+checked before "into itself", so `mv /docs /docs` is `already_exists`:
+the destination exists, because it is the source. And for a file, the
+climb can never meet the source, because a file is never anyone's
+parent.
+
+<Callout kind="bad-solution" title="Take the node out first, then try to put it in">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: removes the source before it knows the move can finish.
+Status mv_remove_first(Children& from_children, const std::string& from_name,
+                       Node& to_parent, const std::string& to_name) {
+    auto entry = from_children.find(from_name);
+    if (entry == from_children.end()) return Failure{Error::not_found, from_name + " is missing"};
+    std::unique_ptr<Node> node = std::move(entry->second);  // take ownership out of the map
+    from_children.erase(entry);                             // the old name is gone now
+    Children& to_children = std::get<Directory>(to_parent.content).children;
+    // try_emplace inserts only if the name is free. It can also throw
+    // std::bad_alloc while making the new map entry.
+    auto [where, inserted] = to_children.try_emplace(to_name, std::move(node));
+    if (!inserted) {
+        // The mistake: when the name is taken, try_emplace leaves its
+        // arguments alone, so `node` still owns the source, and returning
+        // destroys it, with everything below it.
+        return Failure{Error::already_exists, to_name + " already exists"};
+    }
+    where->second->parent = &to_parent;  // the back pointer, at least, is set
+    return Done{};
+}
+```
+
+A refused move **deletes** the source: `mv /docs/a.txt /tmp/a.txt` with
+`/tmp/a.txt` already there would lose `/docs/a.txt`. Out of memory in
+`try_emplace` does the same. And with no climb, `mv /docs
+/docs/notes/x` would put `docs` inside its own child after it had
+already left the root: a cycle of owners with nothing outside it, so
+the whole subtree leaks.
+
+</Callout>
+
+<Callout kind="bad-solution" title="Relink the node and forget its parent pointer">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the commit step of mv without its back pointer.
+auto handle = from_children.extract(entry);  // unlink from the old directory
+handle.key() = std::move(to_name);           // the new name
+to_children.insert(std::move(handle));       // link into the new directory
+// Missing: node->parent = to_parent;
+// The node now lives in the new directory but still points at the old one.
+```
+
+After `mv /docs/notes /tmp/kept`, `ls /tmp/kept/..` would list `/docs`
+instead of `/tmp`, and error messages built by `path_of` would come out
+wrong: `name_of` looks for the node in `/docs`, does not find it, and
+gives an empty name, so `/tmp/kept` is spelled `/docs/`. Worse, after `rm -r /docs` the pointer would aim at freed
+memory, and the next `..` from `/tmp/kept` would be undefined
+behaviour. Test AC-5.2 checks `..` from a moved directory, and
+`consistent` (INV-2) checks every parent pointer after a move.
+
+</Callout>
+
+<Callout kind="good-solution" title="Check everything, then extract and insert">
+
+The example's `mv` does every check first, builds the new name in
+`target`, and then commits with four steps that cannot fail:
+`extract`, a rename of the handle's key by moving a string, setting the
+parent pointer, and `insert` of the node handle. There is no point at
+which the node is in neither directory and could be lost.
+
+</Callout>
+
+### rm
+
+<CodeFromExample example="case-studies/file-system" file="step-1/file_system.cpp" region="rm" />
+
+The rules of `rm`, in the order the code checks them:
+
+1. The path must split, and `rm /` (or `rm //`, which splits to the
+   same nothing) is `is_root`.
+2. The last part must be a real name, and its directory must exist
+   (`target`).
+3. The entry must exist (`not_found`).
+4. A directory with children needs `Recursive::yes` (`not_empty`). The
+   flag on a file or an empty directory is harmless.
+5. Then one `erase`. Destroying the entry's `unique_ptr` destroys the
+   node, and its map destroys its children, all the way down. There is
+   no loop that deletes nodes one by one, and no node can be missed.
+
+That last point has a cost the node header admits: each level of the
+tree is destroyed inside the destructor of the level above, so tearing
+down a very deep tree recurses once per level. The step 2 tests build a tree 300 levels
+deep and destroy it without trouble; a tree thousands of levels deep could overflow
+the stack. A production version would limit the depth, or take the
+tree apart with a loop.
+
+### Where each rule lives
+
+| Rule                                                 | Where it lives                                         |
+| ---------------------------------------------------- | ------------------------------------------------------ |
+| A path is absolute; `//` and a trailing `/` are ignored | `split_path`                                         |
+| `.` stays, `..` goes up, `..` at the root is refused | `walk`, rules 2 and 3                                  |
+| A file has nothing below it                          | `walk`, rule 1                                         |
+| A change names a real entry                          | `target`, with `is_valid_name`                         |
+| A name is stored once                                | the map key; `Node` has no name                        |
+| Each node has one owner; no cycles                   | `std::unique_ptr` in `Children`; the `Node*` parent     |
+| Parent pointers are right                            | the `Node{parent, …}` built in `mkdir` and `write`; `mv` |
+| `mv` never replaces, never into itself               | `mv`'s `contains` check and climb                      |
+| A refusal changes nothing                            | the check, build, change order in every command        |
+| `ls` has a fixed order                               | `std::map`'s sorted keys                               |
+
+### Verification trace
+
+Take the step 1 demo from the top, and follow the tree. Each line is
+from the demo's expected output; the tree is what the code leaves
+after it.
+
+| Command                                         | Answer                                                                  | Tree afterwards                                     |
+| ----------------------------------------------- | ----------------------------------------------------------------------- | --------------------------------------------------- |
+| `mkdir /docs`                                   | ok                                                                      | `/docs`                                             |
+| `mkdir -p /docs/notes/2026`                     | ok                                                                      | `/docs/notes/2026`                                  |
+| `mkdir /work/src`                               | refused (not found): 'work' does not exist in /                         | unchanged                                           |
+| `echo plan > /docs/plan.txt`                    | ok                                                                      | adds `/docs/plan.txt` = `plan`                      |
+| `echo ', v2' >> /docs/plan.txt`                 | ok                                                                      | `/docs/plan.txt` = `plan, v2`                       |
+| `cat /docs/plan.txt`                            | `plan, v2`                                                              | unchanged                                           |
+| `ls /docs`                                      | `notes/`, `plan.txt`                                                    | unchanged                                           |
+| `mv /docs/notes /archive`                       | ok                                                                      | `/archive/2026`, `/docs/plan.txt`                   |
+| `mv /archive /archive/2026/old`                 | refused (into itself)                                                   | unchanged                                           |
+| `mv /docs/plan.txt /archive`                    | refused (already exists)                                                | unchanged                                           |
+| `ls /`                                          | `archive/`, `docs/`                                                     | unchanged                                           |
+| `rm /archive`                                   | refused (not empty)                                                     | unchanged                                           |
+| `rm -r /archive`                                | ok                                                                      | `/docs/plan.txt`                                    |
+| `cat /docs`                                     | refused (is a directory)                                                | unchanged                                           |
+| `ls /`                                          | `docs/`                                                                 | unchanged                                           |
+
+Three lines carry the design. `mkdir /work/src` is refused without
+parents, and `/work` does not appear later in `ls /`: the refusal left
+nothing behind. After `mv /docs/notes /archive`, the moved directory
+still holds `2026`, and the climb in the next `mv` finds `/archive`
+above `/archive/2026` through the parent pointer that `mv` set. And
+`rm -r /archive` removes `2026` with it in one `erase`.
+
+### Building it step by step
+
+The example has two steps, each a complete program with its own tests
+and demo:
+
+- **Step 1** is the design above.
+- **Step 2** is the change: sizes, quotas, and search. See
+  [Step 5](#step-5-of-the-framework-extensibility).
+
+Inside step 1, the order is worth copying. `split_path` and its tests
+came first, because they need no tree. Then `walk` and `trace`, so that
+every later bug in a path could be seen part by part. Then `mkdir`,
+`write`, and `read`, which build a tree for the other tests. Then `rm`,
+and `mv` last, because it has the most checks and depends on the
+parent pointers being right everywhere else.
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/file-system" file="step-1/main.cpp" />
+
+<ExampleOutput example="case-studies/file-system" file="step-1/expected_output.txt" />
+
+### Tests
+
+The tests are named after the acceptance criteria. Four helpers make
+them short: `names` lists a directory as one string, `snapshot` prints
+the whole tree with every file's bytes, `traced` prints a trace, and
+`build` makes the small tree that most tests start from.
+
+<CodeFromExample example="case-studies/file-system" file="step-1/tests/test_step1.cpp" region="test-helpers" />
+
+`snapshot` is the strongest check in the file. A test takes a snapshot,
+makes a series of commands that must all be refused, and takes another.
+If the two strings are equal, no refusal changed anything, which is how
+FR-7 and INV-5 are tested without writing one check per node.
+
+<CodeFromExample example="case-studies/file-system" file="step-1/tests/test_step1.cpp" region="path-tests" />
+
+<CodeFromExample example="case-studies/file-system" file="step-1/tests/test_step1.cpp" region="mv-tests" />
+
+The `mv` tests check three things after each move: the names where the
+node went and where it left, the bytes of a file below it, and `..`
+from the moved directory (through `names` and `traced`), which only
+works if the parent pointer was set. Most end with `consistent()`,
+which walks the whole tree and checks every parent pointer and name
+(INV-2, INV-3).
+
+What the tests do not cover: no test makes memory run out, so the
+claim that an out-of-memory error leaves the tree unchanged (NFR-2)
+rests on reading the code and the standard library's guarantees, not
+on a run. The agent that wrote the example reported a mutation check
+of both steps, 24 of 25 mutants made a test fail, and the survivor
+was a change inside `consistent()`, which only the tests use; that
+check was not rerun for this page.
+
+The six flawed sketches on this page were compiled syntax-only with
+g++ 11.4 and clang++ 14 (`-std=c++20 -Wall -Wextra`, against the step 1
+or step 2 headers, the bare commit fragment wrapped in a function), with
+no errors or warnings. They were not run: what each one gets wrong comes
+from reading the code.
+
+## Step 5 of the framework: Extensibility
+
+The last step takes a change to the requirements and shows which parts
+of the design move and which stay.
+
+### The change request
+
+> "Two things. People keep filling the sandbox, so we need to see how
+> big a directory is and put a limit on some of them, say 16 bytes for
+> a test folder. Nothing may ever go over a limit, however it gets
+> there. And people want `find`: give a starting directory and a name
+> pattern like `*.txt`, and get every match below it, in an order that
+> does not change from one run to the next."
+
+Clarified with the team:
+
+| Question                                                  | Answer                                                                 | What it changes                                                              |
+| --------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| What is a directory's size?                               | The bytes of every file anywhere below it. A directory itself is free. | `mkdir` never changes a size.                                                |
+| Does a limit on `/docs` count files in `/docs/notes`?     | Yes, everything below.                                                 | A write must check every directory from its parent up to the root.           |
+| May a limit be set lower than what is already there?      | No: refuse it.                                                         | "No directory is over its limit" is true at every moment.                    |
+| Does a move count against the limit?                      | Yes, if the bytes come from outside the limited directory.             | `mv` checks the destination, but only where totals grow.                     |
+| What patterns?                                            | `*` for any run of characters, `?` for one. Whole names, case matters. | A small matcher, no regular expressions.                                     |
+| Which order for `find`?                                   | A directory, then what is in it, then its next sibling, in name order. | Depth first, children in map order.                                          |
+
+### Use cases for the change
+
+UC-1 … UC-7 and their tests stay as they are, and run again in step 2
+(the step 2 test file repeats them).
+
+**UC-8 Sizes.**
+
+- **AC-8.1** A file's size is its byte count; a directory's is the sum
+  of the files below it (`/docs` is 9 for `alpha` and `beta`), and an
+  empty directory is 0. New directories add nothing.
+- **AC-8.2** `write` and append keep every total right, both when a
+  file grows and when it shrinks.
+- **AC-8.3** `mv` carries the bytes to the new place; a rename changes
+  no total.
+- **AC-8.4** `rm` takes the bytes away.
+- **AC-8.5** `ls` shows each entry's size.
+
+**UC-9 Quotas.**
+
+- **AC-9.1** A quota goes on a directory (a file is `not_a_directory`)
+  that holds no more than the quota; a quota exactly at the total is
+  fine.
+- **AC-9.2** A write, overwrite, or append that would go over is
+  refused (`quota_exceeded`) and changes nothing; up to the quota
+  exactly is fine.
+- **AC-9.3** Every quota on the way to the root counts, and the refusal
+  names the lowest directory that would go over.
+- **AC-9.4** Shrinking, or staying the same size, is always allowed,
+  even in a full directory.
+- **AC-9.5** A quota of 0 allows only empty files, and removing the
+  quota lifts the limit.
+- **AC-9.6** `mv` checks the quotas at the destination, and a refused
+  `mv` changes nothing.
+- **AC-9.7** `mv` inside a full directory is allowed, because its total
+  does not change; a quota below the shared directory still counts.
+
+**UC-10 Search by name.**
+
+- **AC-10.1** The order is depth first, a directory before its
+  contents, children in name order, and the same on every run.
+- **AC-10.2** Patterns match files and directories.
+- **AC-10.3** Only what is below the start is searched, never the start
+  itself.
+- **AC-10.4** An empty pattern or one holding `/` is
+  `invalid_pattern`; a file as the start is `not_a_directory`.
+- **AC-10.5** Search sees moves and removals.
+- **AC-10.6** Search reaches the bottom of a tree 300 levels deep.
+
+**UC-11 Patterns.**
+
+- **AC-11.1** A pattern matches the whole name: `*` matches any run,
+  including none; `?` exactly one character; anything else itself. A
+  `*` in the pattern is a wildcard even where the name holds a real
+  `*`.
+
+The new invariants:
+
+- **INV-6 The cached sizes are right.** Every directory's `bytes`
+  equals the sum of the files below it. Kept by `add_bytes` and
+  `remove_bytes`, called by `write`, `mv`, and `rm` after their change.
+  Checked by `consistent`.
+- **INV-7 No directory is over its quota.** Kept by `set_quota`, which
+  refuses a quota below the total, and by `check_room`, called before
+  every change that adds bytes. Checked by `consistent`.
+
+### What moved
+
+| File                | Change                                                                                         |
+| ------------------- | ---------------------------------------------------------------------------------------------- |
+| `node.hpp`          | `Directory` gains `bytes` and `quota`                                                          |
+| `result.hpp`        | two new codes, `quota_exceeded` and `invalid_pattern`                                          |
+| `file_system.hpp`   | `Entry` gains `size`; new `size`, `set_quota`, `search`                                        |
+| `file_system.cpp`   | `check_room`, `add_bytes`, `remove_bytes`; a check and an update in `write`, `mv`, `rm`; `search`; a second pass in `consistent` |
+| `pattern.hpp`, `.cpp` | new: `matches`                                                                               |
+
+`split_path`, `walk`, `target`, `mkdir`, `read`, and the `Result` type
+did not change. The path and ownership design carried the change
+without a single edit, which is a fair test of it.
+
+<ClassOutline
+  id="fs-outline-step2"
+  caption="What step 2 adds. Directory and FileSystem show only the new members; the namespace box lists the helpers in file_system.cpp and pattern.hpp"
+  code={`struct Directory
+- Children children; // public, as in step 1
+- std::size_t bytes = 0; // public; cached: all file bytes below
+- std::optional<std::size_t> quota; // public; empty means no limit
+class FileSystem
++ Result<std::size_t> size(std::string_view path) const;
++ Status set_quota(std::string_view path, std::optional<std::size_t> limit);
++ Result<std::vector<std::string>> search(std::string_view start, std::string_view pattern) const;
+struct Entry
+- std::string name; // public
+- Kind kind; // public
+- std::size_t size; // public; new in step 2
+namespace memfs
++ Status check_room(const Node& dir, std::size_t extra, const Node* stop = nullptr); // file_system.cpp
++ void add_bytes(Node& dir, std::size_t amount) noexcept; // file_system.cpp
++ void remove_bytes(Node& dir, std::size_t amount) noexcept; // file_system.cpp
++ bool matches(std::string_view name, std::string_view pattern) noexcept; // pattern.hpp`}
+/>
+
+### Sizes, cached
+
+<CodeFromExample example="case-studies/file-system" file="step-2/node.hpp" region="directory-size" />
+
+There are two ways to know a directory's size: add up its files when
+asked, or keep a running total and update it on every change.
+
+<Callout kind="bad-solution" title="Add up the files on every ls">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed for speed: visits every node below `node` each time it is asked.
+std::size_t size_by_walking(const Node& node) {
+    if (const auto* file = std::get_if<File>(&node.content)) return file->data.size();
+    std::size_t total = 0;
+    // Structured binding: each map element is a (name, child) pair.
+    for (const auto& [name, child] : std::get<Directory>(node.content).children) {
+        total += size_by_walking(*child);  // the whole subtree, one call per level
+    }
+    return total;
+}
+```
+
+It is always right, and it is the simplest code. The trouble is how
+often it runs. `ls /` asks for the size of every child, so it visits
+the whole tree. A write to a file 10 levels deep must check the quota
+of 10 directories, and with this function each check visits that
+directory's whole subtree, so one small write can read most of the
+tree many times over. It also recurses once per level. If sizes were
+asked for rarely, and the tree were small, this would be the right
+choice.
+
+</Callout>
+
+<Callout kind="good-solution" title="A running total in every directory">
+
+Each `Directory` keeps `bytes`, the total below it. A size is one read,
+and a quota check is one comparison per directory on the way up. The
+price is that every change to the bytes must update the totals, on
+every directory from the changed entry's parent up to the root, and a
+forgotten update makes the totals quietly wrong. Only four operations
+change bytes (write, append, mv, and rm), and each calls `add_bytes`
+or `remove_bytes` after its change has been made. `consistent`
+recomputes every total so the tests catch a forgotten update.
+
+</Callout>
+
+`write` now works out how many bytes it adds before it changes
+anything. For append, that is all of `data`; for an overwrite, the
+difference, and only if the file grows. A file that shrinks, or stays
+the same size, cannot break a quota, so it is never checked (AC-9.4).
+`rm` reads the size of what it removes, subtracts it up to the root,
+and only then erases the node, while it still exists to be asked.
+
+### Quotas
+
+<CodeFromExample example="case-studies/file-system" file="step-2/file_system.cpp" region="check-room" />
+
+Two details in `check_room` carry INV-7. It climbs **every** directory
+up to the root, because a quota on `/docs` limits the files in
+`/docs/notes` too. And it compares `extra > quota - bytes`, not
+`bytes + extra > quota`. Because no directory is ever over its quota,
+`quota - bytes` cannot go below zero, and there is no sum that could
+wrap around for a huge `extra`.
+
+<Callout kind="bad-solution" title="Check only the directory the file is in">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: looks at the quota of the file's own directory and no higher.
+Status check_room_here_only(const Node& dir, std::size_t extra) {
+    const Directory& d = std::get<Directory>(dir.content);  // the file's own directory
+    // The same comparison as check_room, but for one directory only.
+    if (d.quota && extra > *d.quota - d.bytes) {
+        return Failure{Error::quota_exceeded, "no room in this directory"};
+    }
+    return Done{};  // never looks at the parent, the grandparent, or the root
+}
+```
+
+In the step 2 demo, `/docs` has a quota of 16 and is full. Appending 8
+bytes to `/docs/notes/todo.txt` is checked against `/docs/notes`,
+which has no quota, so it would be allowed, and `/docs` would hold 24
+bytes against its 16. The limit could be got round by writing one
+directory down.
+
+</Callout>
+
+<Callout kind="good-solution" title="Check every directory up to the root">
+
+`check_room` climbs from the file's directory to the root and refuses
+at the first directory that would go over, naming it (AC-9.3: with
+quotas on both `/` and `/docs/notes` full, the refusal names
+`/docs/notes`, the lowest one). The cost is one comparison per level,
+thanks to the cached totals.
+
+</Callout>
+
+**Why `mv` checks only below the shared directory.** A move takes
+bytes out of every directory above the old place and puts them into
+every directory above the new one. A directory above **both** places
+loses and gains the same amount, so its total does not change, and its
+quota cannot be broken by the move, even if it is full. `mv` finds the
+lowest such directory and passes it to `check_room` as `stop`.
+
+<Walkthrough title="The two mv commands in the step 2 demo">
+
+Before them, `/docs` has a quota of 16 and holds 16: `plan.txt` (8
+bytes, `plan, v2`) and `notes/todo.txt` (8 bytes, `call Sam`). `/work`
+holds `plan.txt`, 5 bytes (`draft`).
+
+**`mv /work/plan.txt /docs/notes/plan.txt`** moves 5 bytes.
+
+1. The old parent is `/work`, the new parent `/docs/notes`.
+2. **Find the shared directory.** Start at `/docs/notes`: is it
+   `/work` or above it? No. `/docs`? No. `/`? Yes. So `shared` is the
+   root.
+3. **Check up to, not including, the root.**
+
+   | Directory     | `bytes` | `quota` | 5 more fit? |
+   | ------------- | ------- | ------- | ----------- |
+   | `/docs/notes` | 8       | none    | yes         |
+   | `/docs`       | 16      | 16      | no: 5 > 0   |
+
+4. Refused, before any change: "/docs holds 16 of its 16 bytes; 5 more
+   would not fit".
+
+**`mv /docs/plan.txt /docs/notes/old-plan.txt`** moves 8 bytes.
+
+1. The old parent is `/docs`, the new parent `/docs/notes`.
+2. Start at `/docs/notes`: is it `/docs` or above it? No. Its parent
+   `/docs`: yes. So `shared` is `/docs`.
+3. Only `/docs/notes` is checked. It has no quota, so the move is
+   allowed, although `/docs` is full: the bytes stay inside it.
+4. **The totals.** `remove_bytes(/docs, 8)` takes 8 from `/docs`
+   (16 to 8) and from `/` (21 to 13). `add_bytes(/docs/notes, 8)` adds 8
+   to `/docs/notes` (8 to 16), `/docs` (8 to 16), and `/` (13 to 21).
+   Above the shared directory, the two cancel out.
+
+The demo's next `ls /docs/notes` shows `old-plan.txt` and `todo.txt`,
+8 bytes each.
+
+</Walkthrough>
+
+`set_quota` closes the last gap: a quota below what a directory
+already holds is refused, so the rule "no directory is over its
+quota" is true at every moment, and no write ever starts from a
+directory that is already over.
+
+### Checking the totals without recursion
+
+<CodeFromExample example="case-studies/file-system" file="step-2/file_system.cpp" region="consistent" />
+
+<Walkthrough title="FileSystem::consistent on the test tree">
+
+The tree from `build`: `/docs/a.txt` (5 bytes), `/docs/notes/b.txt`
+(4 bytes), and an empty `/tmp`.
+
+1. **First pass: list every node, parents first.** `pending` is a
+   stack. The root is popped and listed, and its children `docs` and
+   `tmp` pushed in name order, so `tmp` is on top and popped next. Then
+   `docs`, which pushes `a.txt` and `notes`; then `notes`, which pushes
+   `b.txt`; then `b.txt`, then `a.txt`. `order` ends as `/`, `/tmp`,
+   `/docs`, `/docs/notes`, `/docs/notes/b.txt`, `/docs/a.txt`. Each node
+   is listed after its parent, because a child is pushed only when its
+   parent is popped. The parent pointers and names are checked on the
+   way.
+2. **Second pass: backwards.** Going from the end, every child comes
+   before its parent, so each directory's sum is complete when it is
+   reached.
+
+   | Node                | Its total        | Check                  | Adds to       |
+   | ------------------- | ---------------- | ---------------------- | ------------- |
+   | `/docs/a.txt`       | 5                | (a file)               | `/docs`: 5    |
+   | `/docs/notes/b.txt` | 4                | (a file)               | `/docs/notes`: 4 |
+   | `/docs/notes`       | `sums` gives 4   | `bytes` is 4: ok       | `/docs`: 9    |
+   | `/docs`             | `sums` gives 9   | `bytes` is 9: ok       | `/`: 9        |
+   | `/tmp`              | `sums` gives 0   | `bytes` is 0: ok       | `/`: 9        |
+   | `/`                 | `sums` gives 9   | `bytes` is 9: ok       | (no parent)   |
+
+3. **`sums[at]`** on a directory that nothing added to (`/tmp`) inserts
+   a 0 and returns it, which is the right total for an empty directory.
+
+</Walkthrough>
+
+This is the function that the reported mutation check could not fully
+pin down: one mutant inside it survived. That is a weakness of a check
+used only by tests, which no test checks in turn; it does not affect
+the file system's own behaviour.
+
+### Search by name
+
+<CodeFromExample example="case-studies/file-system" file="step-2/pattern.hpp" region="pattern" />
+
+<Walkthrough title="matches('aab', '*ab'), where the star must give a character back">
+
+`n` is the next character of the name, `p` of the pattern; `star` is
+where the last `*` is, and `star_took` the place in the name just after
+what that `*` has taken so far. The code tests for `*` first, so a `*`
+in the pattern is always a wildcard, even against a real `*` in a name.
+
+| Step | `n` | `p` | What happens                                                         |
+| ---- | --- | --- | -------------------------------------------------------------------- |
+| 1    | 0   | 0   | `*`: remember `star = 0`, `star_took = 0`, try it taking nothing     |
+| 2    | 0   | 1   | `a` matches `a`                                                      |
+| 3    | 1   | 2   | `a` against `b`: mismatch; the star takes one more: `n = 1`, `p = 1` |
+| 4    | 1   | 1   | `a` matches `a`                                                      |
+| 5    | 2   | 2   | `b` matches `b`                                                      |
+| 6    | 3   | 3   | the name is used up, and so is the pattern: a match                  |
+
+A version that let the `*` grab as much as it could and never gave it
+back would fail here; AC-11.1 tests exactly this case.
+
+</Walkthrough>
+
+<CodeFromExample example="case-studies/file-system" file="step-2/file_system.cpp" region="search" />
+
+<Walkthrough title="FileSystem::search('/', 'x') in test ac_10_1">
+
+The tree: directories `/a`, `/a/b`, `/a-c`, and empty files `/a/x`,
+`/a/b/x`, `/a/b/y.txt`, `/a-c/x`, and `/x`. In byte order `a` sorts
+before `a-c`, which sorts before `x`.
+
+1. **Start.** `push_children` pushes the root's children in **reverse**
+   name order, `/x`, `/a-c`, `/a`, so the smallest name, `/a`, is on
+   top.
+2. **The loop** pops the top, tests its name, and, for a directory,
+   pushes its children the same way. They land on top of its siblings,
+   so they are visited first.
+
+   | Popped       | Matches `x`? | Pushed                   | Stack afterwards, top last                     |
+   | ------------ | ------------ | ------------------------ | ---------------------------------------------- |
+   | `/a`         | no           | `/a/x`, `/a/b`           | `/x`, `/a-c`, `/a/x`, `/a/b`                   |
+   | `/a/b`       | no           | `/a/b/y.txt`, `/a/b/x`   | `/x`, `/a-c`, `/a/x`, `/a/b/y.txt`, `/a/b/x`   |
+   | `/a/b/x`     | yes          | (a file)                 | `/x`, `/a-c`, `/a/x`, `/a/b/y.txt`             |
+   | `/a/b/y.txt` | no           | (a file)                 | `/x`, `/a-c`, `/a/x`                           |
+   | `/a/x`       | yes          | (a file)                 | `/x`, `/a-c`                                   |
+   | `/a-c`       | no           | `/a-c/x`                 | `/x`, `/a-c/x`                                 |
+   | `/a-c/x`     | yes          | (a file)                 | `/x`                                           |
+   | `/x`         | yes          | (a file)                 | empty                                          |
+
+3. **The answer** is `/a/b/x`, `/a/x`, `/a-c/x`, `/x`, the order the test
+   expects. All of `/a` comes before `/a-c`, even though the string
+   `/a-c` sorts before `/a/b`, because a directory's contents are
+   visited before its next sibling.
+4. **`Pending::name`** is a `std::string_view` of the key in the parent's
+   map. It stays valid because `search` is `const` and nothing changes
+   the tree while it runs.
+5. **The depth costs heap memory, not stack.** A tree 300 levels deep
+   (AC-10.6) makes the stack vector deeper, not the call stack.
+
+</Walkthrough>
+
+**Visitor, or this loop?** The curriculum offered a choice, and the
+code comment gives the verdict. A
+<GlossaryTerm id="visitor-pattern">Visitor</GlossaryTerm> pays off when
+there are many node classes in a hierarchy and new operations are added
+from outside without editing those classes. Here there is one `Node`
+type with a two-way variant, and search needs only "if it is a
+directory, look inside". A Visitor would add an `accept` function, a
+visitor interface, and a search visitor class, and nothing that search
+uses. If the design were Composite with many kinds of node, and the
+team kept adding operations like search, size reports, and backups, a
+Visitor (or `std::visit` over a larger variant) would start to earn
+its place. See [Visitor](/patterns/visitor/) for that case.
+
+A recursive function would also have been fine for the trees in the
+tests, and shorter. The loop was chosen so that the depth of the tree
+can never overflow the call stack, and it keeps the same order a
+recursive walk would give.
+
+### Step 2 tests
+
+<CodeFromExample example="case-studies/file-system" file="step-2/tests/test_step2.cpp" region="size-tests" />
+
+<CodeFromExample example="case-studies/file-system" file="step-2/tests/test_step2.cpp" region="quota-tests" />
+
+`ac_9_7` is the test of the shared-directory rule: with `/docs` and `/`
+both full, moves inside `/docs` still work, and a move to `/tmp` (with
+its own quota of 4) is still refused. A `mv` that checked every
+directory up to the root would fail the first half; one that checked
+none would fail the second.
+
+<CodeFromExample example="case-studies/file-system" file="step-2/tests/test_step2.cpp" region="search-tests" />
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/file-system" file="step-2/main.cpp" />
+
+<ExampleOutput example="case-studies/file-system" file="step-2/expected_output.txt" />
+
+Read the output against the rules:
+
+- **`ls /`** shows `docs/` at 12 bytes (`plan` and `call Sam`, 4 and 8)
+  and `work/` at 5.
+- **`quota /docs 16`** is allowed because `/docs` holds 12. The append
+  of `, v2` (4 bytes) fills it exactly.
+- **The append to `todo.txt`** is refused at `/docs`, one level above
+  the file's own directory.
+- **The two moves** are the walkthrough above: in from outside is
+  refused, inside `/docs` is allowed.
+- **The searches** show a pattern with `*` on both sides, a `?`, and a
+  pattern holding `/`, which is refused.
+- **`rm -r /docs/notes`** gives back 16 bytes, so a new 16-byte file
+  fits exactly, and `ls /` ends at 16 for `/docs`.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                           | What to say                                                                                         |
+| ----------- | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask about relative paths, `..` at the root, `mv` onto an existing name, `rm` of a full directory, and threads.       | "If the destination of a move exists, do we replace it, refuse, or move inside it?"                 |
+| 5 min       | Sketch the entity boxes: the file system owns the root, a directory owns its children, a child knows its parent.      | "Ownership points down, a plain pointer points up, so there is no cycle of owners."                 |
+| 5 min       | Choose a variant or Composite out loud, with the reason.                                                             | "Two kinds that will not grow, and many operations: a variant. More kinds later: Composite."        |
+| 10–15 min   | Write `walk`, then `mv`. State the check-then-change rule and INV-2.                                                 | "Every check happens before the first change, so a refusal leaves nothing behind."                  |
+| 5 min       | Trace one path with `.` and `..`, and one refused `mv` into itself.                                                  | "The climb from the new parent meets the source, so it is refused."                                 |
+| About 5 min | Take a change: sizes and quotas, or search.                                                                          | "Cache the totals and update them on the way up; a move only checks below the shared directory."    |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                       |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | Files and directories as classes or a variant; a map of children; `mkdir`, `ls`, `write`, `read`; splitting a path; a few tests.                                                                                       |
+| Mid-level | All of the above, plus: `unique_ptr` ownership with a non-owning parent; `.` and `..` by walking the tree; `mv` and `rm` with their refusals; errors as values with a reason; a fixed `ls` order.                      |
+| Senior    | All of the above, plus: no partial change on any refusal (or out of memory); an `mv` commit that cannot fail and cannot make a cycle; a clear Composite-or-variant argument; cached sizes with a check; quotas that cannot be got round. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+### Questions an interviewer might ask
+
+<Walkthrough title="Answers to common follow-up questions">
+
+1. **Why not store each node's full path?** Because `mv` of a directory
+   would have to rewrite the path of everything below it, and a missed
+   one would be wrong in a way nothing notices. The path is found by
+   climbing parent pointers when it is needed, which here is only for
+   messages and traces.
+2. **How would you add symbolic links?** A third kind of node, holding
+   a target path. `walk` would follow a link by resolving its target,
+   with a limit on how many links it follows, because links can form
+   loops. `..` after a link becomes a real question (the link's parent
+   or the target's), and `rm -r` must not follow links. With more kinds
+   arriving, this is also the point to reconsider Composite.
+3. **How would you make it safe for several threads?** The simplest
+   correct answer is one `std::shared_mutex` for the whole tree:
+   `ls`, `read`, `size`, and `search` take it shared, everything else
+   exclusive. Locks per directory are much harder, because `mv` touches
+   two directories and, in step 2, every total up to the root, so the
+   locks would need a fixed order. And a caller who checks with `ls`
+   and then acts with `write` still races with other callers between
+   the two calls; only a single call is atomic.
+4. **Why does `mv` refuse an existing destination?** The team asked
+   for it: replacing loses work, and moving inside an existing
+   directory makes the meaning of `to` depend on the tree. A replace
+   option is the [Exercise](#exercise).
+5. **What happens with a tree 100,000 levels deep?** `walk`, `path_of`,
+   `mkdir -p`, `search`, and `consistent` are loops, so they only need
+   heap memory. Destroying the tree, by `rm -r` or when the
+   `FileSystem` goes away, recurses once per level, and could overflow
+   the stack. A depth limit, or a destructor that takes the tree apart
+   with a loop, would fix it.
+6. **Where would a current directory go?** In the shell, not in the
+   file system: it is a per-user setting, and the file system has no
+   users. A shell holding a `Node*` would dangle after an `rm -r` of an
+   ancestor, so it would hold a path instead and resolve it on each
+   command, or the file system would need a way to say a directory is
+   in use.
+
+</Walkthrough>
+
+## Production limitations
+
+- **Not thread-safe.** One thread at a time, as NFR-4 says. There are
+  no locks, and the tsan preset builds the example but runs none of
+  its tests, which are single-threaded.
+- **One process, no persistence.** Everything is lost when the
+  `FileSystem` is destroyed. A real file system writes blocks to disk,
+  and must survive a crash half way through a change, which needs a
+  journal or copy-on-write.
+- **Deep trees.** Destroying a very deep tree recurses once per level,
+  as the node header says.
+- **No permissions, owners, times, or links.** None of the metadata a
+  real file system keeps.
+- **Bytes, not text.** A name is any bytes except `/` and the zero
+  byte, compared byte by byte. There is no Unicode normalisation, so two
+  names that look the same can be different names, and `ls` sorts by
+  bytes, not for people.
+- **Whole files in memory.** `read` copies the file, and `write`
+  replaces or extends it. There are no file handles, no reading part of
+  a file, and no limit on a file's size other than memory.
+- **No out-of-memory test.** The all-or-nothing claim for a
+  `std::bad_alloc` comes from the order of the code and the standard
+  library's guarantees; no test injects a failed allocation.
+- **Quotas count file bytes only.** Directories and names are free,
+  which a real system would not allow, and there is one quota per
+  directory, not per user.
+
+## Traceability
+
+FR-8 to FR-10 are the change: **FR-8** sizes (UC-8), **FR-9** quotas
+(UC-9), and **FR-10** search by name (UC-10, UC-11).
+
+| Requirement                | Design element                                              | Code                                       | Tests                                    | Status |
+| -------------------------- | ----------------------------------------------------------- | ------------------------------------------ | ---------------------------------------- | ------ |
+| FR-1 paths                 | `split_path`, `walk`, `trace`, `is_valid_name`              | step 1 `path.*`, `file_system.cpp`         | `ac_1_1_…` to `ac_1_8_…`                 | Tested |
+| FR-2 mkdir                 | `mkdir`, `target`, the chain built off the tree             | step 1 `file_system.cpp`                   | `ac_2_1_…` to `ac_2_6_…`                 | Tested |
+| FR-3 ls                    | `ls`, the sorted `Children` map                             | step 1 `node.hpp`, `file_system.cpp`       | `ac_3_1_…` to `ac_3_3_…`                 | Tested |
+| FR-4 write and read        | `write`, `read`, `WriteMode`                                | step 1 `file_system.cpp`                   | `ac_4_1_…` to `ac_4_5_…`                 | Tested |
+| FR-5 mv                    | `mv`: the checks, the climb, `extract` and `insert`         | step 1 `file_system.cpp`                   | `ac_5_1_…` to `ac_5_6_…`                 | Tested |
+| FR-6 rm                    | `rm`, `Recursive`                                           | step 1 `file_system.cpp`                   | `ac_6_1_…` to `ac_6_4_…`                 | Tested |
+| FR-7 refusals              | `Error`, `Failure`, `Result`; check before change           | step 1 `result.hpp`, every command         | `ac_7_1_…`, every `snapshot` comparison  | Tested |
+| NFR-1 clear ownership      | `std::unique_ptr` children, `Node*` parent                  | step 1 `node.hpp`                          | `ac_7_2_…`, `consistent`; asan-ubsan run | Tested |
+| NFR-2 all or nothing       | check, build, change; node handles                          | step 1 `file_system.cpp`                   | refusals only; no out-of-memory test     | Partly tested |
+| NFR-3 a fixed order        | `std::map` order; search's stack                            | step 1 `node.hpp`, step 2 `search`         | `ac_3_1_…`, `ac_10_1_…`                  | Tested |
+| NFR-4 not thread-safe      | documented in the example notes and on this page            | none                                       | none: a statement, not a behaviour       | Stated |
+| NFR-5 testable on its own  | `trace`, `consistent`                                       | step 1 `file_system.*`                     | `ac_1_8_…`, most tests                   | Tested |
+| FR-8 sizes                 | `Directory::bytes`, `add_bytes`, `remove_bytes`, `size`     | step 2 `node.hpp`, `file_system.cpp`       | `ac_8_1_…` to `ac_8_5_…`                 | Tested |
+| FR-9 quotas                | `quota`, `set_quota`, `check_room`, the shared directory    | step 2 `file_system.cpp`                   | `ac_9_1_…` to `ac_9_7_…`                 | Tested |
+| FR-10 search by name       | `search`, `matches`                                         | step 2 `file_system.cpp`, `pattern.*`      | `ac_10_1_…` to `ac_10_6_…`, `ac_11_1_…`  | Tested |
+
+## Exercise
+
+<Exercise title="Let mv replace a file when asked" level={2}>
+
+The team changes its mind about one case. A tool that saves a file by
+writing `/docs/a.txt.new` and then moving it onto `/docs/a.txt` needs
+`mv` to replace the old file. Add a `Replace` flag to `mv`, starting
+from step 2, so that with `Replace::yes` a **file** may replace a
+**file**. Everything else stays refused.
+
+1. Which cases must still be refused with the flag on, and why?
+2. How does the commit step change, and can it still not fail?
+3. What do the quota check and the totals become?
+4. Which tests would you add?
+
+<Fragment slot="answer">
+
+1. **Still refused.** A directory as the destination (replacing it
+   would delete everything below it, which is `rm -r` by another
+   name), and a directory as the source onto a file (the shell does
+   not allow it either, and the old file would vanish under a new
+   directory). The source and the destination being **the same entry**
+   (`mv /docs/a.txt /docs/./a.txt`) must be caught before the commit:
+   the code below would otherwise put the file in place of itself and
+   then destroy it. The check is "the destination entry's node is the
+   source node", either refused or done as nothing. Everything from
+   step 1 (the root, missing paths, into itself) is unchanged.
+2. **The commit.** The destination's map entry already exists, so the
+   moved node goes into that entry, and the old file comes out of it.
+   Nothing allocates, so nothing can fail:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // Illustrative: the commit of mv with Replace::yes, when
+   // `to_name` names an existing file in `to_children`. Every check, the
+   // quota check included, has already passed.
+   auto existing = to_children.find(to_name);  // the file to be replaced
+   // Unlink the source. Iterators to other map entries, such as
+   // `existing`, stay valid, even when both are in the same directory.
+   auto handle = from_children.extract(entry);
+   node->parent = to_parent;  // the back pointer, as in step 1
+   // Put the moved node into the existing entry and take the old file
+   // out. std::exchange returns the old unique_ptr; moving pointers
+   // does not allocate.
+   std::unique_ptr<Node> old = std::exchange(existing->second, std::move(handle.mapped()));
+   // `handle` now owns an empty pointer and only frees its map node.
+   // `old` destroys the replaced file at the end of the scope.
+   ```
+
+3. **Quotas and totals.** Below the shared directory, the destination
+   side gains the moved bytes and loses the replaced file's bytes. So
+   the check is `check_room(*to_parent, moved - old_size, shared)`,
+   and only when `moved > old_size`: a replacement by a smaller file
+   cannot break a quota. After the commit, take the moved bytes out
+   above the old place and the replaced bytes out above the new place,
+   then add the moved bytes above the new place:
+   `remove_bytes(*from_parent, moved)`,
+   `remove_bytes(*to_parent, old_size)`, `add_bytes(*to_parent, moved)`.
+   Subtracting before adding keeps every total from going below zero
+   on the way.
+4. **Tests.** A file replaces a file, and `read` gives the new bytes;
+   the flag does not let a file replace a directory, or a directory
+   replace a file, and nothing changes; the same entry is caught; a
+   replacement by a larger file over a full quota is refused, and by a
+   smaller one is allowed; and `size` and `consistent` are right after
+   each. Without the flag, AC-5.5 still holds.
+
+This answer was checked in a scratch copy of step 2 (not part of the
+example): `mv` with a `Replace` flag built as above, refusing the same
+entry with `already_exists`, and one new test for the cases in point 4.
+With g++ 11.4 and clang++ 14, both with AddressSanitizer and
+UndefinedBehaviorSanitizer, the new test and the 53 existing step 2
+tests passed.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A **variant** of the node kinds fits when the kinds are few and fixed
+  and the operations keep growing; **Composite** fits when the kinds
+  keep growing.
+- **Own downwards, point upwards.** A directory owns its children by
+  `std::unique_ptr`; a child knows its parent by a plain pointer that
+  owns nothing. No ownership cycles, and `rm -r` is one `erase`.
+- **Store each fact once.** The name is the map key, the path is
+  climbed, so a rename or a move cannot leave copies that disagree.
+- **Resolve `..` against the tree**, one part at a time, never by
+  cutting text.
+- **Check everything, build, then change.** A refusal leaves nothing
+  behind, and the change itself is made of steps that cannot fail,
+  like `extract` and `insert` of a node handle.
+- **Cache what is asked for often**, update it on the way up, and keep
+  a slow check (`consistent`) that recomputes it for the tests.
+- A move changes no total above the **shared directory**, so it is
+  checked only below it.
+- Choose a **plain loop** over Visitor when there is nothing for the
+  pattern to organise, and an explicit stack when depth must not reach
+  the call stack.
+
+## Related pages
+
+<RelatedPages />

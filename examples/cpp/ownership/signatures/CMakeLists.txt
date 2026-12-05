@@ -1,0 +1,8 @@
+add_library(ownership_signatures_lib STATIC directory.cpp)
+target_include_directories(ownership_signatures_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(ownership_signatures SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(ownership_signatures PRIVATE ownership_signatures_lib)
+
+lld_add_test(ownership_signatures_tests SOURCES test_signatures.cpp)
+target_link_libraries(ownership_signatures_tests PRIVATE ownership_signatures_lib)

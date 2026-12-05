@@ -1,0 +1,671 @@
+---
+title: Builder
+description: When an object has many optional parts and rules about how they combine, collect the parts in a builder and check them all in build(), so every finished object is valid. Shown with a C++ HTTP request, compared honestly with plain constructors, strong types, and C++20 designated initializers, which are often enough.
+pageId: PAT-03
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, CPP-08]
+concepts:
+  [
+    builder pattern,
+    fluent interface,
+    validation at build,
+    designated initializers,
+    required vs optional parts,
+    always-valid objects,
+  ]
+related: [PAT-24, PAT-01, PAT-02, PAT-04, CPP-02, CPP-08, CPP-14, PRN-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Builder is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The HTTP request example is original (examples/patterns/builder/http-request) and simplified (no networking, a small subset of URL and header rules); the seven-parameter constructor, the builder, the designated-initializer get(), and every rule are compiled, run, and tested. The dangling-reference warning was checked in a scratch directory with GCC 11.4 and Clang 14 under AddressSanitizer (stack-use-after-scope reported; neither compiler warned). The designated-initializer order rule was checked the same way (GCC 11.4 rejects out-of-order designators; Clang 14 warns with -Wreorder-init-list). The exercise answer (a required client name) was compiled and run under AddressSanitizer and UndefinedBehaviorSanitizer in a scratch directory; it is not part of the examples.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Builder solves, shown before the pattern is named: a
+  constructor with many parameters, where swapped arguments compile and
+  nothing checks how the parts fit together.
+- How a builder collects the parts in any order, then checks **all**
+  the rules, including rules about combinations, in one `build()`, so
+  every finished object is valid.
+- How to sort a class's data into required parts, optional parts with
+  defaults, and values worked out from the others.
+- The simpler tools to try first: distinct types, and C++20
+  **designated initializers**, which cover most cases.
+
+<Callout kind="prerequisite">
+
+This page assumes you can write constructors and know when objects are
+copied or moved, from [copy and move](/cpp/copy-and-move/), and that
+you know `std::chrono::milliseconds` and `std::optional`. The patterns
+overview, [how to study design patterns](/patterns/), explains how
+pattern pages are laid out.
+
+</Callout>
+
+## The problem
+
+A team writes a small HTTP client library. Several services use it to
+call each other. Each call starts by making a **request**: what to send,
+where, and how patiently.
+
+**Requirements:**
+
+1. **FR-1** A request needs a **method** (GET, POST, PUT, DELETE) and a
+   **URL**. Everything else is optional: headers, query parameters, a
+   body with its content type, a timeout (30 s by default), a number of
+   retries (0 by default), and whether to follow redirects (yes by
+   default).
+2. **FR-2** An invalid request never reaches the network. The rules:
+   - the URL starts with `http://` or `https://`, names a host, and
+     contains no spaces, control characters, user name or password, or
+     fragment (`#`);
+   - header names are letters, digits, and `-` (a deliberate subset of
+     what HTTP allows), and no header value
+     contains a line break (a line break would let a value inject extra
+     headers);
+   - `Host`, `Content-Type`, and `Content-Length` are worked out by the
+     library, never set by hand;
+   - a GET has no body (HTTP allows one but gives it no meaning, so
+     this library refuses it), and a body has a content type;
+   - the timeout is positive, and retries are between 0 and 10;
+   - a POST is **never retried**: if the response is lost, a retry could
+     place the same order twice. PUT and DELETE are **idempotent**
+     (sending one twice has the same effect as sending it once), so they
+     may be retried; POST is not.
+3. **FR-3** A request, once made, stays valid. Code that receives one
+   can send it without checking it again.
+4. **FR-4** Code that makes a request is easy to read: each value is
+   named where it is given.
+5. **FR-5** When a request is invalid, the error lists **every**
+   problem, so the caller can fix them in one go.
+
+**Where Builder shows up in requirements.** Listen for "**many optional
+settings**, each with a default", "**rules between** settings" (this
+one only if that one), "the object is **assembled step by step**" (from
+a config file, then the command line, then code), and "once made, it
+**cannot change**". In code, the signal is a constructor with a long
+row of parameters, or a family of constructors for the common
+combinations. Builders come up less often in C++ than in Java or C#:
+as the rest of this page shows, plainer tools often do the job.
+
+## The straightforward solution
+
+Put every part in the constructor:
+
+<CodeFromExample example="patterns/builder/http-request" file="before.hpp" region="before" />
+
+Two tests pin down what it allows:
+
+<CodeFromExample example="patterns/builder/http-request" file="test_request.cpp" region="before-tests" />
+
+- **FR-4 fails.** A call is a row of values; to read one, you count
+  commas. `3, 5000` compiles whichever way round it is, because both
+  parameters are `int`. The first test has a timeout of 3 ms and 5000
+  retries.
+- **FR-2 fails.** Nothing checks anything. A GET with a body, a URL
+  without a scheme, and a zero timeout all make a request.
+- **FR-5 fails** for the same reason: there is no error at all.
+- **FR-3 holds, but only vacuously**: the request cannot change, but
+  it may have been invalid from the start.
+
+The usual first fix is **telescoping constructors**: one constructor
+for method and URL, another that adds headers, another that adds a body,
+and so on. With six optional parts, the useful combinations are far
+more than anyone wants to write, and every overload still takes its
+values by position. The other usual fix is a request with **setters**.
+Then a request is half-made between calls, the rules about
+combinations have no single place to run, and FR-3 is lost.
+
+<Callout kind="trade-off" title="Try these before a builder">
+
+- **A short constructor is fine.** Two or three parameters of distinct
+  types, all required, need nothing more.
+- **Distinct types catch swapped arguments.** Had the timeout been a
+  `std::chrono::milliseconds`, the call above would not have compiled:
+  a bare `int` does not convert to `milliseconds`, so the caller must
+  write `5000ms, 3`, and `5000ms` cannot be passed as the retry count.
+  Use the type system first.
+- **Designated initializers name each value.** For a handful of
+  optional settings with defaults, a struct and a C++20 designated
+  initializer give FR-4 with no new class (shown below).
+
+A builder is worth its extra class when the parts **accumulate** (many
+headers, added in several places), when steps set **several parts
+together**, or when the rules are about **combinations** that can only
+be checked once everything is known.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+Look at the request's data and ask, for each part, when it is known and
+who should check it:
+
+| Data or job                                      | Kind                         | Where it goes                                                    |
+| ------------------------------------------------ | ---------------------------- | ---------------------------------------------------------------- |
+| method, URL                                      | **required**                 | the builder's **constructor**, so they cannot be forgotten         |
+| headers, query parameters, body, timeout, retries, redirects | **optional**, with defaults | builder **data members**, empty or with a default value; one step function each |
+| host, target (path and query), `Host`, `Content-Type`, `Content-Length` | **worked out** from the others | computed once, in `build()`                                       |
+| rules about one part (timeout > 0)               | validation                   | `build()`, with the rest, so FR-5 can list every problem           |
+| rules about combinations (GET with a body)       | validation                   | `build()`: only it knows that every step has been taken            |
+| the finished request                             | the **product**              | `HttpRequest`: a value with getters only, created only by `build()` |
+
+The table sorts the data members of **two** classes:
+
+- **The builder's members are raw input**: the URL as a string, the
+  body as an `std::optional`, headers as given. Any value is allowed
+  in them while the request is being assembled.
+- **The request's members are checked results**: a host and a target
+  instead of a URL, and the full header list, including the headers
+  `build()` worked out. Every value in them has passed the rules.
+
+The functions sort as well. The builder's **steps** change it and
+return it, so they can be chained. `build()` is a `const` member
+function: it reads the steps' results and creates a new object. The
+request has only `const` getters, so nothing can break its rules later.
+
+## The pattern
+
+<GlossaryTerm id="builder-pattern">Builder</GlossaryTerm> separates
+**assembling** an object from the object itself. A builder object
+collects the parts, in any order, through small, named steps (only
+where the order is itself data, as with the order of headers, does it
+show in the result); a final
+`build()` checks them together and creates the finished object, which
+is valid from the moment it exists.
+
+The roles:
+
+- **Builder:** `RequestBuilder`, holding the parts collected so far.
+- **Product:** `HttpRequest`, the finished, checked object.
+- **Client:** any code that builds a request: `main`, the tests, and
+  `get`, which builds a simple GET for its callers.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="builder-request-outline"
+  caption="The builder holds raw parts; the product holds checked results"
+  code={`class RequestBuilder final // the builder
+- Method method_; // required
+- std::string url_; // required; raw, checked in build()
+- std::vector<Header> headers_; // in the order added
+- std::vector<Header> query_;
+- std::optional<Body> body_; // a content type and the content
+- std::chrono::milliseconds timeout_{30'000};
+- int max_retries_ = 0;
+- bool follow_redirects_ = true;
++ RequestBuilder(Method method, std::string url);
++ RequestBuilder& header(std::string name, std::string value); // a step; also query, body, json, timeout, retries, ...
++ HttpRequest build() const; // checks every rule; throws std::invalid_argument
+class HttpRequest final // the product: created only by build()
+- std::string host_; // from the URL
+- std::string target_; // path and query, encoded
+- std::vector<Header> headers_; // includes Host, Content-Type, Content-Length
+- std::string body_;
+- std::chrono::milliseconds timeout_;
++ const std::vector<Header>& headers() const; // getters only; also host, target, body, timeout, ...
++ std::string to_text() const; // as sent, HTTP/1.1
+namespace global // not a real namespace: free functions at file scope
++ HttpRequest get(std::string url, const GetOptions& options = {}); // a client; designated initializers`}
+/>
+
+The outline leaves out some of `HttpRequest`'s members (the method,
+the retry count, and the redirect setting) and its private constructor.
+
+<Diagram
+  id="builder-request-classes"
+  kind="flowchart"
+  caption="Clients take steps on the builder; only build() creates a request"
+  code={`flowchart LR
+  CLIENT["client<br/>main, get, tests"] -.->|"steps: header,<br/>json, timeout, ..."| B["RequestBuilder<br/>raw parts"]
+  CLIENT -.->|"build()"| B
+  B -->|"checks every rule,<br/>then creates"| R["HttpRequest<br/>checked, cannot change"]
+  CLIENT -.->|"uses getters,<br/>to_text"| R`}
+>
+A solid arrow means "creates", and a dashed arrow means "uses". The
+client (main, get, or a test) takes steps on the RequestBuilder, such as
+header, json, and timeout; the builder holds the raw parts. The client
+calls build(). The builder checks every rule, then creates an
+HttpRequest, which is checked and cannot change. The client then uses
+the request's getters and to_text.
+</Diagram>
+
+## The C++ implementation
+
+### The product
+
+<CodeFromExample example="patterns/builder/http-request" file="http_request.hpp" region="request" />
+
+- **The constructor is private**, and `RequestBuilder` is a `friend`,
+  so `build()` is the only way to create an `HttpRequest`. That is what
+  makes FR-3 true: no code path makes an unchecked request.
+- **Getters only.** No member function changes a request after it is
+  built, so it stays valid. Two things remain possible, as for any
+  value: a non-`const` request can be replaced as a whole by assigning
+  another request to it, and a moved-from request is empty. Do not send
+  a request after moving from it.
+- **It is a plain value.** It can be copied (to send the same request
+  twice) and moved, and `build()` returns it by value. There is no
+  `std::unique_ptr` here: unlike a factory, a builder of one concrete
+  class has no derived types to hide.
+
+### The builder and its steps
+
+<CodeFromExample example="patterns/builder/http-request" file="request_builder.hpp" region="builder" />
+
+<CodeFromExample example="patterns/builder/http-request" file="request_builder.cpp" region="steps" />
+
+- **Required parts are constructor parameters.** There is no default
+  constructor, so a builder without a method and a URL does not
+  compile.
+- **Each step returns `RequestBuilder&`**, the builder itself, so steps
+  chain: `.bearer_token(...).json(...).timeout(5s)`. Each step's name
+  says which value it sets, which is FR-4. This style is often called a
+  **fluent interface**, or the named-parameter idiom.
+- **Steps can set several parts together.** `json` sets the body and
+  its content type in one call, and `bearer_token` writes the header in
+  the right form. A constructor cannot offer such shortcuts without
+  more overloads.
+- **Steps do not check.** They record. The order of steps is free, so
+  a rule like "a GET has no body" can only be checked when all steps
+  are done.
+
+### `build()`: check everything, then create
+
+<CodeFromExample example="patterns/builder/http-request" file="request_builder.cpp" region="build" />
+
+<Walkthrough title="RequestBuilder::build">
+
+`build()` never stops at the first problem. Each check that fails adds a
+sentence to the vector `problems` and carries on, so that the caller
+learns about every mistake at once. Only at the end does it decide.
+
+1. **Split the URL.** If the URL starts with `https://` or `http://`,
+   `start` is the position just after it (8 or 7). The host runs from
+   there to the first `/` or `?`, and everything from that character on
+   is the target. A URL with a bad scheme, or with spaces, control
+   characters, or `#`, is not split at all: the problem is recorded and
+   the host stays empty.
+2. **Add the query parameters** to the target, each percent-encoded,
+   with `?` before the first one and `&` before the others.
+3. **Assemble the headers**: `Host` first, then each header the caller
+   added (checking its name and value), then `Content-Type` and
+   `Content-Length` if there is a body. Copies go into the local
+   `headers`; the builder's own list is left alone.
+4. **Check the remaining rules**: the body against the method, the
+   timeout, the retry count, and retries against the method.
+5. **Decide.** If `problems` has anything in it, throw one
+   `std::invalid_argument` listing all of them. Otherwise create the
+   `HttpRequest` from the local values.
+
+**A worked example: the PUT in `main`.** The builder holds the URL
+`https://api.example.com/v1/orders/42`, one header from `bearer_token`,
+one query parameter, a JSON body, a 5-second timeout, and 3 retries.
+
+1. `start` is 8. The first `/` after it begins `/v1`, so the host is
+   `api.example.com` and the target `/v1/orders/42`.
+2. The target has no `?` yet, so it becomes
+   `/v1/orders/42?dry_run=true` (letters and `_` are kept as they are).
+3. The headers are `Host: api.example.com`, `Authorization: Bearer t0k3n`,
+   `Content-Type: application/json`, and `Content-Length: 15`, because
+   `{"quantity": 2}` is 15 characters.
+4. A PUT may have a body, 5000 ms is positive, 3 retries is within 0 to
+   10, and the method is not POST.
+5. No step added a problem, so `problems` is empty and the request is
+   created. Its text is the first block of the output in the Check
+   section.
+
+**The refused POST in `main`** goes through the same steps. Its URL is
+fine, but step 3 finds a line break in the value of `X-Note`, and step 4
+finds a zero timeout and retries on a POST. So `problems` ends with three
+entries, in that order, and the message is the one in the output:
+`cannot build the request: the value of header X-Note contains a line
+break; the timeout must be positive; a POST request is not idempotent,
+so it cannot be retried`.
+
+</Walkthrough>
+
+- **It works out the derived values**: the host and target from the
+  URL, the encoded query, and the `Host`, `Content-Type`, and
+  `Content-Length` headers. Callers cannot get them wrong, because they
+  cannot set them.
+- **It treats the URL as untrusted text.** A line break in the URL
+  would end the request line early, and the text after it would be
+  sent as extra headers, or as a second request. So `build()` refuses
+  spaces and control characters in the URL, as it refuses line breaks
+  in header values. The URL rules here are a small subset; a real
+  client should use a complete URL parser.
+- **It collects every problem** before throwing, so one error message
+  lists them all (FR-5).
+- **It is `const`.** A failed `build()` leaves the builder as it was,
+  so a part that a later step replaces, such as the body or the
+  timeout, can be corrected and built again; a header or the URL cannot
+  be taken back, so a mistake there needs a new builder. And a
+  builder can serve as a **template**: copy it, add the parts that
+  differ, and build each copy (a test below does this).
+- **It throws `std::invalid_argument`**, because an invalid request is
+  a mistake in the calling code, not a normal outcome. If invalid input
+  were expected (requests read from user files, say), returning the
+  list of problems instead of throwing would fit better.
+
+<Callout kind="warning" title="Do not keep a reference into a chain">
+
+Each step returns a **reference** to the builder. When the builder is a
+temporary, that reference dangles at the end of the statement:
+
+```cpp
+// RequestBuilder{...} is a temporary: it lives until the end of this
+// statement. timeout() returns a reference to it, and `builder` keeps that
+// reference, but nothing keeps the temporary itself alive.
+RequestBuilder& builder = RequestBuilder{Method::get, "https://example.com"}.timeout(1s);
+builder.build();  // undefined behaviour: the temporary builder is gone
+```
+
+Neither GCC 11 nor Clang 14 warned about this in our tests;
+AddressSanitizer reported a stack-use-after-scope. Chain on a temporary
+only when `build()` is the last call of the same statement, as in the
+example; otherwise name the builder first
+(`RequestBuilder builder{...};`).
+
+</Callout>
+
+### The simpler alternative: designated initializers
+
+For one common case, a GET with a few settings, the library offers a
+function instead of a builder:
+
+<CodeFromExample example="patterns/builder/http-request" file="get.hpp" region="get" />
+
+<CodeFromExample example="patterns/builder/http-request" file="get.cpp" region="get-impl" />
+
+A call reads `get(url, {.timeout = 2s, .follow_redirects = false})`:
+each value is named (FR-4), the rest keep their defaults, and `get`
+still checks everything, because it builds through `RequestBuilder`.
+Two limits of designated initializers in C++20: the names must appear
+in the order the members are declared (GCC 11 rejects a call that
+reorders them; Clang 14 accepts it with a warning), and there is no
+place for steps such as "add another header" or "set the body and its
+type together". When the options are a short, fixed list like this,
+prefer the struct.
+
+## Ownership and lifetime
+
+| Object           | Owner                                         | Lives                                                       |
+| ---------------- | --------------------------------------------- | ----------------------------------------------------------- |
+| a builder        | whoever creates it; often a temporary         | until the end of the statement, if a temporary; otherwise its scope |
+| a part in the builder | the builder, by value (`std::string`, `std::vector`) | as long as the builder                                     |
+| a built request  | the caller, by value                          | independent of the builder; it copies or moves every part   |
+
+The builder stores its parts **by value**, and `build()` copies them
+into the request. Neither keeps a pointer or a `std::string_view` into
+the caller's data, so a request stays valid after the strings it was
+built from are gone, and after the builder is gone.
+
+## One request, step by step
+
+<Diagram
+  id="builder-request-sequence"
+  kind="sequence"
+  caption="Building the PUT request in the example: steps record, build checks and creates"
+  code={`sequenceDiagram
+  participant M as main
+  participant B as RequestBuilder
+  participant R as HttpRequest
+  M->>B: create with PUT and the URL
+  M->>B: bearer_token, query, json
+  B-->>M: the builder, for the next step
+  M->>B: timeout(5s), retries(3)
+  M->>B: build()
+  B->>B: split the URL, encode the query, add the worked-out headers
+  B->>B: check every rule, no problems found
+  B->>R: create with the checked parts
+  B-->>M: the request, by value
+  M->>R: to_text()`}
+>
+main creates a RequestBuilder with PUT and the URL. It calls
+bearer_token, query, and json; each step returns the builder for the
+next step. It calls timeout with 5 seconds and retries with 3. Then
+main calls build. The builder splits the URL, encodes the query, and
+adds the worked-out headers, then checks every rule and finds no
+problems. It creates the HttpRequest with the checked parts and returns
+it to main by value. main calls to_text on the request.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/builder/http-request" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/builder/http-request" />
+
+Read the output against the requirements:
+
+- The PUT request has `Host`, `Content-Type`, and `Content-Length`
+  headers that no caller wrote, and the query was added to the target
+  (FR-2).
+- The GET from `get` has the 2-second timeout and no redirects that its
+  designated initializer named, and no body or extra headers
+  (FR-1, FR-4).
+- The bad POST is refused with **three** problems in one message: the
+  header value with a line break, the zero timeout, and the retries on
+  a POST (FR-2, FR-5).
+
+The tests check each rule, including the URL rules that stop a line
+break in the URL from injecting headers, that the steps can come in any
+order, and
+that a failed build leaves the builder usable:
+
+<CodeFromExample example="patterns/builder/http-request" file="test_request.cpp" region="tests" />
+
+## When to use it
+
+Use a builder when:
+
+- an object has many optional parts, and the parts **accumulate**
+  (headers, rows, children) or come from several places;
+- some rules are about **combinations** of parts, so they can only be
+  checked when everything is known;
+- the finished object should be **valid and unchanging** from the
+  moment it exists;
+- convenience steps that set several parts together would make callers
+  clearer.
+
+Prefer something simpler when:
+
+- every part is required: use a constructor, with distinct types for
+  values that could be swapped;
+- the options are a short, fixed list with defaults, and the rules are
+  simple: use a struct with a designated initializer, and check it in
+  the function or constructor that takes it.
+
+## Costs
+
+- **A second class** with nearly the same data members as the product.
+  Adding a part means adding it to both, plus a step.
+- **Errors at run time.** A missing required part is a compile error
+  only if it is a constructor parameter; every rule in `build()` is
+  found when the code runs. Tests must cover the builders your code
+  uses.
+- **A dangling-reference trap** with chained steps on a temporary, as
+  in the warning above.
+
+## Common misuse
+
+- **A builder for a small struct.** `PointBuilder().x(1).y(2).build()`
+  is `Point{.x = 1, .y = 2}` with extra steps.
+- **A `build()` that checks nothing.** Then the builder is a set of
+  setters with a longer name, and FR-3 is not true.
+- **Required parts as steps**, checked only in `build()`. A forgotten
+  URL is then a run-time error, when it could have been a compile
+  error. Make required parts constructor parameters.
+- **A product with setters.** If `HttpRequest` had `set_timeout`, code
+  could undo `build()`'s checks after the fact.
+- **A builder that stores views or pointers** into the caller's data
+  (`std::string_view` parts). The builder, or the product, can then
+  outlive the strings it points to. Store parts by value.
+
+<Callout kind="advanced" title="The classic form: one set of steps, several products">
+
+The classic description of Builder has an extra role, a **director**,
+that runs a fixed sequence of steps against an abstract builder
+interface. Each concrete builder turns the same steps into a different
+product: for example, the same "heading, paragraph, list" steps
+producing an HTML document in one builder and a plain-text document in
+another. That form is about producing **different representations**
+from one construction process. The form on this page, one concrete
+builder for one product, is about **assembling and checking** a complex
+object, and it is the one you will meet far more often in C++.
+
+</Callout>
+
+## When the requirements change
+
+- **"Every request must name the calling service."** A new required
+  part: see the exercise.
+- **"Settings come from a config file, then the command line can
+  override them."** A builder handles this well: read the file into a
+  builder, apply the command-line steps to the same builder, then call
+  `build()` once.
+- **"Send the same request to three mirrors."** Copying a template
+  builder does not help here, because the URL is a constructor
+  parameter and a copy cannot change it. Either add a step that
+  replaces the URL, or put the shared steps in a function, such as
+  `void add_common_parts(RequestBuilder&)`, and call it on a new builder
+  for each mirror.
+- **"Report problems to the user instead of throwing."** Add a
+  function that returns the list of problems (for example,
+  `std::vector<std::string> problems() const`) and have `build()` call
+  it, so both use the same rules. See
+  [errors and contracts](/cpp/errors-and-contracts/) for choosing
+  between the two.
+
+## Exercise
+
+<Exercise title="Add a required field">
+
+Every request must now name the service that sends it, as an
+`X-Client` header (for example, `X-Client: billing`), so the server's
+logs show who called.
+
+1. Where should the client name go in the builder, and why? Write the
+   change.
+2. A teammate suggests a `client(std::string)` step, and a check in
+   `build()` that it was called. Compare that with your answer.
+3. How should `build()` treat a caller who also adds an `X-Client`
+   header by hand?
+4. Another teammate's code crashes in testing:
+   `RequestBuilder& b = RequestBuilder{Method::get, url, "billing"}.timeout(1s);`
+   followed, on the next line, by `send(b.build());`. Explain, and fix
+   it.
+
+<Fragment slot="answer">
+
+**1.** A required part belongs in the constructor:
+
+```cpp
+// request_builder.hpp
+// A third constructor parameter, beside the method and the URL: a builder
+// cannot be made without a client name.
+RequestBuilder(Method method, std::string url, std::string client);
+// ...
+std::string client_;  // sent as X-Client
+
+// request_builder.cpp
+// Taken by value and moved into the member, like the URL.
+RequestBuilder::RequestBuilder(Method method, std::string url, std::string client)
+    : method_{method}, url_{std::move(url)}, client_{std::move(client)} {}
+
+// in build(), right after the Host header:
+// valid_name allows only letters, digits, and '-', and refuses an empty
+// string, so an empty client, or one with a space or a line break, is
+// recorded as a problem.
+if (!valid_name(client_)) {
+    problems.push_back("the client name must be letters, digits, and '-'");
+}
+headers.push_back({"X-Client", client_});
+```
+
+Every existing `RequestBuilder{...}` now fails to compile until it
+names its client. That is the point: the compiler finds every place
+that makes a request, and none can be missed. `get` needs the client
+too, as a parameter or as a field of `GetOptions`. A plain
+`std::string` field can be left out of a designated initializer
+without an error (GCC warns with `-Wextra`; Clang 14 does not), so
+either use a parameter, or give the field a small type with no default
+constructor, such as a `ClientName` class, which makes leaving it out
+a compile error. An empty name still compiles, so `build()` checks the
+value.
+
+**2.** A step plus a check finds a forgotten client only when that code
+runs, and only if a test happens to run it. It is the right choice only
+if most callers should not have to care, for example when the library
+can supply a sensible default; then it is an optional part, not a
+required one.
+
+**3.** As it treats `Host`: the library writes the header, so a
+hand-written one is a problem. Add `X-Client` to the list of names that
+are "set by build(), not by hand". Header names are case-insensitive,
+so `x-client` must be refused too, which `same_name` already handles.
+
+**4.** The steps return a reference to the builder, and the builder is
+a temporary that is destroyed at the end of the first statement. `b`
+dangles, and `b.build()` is undefined behaviour. Either build in the
+same statement
+(`send(RequestBuilder{Method::get, url, "billing"}.timeout(1s).build());`),
+or name the builder:
+
+```cpp
+// A named builder lives until the end of the enclosing block, so it is
+// still there when build() is called on the third line.
+RequestBuilder builder{Method::get, url, "billing"};
+builder.timeout(1s);
+send(builder.build());
+```
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Factory Method and Abstract Factory:** a factory chooses **which
+  class** to create; a builder assembles **one** class from many parts.
+  They combine: a factory function can return a builder already set up
+  for one service. See [Factory Method](/patterns/factory-method/) and
+  [Abstract Factory](/patterns/abstract-factory/).
+- **Prototype:** copying a configured builder and changing a few parts
+  is close to Prototype's idea of making new objects by copying a
+  configured one. See [Prototype](/patterns/prototype/).
+- [Factory Method vs Abstract Factory vs Builder](/patterns/compare-creational/) compares the three creational patterns.
+
+## Summary
+
+- A builder collects an object's parts through named steps, in any
+  order, and checks them together in `build()`, so every finished
+  object is valid.
+- Required parts are **constructor parameters**; optional parts are
+  steps with defaults; values that follow from other parts are worked
+  out in `build()`.
+- The product has a private constructor and getters only, and is
+  returned **by value**.
+- Do not keep a reference into a chain of steps on a temporary.
+- Try distinct types and designated initializers first; reach for a
+  builder when parts accumulate, steps set several parts, or rules
+  span parts.
+
+## Related pages
+
+<RelatedPages />

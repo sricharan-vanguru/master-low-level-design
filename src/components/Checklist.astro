@@ -1,0 +1,338 @@
+---
+// Self-assessment checklist (Phase 9, PRC-11) driven by typed data in
+// src/data/checklists/. Each item is a fieldset of three native radio
+// buttons (not yet, sometimes, confidently) with a "how to check yourself"
+// hint and a lesson link. With JavaScript, marks are kept only in this
+// browser (D-007) under a versioned key, and a summary lists the lessons to
+// revisit. Without JavaScript the list is still readable and printable.
+import {
+  RATINGS,
+  RATING_LABELS,
+  allItems,
+  validateChecklist,
+  type Checklist,
+} from '../lib/checklist.ts';
+import { inlineMarkup } from '../lib/quiz.ts';
+import { withBase } from '../lib/url.ts';
+
+interface Props {
+  checklist: Checklist;
+}
+const { checklist } = Astro.props;
+const errors = validateChecklist(checklist);
+if (errors.length > 0) throw new Error(`Invalid checklist data:\n${errors.join('\n')}`);
+
+const total = allItems(checklist).length;
+// Client data: item order, plain statements, and lesson links for the summary.
+const clientData = allItems(checklist).map((item) => ({
+  id: item.id,
+  statement: item.statement.replaceAll('`', ''),
+  lesson: { label: item.lesson.label, route: withBase(item.lesson.route) },
+}));
+const name = (itemId: string) => `${checklist.id}-${itemId}`;
+---
+
+<lld-checklist
+  class="lld-checklist"
+  data-checklist={checklist.id}
+  data-items={JSON.stringify(clientData)}
+>
+  <div class="lld-checklist__notice">
+    <p>
+      <strong>About this checklist.</strong>
+      {total} statements in {checklist.groups.length} groups. For each one, choose
+      <strong>Not yet</strong>, <strong>Sometimes</strong>, or <strong>Confidently</strong>. Use the
+      “How to check yourself” line rather than a feeling: mark “Confidently” only when you have done
+      the thing, not when it sounds familiar. This is a study aid for deciding what to reread. It is
+      not a test, a certification, or a measure of professional skill.
+    </p>
+    <p class="lld-checklist__js-only" hidden>
+      Your marks are saved only in this browser’s local storage, so you can come back and compare.
+      Nothing is sent to a server, and nothing is shared between devices or browsers. “Reset this
+      checklist” at the end removes them, and so does the reset on the “My progress” page.
+    </p>
+    <noscript>
+      <p>
+        JavaScript is off, so your marks cannot be saved or summarized. You can still choose a mark
+        for each statement, or print the page and tick the boxes on paper; each statement links to
+        the lesson that teaches it.
+      </p>
+    </noscript>
+  </div>
+
+  {checklist.groups.map((group, groupIndex) => (
+    <section
+      class="lld-checklist__group"
+      aria-labelledby={`${checklist.id}-${group.id}`}
+      data-group={group.id}
+    >
+      <h2 id={`${checklist.id}-${group.id}`}>
+        {groupIndex + 1}. {group.title}
+      </h2>
+      {group.note && <p class="lld-checklist__note">{group.note}</p>}
+      <ol class="lld-checklist__items" role="list">
+        {group.items.map((item) => (
+          <li class="lld-checklist__item" id={name(item.id)} data-item={item.id}>
+            <fieldset>
+              <legend set:html={inlineMarkup(item.statement)} />
+              <p class="lld-checklist__hint" id={`${name(item.id)}-hint`}>
+                <strong>How to check yourself:</strong> <span set:html={inlineMarkup(item.check)} />
+              </p>
+              <div class="lld-checklist__ratings">
+                {RATINGS.map((rating) => (
+                  <span class="lld-checklist__rating">
+                    <input
+                      type="radio"
+                      name={name(item.id)}
+                      id={`${name(item.id)}-${rating}`}
+                      value={rating}
+                      aria-describedby={`${name(item.id)}-hint`}
+                    />
+                    <label for={`${name(item.id)}-${rating}`}>{RATING_LABELS[rating]}</label>
+                  </span>
+                ))}
+              </div>
+            </fieldset>
+            <p class="lld-checklist__lesson">
+              Lesson: <a href={withBase(item.lesson.route)}>{item.lesson.label}</a>
+            </p>
+          </li>
+        ))}
+      </ol>
+    </section>
+  ))}
+
+  <section
+    class="lld-checklist__summary lld-checklist__js-only"
+    aria-labelledby={`${checklist.id}-summary`}
+    hidden
+  >
+    <h2 id={`${checklist.id}-summary`}>Your results</h2>
+    <p data-summary-count></p>
+    <div data-summary-guidance></div>
+    <p>
+      This summary helps you decide what to reread. It is not a certification and does not measure
+      professional skill: it records your own judgement of yourself, which nobody has checked.
+    </p>
+    <h3>Reset</h3>
+    <p>Removes your saved marks for this checklist from this browser.</p>
+    <button type="button" class="lld-checklist__reset" data-reset>
+      Reset this checklist
+    </button>
+    <p role="status" aria-live="polite" data-status></p>
+  </section>
+</lld-checklist>
+
+<script>
+  import { getStorage } from '../scripts/storage.ts';
+  import {
+    loadChecklistState,
+    ratingsFor,
+    recordRating,
+    resetChecklist,
+    saveChecklistState,
+    withRatings,
+  } from '../scripts/checklist-storage.ts';
+  import {
+    RATING_LABELS,
+    isRating,
+    reconcileRatings,
+    summarizeChecklist,
+    type SummaryItem,
+  } from '../lib/checklist.ts';
+
+  function revisitList(items: SummaryItem[]): HTMLUListElement {
+    const ul = document.createElement('ul');
+    for (const item of items) {
+      const li = document.createElement('li');
+      const a = document.createElement('a');
+      a.href = item.lesson.route;
+      a.textContent = item.lesson.label;
+      li.append(a, ` — for: ${item.statement}`);
+      ul.append(li);
+    }
+    return ul;
+  }
+
+  function paragraph(text: string): HTMLParagraphElement {
+    const p = document.createElement('p');
+    p.textContent = text;
+    return p;
+  }
+
+  class ChecklistElement extends HTMLElement {
+    connectedCallback() {
+      const checklistId = this.dataset.checklist ?? '';
+      const items = JSON.parse(this.dataset.items ?? '[]') as SummaryItem[];
+      const ids = items.map((i) => i.id);
+      const storage = getStorage();
+      // Marks for removed items, or with unknown values, are dropped.
+      let ratings = reconcileRatings(ids, ratingsFor(loadChecklistState(storage), checklistId));
+
+      for (const el of this.querySelectorAll<HTMLElement>('.lld-checklist__js-only')) {
+        el.hidden = false;
+      }
+      if (!storage) {
+        this.querySelector('.lld-checklist__notice .lld-checklist__js-only')!.textContent =
+          'This browser blocks local storage, so your marks will not be saved when you leave the page.';
+      }
+      const status = this.querySelector('[data-status]')!;
+
+      const renderSummary = () => {
+        const s = summarizeChecklist(items, ratings);
+        const count = this.querySelector('[data-summary-count]')!;
+        const guidance = this.querySelector('[data-summary-guidance]')!;
+        guidance.replaceChildren();
+        const marked = s.total - s.unmarked;
+        if (marked === 0) {
+          count.textContent = `You have not marked any of the ${s.total} statements yet.`;
+          return;
+        }
+        count.textContent =
+          `You have marked ${marked} of ${s.total} statements: ` +
+          `${s.counts.confident} “${RATING_LABELS.confident}”, ` +
+          `${s.counts.sometimes} “${RATING_LABELS.sometimes}”, ` +
+          `${s.counts['not-yet']} “${RATING_LABELS['not-yet']}”.`;
+        if (s.notYet.length > 0) {
+          guidance.append(
+            paragraph('Start with the lessons for the statements you marked “Not yet”:'),
+            revisitList(s.notYet),
+          );
+        }
+        if (s.sometimes.length > 0) {
+          guidance.append(
+            paragraph('Then reread the lessons for the statements you marked “Sometimes”:'),
+            revisitList(s.sometimes),
+          );
+        }
+        if (s.notYet.length === 0 && s.sometimes.length === 0) {
+          guidance.append(
+            paragraph(
+              s.unmarked > 0
+                ? 'Every statement you have marked so far is “Confidently”.'
+                : 'You marked every statement “Confidently”. A checklist cannot confirm that; a case study can. Try one under a time limit, then compare your design with the study.',
+            ),
+          );
+        }
+      };
+
+      for (const id of ids) {
+        const item = this.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
+        if (!item) continue;
+        for (const input of item.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+          input.checked = ratings[id] === input.value;
+          input.addEventListener('change', () => {
+            if (!input.checked || !isRating(input.value)) return;
+            // Start from what is stored now, so that saving does not bring
+            // back other checklists' marks that another tab or the global
+            // reset removed. This checklist's marks are the ones shown here.
+            const current = withRatings(loadChecklistState(storage), checklistId, ratings);
+            const next = recordRating(current, checklistId, id, input.value);
+            ratings = ratingsFor(next, checklistId);
+            const saved = saveChecklistState(storage, next);
+            status.textContent =
+              saved || !storage ? '' : 'Could not save your mark. Browser storage may be full.';
+            renderSummary();
+          });
+        }
+      }
+
+      this.querySelector('[data-reset]')!.addEventListener('click', () => {
+        if (!window.confirm('Remove your saved marks for this checklist from this browser?'))
+          return;
+        const ok = !storage || resetChecklist(storage, checklistId);
+        ratings = {};
+        for (const input of this.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+          input.checked = false;
+        }
+        renderSummary();
+        status.textContent = ok
+          ? 'Your marks for this checklist were removed.'
+          : 'Could not reset. Browser storage may be blocked.';
+      });
+      renderSummary();
+    }
+  }
+  customElements.define('lld-checklist', ChecklistElement);
+</script>
+
+<style>
+  .lld-checklist__notice {
+    padding: var(--lld-space-4);
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.5rem;
+  }
+  .lld-checklist__note {
+    font-style: italic;
+  }
+  .lld-checklist__items {
+    list-style: none;
+    padding: 0;
+  }
+  .lld-checklist__item {
+    margin-top: var(--lld-space-4);
+    padding: var(--lld-space-4);
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.5rem;
+  }
+  fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+  }
+  legend {
+    padding: 0;
+    font-weight: 600;
+    color: var(--sl-color-white);
+  }
+  .lld-checklist__hint {
+    font-size: var(--sl-text-sm);
+    color: var(--sl-color-gray-2);
+  }
+  .lld-checklist__ratings {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--lld-space-2) var(--lld-space-4);
+    margin-top: var(--lld-space-2);
+  }
+  .lld-checklist__rating {
+    display: inline-flex;
+    gap: var(--lld-space-2);
+    align-items: center;
+  }
+  .lld-checklist__rating input {
+    width: 1.25rem;
+    height: 1.25rem;
+    margin: 0;
+  }
+  .lld-checklist__rating label {
+    cursor: pointer;
+  }
+  .lld-checklist__lesson {
+    margin-top: var(--lld-space-2);
+    font-size: var(--sl-text-sm);
+  }
+  .lld-checklist button {
+    min-height: 2.5rem;
+    margin-top: var(--lld-space-2);
+    padding: 0 var(--lld-space-4);
+    border: 1px solid var(--sl-color-red);
+    border-radius: 0.25rem;
+    background: transparent;
+    color: var(--sl-color-white);
+    font: inherit;
+    cursor: pointer;
+  }
+  .lld-checklist__summary {
+    margin-top: var(--lld-space-6);
+  }
+  @media print {
+    .lld-checklist__item {
+      break-inside: avoid;
+    }
+    .lld-checklist__summary {
+      display: none;
+    }
+  }
+</style>

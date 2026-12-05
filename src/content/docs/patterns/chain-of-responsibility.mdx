@@ -1,0 +1,731 @@
+---
+title: Chain of Responsibility
+description: How the Chain of Responsibility pattern passes a request along a sequence of handlers until one of them deals with it, so the sender does not need to know which one will. Shown with C++ support tickets that escalate from a help bot to a manager, the choice between linked handlers and a list of rules, and how to make sure no request is silently dropped.
+pageId: PAT-13
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00]
+concepts:
+  [chain of responsibility pattern, handler, successor, guaranteed handling, vector of handlers]
+related: [PAT-09, PAT-14, PAT-08, PAT-19, CS-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Chain of Responsibility is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The support-escalation example is original (examples/patterns/chain/support-escalation). The before-version, the Handler chain, SupportDesk, RuleDesk, and their tests are compiled, run, and tested. The flawed forwarding handler in "Common misuse" was compiled and run in a scratch program in /tmp that is not kept in the repo (GCC 11.4, -Wall -Wextra, no warnings); it printed "nobody" for a billing ticket. The exercise answer's FinanceQueue and GuaranteedDesk were compiled against the example's headers in a second scratch program and routed a $120 refund to the manager, a $900 refund to the finance queue, and a legal ticket to the fallback.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What Chain of Responsibility is for: sending a request to **a
+  sequence of handlers**, where the first one able to deal with it does,
+  and the sender does not know or care which one that is.
+- How to write it in C++ with explicit ownership: each handler owns the
+  next, and a non-virtual function walks the chain so that no handler
+  can forget to pass a request on.
+- The simpler alternative, **a list of handlers** tried in order, and
+  how to choose between the two.
+- How to make sure every request is handled, or at least that an
+  unhandled one is noticed, instead of falling silently off the end.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read
+[how to study design patterns](/patterns/). It uses
+`std::unique_ptr`, `std::optional`, and virtual functions; see
+[smart pointers](/cpp/smart-pointers/) and
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/) if they
+are new.
+
+</Callout>
+
+## The problem
+
+A help desk receives tickets. Each ticket has a category (account,
+billing, technical, legal), a severity, a topic, and sometimes a refund
+request. There are several levels of support, from cheapest to most
+expensive:
+
+- a **help bot** that answers known questions with an article;
+- a **billing agent** who answers billing questions and can refund up
+  to $50;
+- an **engineer** who takes technical problems that are not critical;
+- a **manager** who can refund up to $500 and takes every critical
+  ticket.
+
+1. **FR-1** Each ticket goes to the **first** level, in order, that can
+   resolve it.
+2. **FR-2** Different teams have different levels, in different orders:
+   a small team has no billing agent and no engineer; another team may
+   put the manager first. This is set when the desk is set up, without
+   editing the code of any level.
+3. **FR-3** Every ticket gets a response. A ticket that no level can
+   resolve goes to a triage queue, where a person picks it up, and is
+   counted.
+4. **FR-4** The response says who resolved the ticket and what they
+   did.
+
+## The straightforward solution
+
+One function decides, with a flag for each optional level:
+
+<CodeFromExample example="patterns/chain/support-escalation" file="ticket.hpp" region="ticket" />
+
+<CodeFromExample example="patterns/chain/support-escalation" file="before.hpp" region="before" />
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="before.cpp"
+  region="before-impl"
+/>
+
+This is short, and for one team with fixed levels it is the right
+design: everything is in one place and easy to read. It meets FR-1 and FR-4, and the response part of FR-3 (a caller could
+count the triage results). It fails FR-2:
+
+- **The order is fixed in the code.** A team that wants the manager
+  first needs a new flag, and a new path through the function.
+- **Every level lives in one function.** A new level (say, a security
+  team for account takeovers) means editing `route`, and every team's
+  routing changes with it.
+- **The flags grow with the teams.** Each team's needs become another
+  `bool` in `Levels`, and the function must handle every combination.
+  Here the small team can turn off the engineer, but not the billing agent, except by a trick such as a negative limit,
+  because nobody added a flag for it.
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="test_chain.cpp"
+  region="before-tests"
+/>
+
+## The pattern
+
+<GlossaryTerm id="chain-of-responsibility-pattern">Chain of Responsibility</GlossaryTerm>
+gives each level its own **handler** object and links the handlers into a sequence. A request goes
+to the first handler; each handler either deals with it or passes it on to the next one, its
+**successor**. The sender sees only the start of the chain.
+
+Its participants:
+
+- The **handler** interface: a way to offer a request, and a link to
+  the next handler. Here, `Handler`.
+- The **concrete handlers**: each decides whether to take a request,
+  using only its own rule. Here, `FaqBot`, `BillingAgent`, `Engineer`,
+  and `Manager`.
+- The **client**: builds the chain and sends requests to its first
+  handler. Here, `SupportDesk`, which also deals with requests that
+  nobody takes.
+
+A handler knows nothing about the others, only that there may be a
+next one. That is what makes FR-2 possible: the levels and their order
+are decided by whoever builds the chain.
+
+## The C++ implementation
+
+### The handler base
+
+<CodeFromExample example="patterns/chain/support-escalation" file="handler.hpp" region="handler" />
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="handler.cpp"
+  region="handler-impl"
+/>
+
+<Walkthrough title="Handler::then and Handler::handle">
+
+**Building the chain with `then`.** `main` below builds the standard
+chain in one statement:
+`chain->then(agent).then(engineer).then(manager)`, where `chain` owns
+the bot. It runs left to right:
+
+1. `chain->then(agent)` is called on the bot. `agent` is not null and
+   the bot has no `next_` yet, so both checks pass. `std::move` hands
+   the agent to the bot's `next_`, and `then` returns a reference to
+   the **agent**, not to the bot.
+2. `.then(engineer)` is therefore called on the agent: the engineer
+   becomes the agent's `next_`, and the engineer is returned.
+3. `.then(manager)` is called on the engineer: the manager becomes the
+   engineer's `next_`. The manager's own `next_` stays null, which marks
+   the end of the chain.
+
+The result is bot, then agent, then engineer, then manager. Each one
+owns the next through its `unique_ptr`, and `chain` owns the bot, so
+one owner at the front holds the whole chain.
+
+**Walking it with `handle`.** `handle` runs on the first handler and
+moves a plain pointer, `current`, along the links. It never takes
+ownership; it only visits. Here is ticket 4, a billing ticket about
+"order cancelled" asking for a refund of 12000 cents ($120.00):
+
+| Step | `current`      | Its `try_handle` returns                      | Then                             |
+| ---- | -------------- | --------------------------------------------- | -------------------------------- |
+| 1    | `FaqBot`       | nothing: "order cancelled" is not in its map  | `current` moves to the agent     |
+| 2    | `BillingAgent` | nothing: 12000 is more than its limit of 5000 | `current` moves to the engineer  |
+| 3    | `Engineer`     | nothing: the ticket is billing, not technical | `current` moves to the manager   |
+| 4    | `Manager`      | "approved a refund of $120.00"                | `handle` returns that resolution |
+
+For ticket 6, a legal request, all four return nothing. After step 4,
+`current` becomes the manager's `next_.get()`, which is `nullptr`, so
+the loop ends and `handle` returns `std::nullopt`: nobody took it.
+
+</Walkthrough>
+
+- **`handle` is public and not virtual; `try_handle` is protected and
+  virtual.** Each concrete handler answers one question, "will you take
+  this?", by returning a resolution or nothing. The passing-on is done
+  once, in the base, so a handler cannot forget it. (This is the
+  [Template Method](/patterns/template-method/) shape: the base fixes
+  the steps, and subclasses fill in one.)
+- **`handle` walks the chain in a loop**, not by each handler calling
+  the next. A loop does not grow the call stack with the length of the
+  chain. It can reach `current->try_handle` and `current->next_` on
+  another handler because they are members of the same class (access in C++ is checked
+  per class, not per object).
+- **`std::optional<Resolution>` says "taken, or not"** without a
+  special value. An empty optional from the end of the chain means
+  nobody took the request; the caller must decide what that means.
+- **Each handler owns the next one** through `std::unique_ptr`. The
+  first handler owns the whole chain, and destroying it destroys every
+  handler after it.
+- **`then` refuses a second link.** Replacing `next_` would destroy the
+  rest of the chain without warning, so it throws instead. It returns
+  the new handler, so the links can be written one after another, as in
+  `main` below.
+- **Copying is deleted.** A copy would either share the rest of the
+  chain (which a `unique_ptr` cannot do) or copy it all; neither is
+  what a caller would expect.
+
+### The concrete handlers
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="handlers.hpp"
+  region="handlers"
+/>
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="handlers.cpp"
+  region="handlers-impl"
+/>
+
+<Walkthrough title="Which handler takes each sample ticket">
+
+In the standard chain, each ticket is offered to the bot, the agent
+($50.00 limit), the engineer, and the manager ($500.00 limit), in that
+order, and stops at the first one that takes it. A dash means that
+handler is never asked, because an earlier one took the ticket.
+
+| Ticket                                     | `FaqBot`                  | `BillingAgent`                 | `Engineer`                         | `Manager`                           |
+| ------------------------------------------ | ------------------------- | ------------------------------ | ---------------------------------- | ----------------------------------- |
+| 1: account, "password reset", no refund    | **takes**: has an article | -                              | -                                  | -                                   |
+| 2: billing, "charged twice", 1999 cents    | declines: no article      | **takes**: 1999 is within 5000 | -                                  | -                                   |
+| 3: technical, high, "export fails"         | declines                  | declines: not billing          | **takes**: technical, not critical | -                                   |
+| 4: billing, "order cancelled", 12000 cents | declines                  | declines: over 5000            | declines: not technical            | **takes**: within 50000             |
+| 5: technical, critical, "site down"        | declines                  | declines                       | declines: critical                 | **takes**: critical                 |
+| 6: legal, "copy of my data"                | declines                  | declines                       | declines                           | declines: not critical, not billing |
+
+Ticket 6 falls off the end, so `handle` returns nothing, and the
+`SupportDesk` below sends it to the triage queue. Notice that ticket 5 is
+technical, but the engineer declines it on purpose, so that a critical
+ticket always reaches the manager.
+
+</Walkthrough>
+
+- **Each handler's rule is self-contained.** `BillingAgent` does not
+  know that an engineer or a manager exists; it declines anything over
+  its limit, and the chain does the rest.
+- **The state that differs between teams is in the constructor**: the
+  bot's articles and each person's refund limit. A team with a $100
+  agent limit builds `BillingAgent{100'00}`; no code changes.
+- **`try_handle` is private in the concrete classes.** Only the base
+  calls it, through `handle`. (C++ lets an override have different
+  access from the function it overrides; the base's access is what
+  counts when it is called through the base.)
+
+### The client: SupportDesk
+
+<CodeFromExample example="patterns/chain/support-escalation" file="desk.hpp" region="desk" />
+
+<CodeFromExample example="patterns/chain/support-escalation" file="desk.cpp" region="desk-impl" />
+
+The desk owns the first handler, and so the whole chain. It is the one
+place where "nobody took it" is turned into a response (FR-3): the
+triage queue, plus a count that someone can watch. The constructor
+refuses an empty chain, so `route` never needs a null check.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="chain-support-outline"
+  caption="The support chain: the Handler base, the four levels, and the SupportDesk that owns the chain"
+  code={`class Handler // the handler interface; not copyable
+- std::unique_ptr<Handler> next_; // owns the rest of the chain
++ Handler& then(std::unique_ptr<Handler> next); // throws if null or already linked
++ std::optional<Resolution> handle(const Ticket& ticket) const; // tries each handler in turn
++ virtual std::optional<Resolution> try_handle(const Ticket& ticket) const = 0; // protected
+class FaqBot final // a concrete handler: known topics
+- std::map<std::string, std::string> articles_;
++ std::optional<Resolution> try_handle(const Ticket& ticket) const override; // private: called only by Handler::handle
+class BillingAgent final // a concrete handler: billing, refunds up to a limit
+- int refund_limit_cents_;
++ std::optional<Resolution> try_handle(const Ticket& ticket) const override; // private: called only by Handler::handle
+class Engineer final // a concrete handler: technical, not critical
++ std::optional<Resolution> try_handle(const Ticket& ticket) const override; // private: called only by Handler::handle
+class Manager final // a concrete handler: critical tickets, larger refunds
+- int refund_limit_cents_;
++ std::optional<Resolution> try_handle(const Ticket& ticket) const override; // private: called only by Handler::handle
+class SupportDesk // the client: owns the chain, handles what nobody takes
+- std::unique_ptr<Handler> chain_; // the first handler
+- int unhandled_;
++ explicit SupportDesk(std::unique_ptr<Handler> chain); // throws if null
++ Resolution route(const Ticket& ticket); // the triage queue if nobody takes it
++ int unhandled() const;`}
+/>
+
+The outline leaves out the handlers' constructors and the `Ticket` and
+`Resolution` structs shown above.
+
+### Following one ticket
+
+Ticket 4 asks for a $120 refund. The bot does not know the topic, the
+agent's limit is $50, and the engineer does not take billing, so it
+reaches the manager:
+
+<Diagram
+  id="chain-support-sequence"
+  kind="sequence"
+  caption="Ticket 4, a $120 refund, passes the bot, the agent, and the engineer, and is resolved by the manager"
+  code={`sequenceDiagram
+  participant Desk as SupportDesk
+  participant Bot as FaqBot (first)
+  participant Agent as BillingAgent
+  participant Eng as Engineer
+  participant Mgr as Manager
+  Desk->>Bot: handle(ticket 4)
+  Bot->>Bot: try_handle: unknown topic, nothing
+  Bot->>Agent: try_handle(ticket 4)
+  Agent-->>Bot: nothing (over the $50 limit)
+  Bot->>Eng: try_handle(ticket 4)
+  Eng-->>Bot: nothing (not technical)
+  Bot->>Mgr: try_handle(ticket 4)
+  Mgr-->>Bot: approved a refund of $120.00
+  Bot-->>Desk: the manager's resolution`}
+>
+  A sequence diagram with five participants: SupportDesk, FaqBot (the first handler), BillingAgent,
+  Engineer, and Manager. The desk calls handle with ticket 4 on the bot. The loop in handle, running
+  on the bot, first calls the bot's own try_handle, which returns nothing because the topic is
+  unknown. It then calls try_handle on the billing agent, which returns nothing because the refund
+  is over its $50 limit, and on the engineer, which returns nothing because the ticket is not
+  technical. Finally it calls try_handle on the manager, which returns "approved a refund of
+  $120.00". handle returns the manager's resolution to the desk.
+</Diagram>
+
+The calls go out from the bot because the loop runs inside the first
+handler's `handle`; no handler calls another.
+
+## Ownership and lifetime
+
+- **The desk owns the first handler; each handler owns the next.**
+  The chain is a singly linked list of `unique_ptr`s, and it is
+  destroyed from the front when the desk is.
+- **Destruction is recursive.** Destroying a handler destroys its
+  `next_`, which destroys its own, and so on. For chains of a few or a
+  few dozen handlers, as here, that is harmless; a chain of many
+  thousands could exhaust the stack on destruction. If chains can be that long, use the list form below, or give `Handler`
+  a destructor that unlinks `next_` in a loop.
+- **The reference that `then` returns** is to a handler owned by the
+  chain. It is valid while the chain lives; use it for linking, not to
+  keep.
+- **A ticket is borrowed** by `const&` for the length of the call. No
+  handler keeps it.
+- **Threads:** these handlers only read their own state, so once the
+  chain is built it can be shared by many threads. `const` alone does
+  not promise that (a handler could have `mutable` members or use
+  globals), and linking with `then` must finish before any routing.
+  `SupportDesk::route` changes `unhandled_`, so a desk shared between
+  threads needs a lock, or a `std::atomic<int>` counter.
+
+## Check
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="main.cpp"
+  region="before-usage"
+/>
+
+<CodeFromExample example="patterns/chain/support-escalation" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/chain/support-escalation" />
+
+Read the output against the requirements:
+
+- **The chain gives the same answers as the before-version** for the
+  standard team (FR-1, FR-4): the first level that can resolve each
+  ticket does.
+- **Ticket 6, a legal request, goes to the triage queue** and is
+  counted (FR-3). No level takes legal tickets.
+- **The small team's chain has only two levels**, and nothing in the
+  handlers changed to build it (FR-2). Ticket 2 now goes to the
+  manager, the first level left that can refund it; ticket 3 has no
+  engineer to go to and reaches triage, so this team's count is 2.
+
+<CodeFromExample example="patterns/chain/support-escalation" file="test_chain.cpp" region="tests" />
+
+- `the_first_handler_that_can_resolve_a_ticket_resolves_it` checks the
+  limit at $50.00 exactly and one cent over it.
+- `the_order_of_the_chain_decides_who_resolves` puts the manager first;
+  the manager then takes a refund the agent would have taken.
+- `the_rule_list_routes_like_the_chain` checks the alternative below
+  against the chain, ticket by ticket.
+
+## Guaranteed handling
+
+A chain can end without anyone taking the request. That is the
+pattern's main risk: a request **silently dropped**. There are four
+common ways to deal with it, and a design should choose one on purpose:
+
+| Approach                                                                                                         | Good when                                                                    |
+| ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| The caller turns "nothing" into a fallback, as `SupportDesk` does                                                | there is one sensible default, and the caller is the right place to count it |
+| A last handler that always takes the request, such as a `TriageHandler`                                          | the fallback is itself a level, and teams should be able to choose it        |
+| Return "nothing" and make the caller handle it (`std::optional`, marked `[[nodiscard]]` as `Handler::handle` is) | callers differ in what they do with an unhandled request                     |
+| Throw an exception                                                                                               | an unhandled request is a bug, such as an event type nobody registered       |
+
+What to avoid is a chain that returns a default the caller cannot tell
+from a real answer, such as an empty `Resolution`. Then nobody notices
+when a request falls off the end.
+
+## The alternative: a list of handlers
+
+The handlers in the chain above only decide, and the base does all the
+passing. So the links do not need to live in the handlers at all. A
+**list**, tried in order, does the same job:
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="rule_desk.hpp"
+  region="rule-desk"
+/>
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="rule_desk.cpp"
+  region="rule-desk-impl"
+/>
+
+Here the rules are `std::function`s, so each level can be a lambda
+that captures its own settings, such as a refund limit:
+
+<CodeFromExample
+  example="patterns/chain/support-escalation"
+  file="rule_desk.cpp"
+  region="rule-desk-setup"
+/>
+
+<CodeFromExample example="patterns/chain/support-escalation" file="main.cpp" region="rule-usage" />
+
+The output's last line shows the list routing all six tickets as the
+chain did. This is still Chain of Responsibility, the same idea held in
+a different structure. The list could equally hold `std::unique_ptr<RoutingRule>`, where `RoutingRule`
+is an interface with a virtual `try_handle`, if the rules
+need names, state, or their own tests.
+
+| Question                                         | Linked handlers                                                                         | A list of handlers                                                      |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Who holds the order?                             | spread over the links                                                                   | one container; with named rule objects, it can be printed and inspected |
+| Insert or remove a level later                   | relink by hand (here, not allowed after linking)                                        | `insert` or `erase` in the vector (given an API for it)                 |
+| Can a handler do work before and after the rest? | only in the classic form, where each handler calls the next (not this page's `Handler`) | no: the loop decides; use [Decorator](/patterns/decorator/) for that    |
+| Long chains                                      | recursive destruction                                                                   | no recursion                                                            |
+| A level with its own type, state, and tests      | a class                                                                                 | a class behind an interface, or a lambda                                |
+
+For this desk, **either is sound**. The list is simpler when levels
+are plain rules and the order is configuration, which is the common
+case. The linked form is worth it when a handler must control what
+happens to the rest of the chain, which the classic form allows and
+the base class here deliberately does not.
+
+<Callout kind="trade-off">
+
+Use **`std::function`** when the rules are short and created where the
+desk is set up. Use **classes behind an interface** when a rule has
+real logic, needs its own unit tests, or needs a name in logs. Both
+keep the order in one place.
+
+</Callout>
+
+## Where you will see it
+
+- **GUI events.** A click goes to the widget under the mouse; if it
+  does not handle it, the event goes to its parent, and on up to the
+  window. The "next" link is the parent pointer of a
+  [Composite](/patterns/composite/) tree.
+- **Middleware and filters.** A request passes through a sequence of
+  steps (authentication, rate limits, logging) before it reaches the
+  code that answers it. When each step can also act on the way back,
+  that is closer to Decorator than to a plain chain.
+- **Choosing a parser, a codec, or a file loader.** "Try each loader in
+  order until one recognises the file" is a list of handlers.
+- **Exceptions** follow a similar idea: a thrown exception goes up the
+  call stack to the first `catch` that matches. That is a language
+  feature, not this pattern, but the "first one that can handles it"
+  rule is the same.
+
+## When to use it
+
+- **More than one object may handle a request**, and which one should
+  is decided at run time, by the request.
+- **The set of handlers or their order changes** between
+  configurations, teams, or over time (FR-2).
+- **The sender should not depend on the handlers.** It hands the
+  request to the chain and gets an answer.
+- **Each rule can be decided on its own**, without knowing which other
+  rules exist.
+
+## When not to use it
+
+- **There is one handler**, or always the same one: call it.
+- **Every handler must see every request.** That is broadcasting; see
+  [Observer](/patterns/observer/).
+- **The choice is a lookup by a key**, such as a category. A `std::map<Category, std::function<Resolution(const Ticket&)>>` or a
+  `switch` is clearer and says that
+  exactly one applies.
+- **The rules depend on each other**, such as "the engineer takes it
+  only if the bot already tried a different article". Rules that need
+  shared state or each other's results are a single decision, better
+  kept in one place.
+- **The order is fixed and short.** The before-version, a few `if`s in
+  one function, is easier to read than a chain. Move to a chain when
+  FR-2-style requirements appear, not before.
+
+## Costs
+
+- **Where a request ends up is not visible in one place.** To know who
+  handles a ticket, you must know the chain's order, which is set at
+  run time. Logging which handler took each request helps.
+- **A request can fall off the end** unless the design handles that
+  (see [Guaranteed handling](#guaranteed-handling)).
+- **Each request may visit every handler.** For a few levels that is
+  nothing; for hundreds of rules on a hot path, a lookup is faster.
+- **The order matters, and is easy to get wrong.** Put the manager
+  first, and every refund costs a manager's time. Tests should check
+  the order a team actually uses.
+
+## Common misuse
+
+<Callout kind="flawed-example">
+
+**Each handler must remember to pass the request on.** In the classic
+form, every handler overrides `handle` and calls the next one itself.
+One that forgets drops the request, and the compiler cannot tell. This
+uses a classic base, not the one above: its virtual
+`std::optional<std::string> handle(const Ticket&)` passes the request
+to the next handler by default.
+
+```cpp
+// Meant to log every ticket and then let the rest of the chain deal with
+// it. In this classic base, passing on is the handler's own job: the
+// base's handle(t) is what forwards t to the next handler, so an override
+// must call it to keep the ticket moving.
+class Logger final : public Handler {
+public:
+    std::optional<std::string> handle(const Ticket& t) override {
+        // The logging works: this line is printed for every ticket.
+        std::cout << "logged a ticket about " << t.topic << '\n';
+        // The bug. Returning "nothing" here ends the walk: the handlers
+        // after the logger are never asked, and the caller is told that
+        // nobody took the ticket. The code compiles without a warning,
+        // because returning std::nullopt is legal; only the missing call
+        // to the base is wrong.
+        return std::nullopt;  // forgot: return Handler::handle(t);
+    }
+};
+```
+
+Put first in a chain before a billing handler, this logger stopped a
+billing ticket from reaching it: the scratch program printed the log line and then "nobody", with no compiler warning. The
+`Handler` base on this page avoids the mistake by making `handle`
+non-virtual, so passing on is never left to the handlers.
+
+</Callout>
+
+- **Handlers that know about each other.** A `BillingAgent` that calls
+  `Manager` directly for large refunds hard-codes the order the chain
+  exists to make configurable.
+- **Using a chain to broadcast.** If every handler acts and passes the
+  request on, that is a list of observers or a pipeline, and its name
+  should say so.
+- **Ignoring the end.** A chain with no fallback and no check for
+  "nothing" drops requests silently.
+
+## When the requirements change
+
+- **"A new security level, first, for account takeovers."** A new
+  handler class; teams that want it put it at the front. No existing
+  handler changes.
+- **"Log which level handled each ticket."** One change in
+  `SupportDesk::route` (or in `Handler::handle`), not in every handler.
+- **"Refunds over $500 need a director."** A new `Director` handler at
+  the end of the chain, for the teams that have one.
+- **"Show each team's routing in the admin screen."** Easier
+  with a list of named rule objects (each with a `name()`), which can be
+  read in order. `std::function` rules would need names added, and the
+  linked form would need a way to walk the links from outside.
+
+## Exercise
+
+<Exercise title="Handle an unhandled request">
+
+A customer asks for a $900 refund. No level in the standard chain can
+approve more than $500, so the chain returns nothing, and the desk sends
+the ticket to triage.
+
+1. A product owner says: "large refunds should not wait in triage with
+   everything else; they should go to the finance team's queue, and
+   finance should be told how much." Change the design so that happens,
+   without changing any existing handler. Sketch the C++.
+2. Another team wants a guarantee that their chain can never return
+   nothing. Design a way to build a chain whose last handler always
+   takes the request, so that a builder cannot forget it.
+3. Which of the two changes would you make for the help desk, and why?
+
+<Fragment slot="answer">
+
+**1.** Add a handler at the end of the standard chain, after the
+manager, that takes billing tickets with large refunds:
+
+```cpp
+// A new level, written like the four existing ones: it overrides only
+// try_handle, and Handler::handle still does the passing-on. It takes
+// billing tickets whose refund is more than `above_cents`.
+class FinanceQueue final : public Handler {
+public:
+    explicit FinanceQueue(int above_cents) : above_cents_{above_cents} {}
+
+private:
+    std::optional<Resolution> try_handle(const Ticket& ticket) const override {
+        // Not billing, or a refund of at most the threshold: not mine.
+        // With a threshold of 500'00, a refund of exactly $500.00 is left
+        // to the manager, whose limit includes it.
+        if (ticket.category != Category::billing || ticket.refund_cents <= above_cents_) {
+            return std::nullopt;
+        }
+        // The amount goes into the action, so finance is told how much.
+        return Resolution{"finance queue",
+                          "waiting for finance: refund of " + format_cents(ticket.refund_cents)};
+    }
+
+    int above_cents_;
+};
+
+// When building the chain (last, after the manager, and with the
+// manager's limit as the threshold, so no refund falls between the two):
+//   ...then(std::make_unique<Manager>(500'00))
+//      .then(std::make_unique<FinanceQueue>(500'00));
+```
+
+No other handler changes, and teams without a finance team leave it
+out. Legal tickets still reach triage. Placed after the manager, it sees only what the manager declined; its
+threshold must not be above the manager's limit, or refunds in between
+fall through to triage. Placed before the manager, its threshold must
+not be below the manager's limit, or it takes refunds the manager could
+approve. Either way the two numbers are linked, so set them from one
+constant.
+
+**2.** Make the last handler a separate type, and require it where the
+chain is built:
+
+```cpp
+// The last resort. It is not a Handler: take returns a Resolution, not an
+// optional, so "this one always answers" is written into its type.
+class Fallback {  // always takes the request
+public:
+    virtual ~Fallback() = default;
+    virtual Resolution take(const Ticket& ticket) = 0;
+};
+
+// Like SupportDesk, but the team chooses the fallback, and must: the only
+// constructor needs both parts, and refuses a null one, so a desk without
+// a fallback cannot be built.
+class GuaranteedDesk {
+public:
+    // Owns both: the chain (first handler, which owns the rest) and the
+    // fallback. Only declared here; its body would move them into the
+    // members and throw std::invalid_argument if either is null.
+    GuaranteedDesk(std::unique_ptr<Handler> chain, std::unique_ptr<Fallback> last);  // throws if either is null
+
+    // Try the chain first; if it returns nothing, the fallback answers.
+    // Either way a Resolution comes back.
+    Resolution route(const Ticket& ticket) {
+        if (auto resolution = chain_->handle(ticket)) {
+            return *resolution;
+        }
+        return last_->take(ticket);
+    }
+
+private:
+    std::unique_ptr<Handler> chain_;
+    std::unique_ptr<Fallback> last_;
+};
+```
+
+`Fallback::take` returns a `Resolution`, not an optional, so the type
+says that it always handles. A desk cannot be built without one. This
+is `SupportDesk`'s approach with the fallback made a choice of each
+team instead of fixed in the desk.
+
+**3.** For the help desk, part 1: the requirement is about one kind of
+ticket going somewhere specific, which is what adding a level is for.
+`SupportDesk` already guarantees a response (the triage queue), so
+part 2 is only worth it if teams need different fallbacks.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Decorator** also links objects that each own the next one. A
+  decorator always passes on and adds behaviour around the call; a
+  chain handler usually stops at the first one that handles. See
+  [Decorator](/patterns/decorator/).
+- **Command** turns a request into an object, which can then be passed
+  along a chain. See [Command](/patterns/command/).
+- **Composite** trees often supply the chain: a request goes from a
+  child to its parent. See [Composite](/patterns/composite/).
+- **Observer** sends an event to every subscriber, not to the first
+  that takes it. See [Observer](/patterns/observer/).
+- **Template Method** is how this page's `Handler` keeps the passing-on
+  in one place. See [Template Method](/patterns/template-method/).
+
+## Summary
+
+- Chain of Responsibility sends a request along a sequence of handlers;
+  the first one that can deal with it does, and the sender does not
+  know which.
+- Each handler decides alone. Who is in the chain, and in what order,
+  is set by whoever builds it, so it can differ between configurations.
+- In C++, a non-virtual `handle` that loops over the handlers stops any
+  handler from forgetting to pass a request on; `std::unique_ptr` links
+  make the chain's ownership explicit.
+- A list of handlers is the same idea, often simpler: the order is in
+  one container you can inspect and change.
+- Decide what happens when nobody handles a request: a fallback, a
+  final handler, an explicit "nothing", or an exception. Never let it
+  fall off the end unnoticed.
+
+## Related pages
+
+<RelatedPages />

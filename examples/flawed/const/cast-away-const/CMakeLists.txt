@@ -1,0 +1,2 @@
+add_executable(flawed_cast_away_const cast_away_const.cpp)
+target_link_libraries(flawed_cast_away_const PRIVATE const_catalog_lib)

@@ -1,0 +1,818 @@
+---
+title: DDD building blocks
+description: The tactical building blocks of domain-driven design in C++, applied to a new enrollment rule that spans courses. Covers value objects that can only be made valid, aggregates as consistency boundaries with a root that guards their invariants, referring to other aggregates by id, a domain service for a rule that belongs to two aggregates, keeping two aggregates' changes together with copies and moves that cannot throw, domain events published after the change is kept, and a first look at bounded contexts.
+pageId: ARC-09
+section: architecture
+difficulty: intermediate
+prerequisites: [MOD-02, MOD-06]
+concepts:
+  [
+    aggregate,
+    aggregate root,
+    consistency boundary,
+    value object,
+    domain service,
+    domain event,
+    bounded context,
+    reference by id,
+  ]
+related: [ARC-10, ARC-14, MOD-02, MOD-06, ARC-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Domain-driven design and the names of its building blocks are commonly associated with Eric Evans's book Domain-Driven Design (2003); no text from it or any other source is reproduced, and the terms are used as common vocabulary. The example is original (examples/architecture/enrollment/aggregate), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. It uses a new script with a new rule, so its output is not compared with version 0's. The claim that the commit's moves cannot throw is checked by static_assert in app/registry.cpp with libstdc++ under GCC 11.4 and Clang 14; the standard requires these move assignments not to throw with std::allocator. The exercise's library domain is invented; the answer is a judgement, not a measurement.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What an **aggregate** is: a group of objects changed only through
+  one **root**, so that its rules hold after every change.
+- How to draw **aggregate boundaries** from the rules: what must be
+  true immediately goes inside one aggregate; what spans several does
+  not.
+- Why aggregates refer to each other **by id**, not by pointer.
+- When a rule that needs two aggregates becomes a **domain service**,
+  and how the application keeps both changes or neither.
+- How an aggregate records **domain events**, and why they are
+  published only after the change is kept.
+- How **value objects** that can only be made valid fit in, and what a
+  **bounded context** is.
+
+<Callout kind="prerequisite">
+  This page builds on [Entities, value objects, and
+  services](/modeling/entities-values-services/) and [Invariants and
+  encapsulation](/modeling/invariants/). It uses the enrollment
+  program from the earlier architecture pages, but needs none of their
+  structure.
+</Callout>
+
+## The problem: a rule that spans courses
+
+The registrar adds a rule: **a student may be in at most three courses
+at a time, counting waitlists.** Until now every rule was about one
+course: its seats, its waitlist, its promotions. The `Course` class
+held all the data those rules needed and checked them itself.
+
+The new rule needs data no single course has: how many courses one
+student is in. Three obvious places for it are all wrong:
+
+- **In `Course::enroll`.** A course would have to look at every other
+  course to count a student's places. It would need a pointer to all
+  of them, and changing one course would depend on the state of the
+  others.
+- **One big object holding every course and student.** The rule fits,
+  but now every enrollment changes the same object, and with a
+  database, every enrollment would lock or reload the whole term.
+- **In the code that handles the command**, as an `if` before the
+  call. It works until the second place that enrolls students forgets
+  the check.
+
+Domain-driven design (DDD) gives names to the pieces that solve this.
+The ideas and names are commonly associated with Eric Evans's 2003
+book _Domain-Driven Design_; this page uses them as common vocabulary.
+
+## The building blocks
+
+| Block              | What it is                                                                                    | Here                                              |
+| ------------------ | --------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| **Value object**   | Defined by its value; equal when the values are equal; usually immutable                      | `StudentId`, `CourseCode`                         |
+| **Entity**         | Has an identity that stays the same while its state changes                                    | `Course` (by code), `StudentLoad` (by student)    |
+| **Aggregate**      | A group of objects that is changed as one unit, with rules that hold after every change        | a course with its seats, waitlist, and events     |
+| **Aggregate root** | The one entity of the aggregate that outside code may hold and call                            | `Course`; `StudentLoad`                           |
+| **Domain service** | A rule that involves several aggregates and belongs to none of them                            | `domain::enroll`, `domain::drop`                  |
+| **Domain event**   | A fact the domain records about something that happened                                        | `StudentSeated`, `StudentWaitlisted`, `StudentPromoted` |
+| **Repository**     | Looks like a collection of aggregates, hides storage                                           | maps here; [Repository and Unit of Work](/architecture/repository-and-unit-of-work/) builds one |
+| **Bounded context** | The part of a system within which one model, and one meaning of each word, applies           | registration, as opposed to the catalogue or billing |
+
+The first two are covered on the [modelling
+page](/modeling/entities-values-services/). This page is mostly about
+the third: the aggregate, because it decides where each rule lives.
+
+## Step 1: list the rules, then draw the boundaries
+
+An aggregate boundary is drawn around the data that one rule needs
+**to be true at the end of every change**. So list the rules, and for
+each one the data it needs:
+
+| Rule                                                | Data it needs                         | Must hold                          | Lives in            |
+| --------------------------------------------------- | ------------------------------------- | ---------------------------------- | ------------------- |
+| Seated students never exceed capacity               | one course's seats and capacity       | after every change                 | `Course`            |
+| No waitlist while a seat is free                    | one course's seats and waitlist       | after every change                 | `Course`            |
+| A student appears at most once in a course          | one course's seats and waitlist       | after every change                 | `Course`            |
+| A student is in at most three courses               | one student's list of courses         | after every change                 | `StudentLoad`       |
+| Enrolling checks the student's limit and the course | both of the above                     | when enrolling                     | domain service      |
+| A promoted student is told                          | the promotion, and a way to send      | soon after                         | event handler       |
+
+Three things follow from the table:
+
+- The course's three rules need only that course's data, so a course
+  with its seats and waitlist is one aggregate.
+- The limit needs only one student's list of courses, not the courses
+  themselves. That list is a small aggregate of its own,
+  `StudentLoad`. It stores course **codes**, not courses.
+- Telling a student is not an invariant at all. It can happen after
+  the change, so it is an event, not a rule inside an aggregate.
+
+Then classify the members:
+
+- **Data members** of an aggregate are the state its rules read.
+  `Course` keeps seats and the waitlist; `StudentLoad` keeps a set of
+  codes. Neither keeps a pointer to the other.
+- **Member functions** of the root are the only ways to change the
+  aggregate: `Course` changes only through `enroll`, `drop`, and
+  `take_events`; `StudentLoad` only through `join` and `leave`. There
+  is no `seated_mut()` returning a reference that callers could
+  change.
+- **Functions that need two aggregates** go into a domain service.
+
+<Diagram
+  id="arc-ddd-aggregates"
+  kind="component"
+  caption="Two aggregates and a domain service: each aggregate's objects are reached only through its root, and the aggregates refer to each other only by id"
+  code={`flowchart LR
+  subgraph CourseAgg["Course aggregate"]
+    Course["Course, the root<br/>code, title, capacity"]
+    Seats["seated students"]
+    Wait["waitlist"]
+    Events["recorded events"]
+    Course --> Seats
+    Course --> Wait
+    Course --> Events
+  end
+  subgraph LoadAgg["StudentLoad aggregate"]
+    Load["StudentLoad, the root<br/>student id"]
+    Codes["course codes, at most 3"]
+    Load --> Codes
+  end
+  Service["domain service<br/>enroll and drop"]
+  Service -->|calls| Course
+  Service -->|calls| Load
+  Seats -.->|StudentId| Load
+  Wait -.->|StudentId| Load
+  Codes -.->|CourseCode| Course`}
+>
+Two boxes, each an aggregate. The Course aggregate has a root, Course,
+with the code, title, and capacity, and inside it the seated students,
+the waitlist, and the recorded events, all reached through the root.
+The StudentLoad aggregate has a root, StudentLoad, with the student's
+id, and inside it a set of at most three course codes. Outside both,
+a domain service, enroll and drop, calls both roots. Dashed lines
+show the only links between the aggregates: the seats and the waitlist
+hold StudentId values that identify a student's load, and the load
+holds CourseCode values that identify courses. There are no pointers
+between the aggregates.
+</Diagram>
+
+## Value objects that can only be valid
+
+The ids are value objects. A `CourseCode` can only be made by
+`parse`, which refuses badly formed text, so a function that takes a
+`CourseCode` never has to check one again:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="domain/ids.hpp"
+  region="ids"
+/>
+
+The only constructor that accepts text is private, so new ids come
+only from `parse`; copies and assignments copy an id that is already
+valid. No member function changes `text_`, so the class needs no
+other rules. A moved-from id, like the local `load` after the commit
+further down, holds unspecified text and may only be assigned to or
+destroyed.
+The defaulted `operator==` and `operator<=>` compare the text, which
+makes the ids usable as `std::map` and `std::set` keys. Text from
+outside is parsed once, at the edge of the program, and everything
+inside works with ids that cannot be wrong.
+
+## The Course aggregate
+
+The root is the only door. Its comment states the invariants, and
+every member function that returns normally has kept them:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="domain/course.hpp"
+  region="course"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="domain/course.cpp"
+  region="course-rules"
+/>
+
+<Walkthrough title="Course::enroll and Course::drop on CS101">
+
+Both functions follow the same shape: **check first, then change, then
+record**. A refusal returns before the first change, so it leaves the
+course exactly as it was and records no event.
+
+**`enroll`** asks two questions in order:
+
+1. Is the student already in the course, in a seat or in line? Then the
+   answer is `already_in_course`, and nothing else happens.
+2. Is a seat free (fewer seated than the capacity)? Then the student is
+   added to `seated_` and a `StudentSeated` event is recorded. Otherwise
+   they go to the back of `waitlist_`, and the `StudentWaitlisted` event
+   carries their place, which is the waitlist's size just after the
+   `push_back`.
+
+**`drop`** looks in the waitlist first, then in the seats:
+
+1. Found in the waitlist: erase that entry and return `left_waitlist`.
+   No seat was freed, so nobody is promoted and no event is recorded.
+2. Not found in the seats either: return `not_in_course`, changing
+   nothing.
+3. Found in a seat: erase it. For a moment a seat is free while someone
+   may be waiting, which breaks "no waitlist while a seat is free". So,
+   if anyone is waiting, the first in line is moved into the seat,
+   removed from the front of the line, and a `StudentPromoted` event is
+   recorded. The rule holds again before `drop` returns.
+
+**A worked example.** CS101 has 2 seats. These are the CS101 commands
+from the script further down, as they reach the course:
+
+| Call            | `seated_` after | `waitlist_` after | Result       | Event recorded           |
+| --------------- | --------------- | ----------------- | ------------ | ------------------------ |
+| `enroll(S1)`    | S1              | (empty)           | `seated`     | `StudentSeated` S1       |
+| `enroll(S2)`    | S1, S2          | (empty)           | `seated`     | `StudentSeated` S2       |
+| `enroll(S3)`    | S1, S2          | S3                | `waitlisted` | `StudentWaitlisted` S3, 1 |
+| `drop(S1)`      | S2, S3          | (empty)           | `left_seat`  | `StudentPromoted` S3     |
+
+The last row is what `report CS101` prints later: `seated: S2, S3` and
+an empty waitlist. The second `enroll S3 CS101` in the script never
+reaches `Course::enroll`: the domain service below sees that the
+course already contains S3 and refuses first.
+
+</Walkthrough>
+
+Four details matter:
+
+- `seated()` and `waitlist()` return **references to `const`**.
+  Outside code can read the seats but not change them, so no change
+  can bypass the rules.
+- Students are **`StudentId` values**, not pointers to student
+  objects. A course does not reach into a student, and a student can
+  be stored, loaded, or removed without the course knowing. An id can
+  still name a removed student, but that shows up as a failed lookup,
+  not a dangling pointer.
+- `drop` promotes in the same call that frees the seat. Between the
+  two, the rule "no waitlist while a seat is free" is broken, but no
+  one outside can see that moment.
+- Seating, waitlisting, and promoting each **record an event** instead
+  of sending anything. Leaving records none here, because no handler
+  needs it. The aggregate has no notifier and no stream; it only says
+  what happened.
+
+If an allocation fails partway through `enroll` or `drop`, a `Course`
+can be left with a change made and its event not recorded. The
+promotion in `drop` is written so that the seat change itself cannot
+fail halfway, and the registry below works on copies, so a failure
+leaves the stored course as it was.
+
+<Callout kind="bad-solution" title="Bad: one aggregate for the whole term">
+
+A `Term` class that holds every `Course` and every student's load can
+check the three-course rule inside one object. It is also the only
+object anyone can change. Every enrollment in any course changes the
+`Term`; two registrars enrolling different students in different
+courses would conflict, and with a database every enrollment would
+load and save the whole term. An aggregate should be as small as its
+rules allow.
+
+</Callout>
+
+<Callout kind="bad-solution" title="Bad: courses that hold pointers to students">
+
+If `Course` held `StudentLoad*` pointers and updated each student's
+load in `enroll`, then changing one course would change other
+aggregates as a side effect. Nothing would mark where one change ends,
+the pointers would dangle as soon as a load was replaced or reloaded,
+and a course could not be stored without its students.
+
+</Callout>
+
+<Callout kind="good-solution" title="Good: small aggregates, linked by id">
+
+`Course` and `StudentLoad` each guard their own rules and refer to
+each other only by `StudentId` and `CourseCode`. A rule that needs
+both goes into a domain service that is handed both roots, as the next
+section shows.
+
+</Callout>
+
+## A second aggregate, and a domain service
+
+The student's load is small: an id and a set of codes. Its root keeps
+the limit:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="domain/student_load.hpp"
+  region="student-load"
+/>
+
+Enrolling needs both aggregates' rules: the course must not already
+contain the student, and the student must be under the limit. The
+rule belongs to neither class, so it is a **domain service**, here
+two free functions. They are part of the domain, not the application:
+the registrar would recognise their logic, and they know nothing about
+storage or text.
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="domain/registrar.hpp"
+  region="registrar"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="domain/registrar.cpp"
+  region="registrar-rules"
+/>
+
+<Walkthrough title="domain::enroll and domain::drop, traced for S3">
+
+`domain::enroll` is handed two aggregates by reference and asks three
+questions, each of which can end the call:
+
+1. **Already in this course?** `course.contains` checks seats and
+   waitlist. If yes, return `already_in_course`. Neither object has
+   changed.
+2. **Room in the load?** `load.join(course.code())` refuses with
+   `at_limit` when the load already has 3 courses; a refused `join`
+   adds nothing, so again neither object has changed. If there is
+   room, the code is added to the load. From this point the load has
+   changed and the course has not, which is why the caller must keep
+   both changes or neither.
+3. **Seat or waitlist?** `course.enroll` cannot answer
+   `already_in_course` here, because step 1 ruled it out, so it seats or
+   waitlists the student.
+
+`domain::drop` asks the course first, because only the course knows
+whether the student was in it. If the course says `not_in_course`, the
+load is left alone; otherwise the course code leaves the load, whether
+the student held a seat or a waitlist place.
+
+**A worked example.** S3's commands from the script below. CS101's 2
+seats are already taken by S1 and S2:
+
+| Command           | 1. in course? | 2. `load.join`               | 3. `course.enroll`   | Decision                  |
+| ----------------- | ------------- | ---------------------------- | -------------------- | ------------------------- |
+| `enroll S3 CS101` | no            | `joined`: CS101              | `waitlisted`         | `waitlisted`, position 1  |
+| `enroll S3 MA101` | no            | `joined`: CS101, MA101       | `seated`             | `seated`                  |
+| `enroll S3 PH101` | no            | `joined`: CS101, MA101, PH101 | `seated`            | `seated`                  |
+| `enroll S3 EN101` | no            | `at_limit` (3 already)       | not called           | `at_course_limit`         |
+| `enroll S3 CS101` | yes, waiting  | not called                   | not called           | `already_in_course`       |
+
+Then `drop S1 CS101` runs `domain::drop` with **S1's** load: CS101
+leaves S1's load, and `Course::drop` promotes S3. S3's load is not
+touched, because it already counted CS101. `drop S3 PH101` takes PH101
+out of S3's load, so the next `enroll S3 EN101` joins and is seated.
+
+</Walkthrough>
+
+The order of checks is a decision: "already in this course" is
+reported before "at the limit", because a student who is already
+enrolled has not asked for a fourth course.
+
+`Course::enroll` is still public, so code that calls it directly
+skips the limit. The domain service makes the right path the obvious,
+tested one; it does not make the wrong one impossible. C++ can enforce
+that only with extra machinery, such as a passkey parameter that only
+the service can create, and for most programs a review rule is
+enough.
+
+<Callout kind="trade-off" title="Why the limit counts waitlists">
+
+The registrar's rule counts waitlist places. That choice keeps the
+design simple, and it is worth knowing why. If only **seats** counted,
+a student could be on five waitlists. When another student drops,
+`Course::drop` promotes the first in line, and that promotion would
+add a course to **someone else's** load, possibly a fourth. A change
+to one student's aggregate would then follow from another student's
+command. The design would need an event handler to update the load
+after the promotion, a decision about what to do if that promotion
+breaks the limit, and a period in which the load and the course
+disagree. Counting waitlists makes every load change happen in the
+command of the student it belongs to.
+
+That was the registrar's decision, not a technical one. When a rule
+spans aggregates, ask the people who own the rule whether it must
+hold at every moment or may be corrected soon after. The answer
+decides the design.
+
+</Callout>
+
+## Keeping both changes, or neither
+
+A common guideline is **one aggregate per transaction**: a command
+changes one aggregate, and anything else follows from its events. The
+enroll command breaks it deliberately: the course and the load must
+change together, or the limit is wrong. The application layer handles
+that:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="app/registry.hpp"
+  region="registry"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="app/registry.cpp"
+  region="enroll"
+/>
+
+<Walkthrough title="One enroll command through the layers">
+
+Follow `enroll S3 CS101` from the script below.
+
+1. **`main`** passes the line to `app::run_command`, which splits it
+   into words, sees `enroll` with two arguments, and calls
+   `registry.enroll("S3", "CS101")`. The words are `std::string_view`s
+   into the script's text, so no text is copied yet.
+2. **`Registry::enroll`** (the application layer) parses both texts
+   into value objects and finds both aggregates in its maps. The maps
+   own the stored `StudentLoad` and `Course`; `load_it` and `course_it`
+   only point at them.
+3. It **copies** both aggregates into the locals `load` and `target`.
+   The function owns these copies; they are destroyed when it returns.
+4. It calls **`domain::enroll(load, target)`** (the domain service),
+   which borrows the two copies by reference and calls
+   `Course::contains`, `StudentLoad::join`, and `Course::enroll` on
+   them. Only the copies change.
+5. **`target.take_events()`** moves the recorded events into the local
+   `events` vector.
+6. **Commit:** two move assignments put the copies' contents into the
+   map entries. Both moves cannot throw, so once the first starts, both
+   finish.
+7. **`publish(events)`** writes the notification lines to the stream
+   the registry was given, then the reply text is built and returned.
+   `main` prints the reply after the notifications, which is the order
+   in the output.
+
+**What is left after each kind of failure:**
+
+| Where it stops                                                     | Stored aggregates                         | Printed                                    |
+| ------------------------------------------------------------------ | ----------------------------------------- | ------------------------------------------ |
+| Malformed or unknown student or course (step 2)                    | unchanged; nothing was copied             | only the `refused:` reply                  |
+| Domain refusal, `already_in_course` or `at_course_limit` (step 4)  | unchanged: the copies were never changed, and moving them back stores the same values | only the `refused:` reply |
+| An exception, such as `std::bad_alloc`, in steps 2 to 5            | unchanged: any copies are destroyed as the exception leaves the function | nothing                    |
+| An exception in step 7, after the commit                           | changed, and the change is kept           | all, some, or none of the notices; no reply |
+
+Nothing in the example program catches an exception, so one that leaves
+`Registry::enroll` would end the program; the table says what the
+registry holds at that moment. The commit itself (step 6) is not in the
+table, because it cannot fail.
+
+</Walkthrough>
+
+The function works on **copies** of both aggregates. If anything
+throws while the domain decides, such as `std::bad_alloc` from a
+`push_back`, the stored objects are untouched. After the domain has
+decided, it **commits**, with two move assignments. `registry.cpp`
+checks with `static_assert` that both moves cannot throw, so once the
+first move starts, the second will finish: in a single-threaded
+program, the in-memory equivalent of a transaction across two
+aggregates. A refusal commits too; the copies are unchanged, so the
+moves change nothing, and the example stays shorter without a special
+case.
+
+Copying a course for every command is cheap here, a few short vectors.
+With a database, the same shape becomes: load both aggregates, decide,
+save both in one database transaction. That is reasonable when both
+live in one database. When they live in different services, a
+transaction across both is often not available, and the design moves
+to events and correction after the fact; the transaction and
+persistence boundaries page covers that.
+
+## Domain events
+
+The course records events as plain structs, collected in a
+`std::variant`:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="domain/events.hpp"
+  region="events"
+/>
+
+`take_events` hands them over and forgets them, and the registry
+publishes them **after** the commit, so nobody is told about a change
+that was thrown away. The reverse can still happen: if publishing
+fails, the change stays but the notice is lost. Systems that must not
+lose events store them with the change and send them from there, a
+technique often called an outbox:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="app/registry.cpp"
+  region="publish"
+/>
+
+The `Overloaded` helper combines three lambdas into one callable, so
+`std::visit` picks the one matching the event's type. Here a new event
+type without a matching handler is a compile error, as long as no
+catch-all `auto` lambda is added. The variant also keeps notification
+code out of the event structs; with a base class, each event would
+carry a virtual `handle`, or you would need a visitor interface to get
+the same check.
+
+Events are named in the **past tense**, carry **ids** rather than
+references, and contain what a handler needs. These handlers only
+print; a real one would send mail or update another aggregate.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-ddd-outline"
+  caption="The domain of the aggregate example: two aggregate roots, their value objects, and the domain service; members are summarized"
+  code={`class domain::CourseCode // value object; StudentId is the same shape
+- std::string text_; // well formed, set only by parse
++ static std::optional<CourseCode> parse(std::string_view text);
+class domain::Course // aggregate root, entity identified by code_
+- CourseCode code_;
+- int capacity_; // at least 1
+- std::vector<StudentId> seated_; // size() <= capacity_
+- std::deque<StudentId> waitlist_; // empty while a seat is free
+- std::vector<CourseEvent> events_; // recorded, not yet taken
++ bool contains(const StudentId& student) const;
++ JoinResult enroll(const StudentId& student);
++ LeaveResult drop(const StudentId& student);
++ std::vector<CourseEvent> take_events();
+class domain::StudentLoad // aggregate root, entity identified by student_
++ static constexpr std::size_t max_courses = 3;
+- StudentId student_;
+- std::set<CourseCode> courses_; // size() <= max_courses
++ LoadResult join(const CourseCode& course);
++ bool leave(const CourseCode& course);
+namespace domain // the domain service: free functions
++ EnrollDecision enroll(StudentLoad& load, Course& course);
++ LeaveResult drop(StudentLoad& load, Course& course);`}
+/>
+
+<Diagram
+  id="arc-ddd-enroll-sequence"
+  kind="sequence"
+  caption="One enroll command: the registry copies both aggregates, the domain service applies both sets of rules, the copies are committed, and the recorded events are published last"
+  code={`sequenceDiagram
+  participant R as Registry
+  participant D as domain enroll
+  participant L as StudentLoad copy
+  participant C as Course copy
+  R->>R: parse ids, find both aggregates, copy them
+  R->>D: enroll the load into the course
+  D->>C: contains the student
+  C-->>D: no
+  D->>L: join the course code
+  L-->>D: joined
+  D->>C: enroll the student
+  C-->>D: seated, event recorded
+  D-->>R: seated
+  R->>C: take events
+  R->>R: commit both copies by moves that cannot throw
+  R->>R: publish the events, then word the reply`}
+>
+A sequence diagram for one enroll command. The Registry parses the
+ids, finds both aggregates, and copies them. It asks the domain
+service to enroll the load into the course. The service asks the
+course copy whether it contains the student, and it does not. It asks
+the load copy to join the course code, and it joins. It asks the
+course copy to enroll the student, which seats them and records an
+event. The service returns seated to the Registry. The Registry takes
+the events from the course copy, commits both copies with moves that
+cannot throw, then publishes the events and words the reply.
+</Diagram>
+
+## Running it
+
+The script is new, because the rule is new:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/enrollment/aggregate" />
+
+S3 is refused a fourth course while waiting for CS101. The next
+command, `enroll S3 CS101`, is refused as "already in CS101", not as
+"already has 3 courses", which is the order of checks at work. When S1
+drops, S3 is promoted. The load is not touched, because the waitlist
+place already counted, as the final `load S3` still listing CS101
+shows. After S3 drops PH101, the EN101 enrollment refused earlier
+succeeds.
+
+## Testing each block
+
+**The aggregate**, alone. The tests check the rules through results
+and state, that seating, waitlisting, and promotion each record one
+event, and that a refusal records none:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="tests/test_course.cpp"
+  region="course-tests"
+/>
+
+**The domain service**, with real aggregates and no storage. The test
+also checks that a refusal leaves the load at three courses and does
+not add the student to the course:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="tests/test_registrar.cpp"
+  region="registrar-tests"
+/>
+
+**The value objects** and **the application**, which checks that a
+refused command publishes nothing:
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="tests/test_ids.cpp"
+  region="ids-tests"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="tests/test_registry.cpp"
+  region="registry-tests"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/aggregate"
+  file="CMakeLists.txt"
+  lang="cmake"
+/>
+
+## Bounded contexts, briefly
+
+The word "course" means different things to different parts of a
+university:
+
+| Context          | A course is…                                           | It cares about                      |
+| ---------------- | ------------------------------------------------------ | ----------------------------------- |
+| **Registration** | something with seats and a waitlist                    | capacity, who is in, the limit      |
+| **Catalogue**    | a description in a published list                      | title, outline, prerequisites       |
+| **Billing**      | a line on an invoice                                    | fee, credits, refund deadlines      |
+
+A **bounded context** is the part of the system where one of these
+models applies. Inside registration, `Course` has seats and no fee;
+billing would have its own `Course`, or `CourseCharge`, with a fee and
+no seats. They share the `CourseCode` to talk about the same course.
+Forcing one `Course` class to serve all three gives a class with every
+field and every rule, changed by every team. Bounded contexts are a
+large topic; for low-level design, the useful habit is to notice when
+one name is carrying two meanings, and to split the class.
+
+## When the building blocks fit
+
+The blocks pay for themselves when:
+
+- there are **rules** that must always hold, such as limits,
+  capacities, and states that may only change in some orders;
+- the rules **change** and their owners can describe them, so naming
+  them after the domain helps conversations;
+- several commands, front ends, or people **change the same data**, so
+  a guarded root prevents one of them from breaking a rule.
+
+They do not when:
+
+- the program stores and shows records with **few rules**: an
+  aggregate with only getters and setters is ceremony;
+- the data is **read-mostly**, such as reports: reading straight from
+  storage into plain structs is simpler, and aggregates are for
+  changes;
+- the team adopts the **vocabulary without the boundaries**: classes
+  named `CourseAggregate` that still hand out mutable references give
+  none of the protection.
+
+## Common mistakes
+
+- **Aggregates that are too large.** One root for a whole term or a
+  whole customer makes every change contend. Start from the rules that
+  must hold immediately, and make the aggregate just large enough.
+- **References between aggregates.** Pointers from one aggregate into
+  another make changes spread and lifetimes tangle. Hold the other's
+  id, and load it when needed.
+- **Mutable access to the inside.** A `std::vector<StudentId>&
+  seated()` lets callers break the capacity rule. Return references to
+  `const`, or copies.
+- **Publishing before keeping.** Sending a notification inside
+  `enroll` tells the student about a change that may be thrown away.
+  Record events; publish after the commit.
+- **Domain services for everything.** If a rule needs only one
+  aggregate's data, it belongs in that aggregate. A domain service is
+  for rules that really span two.
+- **Rules in the application layer.** The registry parses, loads,
+  commits, and publishes; it does not decide who may enroll. The
+  limit check is in the domain, where tests reach it without text or
+  storage.
+
+## When the requirements change
+
+- **Some courses count double.** Replace the course count with
+  credits: `StudentLoad` stores a code and a credit value per course,
+  and `join` takes both. The course aggregate gains a `credits` member
+  but no new rule. The domain service passes `course.credits()`.
+- **Courses get sections**, each with its own capacity. If a section's
+  seats are only meaningful inside its course (moving between sections
+  must keep the course total), sections are **entities inside** the
+  course aggregate, reached only through `Course`. If sections are
+  independent, each is its own aggregate.
+- **A student must be told when their load is full.** That is a new
+  event, recorded by `StudentLoad::join`, which then needs its own
+  `take_events`, and published the same way.
+- **Promotion should skip students who no longer want the course.**
+  That is a rule about one course's waitlist, so it goes into
+  `Course::drop`, perhaps with a new `WaitlistEntry` value holding the
+  student and a flag.
+
+## Exercise
+
+<Exercise title="Choose the aggregate roots" level={3}>
+
+A library lends books. Choose the aggregates and their roots, say
+which rules each guards, and decide which rules span aggregates.
+
+- A **title** (one book, such as a novel) has several physical
+  **copies**. Each copy is on the shelf, on loan, or lost.
+- A **member** may have at most five copies on loan at a time.
+- A member may place a **hold** on a title. Holds form a queue per
+  title; when a copy is returned, the first member in the queue has
+  three days to collect it.
+- A **fine** is charged when a copy is returned late, and a member
+  with unpaid fines over 10 cannot borrow.
+
+<Fragment slot="answer">
+
+One reasonable design, with its reasons:
+
+- **Title aggregate**, root `Title`, containing its **copies** as
+  entities and its **hold queue**. Rules: a copy is in one state at a
+  time; a copy goes to the first hold before anyone else; only one
+  member is offered a returned copy at a time. These need the title's
+  copies and queue together, and must hold after every change.
+- **Member aggregate**, root `Member`, with the member's current
+  loans as a set of copy ids and the unpaid fine total. Rules: at
+  most five loans; no borrowing over 10 in fines. These need only the
+  member's own data.
+- **Lending** a copy spans both: the title must have a copy on the
+  shelf (or held for this member), and the member must be under both
+  limits. That is a **domain service**, like `domain::enroll` on this
+  page, and both aggregates change in one transaction.
+- **Fines** can be recorded as values inside `Member`, created when a
+  late return is processed. A late return changes the title (the copy
+  returns to the shelf or to a hold) and the member (one loan fewer,
+  maybe a fine), so it is also a domain service.
+- **The three-day collection window** does not need to hold at every
+  instant. A `CopyOfferedToMember` event can start a timer, and an
+  expiry handler later offers the copy to the next member. That rule
+  is corrected soon after, not enforced immediately.
+
+A common wrong answer makes each **copy** an aggregate root. Then the
+hold queue, which orders members across all copies of a title, spans
+aggregates, and "the first member in the queue gets the next copy
+returned" cannot be guaranteed. Another makes the **library** the
+root, which serialises every loan in the building.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- An **aggregate** is a group of objects changed only through its
+  **root**; its rules hold after every change.
+- Draw boundaries from the rules: data that one rule needs at every
+  moment belongs to one aggregate. Keep aggregates as small as the
+  rules allow.
+- Aggregates refer to each other **by id**, never by pointer.
+- A rule that needs two aggregates is a **domain service**. The
+  application keeps both changes or neither; in memory, copies and
+  moves that cannot throw do that.
+- Aggregates **record events**; the application publishes them after
+  the change is kept.
+- **Value objects** made only by `parse` move validation to the edge.
+- A **bounded context** is where one model of a word applies; one
+  name with two meanings usually needs two classes.
+- Whether a cross-aggregate rule must hold immediately is the domain's
+  decision, and it shapes the design.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,8 @@
+add_library(inheritance_notifier_lib STATIC notifier.cpp)
+target_include_directories(inheritance_notifier_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(inheritance_notifier SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(inheritance_notifier PRIVATE inheritance_notifier_lib)
+
+lld_add_test(inheritance_notifier_tests SOURCES test_notifier.cpp)
+target_link_libraries(inheritance_notifier_tests PRIVATE inheritance_notifier_lib)

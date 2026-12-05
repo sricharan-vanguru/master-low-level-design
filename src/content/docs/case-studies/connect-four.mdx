@@ -1,0 +1,1646 @@
+---
+title: 'Case study: Connect Four'
+description: A small game designed end to end with the five steps of the delivery framework, written out one at a time for beginners. A board that stores each column as a stack of discs, a game state that carries its winner, every move checked before anything changes, a win found by looking outwards from the last disc in four directions, a verification trace, and a later change, a board of any size, undo, and a computer opponent.
+pageId: CS-15
+section: case-studies
+difficulty: beginner
+prerequisites: [CS-00, MOD-11]
+sidebar:
+  label: Connect Four
+concepts:
+  [
+    delivery framework,
+    column as a stack,
+    game state as an enum,
+    validate before changing state,
+    direction vectors,
+    win from the last move,
+    verification trace,
+    undo history,
+    computer opponent,
+  ]
+related: [ORI-03, MOD-11, MOD-12, ADV-04, PAT-14, CS-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The rules are those of the common two-player game of dropping discs into a grid; the size limits and the computer's rule are this example's own choices, stated as such. The example is examples/case-studies/connect-four in two steps (27 and 57 tests; the demos are checked against their expected output) on gcc-debug, clang-debug, and asan-ubsan; tsan builds it and runs none of its tests, which are single-threaded. The mutation check was rerun in the independent review (2026-11-28) with g++ 11.4 and AddressSanitizer and UndefinedBehaviorSanitizer, and 19 of 19 step 1 mutants and 9 of 9 step 2 mutants made at least one test fail. The trace tables, the walkthrough values, and the computer's trap position were produced by small scratch programs against the example's own files (g++ 11.4). The five flawed sketches compile with g++ 11.4 and clang++ 14 against the step 1 or step 2 headers, and each was run to confirm the failure described. The exercise answer was checked in a scratch copy of step 2 with one extra test, under GCC, Clang, and GCC with AddressSanitizer and UndefinedBehaviorSanitizer.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How the five steps of the
+  <GlossaryTerm id="delivery-framework">delivery framework</GlossaryTerm>
+  turn "design Connect Four" into tested C++, one step at a time, with
+  each step labelled so you can see where you are.
+- Why a column is stored as a **stack** of discs, so that a disc can
+  never float above an empty cell.
+- Why the state of the game is **one** `enum` whose values carry the
+  winner (`red_wins`, `yellow_wins`), instead of a flag and a separate
+  winner that could disagree.
+- Why every move is **checked before anything changes**, and in which
+  order the checks run.
+- How to find a win by looking outwards from the last disc in four
+  directions, counting both ways, and why that is enough.
+- How to check a design by hand with a **verification trace**: one move
+  per line, with what changed.
+- How a change (a board of any size, undo, and a computer player) lands,
+  and why none of it needs a design pattern yet.
+
+This is the beginner study. It is small on purpose, so that every step
+of [How to approach a case study](/case-studies/) can be shown in full
+without the problem getting in the way. It assumes that page and
+[Finding classes, data members, and member functions](/modeling/finding-classes/).
+The five steps themselves are taught on
+[the delivery framework](/orientation/design-workflow/) page; here you
+watch them applied.
+
+<Callout kind="prerequisite" title="How to read this page">
+
+Each of the five steps of the framework is a main heading below:
+**Step 1, Requirements**, then **Step 2, Entities and relationships**,
+**Step 3, Class design**, **Step 4, Implementation**, and **Step 5,
+Extensibility**. Inside each, the page does what you would do in an
+interview, in the same order. If a C++ idiom in the code is new to you,
+the page on [reading the examples](/orientation/reading-examples/)
+explains the ones that appear in almost every example.
+
+</Callout>
+
+## The request
+
+> "We want a small Connect Four game for two people sitting at one
+> computer. Each player drops a disc into a column, and the first to get
+> four in a row wins. Can you design the part that runs the game?"
+
+The request is short, which is normal. It names the game and leaves
+almost everything else open: how big the board is, what happens when
+someone picks a column that is full, whether a full board is a draw.
+Before any class exists, those gaps have to be filled.
+
+## Step 1 of the framework: Requirements
+
+Step 1 turns the vague request into a numbered list that everyone can
+check. It has four parts: questions, scope, requirements, and the
+checks that will become tests.
+
+### Clarifying questions
+
+A <GlossaryTerm id="clarification-question">clarifying question</GlossaryTerm>
+is one whose answer changes the design. Each question below is here
+because of what its answer changes.
+
+| Question                                             | Answer (from the team)                                                    | What it changes                                                                                       |
+| ---------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| How big is the board?                                | The usual one: 7 columns, 6 rows.                                         | Two constants in the board, for now. (A later change makes the size a choice.)                        |
+| How many in a line wins, and in which directions?    | Four: across, up a column, or on either diagonal.                         | Four directions to search, and a constant 4.                                                         |
+| Who moves first?                                     | Red, then the players take turns.                                         | The game remembers whose turn it is, starting with Red.                                               |
+| How does a player choose a move?                     | By typing a column number. Columns are numbered 0 to 6 from the left.     | A move is one `int`. The game gets a number and must cope with any number, including 7 or −1.         |
+| What happens if the column is full, or not there?    | Say why, and let the same player try again.                               | A refused move changes **nothing**, and the refusal has a reason the screen can show.                 |
+| What if someone tries to move after the game ended?  | Refuse it.                                                                | "Game over" is a reason too, and it is checked first.                                                 |
+| Can the game end with no winner?                     | Yes, when the board is full and nobody has four.                          | A draw is one of the ways a game ends.                                                                |
+| Can a player take a move back?                       | Not for now.                                                              | No history in step 1. (A later change adds undo.)                                                     |
+| Against the computer?                                | Two people for now.                                                       | No computer player in step 1. (A later change adds one.)                                              |
+| Does it need saving, a network, or a clock?          | No. One game, one computer, no time limit.                                | Nothing is stored, nothing is sent, and there is no timer.                                            |
+
+Two answers shape the design most. "Say why, and let the same player try
+again" means a bad move is an ordinary event, not a crash, and it must
+leave the game exactly as it was. "Four in a row, in any direction"
+means the win check is the one piece of real logic in the program, so it
+gets the most care and the most tests.
+
+### Scope
+
+**Confirmed** (by the answers above):
+
+- A 7 by 6 board, two players, Red first, turns that alternate.
+- A disc falls to the lowest empty cell of its column.
+- A move into a full column, a column that does not exist, or a game that
+  has ended is refused with a reason, and changes nothing.
+- Four or more in a line, in any of the four directions, wins.
+- A full board with no line is a draw.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- The game shows the board as plain text, with `R` for red, `Y` for
+  yellow, and `.` for an empty cell. A real screen would draw it, but
+  the rules do not care how.
+- If the very last cell makes a line, that is a win, not a draw. It is
+  rare, but the rules must say something, and a win is what players
+  expect.
+
+**Out of scope:** a graphical screen, reading the keyboard (the program
+that uses the game does that), saving a game, playing over a network,
+time limits, and more than two players. Undo, a computer player, and
+other board sizes arrive later as a change, in
+[Step 5](#step-5-of-the-framework-extensibility).
+
+### Requirements
+
+**Functional requirements** (what the program must do; see
+<GlossaryTerm id="functional-requirement">functional requirement</GlossaryTerm>):
+
+- **FR-1 Moves.** Red moves first and the players then take turns. A move
+  names a column, and the player's disc falls to the lowest empty cell
+  in it.
+- **FR-2 Refused moves.** A move is refused, with a reason, if the game
+  has ended, if the column does not exist, or if the column is full. A
+  refused move changes nothing, and the same player is still to move.
+- **FR-3 Winning.** A move that makes a line of four or more of the
+  mover's discs, across, up, or on either diagonal, wins, and the game
+  ends.
+- **FR-4 Drawing.** A move that fills the board without making a line
+  ends the game in a draw.
+- **FR-5 Showing.** Each move reports what happened in words, and the
+  board can be shown as text.
+
+**Non-functional requirements** (how well, or under what limits; see
+<GlossaryTerm id="non-functional-requirement">non-functional requirement</GlossaryTerm>):
+
+- **NFR-1 Testable without a screen.** The game takes column numbers and
+  returns results. It reads no keyboard and prints nothing, so a test can
+  play a whole game in a few lines.
+- **NFR-2 A bug is loud.** If code inside the program skips a check (not
+  a player: the program), the board throws an exception rather than
+  storing a disc where none can be.
+- **NFR-3 One thread.** One game is played by one thread. Nothing here is
+  safe to share between threads. The code has no locks, and its comments
+  do not mention threads, so this page is where the rule is stated.
+
+### Use cases and acceptance criteria
+
+A <GlossaryTerm id="use-case">use case</GlossaryTerm> is one actor
+reaching one goal. Each has
+<GlossaryTerm id="acceptance-criterion">acceptance criteria</GlossaryTerm>:
+checkable statements that become tests. The tests in the example are
+named after these, so `ac_2_2_a_full_column_is_refused` checks AC-2.2.
+
+**UC-1 Make a move.**
+
+- **AC-1.1** Red moves first, and turns alternate.
+- **AC-1.2** A disc falls to the lowest empty cell of its column.
+- **AC-1.3** A move reports what happened, such as "Red drops into
+  column 2."
+- **AC-1.4** The board is shown top row first, with the columns numbered
+  underneath.
+
+**UC-2 Have a bad move refused.**
+
+- **AC-2.1** A column off the board (−1, 7, 100) is refused, and nothing
+  changes.
+- **AC-2.2** A full column is refused, and the same player tries again. A
+  column with five discs still takes a sixth.
+- **AC-2.3** After a win or a draw, every move is refused, and "game
+  over" is the reason given, even for a column that does not exist.
+- **AC-2.4** If code calls the board directly with a bad column or a full
+  one, the board throws.
+
+**UC-3 Win.**
+
+- **AC-3.1** to **AC-3.4** Four up a column, across a row, on a rising
+  diagonal, and on a falling diagonal each win. A line of Yellow's discs
+  wins for Yellow just as a line of Red's wins for Red.
+- **AC-3.5** A disc dropped into the **middle** of a line completes it,
+  and a line is found whichever of its discs is asked about.
+- **AC-3.6** Lines that touch an edge or a corner count.
+- **AC-3.7** Three in a line, a gap, a disc of the other colour, or a line
+  that would only exist by wrapping past an edge, is not a win.
+- **AC-3.8** A line longer than four wins. An empty cell has no line.
+
+**UC-4 Draw.**
+
+- **AC-4.1** A full board with no line is a draw.
+- **AC-4.2** A move that fills the last cell **and** makes a line is a
+  win, not a draw.
+
+### Invariants
+
+An <GlossaryTerm id="invariant">invariant</GlossaryTerm> is a fact that
+must be true whenever no function is in the middle of running. Each one
+names the code that keeps it. See [Invariants](/modeling/invariants/).
+
+- **INV-1 No floating discs.** In every column, the discs fill the cells
+  from the bottom with no gap, and every cell above the top disc is
+  empty. Kept by `Board`, which stores each column as a stack: the only
+  way in is `drop`, which adds to the top.
+- **INV-2 No column overflows.** A column holds at most 6 discs. Kept by
+  `Board::drop`, which throws for a full column, and by
+  `Game::check_move`, which refuses the move before `drop` is called.
+- **INV-3 The result cannot contradict itself.** The game is in progress,
+  won by Red, won by Yellow, or drawn: exactly one. Kept by the type: the
+  winner is part of the `Status` value, so there is no second variable to
+  disagree with it.
+- **INV-4 A finished game never changes.** Once the status is not
+  `in_progress`, the board stays as it is. Kept by `check_move`, whose
+  first check is "game over".
+- **INV-5 Turns alternate.** Red has as many discs as Yellow, or one
+  more. Kept by `Game::play`, which passes the turn only after an
+  accepted move.
+
+## Step 2 of the framework: Entities and relationships
+
+Step 2 finds the things in the problem and says who owns whom. Start
+from the nouns in the request and the answers: _game, player, disc,
+column, row, cell, board, turn, move, line, winner, draw, reason_. Then
+decide what each one becomes. Not every noun is a class; see
+[Finding classes](/modeling/finding-classes/).
+
+- **Board** is a class. It knows where the discs are, and nothing else.
+- **Column**, **row**, and **cell** are positions on the board. A column
+  becomes a stack of discs inside the board, and a row is a number.
+  Neither needs a class of its own.
+- **Disc** is what a cell holds: an `enum class Cell` with `empty`,
+  `red`, and `yellow`. A disc has no behaviour, so a class would add
+  nothing.
+- **Player** is an `enum class Player`, Red or Yellow. The players are
+  people at the keyboard; the program only needs to know whose turn it
+  is.
+- **Game** is a class. It owns the board, the turn, and the result, and
+  it decides whether a move is allowed.
+- **Turn** is a `Player` value inside the game. **Winner** and **draw**
+  become values of one `enum class Status`.
+- **Move** is a column number passed to `Game::play`. **Reason** is an
+  `enum class Refusal`, and the answer to a move is a small
+  `MoveResult` struct.
+- **Line** is a length counted by the board. Nothing needs to keep a line
+  after it is counted, so it is a number, not an object.
+
+<Diagram
+  id="connect-four-entities"
+  kind="flowchart"
+  caption="Entity sketch of step 1. Solid arrows: owns. Dashed arrows: uses or creates without owning"
+  code={`flowchart LR
+  Caller["the program (main, or a test)"] -.->|"uses"| Game
+  Game -->|"owns 1"| Board
+  Game -->|"owns the turn"| Player
+  Game -->|"owns the result"| Status
+  Board -->|"owns 7 columns, each a stack of 0..6"| Cell
+  Game -.->|"creates, for each move"| MoveResult
+  MoveResult -->|"holds 1"| Refusal`}
+>
+Seven boxes. A dashed arrow from the program (main, or a test) to Game,
+labelled uses. Solid arrows from Game to Board (owns 1), to Player (owns
+the turn), and to Status (owns the result). A solid arrow from Board to
+Cell, labelled owns 7 columns, each a stack of 0 to 6. A dashed arrow from
+Game to MoveResult, labelled creates, for each move. A solid arrow from
+MoveResult to Refusal, labelled holds 1.
+</Diagram>
+
+Ownership here is as simple as it gets, and it is still worth saying out
+loud. The `Game` holds its `Board` **by value**: the board is built when
+the game is built and destroyed with it, and nothing else can hold it.
+The board holds its discs by value too. There are no pointers, no
+`new`, and no shared objects, so there is nothing that can be left
+dangling. The program that plays the game owns the `Game`, and reads
+the board through a `const Board&` that is valid as long as the game is.
+
+## Step 3 of the framework: Class design
+
+Step 3 decides, for each class, what it must **remember** (its data
+members) and what it must **do** (its member functions), and justifies
+each from the requirements. The design below is step 1 of the example,
+the complete answer to FR-1 to FR-5. The change comes in
+[Step 5](#step-5-of-the-framework-extensibility).
+
+### What each class must remember
+
+| Requirement                                           | What must be remembered                       | Where                                | As                                              |
+| ----------------------------------------------------- | --------------------------------------------- | ------------------------------------ | ----------------------------------------------- |
+| FR-1 a disc falls to the lowest empty cell            | the discs in each column, bottom first        | `Board`                              | `std::array<std::vector<Cell>, 7> stacks_`      |
+| FR-1 Red first, then turns alternate                  | whose turn it is                              | `Game`                               | `Player to_move_ = Player::red`                 |
+| FR-2 refuse moves after the end; FR-3, FR-4 the result | whether the game is over, and how it ended   | `Game`                               | `Status status_ = Status::in_progress`          |
+| FR-1 7 by 6; FR-3 four wins                           | the size and the line length                  | `Board`, `Game`                      | constants: `Board::columns`, `Board::rows`, `Game::connect` |
+
+Notice what is **not** in the table. There is no count of discs (the
+size of each stack is the count), no "last move" (the game uses it at
+once and forgets it), and no "winner" variable (the status says it).
+Every value that can be worked out from another one is worked out, not
+stored, so it cannot get out of step.
+
+### What each class must do
+
+| Need                                                   | Member function                               | Class   |
+| ------------------------------------------------------ | --------------------------------------------- | ------- |
+| Is this column on the board? (FR-2)                    | `bool has_column(int column) const`           | `Board` |
+| Is this column full? (FR-2)                            | `bool column_full(int column) const`          | `Board` |
+| Is the whole board full? (FR-4)                        | `bool full() const`                           | `Board` |
+| What is in this cell? (FR-5, tests)                    | `Cell at(int column, int row) const`          | `Board` |
+| Put a disc in a column, and say where it landed (FR-1) | `int drop(int column, Cell disc)`             | `Board` |
+| How long is the line through this disc? (FR-3)         | `int longest_line_through(int column, int row) const` | `Board` |
+| May the player to move play here, and if not, why? (FR-2) | `Refusal check_move(int column) const`    | `Game`  |
+| Play a move (FR-1 to FR-5)                             | `MoveResult play(int column)`                 | `Game`  |
+| Who is to move, how is it going, what is on the board? | `to_move()`, `status()`, `board()`, all `const` | `Game` |
+
+The split follows one question: **is this about where the discs are, or
+about the rules?** The board answers geometry: which cells exist, which
+are full, how long a line is. The game answers rules: whose turn it is,
+whether a move is allowed, and whether a line of that length wins. That
+is why `longest_line_through` returns a **length** and not "won or not":
+the board does not know that four wins. The same board would serve a
+game where three wins, which is exactly what the change in Step 5 needs.
+
+### Class outlines
+
+A class outline is one box per class, listing its data members (`-`) and
+member functions (`+`) as C++ declarations, as described in
+[Finding classes](/modeling/finding-classes/). Data members are private
+unless the outline says otherwise.
+
+<ClassOutline
+  id="connect-four-outline-values"
+  caption="The small value types of step 1"
+  code={`enum class Cell // what one cell holds
+empty
+red
+yellow
+enum class Player // red always moves first
+red
+yellow
+enum class Status // the winner is part of the value
+in_progress
+red_wins
+yellow_wins
+draw
+enum class Refusal // why a move was refused
+none // the move is allowed
+game_over
+no_such_column
+column_full
+struct MoveResult // what play() returns; public members
+- Refusal refusal = Refusal::none;
+- std::string message; // in words, for the person playing
++ bool accepted() const; // refusal == Refusal::none`}
+/>
+
+<ClassOutline
+  id="connect-four-outline-classes"
+  caption="The board and the game in step 1, with the owner of each member"
+  code={`class Board // where the discs are; knows nothing about turns or winning
+- std::array<std::vector<Cell>, 7> stacks_; // owned; column c is stacks_[c], bottom disc first
++ bool has_column(int column) const;
++ bool column_full(int column) const; // the column must exist
++ bool full() const;
++ Cell at(int column, int row) const; // throws std::out_of_range off the board
++ int drop(int column, Cell disc); // returns the row; throws for a bad or full column
++ int longest_line_through(int column, int row) const; // 0 for an empty cell
+class Game // the rules; owns the board; not thread-safe
+- Board board_; // owned, by value
+- Player to_move_ = Player::red;
+- Status status_ = Status::in_progress;
++ Refusal check_move(int column) const; // changes nothing
++ MoveResult play(int column); // a refused move changes nothing
++ Status status() const;
++ Player to_move() const;
++ const Board& board() const; // read-only view, valid while the game lives`}
+/>
+
+### The value types
+
+The code on this page comes from the example's files, so it cannot drift
+from what was compiled and tested. Here are the small types first.
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/board.hpp" region="cell" />
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/game.hpp" region="player" />
+
+An `enum class` is a type with a fixed list of named values. Unlike a
+plain `enum` or an `int`, its values do not turn into numbers by
+themselves, so `Cell::red` cannot be passed where a `Player` is expected
+by mistake. That is why there are two enums that look alike: a `Cell`
+can be empty, a `Player` cannot. `disc_of` is the one place that turns a
+player into the disc they drop.
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/game.hpp" region="status" />
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/game.hpp" region="refusal" />
+
+`MoveResult` answers two readers at once. A program (or a test) reads
+`refusal`, which it can compare; a person reads `message`. A refused move
+is not an exception, because a player picking a full column is an
+ordinary thing that happens many times a game, and the caller must
+always handle it. Exceptions are kept for bugs (NFR-2).
+
+### The board
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/board.hpp" region="board" />
+
+<Walkthrough title="Why a column is a stack">
+
+A board looks like a grid, so the first idea is a grid: 6 rows of 7
+cells, `Cell cells[6][7]`. That works, but then "drop a disc into column
+3" has to search column 3 from the bottom for the first empty cell, and
+nothing stops a bug from writing a disc into row 5 of an empty column,
+floating in the air.
+
+Storing each column as a stack of the discs in it, bottom first, makes
+both problems go away:
+
+1. **Dropping is adding to the top.** `drop` is a `push_back`, and the
+   row the disc landed in is the size of the stack minus one. There is no
+   search.
+2. **A gap cannot be stored.** A `std::vector` has no holes, so the only
+   cells that can hold a disc are rows 0 up to the height of the column.
+   INV-1 (no floating discs) is kept by the shape of the data, not by
+   care.
+3. **"Full" is a size.** A column is full when its stack holds 6 discs.
+4. **Reading a cell still works.** `at(column, row)` returns the disc if
+   `row` is below the height of the stack, and `Cell::empty` if it is
+   above.
+
+Here is column 0 of the step 1 demo after its six discs, as the stack
+holds it and as the board shows it:
+
+| Row | `stacks_[0][row]` | Shown as |
+| --- | ----------------- | -------- |
+| 5   | `Cell::yellow`    | `Y`      |
+| 4   | `Cell::red`       | `R`      |
+| 3   | `Cell::yellow`    | `Y`      |
+| 2   | `Cell::red`       | `R`      |
+| 1   | `Cell::yellow`    | `Y`      |
+| 0   | `Cell::red`       | `R`      |
+
+`stacks_[0].size()` is 6, so `column_full(0)` is true, and
+`at(1, 0)` is `Cell::empty` because `stacks_[1]` is still empty.
+
+</Walkthrough>
+
+The `std::array` holds exactly 7 stacks, one per column, and each
+`std::vector` starts empty. Both live inside the `Board` object, so the
+board can be copied, compared as text, and destroyed with no extra code:
+this is the [rule of zero](/cpp/rule-of-zero-and-five/) in practice.
+
+### The game
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/game.hpp" region="game" />
+
+The `Game` holds three things and offers two actions. `check_move` only
+looks; `play` changes things. Keeping the check separate means the
+program can ask "may I play here?" without playing, which the computer
+player in Step 5 relies on.
+
+### The state of the game
+
+<Diagram
+  id="connect-four-status"
+  kind="state"
+  caption="The Status of a game in step 1, and the moves that change it"
+  code={`stateDiagram-v2
+  [*] --> in_progress : Game built, empty board, Red to move
+  in_progress --> in_progress : accepted move, no line of 4, board not full
+  in_progress --> in_progress : refused move (no such column, column full)
+  in_progress --> red_wins : Red's move makes a line of 4 or more
+  in_progress --> yellow_wins : Yellow's move makes a line of 4 or more
+  in_progress --> draw : a move fills the board with no line
+  red_wins --> red_wins : any move, refused as game over
+  yellow_wins --> yellow_wins : any move, refused as game over
+  draw --> draw : any move, refused as game over`}
+>
+Four states. A new game starts in in progress, with an empty board and
+Red to move. In in progress, an accepted move that makes no line of four
+and does not fill the board stays in in progress, and so does a refused
+move (no such column, or column full). A move by Red that makes a line of
+four or more goes to Red wins; a move by Yellow that does goes to Yellow
+wins. A move that fills the board without a line goes to draw. In Red
+wins, Yellow wins, and draw, every move is refused as game over, and the
+state does not change. There is no way out of the three end states in
+step 1.
+</Diagram>
+
+The three end states have no way out. That is INV-4, and the diagram
+makes it easy to see: the only arrows that leave an end state come back
+to it. In Step 5, undo adds the first arrow out.
+
+<Callout kind="bad-solution" title="A game-over flag and a separate winner">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the result is spread over three variables that must agree.
+struct FlagResult {
+    bool game_over = false;
+    bool draw = false;            // meaningful only when game_over is true
+    Player winner = Player::red;  // meaningful only when game_over is true and draw is false
+};
+
+// Reads the three flags back as words. It trusts that they agree.
+std::string describe(const FlagResult& result) {
+    if (!result.game_over) return "in progress";
+    // Forgets to look at draw: a drawn game is reported as a win for
+    // whoever winner happens to hold, here its starting value, Red.
+    return result.winner == Player::red ? "Red wins" : "Yellow wins";
+}
+```
+
+Three variables make eight combinations, and only four of them mean
+anything. `draw` true with `game_over` false, or a draw that still has a
+`winner`, can be reached by forgetting one assignment, and every reader
+must remember to check all three in the right order. In a run of this
+sketch, setting only `game_over = true` and `draw = true` made `describe`
+report "Red wins".
+
+</Callout>
+
+<Callout kind="good-solution" title="One enum whose values carry the winner">
+
+`enum class Status { in_progress, red_wins, yellow_wins, draw }` has
+exactly four values, one per real situation. "A draw with a winner" or
+"over but in progress" cannot even be written down, so INV-3 is kept by
+the compiler. A `switch` over a `Status` names each case once, and with
+warnings on, the compiler points out a case that is missing. The same
+idea, states as values that hold only what exists in them, grows into
+the `std::variant` states of the
+[state machines](/advanced/state-machines/) page when states carry data.
+
+</Callout>
+
+## Step 4 of the framework: Implementation
+
+Step 4 writes the code for the important functions, checks the edge
+cases, and then traces a real game through the code by hand. There are
+three functions worth real attention: checking a move, playing it, and
+finding a line.
+
+### Checking a move before making it
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/game.cpp" region="check-move" />
+
+`check_move` asks three questions, and the **order** matters:
+
+1. **Is the game over?** First, because once the game has ended, no move
+   is allowed whatever the column. If this came later, a finished game
+   asked about column 9 would answer "no such column", which is true but
+   not the reason the move is refused (AC-2.3).
+2. **Does the column exist?** Second, because the next question may
+   only be asked about a real column: `column_full(9)` would look for a
+   stack that does not exist, and throws.
+3. **Is the column full?** Last.
+
+Each `if` returns as soon as it finds a reason, so later questions are
+never asked once one has failed. This is often called an **early
+return**, and it keeps the function flat: one line per rule, in the
+order the rules apply.
+
+### Playing a move
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/game.cpp" region="play" />
+
+<Walkthrough title="Game::play in four steps">
+
+The function is numbered in its comments, and the numbers are the
+design:
+
+1. **Validate before changing anything.** `check_move` runs first, and
+   each refusal returns at once with a reason and a message. Nothing has
+   been touched yet, so a refused move leaves the board, the turn, and
+   the status exactly as they were (FR-2). The same player is still to
+   move, because `to_move_` was never changed.
+2. **Place the disc.** Only now, with every check passed, does
+   `board_.drop` run. It returns the row the disc landed in, which step 3
+   needs. `mover` is a copy of `to_move_` taken before anything changes,
+   so the rest of the function talks about the player who moved, even
+   after the turn passes.
+3. **Decide the new status.** `longest_line_through(column, row)` looks
+   at lines through the new disc only. A length of `connect` (4) or more
+   is a win for `mover`. Only if that fails does it ask `board_.full()`,
+   for a draw. Otherwise the status stays `in_progress`.
+4. **Pass the turn.** `to_move_ = other(mover)`. After a win this does
+   not matter, because `check_move` refuses every later move.
+
+Here is one call, Red's winning move in the step 1 demo, `play(5)`:
+
+| Step | What runs                                 | Result                                             |
+| ---- | ----------------------------------------- | -------------------------------------------------- |
+| 1    | `check_move(5)`                           | `Refusal::none`: in progress, column 5 exists, empty |
+| 2    | `board_.drop(5, Cell::red)`               | row 0                                              |
+| 3    | `board_.longest_line_through(5, 0)`       | 4, which is at least `connect`: `status_ = Status::red_wins` |
+| 4    | `to_move_ = other(Player::red)`           | `Player::yellow`                                   |
+| out  | returned `MoveResult`                     | `{Refusal::none, "Red drops into column 5. Red wins."}` |
+
+</Walkthrough>
+
+<Callout kind="bad-solution" title="Drop the disc first, check afterwards">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the disc goes onto the board before any rule is checked.
+MoveResult DropFirstGame::play(int column) {
+    const Player mover = to_move_;
+    // For column 7 or a full column, drop throws: an ordinary mistake by a
+    // player becomes an exception that the caller may not catch.
+    const int row = board_.drop(column, disc_of(mover));
+    // Checked too late: after a win, the disc is already on the board, and
+    // only then is the move "refused".
+    if (status_ != Status::in_progress) return {Refusal::game_over, "The game is over."};
+    if (board_.longest_line_through(column, row) >= 4) {
+        status_ = mover == Player::red ? Status::red_wins : Status::yellow_wins;
+    }
+    to_move_ = other(mover);
+    return {Refusal::none, to_string(mover) + " drops into column " + std::to_string(column) + "."};
+}
+```
+
+This breaks FR-2 in two ways. A move into column 7 or a full column does
+not come back as a refusal at all: `drop` throws, and a program that
+does not catch the exception ends. And a move after the game is over is
+reported as refused while its disc stays on the board. In a run of this
+sketch, after Red's four up column 0, a "refused" move into column 1 left
+a yellow disc at column 1, row 3. To fix it, the code would have to take
+the disc back on every refusal, and remember to do so in each new rule.
+
+</Callout>
+
+<Callout kind="good-solution" title="Check everything, then change">
+
+Ask every question that can say no **before** changing anything. Then
+a refusal needs no clean-up, because there is nothing to clean up, and a
+new rule is one more line in `check_move`. The same idea appears in
+bigger designs as "validate, then commit", and it is one way to make an
+operation fail without
+leaving damage behind; see
+[failure atomicity](/architecture/transaction-boundaries/#failure-atomicity-the-basics).
+
+</Callout>
+
+### Finding a line
+
+This is the one piece of real logic in the program. It is in two parts:
+counting in one direction, and putting four directions together.
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/board.cpp" region="count-from" />
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/board.cpp" region="longest-line" />
+
+A **direction vector** is a pair of numbers: how many columns and how
+many rows one step moves. `(1, 0)` is one column right; `(0, 1)` is one
+row up; `(1, 1)` is up and right; `(1, -1)` is down and right. Its
+opposite is the same pair with both signs flipped: `(-1, 0)` is left.
+A straight line on the board runs in one of only four ways: across, up,
+or along one of the two diagonals. So four vectors, each walked forwards
+**and** backwards, cover every line through a cell.
+
+<Walkthrough title="A win completed in the middle of a line">
+
+In the step 1 demo, Red has discs at columns 3, 4, and 6 of the bottom
+row, with a gap at 5, and yellow discs on top of each. Red drops into
+column 5, which lands in row 0. The row looks like this, with the new
+disc in brackets: `. . . R R [R] R`.
+
+`longest_line_through(5, 0)` tries each direction, counting forwards
+with the vector and backwards with its opposite:
+
+| Direction | Forwards: cells looked at                  | Count | Backwards: cells looked at                    | Count | Length = 1 + both |
+| --------- | ------------------------------------------ | ----- | --------------------------------------------- | ----- | ----------------- |
+| `(1, 0)` across   | (6, 0) red; (7, 0) off the board     | 1     | (4, 0) red; (3, 0) red; (2, 0) empty          | 2     | **4**             |
+| `(0, 1)` up       | (5, 1) empty                         | 0     | (5, −1) off the board                         | 0     | 1                 |
+| `(1, 1)` rising   | (6, 1) yellow                        | 0     | (4, −1) off the board                         | 0     | 1                 |
+| `(1, -1)` falling | (6, −1) off the board                | 0     | (4, 1) yellow                                 | 0     | 1                 |
+
+The longest is 4, so `play` makes it a win. Two things to notice:
+
+1. **Counting only forwards would miss it.** From (5, 0), looking right
+   finds one disc. The line is mostly to the **left**. A move can
+   complete a line at its end (`R R R .`, then `R` into the empty cell)
+   or in its middle (`R R . R`, then `R` into the gap), and only counting
+   both ways handles both.
+2. **Every walk stops early.** At the edge of the board, at an empty
+   cell, or at the other colour. `inside` is tested before `at`, so `at`
+   is never asked about a cell like (7, 0), which would throw.
+
+The demo's trace program, run against the example, printed a longest
+line of 4 for that disc, and of 1 or 2 for every earlier move.
+
+</Walkthrough>
+
+**Why looking only from the last disc is enough.** Before the move, the
+game was in progress, so the board had no line of four: if it had, the
+game would already have ended. The move changed exactly one cell. So any
+line of four on the board now must pass through that one cell, and
+`longest_line_through` looks at every line through it. Nothing else on
+the board can have changed, so nothing else needs to be looked at. Each
+walk passes at most 3 discs of its colour (a fourth would have been a
+line of four before this move), and then reads at most one more cell, the
+one that stops it. So, with four to win, at most 4 directions times 2
+ways times 4 cells, 32 cells around the new disc, are read, however big
+the board is.
+
+<Callout kind="bad-solution" title="Scan the whole board after every move">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed (it works, but it hides the idea): after every move, look at every
+// cell and every direction for four in a row.
+Cell any_four(const Board& board) {
+    // One step for each direction a line can run in, walked forwards only.
+    const int steps[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
+    // Every cell, every direction: 42 cells times 4 directions, every move.
+    for (int column = 0; column < Board::columns; ++column) {
+        for (int row = 0; row < Board::rows; ++row) {
+            const Cell colour = board.at(column, row);
+            if (colour == Cell::empty) continue;
+            for (const auto& step : steps) {
+                int length = 1;  // the disc at (column, row) itself
+                while (length < 4) {
+                    const int c = column + step[0] * length;
+                    const int r = row + step[1] * length;
+                    if (c < 0 || c >= Board::columns || r < 0 || r >= Board::rows) break;
+                    if (board.at(c, r) != colour) break;
+                    ++length;
+                }
+                if (length == 4) return colour;  // the colour of the line found
+            }
+        }
+    }
+    return Cell::empty;  // no line anywhere
+}
+```
+
+This gives the right answer: in a run on the demo's position it found no
+line before Red's move into column 5 and a red line after it. Walking
+forwards only is fine here, because every line is found from its first
+cell. But it reads up to 168 starting points on every move to find
+something that can only be in one place, and it hides **why** a win
+happened: nothing in the code says "the last move made it". It also
+answers a different question, "is there a line anywhere?", which is
+right only because the game stops at the first line.
+
+**When it is acceptable:** on a tiny board where nobody will read the
+code, or, better, **as a test**. A scan written in a different way from
+the real code is a good independent check: play many games and compare
+the two. The example does not do this, but it would be a reasonable
+extra test; see [Property and table tests](/testing/property-and-table-tests/).
+
+</Callout>
+
+<Callout kind="good-solution" title="Look outwards from the disc that just landed">
+
+`longest_line_through` uses what the program already knows, where the
+last disc landed, and reads only the cells that can matter. It also
+returns a **length**, not a yes or no, so the board does not need to know
+that four wins. The game compares the length with `connect`.
+
+</Callout>
+
+### Win before draw
+
+`play` checks for a win first and for a full board second. The order
+matters only once per game at most, on the move that fills the last
+cell, and that is exactly the kind of case that is easy to get wrong.
+
+<Callout kind="bad-solution" title="Check for a draw first">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the full board is checked before the line.
+// (The rest of play is as in step 1.)
+if (board_.full()) {
+    status_ = Status::draw;  // the last disc may have made a line: lost
+} else if (board_.longest_line_through(column, row) >= 4) {
+    status_ = mover == Player::red ? Status::red_wins : Status::yellow_wins;
+}
+```
+
+On a board that fills with a winning move, this reports a draw. In a run
+with the moves of the test `ac_4_2`, where Yellow's last disc fills the
+board and completes four, this order gave `draw` and the real `Game`
+gave `Yellow wins`.
+
+</Callout>
+
+<Callout kind="good-solution" title="A line is a win, even on the last cell">
+
+Ask "did this move make a line?" first. A draw means "the board is full
+**and** nobody won", and checking the win first is the simplest way to
+make the code say that. AC-4.2 is the test that keeps it.
+
+</Callout>
+
+### Where each rule lives
+
+| Rule                                                | Where it lives                                         |
+| --------------------------------------------------- | ------------------------------------------------------ |
+| A disc falls to the lowest empty cell; no gaps      | `Board`: each column is a stack; `drop` is `push_back` |
+| A column holds at most 6 discs                      | `Board::drop` throws; `Game::check_move` refuses first |
+| Which moves are allowed, and the reason if not      | `Game::check_move`, in that order                      |
+| A refused move changes nothing                      | `Game::play`, which checks before it changes           |
+| Whose turn it is, and that turns alternate          | `Game::play`, step 4                                   |
+| How long a line through a disc is                   | `Board::longest_line_through` and `count_from`         |
+| How long a line must be to win                      | `Game::connect`, compared in `Game::play`              |
+| A win on the last cell is a win                     | the order of the `if` in `Game::play`, step 3          |
+| What a result can be                                | `enum class Status`                                    |
+
+### Verification trace
+
+A verification trace plays a short game through the code by hand, one
+line per call, and writes down what changed. It is the quickest way to
+find out whether a design works before trusting the tests. Here is the
+second half of the step 1 demo. Column 0 is already full (six discs,
+alternating, Red at the bottom), and Red is to move.
+
+| Move | Who    | `play(...)` | `check_move` result | Lands in row | Longest line through it | Status after | To move after |
+| ---- | ------ | ----------- | ------------------- | ------------ | ----------------------- | ------------ | ------------- |
+| 7    | Red    | 0           | `column_full`       | none         | none                    | in progress  | Red           |
+| 8    | Red    | 7           | `no_such_column`    | none         | none                    | in progress  | Red           |
+| 9    | Red    | 3           | `none`              | 0            | 1                       | in progress  | Yellow        |
+| 10   | Yellow | 3           | `none`              | 1            | 1                       | in progress  | Red           |
+| 11   | Red    | 4           | `none`              | 0            | 2                       | in progress  | Yellow        |
+| 12   | Yellow | 4           | `none`              | 1            | 2                       | in progress  | Red           |
+| 13   | Red    | 6           | `none`              | 0            | 1                       | in progress  | Yellow        |
+| 14   | Yellow | 6           | `none`              | 1            | 1                       | in progress  | Red           |
+| 15   | Red    | 5           | `none`              | 0            | 4                       | Red wins     | Yellow        |
+| 16   | Yellow | 1           | `game_over`         | none         | none                    | Red wins     | Yellow        |
+
+Every value in this table was printed by a small trace program run
+against the step 1 files, and it matches the demo's output below. Read
+it against the rules:
+
+- **Moves 7 and 8** are refused, and the turn does not pass: Red is still
+  to move (FR-2).
+- **Move 11** is the first with a line longer than 1: Red's discs at 3
+  and 4 on row 0. **Move 12** gives Yellow the same, one row up.
+- **Move 13** at column 6 makes a line of only 1, because column 5 is
+  still empty: the gap breaks it (AC-3.7).
+- **Move 15** fills the gap and makes 4: a win in the middle of a line
+  (AC-3.5).
+- **Move 16** is refused as game over, even though column 1 is empty
+  (AC-2.3). The turn had passed to Yellow after the win, which is why
+  Yellow is the one refused; it no longer matters.
+
+### Building it step by step
+
+The example has two steps, each a complete program with its own tests
+and demo:
+
+- **Step 1** is the design above.
+- **Step 2** is the change in
+  [Step 5](#step-5-of-the-framework-extensibility): a board of any size,
+  undo, and a computer player.
+
+Inside step 1, the order is worth copying. The board came first, with
+`drop` and `at` and their tests, then `count_from` and
+`longest_line_through` with tests that draw positions directly (every
+direction, both ends, the middle, edges, and near misses). Only then
+came the `Game`, its refusals, and whole games played move by move. Each
+piece was tested before the next one used it.
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/connect-four" file="step-1/expected_output.txt" />
+
+Read the output against the rules:
+
+- **Column 0** fills with six discs, alternating, and no line: four of
+  one colour up a column needs four in a row, and these alternate.
+- **Two refusals** follow, a full column and a column that does not
+  exist, each with its reason. Red is still to move after both.
+- **"Red drops into column 5. Red wins."** is the move in the middle of
+  the line, traced above.
+- **The last refusal** is "game over", and the final board is unchanged
+  by it.
+
+### Tests
+
+The tests are named after the acceptance criteria, and run against the
+real `Board` and `Game`; there is nothing to fake, because the game talks
+to nothing outside itself. Two helpers keep them short. `play_all`
+plays a string of column digits:
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/tests/test_step1.cpp" region="play-all" />
+
+The second helper, `board_from`, builds a board from a picture drawn
+like the demo's output, so a test of the win check can set up any
+position directly, without finding a game that reaches it.
+
+The refusal tests check the reason, the message, **and** that nothing
+changed: the board as text and whose turn it is are compared before and
+after.
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/tests/test_step1.cpp" region="refusal-tests" />
+
+The win tests come in two kinds. Game-level tests play real moves, like
+this one for a disc in the middle of a line:
+
+<CodeFromExample example="case-studies/connect-four" file="step-1/tests/test_step1.cpp" region="middle-test" />
+
+Board-level tests draw positions with `board_from` and ask
+`longest_line_through` about each disc of a line, at the low end, in the
+middle, and at the high end, in all four directions, at the edges and
+corners, and for near misses: three in a row, a gap, the other colour,
+and a line that would only exist if the board wrapped from one row to
+the next. Step 1 has 27 tests in all.
+
+**Checking the tests.** A test suite is only useful if it fails when the
+code is wrong. One way to check that is with **mutations**: small
+deliberate bugs, such as a wrong comparison or a missing direction,
+applied one at a time to a scratch copy of the code. In a run of 19 such
+mutations of step 1, built with AddressSanitizer and
+UndefinedBehaviorSanitizer so that a read past the end of a column also
+counts as a failure, every one made at least one test fail.
+
+## Step 5 of the framework: Extensibility
+
+Step 5 asks: when the requirements change, how much of the design has
+to change with them? A good design lets most changes land in one place.
+Here is the change, and what it touched.
+
+### The change request
+
+> "People want to play on other sizes, so let them choose the width, the
+> height, and how many in a line win. They also want to take a move back.
+> And add a computer player, nothing clever, so one person can play
+> alone."
+
+Three clarifying questions, with the answers this page assumes:
+
+| Question                                         | Answer assumed here                                                                  |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| Which sizes? Any at all?                         | From 4 to 10 each way. This is the example's own choice, not a rule of the game.     |
+| How many back? Can a win be taken back?          | Any number, one at a time, back to the empty board. A win or a draw can be undone.   |
+| How good must the computer be?                   | Simple and predictable: the same position always gives the same move.                |
+
+So there are three new functional requirements:
+
+- **FR-6 Chosen rules.** A game is made with a width and a height, each
+  from 4 to 10, and a line length from 3 to the shorter side. Anything
+  else is refused when the game is made.
+- **FR-7 Undo.** The last accepted move can be taken back, repeatedly,
+  down to an empty board. Undo after a win or a draw reopens the game.
+- **FR-8 Computer player.** A function picks a legal column for the
+  player to move, by a fixed rule.
+
+### Use cases for the change
+
+**UC-5 Choose the rules.** A game is made with chosen `Rules`.
+
+- **AC-5.1** Sizes within the limits are accepted.
+- **AC-5.2** A width or height below 4 or above 10 is refused with
+  `std::invalid_argument`, including zero and negative sizes.
+- **AC-5.3** A line length below 3, or longer than the board's width or
+  height, is refused. A length equal to the shorter side is allowed.
+- **AC-5.4** Columns are checked against the chosen width.
+- **AC-5.5** A column is full at the chosen height.
+- **AC-5.6** The chosen line length decides a win.
+- **AC-5.7** A small board can end in a draw.
+- **AC-5.8** A small board prints at its own size.
+
+**UC-6 Take a move back.**
+
+- **AC-6.1** Undo with no moves does nothing and says so.
+- **AC-6.2** Undo takes off the last disc and gives the turn back to the
+  player who dropped it.
+- **AC-6.3** Undo after a win, or after a draw, reopens the game.
+- **AC-6.4** Undoing every move returns to the starting position.
+- **AC-6.5** The history records each accepted move, in order; refused
+  moves are not recorded.
+- **AC-6.6** After undo, a different move can be played.
+- **AC-6.7** The board refuses to lift a disc from an empty column.
+
+**UC-7 Let the computer move.**
+
+- **AC-7.1** With nothing to win or block, the computer plays the
+  playable column nearest the centre, trying columns from the centre out.
+- **AC-7.2** If it can win now, it does, even before blocking, and even
+  far from the centre.
+- **AC-7.3** If the opponent could win next move, it plays there to
+  block, as either colour.
+- **AC-7.4** It always chooses a legal move, the same move each time for
+  the same position, changes nothing, and has no move when the game is
+  over.
+- **AC-7.5** `would_win` ignores whose turn it is, changes nothing, and is
+  false for a full column.
+
+Two invariants change. **INV-2** now reads "a column holds at most
+`rows` discs". **INV-4** becomes "a finished game changes only by undo":
+undo is the first way out of an end state.
+
+### What moved
+
+| Change      | Where it landed                                                     | What did not change                                            |
+| ----------- | ------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Sizes       | `Board` stores its own width and height; `Rules`; `Game`'s constructor | `count_from`, `longest_line_through`, `check_move`, `play`'s order |
+| Line length | `Rules::connect`, compared in `play` and `would_win`                | the board, which still returns only a length                   |
+| Undo        | `Move`, `Game::history_`, `Game::undo`, `Board::lift`               | the rules for accepting a move                                 |
+| Computer    | new files, `computer.hpp` and `computer.cpp`, with two free functions | `Game`, apart from the read-only `would_win`                   |
+
+The line check needed no change at all. It always worked from the size
+of the board and returned a length rather than "a win", so a new size
+and a new length simply passed through it. That is the payoff of the
+small decisions in Step 3.
+
+### Rules with no defaults
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/game.hpp" region="rules" />
+
+`Rules` is an **aggregate**: a plain struct with public members and no
+constructor, made by listing its values in braces, as in
+`Rules{7, 6, 4}`. Its members deliberately have **no default values**.
+Here is why. Suppose someone writes `Rules{7, 6}`, meaning a 7 by 6
+board, and forgets the line length. With a default, this would quietly
+mean "connect whatever the default is". Without one, C++ fills the
+missing member with zero, and the compiler can warn about a member left
+out. This project builds with warnings as errors, so the mistake stops
+the build. Compiling `c4::Game g{c4::Rules{7, 6}};` against step 2 gave,
+with g++ 11.4:
+
+```text
+error: missing initializer for member ‘c4::Rules::connect’ [-Werror=missing-field-initializers]
+```
+
+and with clang++ 14:
+
+```text
+error: missing field 'connect' initializer [-Werror,-Wmissing-field-initializers]
+```
+
+The warning covers a member left out of a list that names some members.
+`Rules{}`, with nothing at all, gave no warning: every member is zero.
+That case is caught one step later, when the game is made. In a run,
+`Game{Rules{}}` threw with the message "columns must be from 4 to 10,
+not 0". `classic` gives the usual game a name, so most code writes
+`Game{classic}` and never spells out the numbers.
+
+The limits are checked where the values are used:
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/board.cpp" region="board-constructor" />
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/game.cpp" region="game-constructor" />
+
+The board checks its own size, because a board of any other size would
+be broken whoever made it. The game checks the line length against
+that board, because only the game knows what a line length means. Both
+throw from the constructor, so a `Game` that exists always has rules
+that make sense. There is no half-made game to check later.
+
+Why these numbers? A line of 6 cannot fit up a board 5 rows high, or on
+any of its diagonals. It could still fit across, if the board is wide
+enough, so a longer line is not impossible; but then lines would count
+in some directions and not in others. The example chooses that a
+winning line must fit in every direction, so `connect` can be no longer
+than the shorter side. A line of 2 or less would be won almost at once,
+so the example asks for at least 3. The size limits, 4 to 10, are **the
+example's own choice**: up to 10 columns, every column number under the
+printed board is one digit, so the picture lines up; the same limits are
+used for rows to keep the rule simple; and 4 to 10 is wide enough for
+the usual variants of the game. Another program could pick other limits;
+what matters is that the limits are stated, checked in one place, and
+tested at each edge (`Rules{3, 6, 3}` and `Rules{11, 6, 4}` are refused).
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/tests/test_step2.cpp" region="rules-tests" />
+
+### Undo
+
+Undo needs to know which move to take back. The game keeps a
+**history**: a `std::vector` of every accepted move, oldest first.
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/game.hpp" region="move" />
+
+`play` adds one `Move` after it drops the disc, and only then, so a
+refused move is never in the history. Undo reads it back:
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/game.cpp" region="undo" />
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/board.cpp" region="lift" />
+
+<Walkthrough title="Undo after the win in the step 2 demo">
+
+In the step 2 demo, Red has just won with a disc in column 5 of a board
+6 wide and 5 high. The history holds seven moves:
+
+| #   | Player | Column |
+| --- | ------ | ------ |
+| 1   | Red    | 2      |
+| 2   | Yellow | 2      |
+| 3   | Red    | 3      |
+| 4   | Yellow | 2      |
+| 5   | Red    | 4      |
+| 6   | Yellow | 1      |
+| 7   | Red    | 5      |
+
+The status is "Red wins". Then `undo()` runs:
+
+1. The history is not empty, so it goes on.
+2. `last` is a **copy** of move 7, `{Player::red, 5}`. It is copied
+   before `pop_back`, because `pop_back` destroys the element, and a
+   reference to it would then refer to nothing.
+3. `pop_back` removes move 7. Six moves remain.
+4. `board_.lift(5)` takes the top disc off column 5. Column 5 held one
+   disc, so it is now empty.
+5. `to_move_ = last.player`: Red is to move again.
+6. `status_ = Status::in_progress`. Why is that always right? A move is
+   only accepted while the game is in progress. So just before move 7,
+   the game was in progress, whatever move 7 did to it.
+
+The demo prints "Status: in progress, Red to move, 6 moves in the
+history", and the bottom row goes from `. Y R R R R` back to
+`. Y R R R .`. Undo is exact because the move's row never needs storing:
+the disc that move 7 dropped is always the **top** disc of its column,
+since every later disc has already been taken back.
+
+</Walkthrough>
+
+**The Command idea, kept small.** In the
+[Command pattern](/patterns/command/), each action is an object that
+knows how to do itself and how to undo itself, and an undo list holds
+those objects. That is the right tool when there are **many kinds** of
+action, each reversed in its own way: a text editor's typing, deleting,
+and formatting. Here there is exactly one kind of action, "drop a disc
+into a column", and its reverse is always "take the top disc off that
+column". So the idea of Command is used, a list of records of what was
+done, without its machinery: `Move` is a plain struct of two values, and
+one function, `undo`, reverses any of them. A class hierarchy with a
+virtual `undo` would add code and give nothing back.
+
+A `Command` class would earn its place if the game grew different
+actions to undo, such as "pop out a disc from the bottom" (a known
+variant of the game) next to "drop a disc". Then each action would carry
+its own reverse. Another way to undo is to save a copy of the whole
+board before each move (the
+<GlossaryTerm id="memento-pattern">Memento</GlossaryTerm> idea), which is
+simpler to get right for complicated changes but stores far more. Here
+two small values per move, a player and a column, are enough.
+
+<Callout kind="bad-solution" title="Undo that only takes the disc off">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the disc comes off, but the turn and the status are left as
+// they were after the move.
+bool undo() {
+    if (history_.empty()) return false;
+    board_.lift(history_.back().column);
+    history_.pop_back();
+    // Missing: to_move_ = the player of that move.
+    // Missing: status_ = Status::in_progress.
+    return true;
+}
+```
+
+The board looks right, so a quick look at the screen would say this
+works. But the rest of the game is now wrong. In a run of a small game
+class with this undo, after Red's four up column 0 and an undo, the game
+said "Red wins, Yellow to move", and `play(6)` was refused as game over:
+a game won by a disc that is no longer on the board. After a single move
+and an undo, it said Yellow was to move on an empty board, so INV-5
+(turns alternate) was broken.
+
+</Callout>
+
+<Callout kind="good-solution" title="Undo restores everything the move changed">
+
+A move changed three things: the board, the turn, and the status. Undo
+puts back all three. A good way to check any undo is the test `ac_6_4`:
+play a game, undo every move, and compare the board, the turn, and the
+history with those of a new game.
+
+</Callout>
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/tests/test_step2.cpp" region="undo-tests" />
+
+The state diagram for step 2 gains the arrows that undo adds:
+
+<Diagram
+  id="connect-four-status-undo"
+  kind="state"
+  caption="The Status of a game in step 2: undo is the way back out of an end state"
+  code={`stateDiagram-v2
+  [*] --> in_progress : Game built from valid Rules, empty board, Red to move
+  in_progress --> in_progress : accepted move with no line and space left, refused move, or undo
+  in_progress --> red_wins : Red's move makes a line of connect or more
+  in_progress --> yellow_wins : Yellow's move makes a line of connect or more
+  in_progress --> draw : a move fills the board with no line
+  red_wins --> in_progress : undo
+  yellow_wins --> in_progress : undo
+  draw --> in_progress : undo
+  red_wins --> red_wins : any move, refused as game over
+  yellow_wins --> yellow_wins : any move, refused as game over
+  draw --> draw : any move, refused as game over`}
+>
+The same four states as in step 1. A new game starts in in progress,
+from valid rules, with an empty board and Red to move. In in progress,
+an accepted move that makes no line and leaves space, a refused move, or
+an undo all stay in in progress. A move that makes a line of the chosen
+length or more goes to Red wins or Yellow wins, for the player who made
+it. A move that fills the board without a line goes to draw. From each
+of the three end states, a move is refused as game over and the state
+does not change, and undo goes back to in progress.
+</Diagram>
+
+### The computer player
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/computer.hpp" region="computer" />
+
+The computer is a **free function**: a function that is not a member of
+any class. It reads the `Game` through a `const` reference, so it can
+look but not change anything, and returns a column, or
+`std::nullopt` ("no value") when the game is over. It keeps nothing
+between moves, so there is no object to make or own. If the program
+later had to choose between kinds of player at run time, a human, an
+easy computer, and a harder one, a small interface with one
+`choose_column` function would be the next step, as the header comment
+says. Until then, an interface would have one implementation and no
+user; see <GlossaryTerm id="yagni">YAGNI</GlossaryTerm>.
+
+To look one move ahead, the computer needs to ask "would this move
+win?" without making it:
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/game.cpp" region="would-win" />
+
+`Board trial = board_;` makes a **copy** of the board. The trial disc
+goes into the copy, the copy is asked about the line, and the copy is
+destroyed at the end of the function. The real board is never touched,
+so `would_win` can be `const`, which the compiler checks. The copy is
+cheap: a few small vectors of at most 10 cells each. `would_win` takes
+the player as an argument and ignores whose turn it is, which is what
+lets the computer ask about its opponent's next move.
+
+Columns are tried from the centre out:
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/computer.cpp" region="centre-first" />
+
+<Walkthrough title="centre_first for 7 and for 6 columns">
+
+The distance of column `c` from the centre is `|2c − (columns − 1)|`:
+twice the real distance, so that it is always a whole number.
+
+| Column                   | 0   | 1   | 2   | 3   | 4   | 5   | 6   |
+| ------------------------ | --- | --- | --- | --- | --- | --- | --- |
+| Distance, 7 columns      | 6   | 4   | 2   | 0   | 2   | 4   | 6   |
+| Distance, 6 columns      | 5   | 3   | 1   | 1   | 3   | 5   |     |
+
+Sorting by distance gives `3 2 4 1 5 0 6` for 7 columns. Columns 2 and
+4 are equally near, and `std::stable_sort` keeps equal values in the
+order they started in, which was left to right, so 2 comes before 4.
+For 6 columns it gives `2 3 1 4 0 5`. A plain `std::sort` makes no such
+promise, and could put 4 before 2 on one compiler and not on another.
+The test `ac_7_1_columns_are_tried_from_the_centre_out` checks both
+orders, and those for 4 and 5 columns.
+
+</Walkthrough>
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/computer.cpp" region="choose-column" />
+
+The rule in three lines: win now if you can; else block the cell where
+the opponent would win next; else play nearest the centre. **Win comes
+before block**, because winning ends the game, so there is no "next
+move" for the opponent to win with.
+
+<Walkthrough title="The computer's choices in the step 2 demo">
+
+The board is 6 columns by 5 rows, connect 4. Red is played by the demo;
+the computer answers for Yellow. The order of columns is `2 3 1 4 0 5`.
+
+| Red plays | Can Yellow win now? | Could Red win next, and where?                       | Step that decides | Computer plays |
+| --------- | ------------------- | ---------------------------------------------------- | ----------------- | -------------- |
+| 2         | no                  | no                                                   | 3: centre first   | 2              |
+| 3         | no                  | no: Red has two in a row                             | 3: column 2 is still playable | 2   |
+| 4         | no                  | yes, at 1 **and** at 5: Red has 2, 3, 4 on row 0     | 2: block the first threat in order, column 1 | 1 |
+| 5         | game over           |                                                      |                   | no move        |
+
+On the third answer, Red has three in a row with **both ends open**.
+That is a **double threat**: two cells, either of which wins. The
+computer can block only one. It tries column 1 before column 5, because
+1 is nearer the centre, so it plays 1, and Red wins at 5. This matches
+the demo's output: "Computer chooses column 1", then "Red drops into
+column 5. Red wins."
+
+After the undo, the computer moves for Red. Trying `2 3 1 4 0 5`, the
+first column where Red would win is 5, so it chooses 5 and wins.
+
+</Walkthrough>
+
+**What the computer cannot do.** The rule looks at one move only,
+and it is honest to say what that misses:
+
+1. **A double threat beats it**, as the demo shows: once there are two
+   cells that each win, it can block only one of them.
+2. **It can hand the opponent a win in the cell above.** In a run of the
+   game `32302211` (columns, Red first), Red is to move with this board,
+   and nobody can win at once:
+
+   ```text
+   . . . . . . .
+   . . . . . . .
+   . . . . . . .
+   . . Y . . . .
+   . Y R R . . .
+   Y R Y R . . .
+   0 1 2 3 4 5 6
+   ```
+
+   Nothing to win and nothing to block, so the computer plays the centre,
+   column 3, which lands in row 2. That fills the cell under (3, 3), and
+   Yellow drops into column 3 and wins on the rising diagonal (0, 0),
+   (1, 1), (2, 2), (3, 3). The [Exercise](#exercise) fixes this one case.
+3. **It does not plan.** A real game-playing program searches many moves
+   ahead (the usual method is called minimax) and scores positions. That
+   is a different, much bigger design, and out of scope here.
+
+The rule is still useful: it never misses a win in one, never ignores a
+single threat, always plays a legal move, and is completely predictable,
+so it can be tested with exact expected moves.
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/tests/test_step2.cpp" region="computer-tests" />
+
+The last of these tests the limit, not just the rule: Yellow has three
+across with both ends open, the computer blocks at 4, and Yellow still
+wins at 0. A test that records a known weakness keeps it from being
+forgotten, and tells the next person exactly what "better" would have to
+change.
+
+### Class outline of step 2
+
+<ClassOutline
+  id="connect-four-outline-step-2"
+  caption="What step 2 adds or changes; members not shown are as in step 1"
+  code={`struct Rules // no default values; public members
+- int columns;
+- int rows;
+- int connect; // a line this long, or longer, wins
+struct Move // one accepted move; public members
+- Player player;
+- int column; // the row is not needed: undo lifts the top disc
+class Board // now any size from 4 to 10 each way
+- int columns_;
+- int rows_;
+- std::vector<std::vector<Cell>> stacks_; // owned; one stack per column
++ Board(int columns, int rows); // throws std::invalid_argument outside the limits
++ int columns() const;
++ int rows() const;
++ void lift(int column); // takes the top disc off; throws if there is none
+class Game // still owns the board, by value; not thread-safe
+- Rules rules_;
+- std::vector<Move> history_; // owned; oldest first
++ explicit Game(Rules rules); // throws std::invalid_argument for bad rules
++ bool undo(); // false, and nothing changes, if there is no move
++ bool would_win(int column, Player player) const; // tries the move on a copy
++ const std::vector<Move>& history() const;
+namespace c4 // free functions in computer.hpp
++ std::optional<int> choose_column(const Game& game); // nullopt if the game is over
++ std::vector<int> centre_first(int columns);`}
+/>
+
+`Game` still owns everything by value, so copying a `Game` copies the
+board and the history, and the class needs no destructor or copy
+functions of its own. The computer owns nothing at all.
+
+### Step 2 tests
+
+Step 2 keeps every step 1 test, now run on `Game{classic}`, and adds the
+tests above for each new acceptance criterion: 57 tests in all. The same
+`play_all` helper drives whole games, so most new tests are two or three
+lines of moves followed by checks.
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/connect-four" file="step-2/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/connect-four" file="step-2/expected_output.txt" />
+
+Read the output against the requirements:
+
+- **The first line** is FR-6: `Rules{6, 5, 6}` is refused when the game
+  is made, because a line of 6 does not fit up 5 rows.
+- **The game** is on a board 6 wide and 5 high, and the computer's three
+  answers are the ones in the walkthrough: centre, centre, then a block
+  that cannot cover both ends.
+- **The undo** reopens a won game: in progress, Red to move, six moves.
+- **The last line** is the computer, now playing for Red, finding the
+  win at once.
+
+## Presenting it in an interview
+
+Connect Four is a common first design question, because it is small
+enough to finish and has one real piece of logic. A plan for 45
+minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                  | What to say                                                                                     |
+| ----------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| About 5 min | Ask about the size, who plays, what a bad move does, whether there is a screen, and whether undo is needed. | "Is the board always 7 by 6, and is it two people at one keyboard?"                             |
+| 5 min       | Sketch `Board` and `Game`, the four enums, and who owns what. State the invariants.                         | "The board knows where discs are. The game knows whose turn it is and whether anyone has won." |
+| 10–15 min   | Write `drop`, `longest_line_through`, `check_move`, and `play`, in that order.                              | "Only the last disc can have made a new line, so I count outwards from it, both ways."          |
+| 10 min      | Trace a short game, including a refused move and a win in the middle of a line. Name the tests.             | "A refused move changes nothing: the checks all come before the drop."                          |
+| About 5 min | Take a change: other sizes, undo, or a computer player.                                                      | "Undo is a list of moves and one function; I would add a Command class only for many actions."  |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                         |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | A board and a game; dropping into the lowest cell; turns; a win check in all four directions, including both diagonals; refused moves; a draw; a few tests.                                             |
+| Mid-level | All of the above, plus: checking only from the last disc, both ways; a status enum rather than flags; validating before changing; win before draw; configurable sizes checked at construction; undo.     |
+| Senior    | All of the above, plus: a clear split of what the board and the game each own; the reasoning for why one-move checks are enough; when Command or an interface would earn its place; the computer's limits stated and tested; how the design would change for a network game. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+### Questions an interviewer might ask
+
+<Walkthrough title="Interview questions, with short answers">
+
+1. **Why not keep the board as a 7 by 6 grid of cells?** A grid works
+   too. Column stacks make "no floating discs" (INV-1) impossible to
+   break, and make `drop` one `push_back`. With a grid, `drop` has to
+   search for the lowest empty cell, and every function that writes a
+   cell could create a gap.
+2. **How do you know a win check from the last disc is enough?** The
+   game was in progress before the move, so there was no line. The move
+   changed one cell, so any new line passes through it. Counting both
+   ways in four directions covers every line through a cell.
+3. **What happens on a move into column 9?** `check_move` returns
+   `no_such_column`, `play` returns that refusal with a message, and
+   nothing changes. If code skipped the check and called `Board::drop`
+   directly, it would throw: a bug in the program is loud (NFR-2).
+4. **Why does `play` return a result rather than throw?** A bad move by a
+   player is expected, not exceptional, and the caller should show it
+   and ask again. Exceptions are kept for code that breaks the rules.
+5. **Why an `enum class` for the status?** One value cannot contradict
+   itself. Flags for "over", "draw", and "winner" can.
+6. **How would you add undo?** Keep a history of moves; undo pops one,
+   lifts the top disc of its column, gives the turn back, and sets the
+   status to in progress. A Command class only if there are many kinds
+   of action to undo.
+7. **Is it thread-safe?** No, and the design says so (NFR-3). One game belongs to
+   one thread. A server running many games would give each game to one
+   thread at a time, or put a lock around each game, rather than make
+   the board itself thread-safe.
+8. **How would a stronger computer work?** It would look several moves
+   ahead, scoring positions, using a search such as minimax. The current
+   interface, a function from a `Game` to a column, would not change.
+
+</Walkthrough>
+
+## Production limitations
+
+- **One thread, one process.** A `Game` is not safe to share between
+  threads, and nothing is saved: closing the program ends the game.
+- **No user interface.** The game takes column numbers and returns text.
+  A real program needs a screen, input that is not a number, and a way
+  to start a new game.
+- **No saving or loading.** The history of moves would make this easy (a
+  game is its list of columns), but it is not written.
+- **No network play.** Two players on two machines would need a server
+  that owns the game, checks whose connection is allowed to move, and
+  copes with a player who disconnects.
+- **The computer is weak.** It sees one move ahead, loses to a double
+  threat, and can open the cell above its own disc, as shown above.
+- **Sizes are capped at 10.** The limit is the example's choice. The
+  logic would work on larger boards, but the printed board puts one
+  character per cell under one label per column, and the tests'
+  `play_all` helper reads one digit per move, so both stop at 10 columns
+  (0 to 9).
+- **Undo has no limit and no redo.** The history grows with the game,
+  which is at most 100 moves on the largest board, so this is not a
+  problem here. Redo would need a second list of undone moves, cleared on
+  every new move.
+
+## Traceability
+
+| Requirement               | Design element                                       | Code                              | Tests                                           | Status |
+| ------------------------- | ---------------------------------------------------- | --------------------------------- | ----------------------------------------------- | ------ |
+| FR-1 moves                | `Board` column stacks, `drop`; `Game::to_move_`      | step 1 `board.*`, `game.*`        | `ac_1_1_…`, `ac_1_2_…`                          | Tested |
+| FR-2 refused moves        | `check_move`, `Refusal`, `MoveResult`                | step 1 `game.cpp`                 | `ac_2_1_…` to `ac_2_3_…`                        | Tested |
+| FR-3 winning              | `count_from`, `longest_line_through`, `play` step 3  | step 1 `board.cpp`, `game.cpp`    | `ac_3_1_…` to `ac_3_8_…`, `ac_4_2_…`            | Tested |
+| FR-4 drawing              | `Board::full`, win checked first                     | step 1 `game.cpp`                 | `ac_4_1_…`, `ac_4_2_…`, `ac_2_3_…` after a draw | Tested |
+| FR-5 showing              | `MoveResult::message`, `to_text`                     | step 1 `game.cpp`, `board.cpp`    | `ac_1_3_…`, `ac_1_4_…`                          | Tested |
+| NFR-1 testable            | no input or output inside `Board` or `Game`          | step 1 headers                    | every test                                      | Tested |
+| NFR-2 a bug is loud       | `Board::drop` and `at` throw                         | step 1 `board.cpp`                | `ac_2_4_…`                                      | Tested |
+| NFR-3 one thread          | no locks; stated on this page                        | none                              | none: a statement, not a behaviour              | Stated |
+| FR-6 chosen rules         | `Rules`, `Board` and `Game` constructors             | step 2 `game.*`, `board.*`        | `ac_5_1_…` to `ac_5_8_…`                        | Tested |
+| FR-7 undo                 | `Move`, `history_`, `Game::undo`, `Board::lift`      | step 2 `game.*`, `board.cpp`      | `ac_6_1_…` to `ac_6_7_…`                        | Tested |
+| FR-8 computer player      | `choose_column`, `centre_first`, `Game::would_win`   | step 2 `computer.*`, `game.cpp`   | `ac_7_1_…` to `ac_7_5_…`                        | Tested |
+
+## Exercise
+
+<Exercise title="Stop handing over the cell above" level={2}>
+
+The computer in step 2 sometimes plays a column that lets the opponent
+win by dropping a disc straight on top, as in the game `32302211`
+shown above. Change `choose_column` so that, when it has nothing to win
+or block, it avoids such a column if it can. Start from step 2.
+
+1. How can the computer find out whether a move opens the cell above,
+   without changing the real game?
+2. Where in `choose_column` does the new check go, and what should
+   happen if **every** playable column opens a win?
+3. Write it, and a test using the game `32302211`.
+4. Does this fix the double threat in the step 2 demo? Why or why not?
+
+<Fragment slot="answer">
+
+1. **Try the move on a copy of the game.** A `Game` holds everything by
+   value, so `Game trial = game;` is a full, separate copy. Play the
+   column on the copy; it is then the opponent's turn on the copy, and
+   `would_win(column, trial.to_move())` asks whether the opponent would
+   win in the same column, which is the cell just above.
+2. **Between step 2 (block) and step 3 (centre).** Winning and blocking
+   still come first: a win ends the game, and a block that opens the cell
+   above is still better than losing at once. Then try the centre order,
+   skipping columns that open a win. If every playable column does, play
+   the nearest the centre anyway: some move must be made.
+3. The code:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // True if playing column now would let the opponent win by dropping a
+   // disc on top of it, in the cell just above.
+   bool opens_cell_above(const Game& game, int column) {
+       Game trial = game;  // a copy: the real game is not touched
+       if (!trial.play(column).accepted()) return false;
+       // After the move it is the opponent's turn. Steps 1 and 2 already
+       // returned if this move wins, so trial is still in progress or drawn;
+       // a drawn board is full, and would_win is false for a full column.
+       return trial.would_win(column, trial.to_move());
+   }
+
+   // In choose_column, step 3 becomes two loops:
+   // 3a. The playable column nearest the centre that does not hand the
+   //     opponent a win in the cell just above it.
+   for (const int column : order) {
+       if (game.check_move(column) == Refusal::none && !opens_cell_above(game, column)) {
+           return column;
+       }
+   }
+   // 3b. Every playable column gives one away: take the nearest the centre.
+   for (const int column : order) {
+       if (game.check_move(column) == Refusal::none) return column;
+   }
+   ```
+
+   And the test:
+
+   ```cpp
+   LLD_TEST(exercise_the_computer_does_not_open_the_cell_above) {
+       Game game{classic};
+       play_all(game, "32302211");  // yellow: (0,0) (1,1) (2,2); (3,3) would win
+       const std::optional<int> column = choose_column(game);
+       LLD_CHECK(column == std::optional<int>{2});  // not 3, the centre
+       LLD_CHECK(game.play(*column).accepted());
+   }
+   ```
+
+   Column 3 is skipped because it opens (3, 3). Column 2 is next in the
+   centre order, and Red's disc lands at (2, 3), which opens nothing.
+4. **No.** In the demo, when the computer moves, Red already has two
+   open ends, and no single move can block both. The new check only
+   looks at the cell above the computer's own move. Stopping a double
+   threat means blocking a move **earlier**, when Red has two in a row
+   with space on both sides, and that needs looking two or more moves
+   ahead. The step 2 demo's output is the same with this change.
+
+This answer was checked in a scratch copy of step 2; it is not part of
+the example in the repository. With these changes, the new test (a
+slightly longer form of the one above) passed along with the other 57
+step 2 tests, under GCC, Clang, and GCC with AddressSanitizer and
+UndefinedBehaviorSanitizer, and the demo printed the same output as
+before.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Follow the framework even on a small problem: **requirements, then
+  entities, then classes, then code, then the change.** Each step here
+  was short, and each one decided something the next step used.
+- Store data in the shape of the rules. **A column is a stack**, so a
+  floating disc cannot exist.
+- **Look only where something can have changed.** A new line must pass
+  through the last disc, so count outwards from it, both ways, in four
+  directions.
+- **Check everything, then change.** A refused move needs no clean-up
+  when nothing was touched.
+- **One enum for the result**, with the winner inside it, cannot
+  contradict itself. Check a win before a draw.
+- **Rules without defaults** let the compiler catch a forgotten value,
+  and a constructor that checks them means a game that exists is valid.
+- **Undo is a record of moves and one reverse function.** That is the
+  Command idea without its machinery; add a Command class when there are
+  many kinds of action.
+- Say what a simple design **cannot** do, show it, and test it. The
+  computer's one-move rule loses to a double threat, and the page and
+  the tests both say so.
+
+## Related pages
+
+<RelatedPages />

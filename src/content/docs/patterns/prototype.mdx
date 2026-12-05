@@ -1,0 +1,799 @@
+---
+title: Prototype
+description: When code must copy an object it knows only through a base class, give the base a virtual clone() that returns a std::unique_ptr, and make each class copy itself deeply. Shown with a C++ diagram editor whose palette holds user-made presets, compared honestly with plain value types, which often make the pattern unnecessary.
+pageId: PAT-04
+section: patterns
+difficulty: intermediate
+prerequisites: [CPP-08, CPP-10]
+concepts:
+  [
+    prototype pattern,
+    virtual clone,
+    deep copy,
+    shallow copy,
+    object slicing,
+    value types and std::variant,
+  ]
+related: [PAT-01, PAT-02, PAT-03, PAT-31, CPP-07, CPP-08, CPP-09, CPP-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Prototype is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The shape palette example is original (examples/patterns/prototype/shape-palette); the dynamic_cast copy function, the clone() hierarchy, the deep-copying Group, the Palette, and the std::variant alternative are compiled, run, and tested. These claims were checked in a scratch directory with GCC 11.4 and Clang 14 and are not part of the examples - a std::unique_ptr<Derived> return type is rejected as an invalid covariant return; a class derived from a non-final Circle that does not override clone() is copied as a plain Circle, with no compiler warning; a class with a std::vector<std::unique_ptr<Shape>> member has no usable copy constructor; the AnyShape wrapper in the advanced callout and both exercise programs (the shared_ptr group and its fix) were compiled and run under AddressSanitizer and UndefinedBehaviorSanitizer; a recursive std::variant group (struct Group declared first, holding a std::vector<Item>) compiled and deep-copied with -std=c++17. std::polymorphic is stated from the C++26 working draft and was not compiled here.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Prototype solves, shown before the pattern is named: code
+  that must copy an object it knows only through a base class, and so
+  does not know which constructor to call.
+- How a virtual `clone()` that returns `std::unique_ptr<Base>` lets each
+  class copy itself, so the copying code never names a concrete class.
+- The difference between a **deep** and a **shallow** copy, and why an
+  object that owns other objects must copy them too.
+- When plain **value types** (a `std::variant`, or just a copy
+  constructor) make the pattern unnecessary.
+
+<Callout kind="prerequisite">
+
+This page assumes you know copy constructors and when they run, from
+[copy and move](/cpp/copy-and-move/), and virtual functions and
+abstract base classes, from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/). It
+uses `std::unique_ptr`, from [smart pointers](/cpp/smart-pointers/).
+
+</Callout>
+
+## The problem
+
+A team writes a small diagram editor. A **palette** at the side of the
+window holds ready-made shapes, called **presets**. Clicking a preset
+places a new shape on the canvas.
+
+**Requirements:**
+
+1. **FR-1** The palette holds named presets: a red dot, a note that
+   says "TODO", and so on. Placing a preset puts a new shape on the
+   canvas, set up exactly like the preset.
+2. **FR-2** The user can select shapes, **group** them, and save the
+   group as a new preset while the editor runs. Placing it places a
+   copy of the whole group.
+3. **FR-3** Every placed shape is **independent**. Moving one shape, or
+   one shape inside a placed group, changes nothing else: not other
+   placed shapes, and not the preset.
+4. **FR-4** Other teams add new kinds of shape (arrows, images) as
+   classes derived from `Shape`. The palette and the code that copies
+   shapes must not change when they do.
+
+**Where Prototype shows up in requirements.** Listen for "**save as
+preset**" or "**save as template**", "**duplicate**", "**copy and
+paste**", and "make **another one like this**", where "this" is an
+object the user set up, not a class in the code. The signal in code is
+an object known only through a base class pointer that has to be
+copied. Prototype comes up **rarely** in modern C++: when the set of
+types is known, plain value types copy themselves, as the end of this
+page shows.
+
+## The straightforward solution
+
+The palette and the canvas hold shapes as `std::unique_ptr<Shape>`,
+because a canvas holds several kinds. To place a preset, the editor
+must copy a `Shape` it knows only through a reference. C++ has no
+virtual constructors, so a copy constructor cannot be chosen at run
+time. The obvious workaround is to ask the object what it is:
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="before.cpp" region="before" />
+
+Two tests pin down what it does:
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="test_shapes.cpp" region="before-tests" />
+
+- **FR-4 fails.** The function names every concrete class. A new kind
+  of shape compiles everywhere, then fails when someone copies it.
+  Nothing tells the author of `Arrow` that this function exists.
+- **FR-2 fails** for the same reason: `Group` was added after
+  `copy_shape`, so a saved group cannot be placed. Even with a
+  `Group` branch added, that branch would have to copy the children,
+  which means calling `copy_shape` on each: the chain grows with every
+  kind.
+
+Two other first ideas do not work either:
+
+- **Copy through the base: `auto copy = *preset;`.** `Shape` is
+  abstract, so this does not compile. If it were concrete, it would
+  compile and keep only the `Shape` part of the object, a bug called
+  <GlossaryTerm id="object-slicing">object slicing</GlossaryTerm>.
+- **A maker function per preset**, as in
+  [Factory Method](/patterns/factory-method/):
+  `std::make_unique<Circle>(0, 0, 4, "red")` stored in a
+  `std::function`. That works for presets written in the code, but
+  not for FR-2. A group the user saved is **data**, made while the
+  program runs; there is no function in the code that makes it.
+
+## Step 1: sort the data and the functions
+
+Look at what each part of the problem needs, and which class alone has
+the knowledge for it:
+
+| Data or job                                          | Who knows it                       | Where it goes                                                       |
+| ---------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------- |
+| position, radius, colour, text                       | each concrete shape                | its **data members**, copied by its copy constructor                |
+| a group's children                                   | the group, which **owns** them     | a data member `std::vector<std::unique_ptr<Shape>>`; copied **deeply** by a hand-written copy constructor |
+| "make another object of my exact type, set up like me" | only the object itself           | a **virtual function** `clone() const`, overridden in every concrete class |
+| move, describe                                       | each concrete shape                | virtual functions, as before                                        |
+| the presets, by name                                 | the palette                        | `Palette`: one prototype per name; `make()` asks the prototype to clone itself |
+| copying a `Shape` without knowing its type           | nobody: it would slice             | forbidden: `Shape`'s copy constructor is **protected** and its assignment is **deleted** |
+
+The key row is the third. "Which concrete class is this?" is a question
+only the object can answer, so the copy is a **member function** of the
+object. That one decision removes every `dynamic_cast` from the code
+that copies.
+
+The functions sort into two groups: `clone()`, `move_by()`, and
+`describe()` are **virtual**, because their behaviour depends on the
+concrete class; `Palette::make()` and `Palette::add()` are ordinary
+member functions of a `final` class, because the palette works the
+same way for every kind of shape.
+
+## The pattern
+
+<GlossaryTerm id="prototype-pattern">Prototype</GlossaryTerm> creates
+new objects by **copying a configured object**, the prototype, rather
+than by naming a class. Each class provides a `clone()` member function
+that returns a copy of itself, so code holding only a base class
+pointer can still make an exact, independent copy.
+
+The roles:
+
+- **Prototype interface:** `Shape`, which declares `clone()`.
+- **Concrete prototypes:** `Circle`, `Label`, and `Group`, each of
+  which implements `clone()` by copying itself.
+- **Client:** `Palette`, which keeps one prototype per name and clones
+  it on request, and any code that duplicates shapes on the canvas.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="prototype-palette-outline"
+  caption="Each shape copies itself; the palette never names a concrete class"
+  code={`interface Shape // the prototype interface
++ virtual std::unique_ptr<Shape> clone() const = 0; // a new, independent copy
++ virtual void move_by(int dx, int dy) = 0;
++ virtual std::string describe() const = 0;
++ Shape(const Shape&); // protected: only derived copy constructors use it
++ Shape& operator=(const Shape&) = delete; // no slicing assignment
+class Circle final // a concrete prototype; Label is the same shape of class
+- int x_;
+- int y_;
+- int radius_;
+- std::string colour_;
++ std::unique_ptr<Shape> clone() const override; // make_unique<Circle>(*this)
+class Group final // a concrete prototype that owns other shapes
+- std::string name_;
+- std::vector<std::unique_ptr<Shape>> children_; // owned
++ Group(const Group& other); // deep copy: clones each child
++ void add(std::unique_ptr<Shape> child); // throws for null
++ std::unique_ptr<Shape> clone() const override; // make_unique<Group>(*this)
+class Palette final // the client
+- std::map<std::string, std::unique_ptr<Shape>, std::less<>> presets_; // one prototype per name
++ void add(std::string name, std::unique_ptr<Shape> preset); // throws for empty, null, or taken names
++ std::unique_ptr<Shape> make(std::string_view name) const; // preset(name).clone()
++ const Shape& preset(std::string_view name) const;`}
+/>
+
+The outline leaves out `Label`, which has the same form as `Circle`,
+the `move_by` and `describe` overrides in each concrete class,
+`Group::size()`, and `Palette::names()`.
+
+<Diagram
+  id="prototype-palette-classes"
+  kind="uml-class"
+  caption="Palette and Group own shapes through the Shape interface; every concrete shape implements clone()"
+  code={`classDiagram
+  class Shape {
+    <<interface>>
+    +clone() unique_ptr~Shape~*
+    +move_by(dx, dy)*
+    +describe() string*
+  }
+  class Circle {
+    -x_ y_ radius_ colour_
+    +clone() unique_ptr~Shape~
+  }
+  class Label {
+    -x_ y_ text_
+    +clone() unique_ptr~Shape~
+  }
+  class Group {
+    -name_ string
+    -children_ vector
+    +Group(const Group&)
+    +add(child)
+    +clone() unique_ptr~Shape~
+  }
+  class Palette {
+    -presets_ map
+    +add(name, preset)
+    +make(name) unique_ptr~Shape~
+  }
+  Shape <|.. Circle
+  Shape <|.. Label
+  Shape <|.. Group
+  Group "1" *-- "0..*" Shape : children
+  Palette "1" *-- "0..*" Shape : presets`}
+>
+Shape is an interface with three pure virtual functions: clone, which
+returns a unique_ptr to Shape, move_by, and describe. Circle (with x,
+y, radius, and colour), Label (with x, y, and text), and Group (with a
+name and a vector of children) each implement Shape and override
+clone. Group also has a hand-written copy constructor and an add
+function. Group owns zero or more Shapes as its children, and Palette
+owns zero or more Shapes as its presets; both relationships are
+composition, shown with a filled diamond. Palette has add and make,
+and make returns a unique_ptr to Shape.
+</Diagram>
+
+## The C++ implementation
+
+### The prototype interface
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="shape.hpp" region="shape" />
+
+- **`clone()` returns `std::unique_ptr<Shape>`.** The copy is a new
+  object on the heap, and the caller owns it. A raw `Shape*` would
+  leave the caller guessing whether to delete it.
+- **The return type cannot be `std::unique_ptr<Circle>` in
+  `Circle`.** C++ allows a narrower return type in an override (a
+  _covariant_ return) only for raw pointers and references, and
+  `std::unique_ptr<Circle>` is not a pointer to a class derived from
+  `std::unique_ptr<Shape>`. Compilers reject it as an invalid
+  covariant return type. This is rarely a loss: code that needs a
+  `Circle` copy of a `Circle` it knows about can call the copy
+  constructor.
+- **The copy constructor is protected.** Derived copy constructors can
+  call it, but no other code can copy a `Shape` through the base. The
+  copy assignment is deleted for the same reason: `*a = *b` through
+  `Shape&` would copy only the `Shape` part.
+- **The destructor is virtual**, because shapes are destroyed through
+  `std::unique_ptr<Shape>`.
+
+### Simple shapes clone through their copy constructors
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="shapes.hpp" region="leaves" />
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="shapes.cpp" region="leaves-impl" />
+
+`clone()` is one line, `std::make_unique<Circle>(*this)`: it calls the
+copy constructor, which the compiler wrote, because every member of
+`Circle` copies itself correctly. Each concrete class must write this
+line for itself. The class name in it is what makes the copy the right
+type, so it cannot be inherited.
+
+<Callout kind="warning" title="A missing clone() override slices silently">
+
+Suppose `Circle` were not `final`, and someone derived
+`class Ring : public Circle` without overriding `clone()`. Then
+`ring.clone()` calls `Circle::clone()`, which makes a **`Circle`**, and
+the ring part is lost. It compiles with no warning (checked with GCC
+11.4 and Clang 14 using `-Wall -Wextra`), and the palette hands out
+plain circles. Two habits prevent it:
+
+- Mark concrete classes **`final`**, as every class here is. Then
+  nobody can derive from a class whose `clone()` would be wrong.
+- If a class must stay open for deriving, make it **abstract** too, so
+  each class that can be created is a leaf that must write its own
+  `clone()`.
+
+</Callout>
+
+### A group copies its children: a deep copy
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="shapes.hpp" region="group" />
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="shapes.cpp" region="group-impl" />
+
+<Walkthrough title="Group's copy constructor: the deep copy">
+
+Follow `palette.make("callout")` from the demo below. The `callout`
+preset is a group with two children: a red circle at `(0,0)` and the
+label "Look here" at `(8,0)`.
+
+1. **`make` calls `clone()` on the preset.** The preset is a `Group`,
+   so `Group::clone()` runs: `std::make_unique<Group>(*this)` creates a
+   new group by calling `Group(const Group& other)`, with `other` being
+   the preset.
+2. **The parts that copy themselves.** `Shape{other}` copies the base
+   part (it has no data, but it must be constructed), and
+   `name_{other.name_}` copies the string `"callout"`. At this point
+   the new group's `children_` is an empty vector.
+3. **`reserve(2)`.** The preset has two children, so room for two is
+   made at once.
+4. **The loop clones each child.** The table shows what each step adds
+   to the new group:
+
+   | step | `child` in the preset           | `child->clone()` runs | new group's `children_` after `push_back` |
+   | ---- | ------------------------------- | --------------------- | ----------------------------------------- |
+   | 1    | red circle r4 at `(0,0)`        | `Circle::clone()`     | a new circle at `(0,0)`                   |
+   | 2    | label "Look here" at `(8,0)`    | `Label::clone()`      | the new circle, and a new label at `(8,0)` |
+
+5. **`clone()` hands the new group back** as a
+   `std::unique_ptr<Shape>`, and `make` returns it to the caller.
+
+The new group's children are separate objects, so the demo's
+`move_by(0, 50)` moves them to `(0,50)` and `(8,50)` while the preset's
+stay at `(0,0)` and `(8,0)`, as the output shows.
+
+**Groups inside groups.** If a child is itself a `Group`, step 4 calls
+`Group::clone()` on it, which runs this same constructor for that
+child's children. Each level copies the level below it, so the whole
+tree is copied, however deep. The test
+`cloning_a_group_copies_every_child_at_every_depth` checks a group two
+levels deep.
+
+**Why a hand-written constructor at all.** A `std::unique_ptr` cannot be
+copied, so the copy constructor the compiler would write (which copies
+`children_` element by element) does not compile when a group is
+copied. Writing it by hand is where the decision "copying a group
+copies its children" is made.
+
+</Walkthrough>
+
+A group **owns** its children. Copying the group must therefore copy
+each child as well, and each child's children, all the way down: a
+<GlossaryTerm id="deep-copy">deep copy</GlossaryTerm>. Each child is
+again known only as a `Shape`, so the copy constructor calls
+`child->clone()` on each, and the recursion takes care of groups
+inside groups.
+
+The compiler helps here. A class with a
+`std::vector<std::unique_ptr<Shape>>` member gets **no** usable copy
+constructor, because `std::unique_ptr` cannot be copied. Without the
+hand-written one, `std::make_unique<Group>(*this)` does not compile. The
+compiler forces the decision "what does copying a group mean?". The
+exercise shows what happens when it does not. One surprise: type
+traits such as `std::is_copy_constructible_v<Group>` still report such
+a class as copyable, because they look only at the declaration of
+`std::vector`'s copy constructor; the error appears only when a copy is
+actually compiled.
+
+The copy constructor passes `other` to `Shape{other}`, the protected
+base copy constructor, and reserves space so the vector allocates
+once.
+
+### The palette never names a concrete class
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="palette.hpp" region="palette" />
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="palette.cpp" region="palette-impl" />
+
+The palette stores one prototype per name and answers `make(name)` with
+`preset(name).clone()`. It includes `shape.hpp` only. A preset the user
+saves while the editor runs is added like any other (FR-2), and a kind
+of shape written years later works unchanged (FR-4): a test below
+defines a new `Arrow` class inside the test and puts it in a palette.
+
+`std::less<>` lets the map look names up by `std::string_view` without
+building a `std::string` first.
+
+## Ownership and lifetime
+
+| Object                  | Owner                                | Lives                                                    |
+| ----------------------- | ------------------------------------ | -------------------------------------------------------- |
+| a preset (a prototype)  | the `Palette`, by `std::unique_ptr`  | as long as the palette                                   |
+| a placed shape          | the canvas, from `make()` or `clone()` | until the canvas drops it; independent of the preset    |
+| a group's children      | the group, by `std::unique_ptr`      | as long as the group; a copied group owns its own copies |
+| the `Shape&` from `preset()` | the palette                     | valid only while the palette and that preset exist       |
+
+Nothing is shared. Every clone owns all of its parts, so FR-3 holds by
+construction: no two shapes point to the same data. `preset()` returns
+a reference for looking only; a caller that keeps it must not outlive
+the palette.
+
+## Placing a saved group, step by step
+
+<Diagram
+  id="prototype-palette-sequence"
+  kind="sequence"
+  caption="make() clones the preset, and the group's copy constructor clones each child"
+  code={`sequenceDiagram
+  participant E as editor
+  participant P as Palette
+  participant G as callout preset (Group)
+  participant N as new Group
+  participant C as preset's children
+  E->>P: make("callout")
+  P->>G: clone()
+  G->>N: make_unique, which runs Group(const Group&) with the preset
+  N->>N: copy the name
+  loop each of the preset's children
+    N->>C: clone()
+    C-->>N: a new child, owned by the new group
+  end
+  N-->>G: the new group, complete
+  G-->>P: unique_ptr to the new group
+  P-->>E: unique_ptr to the new group
+  E->>E: put it on the canvas, then move_by(0, 50)`}
+>
+The editor calls make("callout") on the Palette. The Palette calls
+clone() on the callout preset, which is a Group. The preset's clone
+calls make_unique, which creates a new Group by running the copy
+constructor with the preset as the source. The new group copies the
+name; then, for each of the preset's children, it calls clone() on that
+child and keeps the new child, which the new group owns. When the new
+group is complete, the preset's clone returns a unique_ptr to it to
+the Palette, and the Palette returns
+it to the editor. The editor puts the new group on the canvas and
+moves it down by 50. The preset and its children are untouched.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="main.cpp" region="usage" />
+
+<Walkthrough title="The demo: who owns each shape">
+
+Each line either creates a shape, hands one over, or copies one. Track
+where each shape lives:
+
+1. **Two presets.** `std::make_unique` creates a circle and a label,
+   and `add` takes ownership: the palette now owns `"dot"` and
+   `"note"`.
+2. **Two dots on the canvas.** Each `palette.make("dot")` returns a new
+   clone of the preset circle, owned by the returned `std::unique_ptr`,
+   and `push_back` puts that pointer in `canvas`. The canvas now owns
+   two circles, both at `(0,0)`. `canvas.back()` is the second one, and
+   `move_by(30, 0)` moves only it, to `(30,0)`.
+3. **A user-built group.** `callout` owns a new, empty group. The first
+   `add` gives it a third clone of the dot; the second gives it a new
+   label at `(8,0)`. Then `std::move(callout)` hands the whole group to
+   the palette as the preset `"callout"`; `callout` is empty from then
+   on.
+4. **Placing the group.** `palette.make("callout")` deep-copies the
+   preset (see the walkthrough above), and `move_by(0, 50)` moves the
+   copy and its two children down by 50.
+5. **Printing.** The first loop prints the three canvas shapes in the
+   order they were added. The second prints each preset; `names()` is
+   sorted, so they come out as `callout`, `dot`, `note`. The presets
+   all still read `(0,0)` and `(8,0)`: nothing done to a placed copy
+   reached them.
+
+When `main` ends, `canvas` and `palette` are destroyed, and every
+shape, including the children inside the groups, is deleted by the
+`std::unique_ptr` that owns it. There is no `delete` anywhere.
+
+</Walkthrough>
+
+<ExampleOutput example="patterns/prototype/shape-palette" />
+
+Read the output against the requirements:
+
+- The two dots come from one preset, and moving the second left the
+  first at `(0,0)` (FR-1, FR-3).
+- The callout was built from a palette dot and a new label, saved as a
+  preset, and placed. The placed copy moved down by 50; the preset's
+  children are still at `y = 0` (FR-2, FR-3).
+- The palette code has no `Circle`, `Label`, or `Group` in it, and the
+  `Arrow` test below shows a new kind working unchanged (FR-4).
+
+The tests check the type of a clone, that clones are independent at
+every depth, the palette's rules, and the value-type alternative:
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="test_shapes.cpp" region="tests" />
+
+## The simpler alternative: value types
+
+Everything above exists because the code holds shapes **through a
+base class pointer**. When it does not, copying is just copying:
+
+- **One known type.** Code that has a `Circle` writes
+  `Circle copy = circle;`. No `clone()` is needed when the type is
+  known where the copy is made.
+- **A small, closed set of types**, all owned by one team: put plain
+  structs in a `std::variant`.
+
+<CodeFromExample example="patterns/prototype/shape-palette" file="values.hpp" region="values" />
+
+Here `make()` returns a copy with `return found->second;`. There is no
+`clone()`, no separate heap object per shape, and no slicing, because a
+variant is a value. The last test above copies a preset and changes
+the copy, and the preset is unchanged.
+
+The price is the opposite of Prototype's. Adding a kind means editing
+the `Item` line and every `std::visit` that handles items, so FR-4
+fails: another team cannot add a kind without changing this code. A
+group of items needs a recursive type: declare `struct Group;` first,
+put it in the `Item` variant, then define `Group` with a
+`std::vector<Item>` member. That works because, since C++17,
+`std::vector` accepts an element type that is not yet complete; every
+`std::visit` must then recurse into groups itself. Choose values when you own every kind; choose
+Prototype when kinds come from elsewhere, or when the copy must work on
+objects the program assembled from parts it cannot list in advance.
+
+<Callout kind="advanced" title="Value semantics on top of clone()">
+
+The two approaches combine. A small wrapper can hold a
+`std::unique_ptr<Shape>` and call `clone()` in its own copy
+constructor, so the rest of the code copies shapes with `=`, like
+values, while new kinds can still be added as derived classes:
+
+```cpp
+// A copyable wrapper that owns one Shape. Copying an AnyShape clones the
+// shape inside it, so code can copy AnyShapes with `=` as if they were
+// plain values. Moving one only hands the pointer over.
+class AnyShape final {
+public:
+    // Takes ownership of the shape. (It should also refuse nullptr; see
+    // the note below the code.)
+    explicit AnyShape(std::unique_ptr<Shape> shape) : shape_{std::move(shape)} {}
+    // Copy: the new wrapper gets its own clone of other's shape.
+    AnyShape(const AnyShape& other) : shape_{other.shape_->clone()} {}
+    // Copy assignment: make the clone, then store it in shape_; the
+    // unique_ptr deletes the shape this wrapper held before. If clone()
+    // throws, shape_ has not been touched yet.
+    AnyShape& operator=(const AnyShape& other) {
+        shape_ = other.shape_->clone();  // clone first, so self-assignment is safe
+        return *this;
+    }
+    // Moves, written by the compiler: they move the unique_ptr, so the
+    // source is left holding null. Moving never allocates or throws.
+    AnyShape(AnyShape&&) noexcept = default;
+    AnyShape& operator=(AnyShape&&) noexcept = default;
+
+    // * and -> let an AnyShape be used like a pointer to its shape:
+    // any->describe() calls the shape's describe().
+    Shape& operator*() { return *shape_; }
+    const Shape& operator*() const { return *shape_; }  // a const AnyShape is a const shape
+    Shape* operator->() { return shape_.get(); }
+    const Shape* operator->() const { return shape_.get(); }
+
+private:
+    std::unique_ptr<Shape> shape_;  // null only after a move
+};
+```
+
+With it, `std::vector<AnyShape> copy = canvas;` clones every shape.
+This is a common C++ idiom; a page on C++ idioms is planned. The
+constructor should also refuse a null pointer, as `Group::add` does.
+A moved-from `AnyShape` holds null, so it may only be destroyed or
+assigned to; copying it would call `clone()` through a null pointer,
+which is undefined behaviour.
+
+</Callout>
+
+<Callout kind="later-standard" title="std::polymorphic in C++26">
+
+The C++26 working draft adds a standard class template of this kind,
+`std::polymorphic`, in `<memory>`: it owns an object of a derived
+class and copies it deeply when it is copied. This site's examples use
+C++20, so `AnyShape` is written by hand here.
+
+</Callout>
+
+## When to use it
+
+Use Prototype when:
+
+- code must copy objects it holds **through a base class**, and must
+  not list the concrete classes;
+- the objects to copy are **set up at run time** (user presets,
+  templates, a loaded document), so no constructor call in the code
+  could make them;
+- other teams or plug-ins add **new kinds**, and copying must work for
+  them without changes.
+
+Prefer something simpler when:
+
+- the type is known where the copy is made: use the copy constructor;
+- you own every kind and the set is small: use value types in a
+  `std::variant`;
+- the presets are fixed in code: a maker function per preset
+  ([Factory Method](/patterns/factory-method/)) is enough, and needs no
+  `clone()` in every class.
+
+## Costs
+
+- **Every concrete class writes `clone()`.** It is one line, but a
+  missing one in a non-`final` class slices silently (see the warning
+  above).
+- **Owning members need a hand-written deep copy**, as in `Group`, and
+  it must be kept in step when members are added.
+- **At least one heap allocation per clone**, plus one per child for a
+  group (and the strings and vectors inside may allocate too).
+  For a diagram editor this is negligible; for millions of small
+  objects, value types are cheaper.
+- **Copying a graph is harder than copying a tree.** Children that
+  point at each other (see "When the requirements change") need more
+  than `clone()` per object.
+
+## Common misuse
+
+- **`clone()` where the type is known.** `auto c = circle.clone();`
+  followed by a `dynamic_cast<Circle&>` is a slower, longer
+  `Circle c = circle;`.
+- **A shallow copy of owned parts.** A group that holds
+  `std::shared_ptr` children and relies on the default copy constructor
+  shares its children with every copy; see the exercise.
+- **`clone()` returning a raw pointer.** Who deletes it is then
+  unclear, and an exception between `clone()` and taking ownership
+  leaks it. Return `std::unique_ptr`.
+- **A public copy constructor or assignment on the base class.** It
+  makes slicing possible through every `Shape&`. Keep them protected or
+  deleted.
+- **Prototype as a way to avoid constructors.** Cloning a
+  default-made object and then changing half its members is harder to
+  read than constructing the object with the right values, and the
+  clone can skip the constructor's checks if the setters do not repeat
+  them.
+
+## When the requirements change
+
+- **"Copy and paste."** Copying a selection is cloning each selected
+  shape; pasting into another document is placing those clones. Nothing
+  new is needed.
+- **"Arrows connect two shapes, and a group can contain both the
+  arrow and its shapes."** Now a child points at its siblings, and
+  cloning each child on its own gives a copied arrow that still points
+  at the **original** shapes. The group's copy must first clone the
+  children, recording which new shape replaces which old one, then
+  point each copied arrow at the new shapes. `clone()` per object is
+  no longer enough; the group must copy the structure.
+- **"Save presets to a file."** Prototype does not help with saving.
+  Each kind needs a way to write itself out and be read back, and
+  loading rebuilds the presets from data; once loaded, they are cloned
+  as before.
+- **"Change a preset, and every placed copy should follow."** That is
+  the opposite of Prototype: the placed shapes should **share** the
+  preset's style, not copy it. Store a shared style object and have
+  shapes refer to it; a Flyweight page, on sharing objects, is planned.
+
+## Exercise
+
+<Exercise title="Fix a shallow copy">
+
+A teammate writes a group that holds its children by
+`std::shared_ptr`, "so that the compiler writes the copy constructor":
+
+```cpp
+// A group whose children are held by std::shared_ptr instead of
+// std::unique_ptr. No copy constructor is written: the compiler writes
+// one, which copies the vector children_.
+class SharedGroup final : public Shape {
+public:
+    // Stores the child; std::move hands the caller's shared_ptr over.
+    void add(std::shared_ptr<Shape> child) { children_.push_back(std::move(child)); }
+    // The usual one-line clone(), which runs the compiler's copy
+    // constructor.
+    std::unique_ptr<Shape> clone() const override {
+        return std::make_unique<SharedGroup>(*this);
+    }
+    // Moves each child by (dx, dy).
+    void move_by(int dx, int dy) override {
+        for (const auto& child : children_) {
+            child->move_by(dx, dy);
+        }
+    }
+    std::string describe() const override;  // the children's, joined by "; "
+
+private:
+    std::vector<std::shared_ptr<Shape>> children_;
+};
+```
+
+It compiles, and placing it from the palette appears to work.
+
+1. A user places a `SharedGroup` preset and moves it. What happens to
+   the preset? Which requirement fails?
+2. Why did the compiler accept this class, when it refused to copy
+   `Group` without a hand-written copy constructor?
+3. Fix it, keeping `std::shared_ptr` for the children.
+4. Write a test that would have caught the bug.
+
+<Fragment slot="answer">
+
+**1.** The preset moves too. The default copy constructor copies the
+vector of `std::shared_ptr`, and copying a `shared_ptr` copies the
+**pointer**, not the shape: the clone and the preset point at the same
+children. Moving the clone moves the shared children, so the preset,
+and every other copy placed from it, moves as well. This is a
+**shallow copy**, and FR-3 fails.
+
+**2.** `std::shared_ptr` is copyable, so the compiler can write a copy
+constructor, and it does exactly what `shared_ptr` copying means:
+share. `std::unique_ptr` is not copyable, so for `Group` the compiler
+could not write one and made the author decide. Choosing `shared_ptr`
+"to get a copy constructor" silenced the question instead of answering
+it. Use `shared_ptr` only when sharing is the intended meaning.
+
+**3.** Write the copy constructor, as `Group` does. A
+`std::unique_ptr` converts to a `std::shared_ptr`, so `clone()`'s
+result can be stored directly:
+
+```cpp
+// Declaring any constructor, including a copy constructor, removes the
+// default constructor the compiler would otherwise provide, so it is
+// asked for back with "= default".
+SharedGroup() = default;
+// A hand-written deep copy, the same as Group's: every child is cloned,
+// so the copy and the original share nothing. clone() returns a
+// std::unique_ptr, and push_back turns it into a std::shared_ptr that is
+// the only owner of the new child.
+SharedGroup(const SharedGroup& other) : Shape{other} {
+    children_.reserve(other.children_.size());
+    for (const auto& child : other.children_) {
+        children_.push_back(child->clone());  // a new child, not a shared one
+    }
+}
+```
+
+Declaring a copy constructor stops the compiler from providing the
+default constructor, hence `SharedGroup() = default;`. With the fix,
+`shared_ptr` no longer buys anything here; `std::unique_ptr` states
+the ownership more clearly.
+
+**4.** Copy, change the copy, and check the original:
+
+```cpp
+// Copy, change the copy, check the original. LLD_CHECK_EQ fails the test,
+// printing both values, unless they are equal.
+LLD_TEST(moving_a_cloned_shared_group_leaves_the_original) {
+    // A group with one circle at (0,0). After the copy is moved, the
+    // original's circle should still be at (0,0).
+    SharedGroup group;
+    group.add(std::make_shared<Circle>(0, 0, 1, "red"));
+    const auto copy = group.clone();
+    copy->move_by(5, 0);
+    LLD_CHECK_EQ(group.describe(), std::string{"red circle r1 at (0,0)"});
+}
+```
+
+Before the fix, the original reads `(5,0)`. The same "copy, change,
+check the original" test works for any class that claims to copy
+deeply.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Factory Method:** a factory chooses a class in code; a prototype is
+  a configured **object** that is copied. A registry of prototypes,
+  like the palette, is a factory whose products can be added while the
+  program runs. See [Factory Method](/patterns/factory-method/).
+- **Abstract Factory:** a family can be a set of prototypes, one per
+  kind, cloned on request. See
+  [Abstract Factory](/patterns/abstract-factory/).
+- **Builder:** copying a configured builder and changing a few parts is
+  close to Prototype's idea. See [Builder](/patterns/builder/).
+- **Composite:** `Group` is a composite, a shape made of shapes. Deep
+  copying is one of the operations every composite must decide on. See
+  [Composite](/patterns/composite/).
+
+## Summary
+
+- Prototype makes new objects by **copying a configured one**, through
+  a virtual `clone()` that returns `std::unique_ptr<Base>`.
+- Each concrete class implements `clone()` with
+  `std::make_unique<Self>(*this)`; mark it `final` so a derived class
+  cannot inherit a `clone()` that makes the wrong type.
+- An object that **owns** others copies them **deeply**, by cloning
+  each one in its copy constructor. A `std::shared_ptr` member copies
+  shallowly: the copies share.
+- Keep the base class's copy constructor protected and its assignment
+  deleted, so nothing slices.
+- When you know the type, or own a small, closed set of types, use
+  plain value types instead.
+
+## Related pages
+
+<RelatedPages />

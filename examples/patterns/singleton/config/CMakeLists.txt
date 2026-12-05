@@ -1,0 +1,8 @@
+add_library(patterns_singleton_lib STATIC settings.cpp cart.cpp before.cpp checkout.cpp)
+target_include_directories(patterns_singleton_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_singleton SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_singleton PRIVATE patterns_singleton_lib)
+
+lld_add_test(patterns_singleton_tests SOURCES test_checkout.cpp)
+target_link_libraries(patterns_singleton_tests PRIVATE patterns_singleton_lib)

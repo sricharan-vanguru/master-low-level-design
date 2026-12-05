@@ -1,0 +1,7 @@
+add_library(modeling_relationships_lib STATIC catalog.cpp)
+target_include_directories(modeling_relationships_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_relationships SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_relationships PRIVATE modeling_relationships_lib)
+lld_add_test(modeling_relationships_tests SOURCES test_course_catalog.cpp)
+target_link_libraries(modeling_relationships_tests PRIVATE modeling_relationships_lib)

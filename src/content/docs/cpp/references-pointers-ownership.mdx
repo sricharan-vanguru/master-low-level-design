@@ -1,0 +1,383 @@
+---
+title: References, pointers, and explicit ownership
+description: How to separate owning from non-owning access in C++, read who owns what from a function signature, choose between references and nullable pointers for observers, and avoid references that outlive their objects.
+pageId: CPP-05
+section: cpp
+difficulty: beginner
+prerequisites: [CPP-03]
+concepts:
+  [ownership, owner, observer, raw pointer, nullptr, dangling reference, non-owning pointer, signature]
+related: [CPP-06, CPP-07, ADV-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for references, pointers, and object lifetime, and widely used ownership conventions for raw pointers and references. Examples are original (examples/cpp/ownership/signatures, examples/flawed/ownership/dangling-reference). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The difference between an object's owner and code that only uses it.
+- How to read ownership from a function signature.
+- When to use a reference and when a pointer for code that uses an object it does
+  not own.
+- How references and pointers dangle, and how design prevents it.
+
+## Owners and observers
+
+Every object in a C++ program must be destroyed exactly once, at the right time.
+The code responsible for that is the object's **owner**.
+<GlossaryTerm id="ownership">Ownership</GlossaryTerm> is responsibility for
+ending an object's lifetime and releasing what it holds.
+
+Most code that uses an object does not own it. It reads or changes the object
+while someone else keeps it alive. This site calls such code an **observer**,
+or says it **borrows** the object. A program is easy to reason about when, for
+every object, you can answer two questions:
+
+1. **Who owns it?** There should be one clear answer, and usually it is "the
+   enclosing object or scope" (a member, a local variable, an element of a
+   container).
+2. **Can every observer be sure the object is still alive while it uses it?**
+
+The previous lessons showed the simplest owners: a local variable is owned by its
+scope, and a data member by its enclosing object. This lesson is about the
+observers: references and pointers.
+
+## References and pointers in brief
+
+A **reference** (`Member&`, `const Member&`) is another name for an existing
+object. It must refer to an object from the moment it is created, and it cannot
+later be made to refer to a different one.
+
+A **pointer** (`Member*`, `const Member*`) is a value that holds an object's
+address. It can be **null** (written `nullptr`), meaning "no object", and it can
+be changed to point elsewhere. You reach the object with `*ptr` or `ptr->member`,
+and you get an object's address with `&object`.
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+Member ada{1, "Ada"};
+Member& ref = ada;          // another name for ada
+Member* ptr = &ada;         // the address of ada
+ptr->name = "Ada L.";       // changes ada, through the pointer
+Member* nobody = nullptr;   // points to no object
+```
+
+Neither a reference nor a plain pointer (also called a **raw pointer**) owns
+anything. When a reference or pointer goes out of scope, nothing happens to the
+object it referred to. That is exactly what you want for observers, and exactly
+the problem if you try to use a raw pointer as an owner, which the next two
+lessons address.
+
+## Reading ownership from signatures
+
+The convention this site follows, which is widespread in modern C++:
+
+| You see                        | It means                                                      |
+| ------------------------------ | ------------------------------------------------------------- |
+| `T` (by value)                 | The function or object has its own copy; it owns that copy.   |
+| `const T&`                     | Borrows for reading during the call. Never null.              |
+| `T&`                           | Borrows for changing during the call. Never null.             |
+| `const T*` or `T*`             | Observes an object that may be absent (`nullptr`). Not owned. |
+| `std::unique_ptr<T>`           | Owns exclusively; passing one by value transfers ownership.   |
+| `std::shared_ptr<T>`           | Shares ownership with other `shared_ptr`s.                    |
+
+So **raw pointers and references never own** in well-designed modern C++. Owning
+is done by values, containers, and smart pointers (the RAII and smart pointer
+lessons). That rule is what makes ownership readable from the signature alone.
+
+Here is a set of functions written to that convention:
+
+<CodeFromExample example="cpp/ownership/signatures" file="directory.hpp" region="functions" />
+
+Without reading the bodies, you know: `label` reads and keeps nothing; `rename`
+changes the caller's member; `label_or_guest` accepts a member that may not
+exist; and `make_guest` hands a brand-new `Member` to the caller, who owns it
+from then on. The `Member` type is a plain struct:
+
+<CodeFromExample example="cpp/ownership/signatures" file="directory.hpp" region="member" />
+
+## An owner that hands out observers
+
+A directory of members owns them all and lets other code find them:
+
+<CodeFromExample example="cpp/ownership/signatures" file="directory.hpp" region="directory" />
+
+The members are stored by value in a `std::map`, so the directory owns them and
+they are destroyed when they are removed or when the directory is destroyed.
+`find` returns a **pointer**, because "no such member" is a normal answer, and
+`nullptr` expresses it. It has two versions: the `const` one gives read-only
+access when the directory is `const`, and the other allows changes.
+
+<CodeFromExample example="cpp/ownership/signatures" file="directory.cpp" region="directory-impl" />
+
+<Walkthrough title="MemberDirectory::add and find">
+
+Take an empty directory and three calls, as in the first test on this page.
+
+1. **`add(1, "Ada")`.** A `Member{1, "Ada"}` is built, and `try_emplace` finds
+   no key 1 in the map, so it stores the pair (1, Ada). It returns an iterator
+   to the new entry and `inserted == true`. `add` returns `&it->second`: the
+   address of the `Member` now living inside the map. The caller gets a pointer
+   to look through, but the map still owns the `Member`.
+2. **`add(1, "Someone else")`.** A temporary `Member{1, "Someone else"}` is
+   built, but key 1 is already there, so `try_emplace` stores nothing. It
+   returns an iterator to the existing Ada entry and `inserted == false`, so
+   `add` returns `nullptr`. The temporary is destroyed at the end of the
+   statement; Ada is untouched.
+3. **`find(1)`.** `members_.find(1)` returns an iterator to Ada's entry, which
+   is not `end()`, so `find` returns Ada's address. `find(3)` would get `end()`
+   back and return `nullptr`.
+
+Both pointers returned for Ada, from step 1 and step 3, are the same address,
+and they stay valid however many other members are added or removed, because a
+`std::map` never moves an element once it is stored. Only `remove(1)`, or the
+end of the directory, destroys Ada and leaves those pointers dangling.
+
+</Walkthrough>
+
+A pointer returned by `find` is valid until that member is removed or the
+directory is destroyed. That promise depends on the container: `std::map` never
+moves its elements when others are inserted or erased, so the promise holds.
+With a `std::vector`, adding an element may move all the existing ones to a new,
+larger block of memory, and every pointer into the vector would dangle. The
+choice of container is part of the ownership design, and the header comment
+records the promise.
+
+## A class that borrows for its whole life
+
+`LoanDesk` uses a directory for as long as the desk exists, but does not own it:
+
+<CodeFromExample example="cpp/ownership/signatures" file="directory.hpp" region="desk" />
+
+Two details are deliberate.
+
+- **The constructor takes a reference**, which says "you must give me a
+  directory; null is not allowed".
+- **The member is a pointer**, not a reference. A reference member would make
+  `LoanDesk` impossible to assign (a reference cannot be re-bound), for no
+  benefit. The comment "non-owning, never null" records what the type cannot.
+
+The cost of this design is a **lifetime rule the compiler does not check**: the
+directory must outlive the desk. The header comment states it. In the program
+below, the directory is created first, so it is destroyed last, and the rule
+holds.
+
+<CodeFromExample example="cpp/ownership/signatures" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/ownership/signatures" />
+
+After `directory.remove(1)`, Ada is destroyed. The desk does not hold a pointer
+to Ada, only to the directory, so it simply finds no member 1. That is safer than
+caching a `Member*` inside the desk, which would dangle.
+
+<Diagram
+  id="ownership-graph"
+  kind="component"
+  caption="Who owns what in the example: solid arrows own, dashed arrows observe"
+  code={`flowchart LR
+  main(["main's scope"]) --> Dir[MemberDirectory]
+  main --> Desk[LoanDesk]
+  main --> Guest["Member: guest"]
+  Dir --> Grace["Member: Grace"]
+  Desk -.->|observes| Dir
+  P(["pointer from find"]) -.->|observes| Grace`}
+>
+Solid arrows mean "owns"; dashed arrows mean "observes without owning". The scope
+of `main` owns three objects: the `MemberDirectory`, the `LoanDesk`, and the
+guest `Member` returned by `make_guest`. The directory owns the members stored
+in it, such as Grace. The desk observes the directory. A pointer returned by
+`find` observes Grace. Every object has exactly one owner, the references and
+pointers only observe, and each observer's target is owned by something that lives at least as long as the observer.
+</Diagram>
+
+## Dangling: when an observer outlives the object
+
+A reference or pointer whose object has been destroyed is a
+<GlossaryTerm id="dangling-reference">dangling reference</GlossaryTerm>. Using it
+has <GlossaryTerm id="undefined-behaviour">undefined behaviour</GlossaryTerm>: the
+program may crash, print garbage, or appear to work until a change elsewhere.
+
+The classic case is returning a reference to a local variable:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+const std::string& make_label(const Member& member) {
+    std::string label = "#" + std::to_string(member.id);
+    return label;  // label is destroyed here; the caller gets a dangling reference
+}
+```
+
+GCC and Clang warn about this one, and this site's builds treat warnings as
+errors, so it would not even compile here. The fix is to return by value:
+`std::string make_label(const Member&)`.
+
+The dangerous cases are the ones compilers often miss. This accessor is
+perfectly correct on its own:
+
+<CodeFromExample
+  example="flawed/ownership/dangling-reference"
+  file="dangling.cpp"
+  region="accessor"
+/>
+
+But here it is called on a temporary:
+
+<CodeFromExample
+  example="flawed/ownership/dangling-reference"
+  file="dangling.cpp"
+  region="dangling"
+/>
+
+`load_member(1)` returns a temporary `Member`, which is destroyed at the end of
+the statement (the lifetime lesson's rule 2). `name` now refers to a string
+inside a destroyed object. Binding a reference directly to a temporary can extend
+the temporary's lifetime, but not here: `name` is bound to the reference that
+`name_of` returns, not to the temporary itself. GCC 11 and Clang 14 compile this
+without a warning under this site's warning flags; the program is compiled to show
+that, but never run. Newer GCC versions (13 and later) may warn about this exact
+shape through `-Wdangling-reference`, but compilers cannot catch every variant,
+so do not rely on them.
+
+Fixes, from most to least preferred:
+
+- **Keep a copy when you need the value later:** `const std::string name =
+  name_of(load_member(1));` copies the string before the temporary is destroyed.
+- **Keep the object alive:** `const Member member = load_member(1);` and then use
+  `name_of(member)` while `member` is in scope.
+- **Do not return references to parts of parameters** unless callers clearly
+  expect it; return by value when in doubt.
+
+<Callout kind="warning" title="Three common ways observers dangle">
+1. Returning a reference or pointer to a local variable or a temporary.
+2. Keeping a pointer into a `std::vector` and then adding elements, which may
+   move them all.
+3. Storing a reference or pointer in an object that outlives the target, such as
+   a desk that outlives its directory.
+
+In each case the fix is a design decision: return values, choose a container
+whose elements do not move, or make the lifetime rule hold (and write it down).
+</Callout>
+
+## Testing the observers
+
+The tests check the ownership promises the header makes: duplicate IDs are
+rejected, pointers stay valid when other members change, removed members cannot
+be found, and a null observer is handled.
+
+<CodeFromExample example="cpp/ownership/signatures" file="test_signatures.cpp" region="tests" />
+
+Tests cannot prove the absence of dangling references, because undefined
+behaviour may look fine in a test. The sanitizer builds (described in the build
+basics lesson) run these tests with checks that detect many uses of destroyed
+objects. The best defence is still a design in which observers obviously cannot
+outlive their targets.
+
+## When to use each kind of observer
+
+- **`const T&` / `T&` parameter**: the default for "use this object during the
+  call". Never null.
+- **`const T*` / `T*` parameter or return value**: when "no object" is a normal
+  case, such as the result of a lookup.
+- **`T*` data member, set from a `T&` constructor parameter**: a long-lived
+  observer, such as `LoanDesk`. Only when the target is guaranteed to outlive the
+  observer.
+- **Neither**: if you cannot state who keeps the target alive, do not store a
+  reference or raw pointer. Store a copy, an ID to look up later, or use shared
+  ownership deliberately (the smart pointers lesson).
+
+`std::optional<T>` (C++17) is an alternative to a pointer when a function
+_creates_ a result that may be absent: it holds a value or nothing, and owns the
+value. A pointer is right when the result is an existing object owned elsewhere.
+
+## Common mistakes
+
+- **Owning through a raw pointer.** `Member* m = new Member{...};` makes the
+  caller responsible for `delete`, and every early return or exception can leak
+  it. Use a value or a smart pointer.
+- **Pointer parameters that are never null.** A `T*` parameter tells readers that
+  null is allowed. If it is not, take `T&`.
+- **Storing a pointer to an element of a growing `std::vector`.** It dangles when
+  the vector grows.
+- **Caching an observer of something that may be removed.** Store the ID, and look
+  the object up each time.
+- **Undocumented lifetime rules.** If a class stores a pointer, its header must
+  say what must outlive what.
+
+## When a requirement changes
+
+New requirement: _"A loan desk can be moved between branches, each with its own
+member directory."_
+
+Because `LoanDesk` stores a pointer, it can be re-pointed: add
+`void switch_directory(MemberDirectory& directory)`. Had it stored a reference
+member, this change would have meant redesigning the class. The lifetime rule
+changes too: now _each_ directory the desk is pointed at must outlive the period
+during which the desk uses it, so the comment must say that. If branches can
+close while desks still refer to them, the lifetime rule can no longer be
+guaranteed by structure, which is the point at which the smart pointers lesson
+(`std::shared_ptr` and `std::weak_ptr`) becomes relevant.
+
+<Exercise title="Classify signatures by ownership intent" level={2}>
+
+For each signature, say who owns the object afterwards, whether null is allowed,
+and whether the function may change the object. Name any signature that is
+misleading, and suggest a better one.
+
+1. `void print_card(const Member& member);`
+2. `Member* find_by_name(std::string_view name);`
+3. `void enroll(Member* member);` (the function dereferences `member` without
+   checking it)
+4. `Member create_member(std::string name);`
+5. `void archive(std::unique_ptr<Member> member);`
+6. `const std::vector<Loan>& loans_of(const Member& member);` (it builds a
+   vector in a local variable and returns it)
+
+<Fragment slot="answer">
+
+1. **Caller keeps ownership; never null; read-only.** A correct signature.
+2. **Directory (or whoever stores the members) keeps ownership; may return null;
+   the caller may change the member.** Correct for a lookup. Its comment should
+   say how long the pointer stays valid.
+3. **Misleading.** A pointer parameter says null is allowed, but the function
+   would crash (undefined behaviour) on null. Use `void enroll(Member& member);`.
+4. **The caller owns the new `Member`** (returned by value). Correct.
+5. **Ownership transfers to `archive`**: the caller must pass the pointer with
+   `std::move`, and afterwards no longer owns the member. Correct if `archive`
+   really keeps or destroys it (the smart pointers lesson).
+6. **Wrong: returns a reference to a local**, which dangles as soon as the
+   function returns. Return by value:
+   `std::vector<Loan> loans_of(const Member& member);`. (Compilers usually warn
+   about this exact form.)
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Every object needs exactly one clear owner; most code only observes.
+- Values, containers, and smart pointers own. References and raw pointers only
+  observe.
+- Use references for "always present" and pointers for "may be absent".
+- A long-lived observer creates a lifetime rule the compiler does not check;
+  write it down, and prefer designs where it obviously holds.
+- References and pointers dangle when their object is destroyed first; returning
+  references to locals or temporaries is the most common cause.
+
+## Related pages
+
+<RelatedPages />

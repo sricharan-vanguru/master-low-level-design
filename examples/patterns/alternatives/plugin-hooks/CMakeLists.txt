@@ -1,0 +1,9 @@
+add_library(patterns_alternatives_hooks_lib STATIC
+    document.cpp before.cpp editor.cpp cleanup.cpp saved_versions.cpp)
+target_include_directories(patterns_alternatives_hooks_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_alternatives_hooks SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_alternatives_hooks PRIVATE patterns_alternatives_hooks_lib)
+
+lld_add_test(patterns_alternatives_hooks_tests SOURCES test_plugins.cpp)
+target_link_libraries(patterns_alternatives_hooks_tests PRIVATE patterns_alternatives_hooks_lib)

@@ -1,0 +1,8 @@
+add_library(patterns_interpreter_lib STATIC expression.cpp parser.cpp rule_set.cpp before.cpp)
+target_include_directories(patterns_interpreter_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_interpreter SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_interpreter PRIVATE patterns_interpreter_lib)
+
+lld_add_test(patterns_interpreter_tests SOURCES test_interpreter.cpp)
+target_link_libraries(patterns_interpreter_tests PRIVATE patterns_interpreter_lib)

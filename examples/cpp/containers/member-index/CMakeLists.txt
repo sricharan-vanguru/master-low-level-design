@@ -1,0 +1,8 @@
+add_library(containers_index_lib STATIC member_index.cpp)
+target_include_directories(containers_index_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(containers_index SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(containers_index PRIVATE containers_index_lib)
+
+lld_add_test(containers_index_tests SOURCES test_containers.cpp)
+target_link_libraries(containers_index_tests PRIVATE containers_index_lib)

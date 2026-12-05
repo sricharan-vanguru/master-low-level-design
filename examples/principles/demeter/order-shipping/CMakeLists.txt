@@ -1,0 +1,8 @@
+add_library(principles_demeter_lib STATIC order.cpp)
+target_include_directories(principles_demeter_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_demeter SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_demeter PRIVATE principles_demeter_lib)
+
+lld_add_test(principles_demeter_tests SOURCES test_order.cpp)
+target_link_libraries(principles_demeter_tests PRIVATE principles_demeter_lib)

@@ -1,0 +1,3 @@
+find_package(Threads REQUIRED)
+add_executable(flawed_lock_order_deadlock lock_order_deadlock.cpp)
+target_link_libraries(flawed_lock_order_deadlock PRIVATE Threads::Threads)

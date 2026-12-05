@@ -1,0 +1,677 @@
+---
+title: Proxy
+description: How the Proxy pattern puts a stand-in object with the same interface in front of a real one, to control access to it - loading it only when needed, checking permissions, or caching. Shown with a C++ photo gallery whose image proxies answer from the catalogue, load the real image on first use, own it through std::unique_ptr, and can free it again.
+pageId: PAT-12
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00]
+concepts:
+  [proxy pattern, virtual proxy, protection proxy, lazy loading, lifetime of the real subject]
+related: [PAT-26, ADV-10, PAT-09, PAT-06, CPP-07]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Proxy is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The lazy-image example is original (examples/patterns/proxy/lazy-image); images are made in memory by a stand-in for the disk, and no image files are read. The before-version, the Image, Bitmap, LazyImage, and MemoryStore classes, the gallery functions, and their tests are compiled, run, and tested. The exercise answer (a ProtectedImage proxy around a LazyImage) was compiled and run in a scratch program in /tmp that is not kept in the repo, with GCC 11.4 and Clang 14 under AddressSanitizer and UndefinedBehaviorSanitizer - a refused viewer caused 0 loads, and an allowed viewer caused 1. The thread-safety statements are reasoning from the C++ memory model and were not tested.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Proxy pattern is for: a stand-in that has the same interface
+  as a real object and **controls access to it**, for example by
+  creating it only when it is needed, or by checking who may use it.
+- How to write a **lazy** (virtual) proxy in C++, and why its `const`
+  functions need a `mutable` member.
+- Who owns the real object, when it is created, when it is destroyed,
+  and what happens to references into it.
+- How a proxy differs from a decorator, which has the same shape.
+- When loading everything up front, or a plain cache, is simpler.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read
+[how to study design patterns](/patterns/). It uses `std::unique_ptr`
+(see [smart pointers](/cpp/smart-pointers/)) and `std::span`, a C++20
+view of a contiguous run of elements, which does not own them.
+
+</Callout>
+
+## The problem
+
+A photo app shows a gallery: a list of the user's photos, with each
+photo's name and size, from which the user opens one to view it.
+
+1. **FR-1** The list appears straight away. The names and sizes come
+   from a catalogue file that is read when the gallery opens.
+2. **FR-2** A photo's pixels are loaded from disk only when the user
+   opens it, and only once while it stays open.
+3. **FR-3** A photo that cannot be loaded (deleted, or damaged) gives
+   an error for that photo only; the rest of the gallery still works.
+4. **FR-4** When memory runs low, the app can free the pixels of
+   photos that are not on screen, and load them again later.
+5. **C-1** (constraint) Code that shows or processes images works with
+   an `Image` interface and must not change.
+
+Loading a photo is slow and takes memory; galleries hold thousands of
+photos, and the user opens a few.
+
+## The straightforward solution
+
+The interface the app already has, the real image class, and the store
+images are loaded from:
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="image.hpp" region="image" />
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="image.hpp" region="store" />
+
+The gallery loads every image in the catalogue when it opens:
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="before.cpp" region="before-impl" />
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="main.cpp" region="before-usage" />
+
+For ten small images, this is the right design: simple, and every image
+is ready when it is wanted. For this app it fails three requirements:
+
+- **FR-1:** the list waits for every image to load, although it needs
+  only names and sizes. Thousands of photos mean a long wait and a lot
+  of memory, for pixels the user may never look at.
+- **FR-3:** one missing file stops the whole gallery. The output shows
+  the gallery failing on its fourth load, with nothing shown. (Catching
+  the error for each entry inside `open_gallery` would fix this one
+  on its own; FR-1 is the requirement that loading up front cannot
+  meet.)
+- **FR-4:** there is no way to free one image and get it back.
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="test_proxy.cpp" region="before-tests" />
+
+`MemoryStore` stands in for the disk; its `loads()` counts every load
+it was asked for, including those that failed:
+
+<CodeFromExample
+  example="patterns/proxy/lazy-image"
+  file="memory_store.hpp"
+  region="memory-store"
+/>
+
+The usual first fix is to make the client check: keep a `loaded` flag
+next to each entry, and load before every use. That works, but every
+piece of code that touches pixels must remember the check, and C-1 says
+that code must not change.
+
+## Step 1: sort the data and the functions
+
+| Data or job                      | Needs the pixels? | Where it can be answered                         |
+| -------------------------------- | ----------------- | ------------------------------------------------ |
+| the image's name                 | no                | the catalogue                                    |
+| the image's width and height     | no                | the catalogue                                    |
+| the pixels                       | yes               | only the real image, after a load                |
+| whether the image is loaded      | no                | whatever holds the real image                    |
+| loading, and loading only once   | -                 | whatever holds the real image                    |
+| freeing the pixels               | -                 | whatever holds the real image                    |
+| average grey, drawing, and so on | yes               | client code, through the `Image` interface (C-1) |
+
+Two rows can be answered without the real image, and three are about
+**managing** the real image. Something must hold the catalogue entry,
+decide when to load, and own what was loaded, while still looking like
+an `Image` to the client. That is a proxy.
+
+## The pattern
+
+<GlossaryTerm id="proxy-pattern">Proxy</GlossaryTerm> puts a stand-in object in front of a real one.
+The stand-in has **the same interface**, so the client cannot tell them apart, and it decides how
+and when the call reaches the real object.
+
+Its participants:
+
+- The **subject**: the interface the client uses. Here, `Image`.
+- The **real subject**: the object that does the real work. Here,
+  `Bitmap`.
+- The **proxy**: implements the subject, holds or reaches the real
+  subject, and controls access to it. Here, `LazyImage`.
+
+Proxies are often named by what they control:
+
+- A **virtual proxy** creates an expensive real subject only when it is
+  first needed. `LazyImage` is one.
+- A **protection proxy** checks whether the caller may use the real
+  subject. The exercise builds one.
+- A **caching proxy** keeps results so that the real subject is not
+  asked twice for the same thing.
+- A **remote proxy** stands for an object in another process or on
+  another machine, and turns calls into messages.
+
+<Diagram
+  id="proxy-image-classes"
+  kind="uml-class"
+  caption="LazyImage and Bitmap both implement Image; LazyImage owns the real image once it is loaded, and borrows the store it loads from"
+  code={`classDiagram
+  class Image {
+    <<interface>>
+    +name() const string&*
+    +size() Size*
+    +pixels() span~const uint8_t~*
+  }
+  class Bitmap {
+    -string name_
+    -Size size_
+    -vector~uint8_t~ pixels_
+  }
+  class LazyImage {
+    -CatalogueEntry entry_
+    -ImageStore* store_
+    -unique_ptr~Image~ real_
+    +loaded() bool
+    +unload() void
+  }
+  class ImageStore {
+    <<interface>>
+    +load(name) unique_ptr~Image~*
+  }
+  Image <|.. Bitmap
+  Image <|.. LazyImage
+  LazyImage *-- "0..1" Image : real_ (owns, once loaded)
+  LazyImage --> ImageStore : store_ (borrows)`}
+>
+  A class diagram. Image is an interface with three pure virtual functions: name, which returns a
+  constant string reference; size; and pixels, which returns a span of constant bytes. Bitmap
+  implements Image and holds a name, a size, and a vector of bytes. LazyImage also implements Image;
+  it holds a catalogue entry, a pointer to an ImageStore, and a unique pointer to an Image called
+  real_, and it adds loaded and unload functions. ImageStore is an interface with a load function
+  that takes a name and returns a unique pointer to an Image. A filled-diamond composition line
+  shows that a LazyImage owns zero or one Image through real_, once it has loaded it. A plain arrow
+  shows that a LazyImage borrows an ImageStore through store_.
+</Diagram>
+
+`LazyImage` owns an `Image`, not a `Bitmap`: it depends only on the
+interface, and does not care what the store makes.
+
+## The C++ implementation
+
+### The proxy
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="lazy_image.hpp" region="proxy" />
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="lazy_image.cpp" region="proxy-impl" />
+
+<Walkthrough title="LazyImage::real">
+
+`pixels()` is one line: it calls `real()` and asks the result for its
+pixels. All the work is in `real()`, which has two paths.
+
+1. **Already loaded.** `real_` is not null, so `if (!real_)` is false,
+   the whole block is skipped, and `return *real_` hands back the image
+   loaded earlier. The store is not asked again.
+2. **Not loaded yet.** `real_` is null, so the block runs:
+   1. `store_->load(entry_.name)` asks the store for the image and puts
+      the result in a **local** `std::unique_ptr` called `image`. If the
+      store throws (for example, the file is missing), the function stops
+      here and `real_` is still null.
+   2. If the store returned null, throw. `image` is null, so nothing
+      needs freeing.
+   3. If the loaded image's size is not the catalogue's, throw. As the
+      exception leaves the function, the local `image` is destroyed, and
+      the image it owned is freed with it. `real_` is still null.
+   4. Only now, with every check passed, `real_ = std::move(image)`
+      moves ownership into the member. From here on, the proxy is
+      loaded.
+   5. `return *real_` hands back a reference to the new image.
+
+The order inside step 2 is the whole trick: nothing the client can see
+changes until the last line that could throw has passed. That is what
+makes a failed load safe to retry.
+
+Here is the test `a_failed_load_leaves_the_proxy_unloaded_and_is_tried_again`
+traced through `real()`. The proxy is for `late.png`, 1 × 1, and the disk
+starts empty.
+
+| Step                                              | Path in `real()`                 | `real_` afterwards | `disk.loads()` |
+| ------------------------------------------------- | -------------------------------- | ------------------ | -------------- |
+| make the proxy                                    | not called                       | null               | 0              |
+| `image.pixels()`                                  | not loaded: `load` throws        | null               | 1              |
+| `disk.add("late.png", {1, 1}, 99)`                | not called                       | null               | 1              |
+| `average_grey(image)`                             | not loaded: load and checks pass | owns a 1 × 1 image | 2              |
+| another `average_grey(image)` (if it were called) | already loaded                   | unchanged          | 2              |
+
+`average_grey` returns 99, because the one pixel is 99. The last row is
+not in that test; the test `the_pixels_are_loaded_once` checks it.
+
+</Walkthrough>
+
+- **`name()` and `size()` answer from the catalogue** and never load
+  (FR-1). Only `pixels()` goes through `real()`.
+- **`real()` loads once** (FR-2). The first call loads and keeps the
+  image; later calls find `real_` set and return it.
+- **A failed load leaves the proxy unloaded** (FR-3). `real_` is set
+  only after the load and the checks have all succeeded, so if any of
+  them throws, the proxy is as it was, and the next call tries again.
+  This is the **strong exception guarantee** for the proxy; the store's
+  own side effects, such as its load count, are not undone.
+- **The proxy keeps its word.** The list showed the catalogue's size.
+  If the file turns out to have a different size, the proxy refuses it
+  rather than quietly giving the client an image that contradicts what
+  it was told before.
+- **`unload()` frees the pixels** (FR-4) by resetting `real_`. It is on
+  `LazyImage`, not on `Image`, because only a proxy has anything to
+  free; the code that manages memory holds `LazyImage`s.
+
+### Why `real_` is `mutable`
+
+`pixels()` is `const` in `Image`, and it should be: reading the pixels
+does not change the image, as far as the client can tell. But the
+proxy's `pixels()` must store what it loads. `mutable` allows a `const`
+function to change that one member.
+
+That is a promise: the change is invisible to the client. Everything
+the `Image` interface answers is the same before and after the load
+(only `loaded()`, which is not part of `Image`, changes). Keep `mutable` for exactly
+this kind of member (caches, lazily loaded parts, and locks), and never
+for state the client could notice.
+
+<Callout kind="warning">
+
+The standard library's own `const` functions can be called from
+several threads at once without data races, and code that uses your
+types expects the same of them. This proxy's `const` `pixels()` breaks
+that expectation: two threads calling it on an unloaded `LazyImage`
+would both write `real_` at the same time, which is a data race and
+undefined behaviour. Sharing one proxy between threads would need:
+
+- a `std::mutex` in the proxy, locked by `pixels()`, `loaded()`, and
+  `unload()` (`std::call_once` is not enough, because `unload()` lets
+  the image be loaded again);
+- a store that is safe to call from several threads, because all the
+  proxies share it (`MemoryStore`'s load count is not);
+- and still, a rule that no thread calls `unload()` while another holds
+  a span, which no lock in the proxy can enforce.
+
+This example assumes one thread.
+
+</Callout>
+
+### The client does not change
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="gallery.hpp" region="gallery" />
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="gallery.cpp" region="open-gallery" />
+
+`listing` and `average_grey` take `Image`s, and work the same on a
+`Bitmap` or a `LazyImage` (C-1). Only `open_gallery` changed: it makes
+proxies instead of loading. It returns a `std::vector` of
+`std::unique_ptr<Image>` like the before-version, so its callers do not
+change either. Destroying them through `std::unique_ptr<Image>` is
+correct for both kinds because `Image`'s destructor is virtual.
+
+<Diagram
+  id="proxy-image-sequence"
+  kind="sequence"
+  caption="The first call to pixels loads the image through the store; the second goes straight to the loaded image"
+  code={`sequenceDiagram
+  participant Client as listing() and average_grey()
+  participant Proxy as LazyImage
+  participant Store as ImageStore
+  participant Real as Bitmap
+  Client->>Proxy: name(), size()
+  Proxy-->>Client: from the catalogue
+  Client->>Proxy: pixels()
+  Proxy->>Store: load(name)
+  Store-->>Proxy: unique_ptr to Image
+  Proxy->>Real: size()
+  Real-->>Proxy: matches the catalogue
+  Proxy->>Real: pixels()
+  Real-->>Proxy: span
+  Proxy-->>Client: span
+  Client->>Proxy: pixels(), again
+  Proxy->>Real: pixels()
+  Real-->>Proxy: span
+  Proxy-->>Client: span`}
+>
+  A sequence diagram with four participants: the client functions listing and average_grey, a
+  LazyImage proxy, the ImageStore, and the Bitmap. The client (listing) asks the proxy for the name
+  and size, and the proxy answers from the catalogue without contacting anything else. The client
+  (average_grey) then asks the proxy for its pixels. The proxy asks the store to load the image by
+  name and receives a unique pointer to it. The proxy checks the loaded image's size against the
+  catalogue, then asks the Bitmap for its pixels and passes the span back to the client. When the
+  client asks for the pixels again, the proxy goes straight to the Bitmap, with no load.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="proxy-image-outline"
+  caption="The gallery's images: the Image interface, the real Bitmap, the LazyImage proxy, and the store it loads from"
+  code={`interface Image // the subject: not copyable
++ virtual const std::string& name() const = 0;
++ virtual Size size() const = 0;
++ virtual std::span<const std::uint8_t> pixels() const = 0;
+class Bitmap final // the real subject: pixels in memory
+- std::string name_;
+- Size size_;
+- std::vector<std::uint8_t> pixels_; // width times height
++ Bitmap(std::string name, Size size, std::vector<std::uint8_t> pixels); // throws std::invalid_argument for a bad size or the wrong number of pixels
+class LazyImage final // the proxy: loads on first use
+- CatalogueEntry entry_; // name and size, from the catalogue
+- ImageStore* store_; // borrowed: must outlive the proxy
+- mutable std::unique_ptr<Image> real_; // owned; null until loaded
++ LazyImage(CatalogueEntry entry, ImageStore& store);
++ bool loaded() const;
++ void unload(); // spans from pixels() dangle after this
+interface ImageStore // where images come from
++ virtual std::unique_ptr<Image> load(const std::string& name) = 0; // throws if missing`}
+/>
+
+The outline leaves out the overrides of `name`, `size`, and `pixels`,
+and `MemoryStore`, the example's stand-in for the disk.
+
+## Ownership and lifetime
+
+- **The proxy owns the real subject**, once it exists. The store hands
+  over a `std::unique_ptr<Image>`; the proxy keeps it in `real_`; the
+  real image is destroyed when the proxy is destroyed or unloads.
+- **The real subject's lifetime is shorter than the proxy's**, and can
+  start and end several times. That is the point of FR-4, and it has a
+  cost:
+- **Spans into the pixels dangle after `unload()`.** `pixels()` returns
+  a `std::span`, which points into the `Bitmap`'s vector without owning
+  it. After `unload()`, that vector is gone. Code that keeps a span must
+  not call `unload()` (or destroy the proxy) while it uses it. The
+  comment on `unload()` says so. A design that needed long-lived views
+  could hand out `std::shared_ptr<const Image>` instead, at the cost of
+  shared ownership, but that is a new function or a change to the
+  `Image` interface, which C-1 rules out here.
+- **The store is borrowed.** Every proxy holds a pointer to the
+  `ImageStore`, which must outlive all of them. In `main`, the store is
+  declared before the gallery, so the gallery is destroyed first.
+- **The catalogue entry is copied** into each proxy, so the catalogue
+  can be thrown away after the gallery opens.
+
+Other kinds of proxy own differently. A protection proxy usually owns
+the object it guards, as in the exercise. A proxy for an object that
+other code also uses, such as a shared connection, borrows it and must
+not outlive it.
+
+## Check
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/proxy/lazy-image" />
+
+Read the output against the requirements:
+
+- The `before:` line: the before-version tried 4 loads; the fourth,
+  `lost.png`, failed, so nothing was shown.
+- The list appears with `loads: 0` (FR-1), including `lost.png`, which
+  does not exist: the catalogue says it does.
+- Opening `beach.png` twice costs one load (FR-2).
+- Opening `lost.png` fails for that photo only, and `city.png` opens
+  after it (FR-3). The count is 3: `beach.png`, the failed `lost.png`,
+  and `city.png`.
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="test_proxy.cpp" region="tests" />
+
+- `the_client_cannot_tell_a_proxy_from_the_real_image` runs the same
+  client functions on the before-version's images and on proxies, and
+  gets the same answers.
+- `a_failed_load_leaves_the_proxy_unloaded_and_is_tried_again` adds the
+  missing file after the first failure; the second try succeeds.
+- `unload_frees_the_pixels_and_the_next_use_loads_again` checks FR-4.
+- `an_image_that_disagrees_with_the_catalogue_is_refused` checks that
+  the proxy keeps its word.
+
+### Limits of the example
+
+- `MemoryStore` makes images in memory and is instant, so the example
+  shows **how many** loads happen, not how long they take. That is the
+  right thing to test, because it does not depend on the machine.
+- A real gallery would load in the background, so that opening a photo
+  does not freeze the screen. Then the proxy needs a state for "loading"
+  and a lock, and `pixels()` must either wait or return a placeholder.
+- Nothing decides **which** photos to unload. That is a cache policy,
+  such as "least recently used"; [Cache policies and
+  invalidation](/advanced/caching/) compares them.
+
+## Proxy or Decorator?
+
+Both wrap an object behind the same interface, and the code can look
+the same. The real difference is the purpose. Who creates the inner
+object is often a clue, but not a rule: a lazy proxy creates its own,
+while a protection proxy, like the one in the exercise, is usually
+handed it, just as a decorator is.
+
+|                      | Proxy                                                             | [Decorator](/patterns/decorator/)                 |
+| -------------------- | ----------------------------------------------------------------- | ------------------------------------------------- |
+| Purpose              | control access to the real object                                 | add a step to the object's work                   |
+| The inner object     | often created or found by the proxy itself (`LazyImage` loads it) | usually given to the decorator by the client      |
+| Stacking             | often one proxy, sometimes a few (protection around lazy)         | often several, in an order that matters           |
+| What the client gets | the same answers, at a different time or only if allowed          | different or extra work, such as compressed bytes |
+
+Some classes are both; the names describe intent, not a different
+structure. [Decorator vs Proxy](/patterns/compare-decorator-proxy/) compares the two in detail.
+
+## When to use it
+
+- **The real object is expensive to create**, and many are never used:
+  large images, documents, database records, connections.
+- **Access needs a check** that should not be inside the real class or
+  scattered through clients: permissions, rate limits, valid states.
+- **The real object is somewhere else**: another process, a server.
+  The proxy hides the messages behind ordinary calls.
+- **Clients must not change** (C-1), so the control has to arrive
+  through the interface they already use.
+
+## When not to use it
+
+- **Everything is needed anyway**, or it is cheap. Loading ten
+  thumbnails up front is simpler than ten proxies.
+- **Only one place needs the control.** If one function loads lazily,
+  a `std::unique_ptr<Image>` member that starts empty, and a local
+  `if`, is enough.
+- **Hiding the cost misleads the client.** A remote proxy makes a
+  network call look like a function call. If clients must handle
+  timeouts and failures, give them an interface that says so, rather
+  than a proxy that pretends to be local.
+- **The interface is wide.** Like a decorator, a proxy must implement
+  every function of the subject. If most functions need the real
+  object, the proxy is mostly forwarding code.
+
+## Costs
+
+- **First use is slow, at a moment the client does not choose.** The
+  user waits when they open a photo, not when the gallery opens. That is
+  usually what you want; when it is not, load ahead in the background.
+- **Errors move.** In the before-version, a missing file failed when
+  the gallery opened; with proxies, it fails on `pixels()`, perhaps much
+  later and far from the code that built the gallery. Every client of
+  `pixels()` must be ready for an exception. Note the kinds, too: a
+  missing file is a `std::runtime_error`, but a damaged file that a
+  `Bitmap` refuses would be a `std::invalid_argument`, which `main`'s
+  `catch (const std::runtime_error&)` does not catch.
+- **`mutable` state in `const` functions** makes thread safety the
+  proxy's job, as the warning above explains.
+- **Lifetimes get more complicated**: the real object can come and go,
+  and views into it dangle when it goes.
+
+## Common misuse
+
+- **A proxy that changes the answers.** A proxy whose `size()` reports
+  one thing before loading and another after breaks the client's trust.
+  This is why `LazyImage` refuses a mismatched image.
+- **Leaking the proxy's existence.** Clients that `dynamic_cast` to
+  `LazyImage` to call `loaded()` before every use have rebuilt the
+  "check everywhere" approach. Only the memory-management code should
+  know about proxies.
+- **Proxies for cheap objects**, out of habit: an extra class and an
+  extra indirection for nothing.
+- **`std::shared_ptr` for the real subject "to be safe".** It keeps the
+  pixels alive as long as anyone holds them, which defeats `unload()`.
+  Use it only when long-lived views are a real requirement, and then
+  accept that unloading frees memory only when the last holder lets go.
+
+## When the requirements change
+
+- **"Private photos need permission."** A protection proxy around the
+  lazy one: the exercise below.
+- **"Load photos in the background."** `LazyImage` gains a loading
+  state and a lock, and `pixels()` waits or returns a placeholder. The
+  clients still see `Image`.
+- **"Photos come from a cloud service."** A new `ImageStore`; the proxy
+  does not change.
+- **"Free the photos the user has not looked at for longest."** A cache
+  policy that decides which proxies to `unload()`.
+
+## Exercise
+
+<Exercise title="Add access checks">
+
+Some photos are private. A viewer who is not allowed must still see a
+private photo's name and size in the list, but must not get its pixels.
+
+1. Write a `ProtectedImage` proxy that wraps any `Image` and refuses
+   `pixels()` to a viewer who may not see private photos. What does it
+   own, and what does it borrow?
+2. Build a gallery entry from a `ProtectedImage` and a `LazyImage`.
+   Which wraps which, and what difference does the order make?
+3. The check could also go in `Bitmap`, in the `ImageStore`, or in the
+   client code that calls `pixels()`. Why is a proxy a better place than
+   each of these?
+
+<Fragment slot="answer">
+
+**1.** It owns the image it guards, and borrows the viewer:
+
+```cpp
+// Who is looking at the gallery, and whether they may see private photos.
+struct Viewer {
+    std::string name;
+    bool sees_private = false;
+};
+
+// Its own exception type, so callers can tell "not allowed" apart from
+// "could not load". `using std::runtime_error::runtime_error;` borrows the
+// base class's constructors, so AccessDenied{"message"} works.
+class AccessDenied : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// A protection proxy: the same Image interface, with a check in front of
+// pixels(). Name and size pass straight through, so the list still shows a
+// private photo; only its pixels are guarded.
+class ProtectedImage final : public Image {
+public:
+    // Takes ownership of `image` (std::move hands the pointer over) and
+    // keeps the viewer's address. Throws std::invalid_argument for a null
+    // image, so every function below may use image_ without checking.
+    ProtectedImage(std::unique_ptr<Image> image, bool is_private, const Viewer& viewer)
+        : image_{std::move(image)}, private_{is_private}, viewer_{&viewer} {
+        if (!image_) {
+            throw std::invalid_argument{"a protected image needs an image"};
+        }
+    }
+
+    const std::string& name() const override { return image_->name(); }
+    Size size() const override { return image_->size(); }
+    // The check runs before the wrapped image is asked for anything, so a
+    // refused viewer never reaches it. Allowed viewers get its pixels.
+    std::span<const std::uint8_t> pixels() const override {
+        if (private_ && !viewer_->sees_private) {
+            throw AccessDenied{viewer_->name + " may not see " + image_->name()};
+        }
+        return image_->pixels();
+    }
+
+private:
+    std::unique_ptr<Image> image_;  // owned: usually a LazyImage
+    bool private_;
+    const Viewer* viewer_;  // borrowed: must outlive the proxy
+};
+```
+
+`AccessDenied` derives from `std::runtime_error`, so the gallery's
+existing error handling catches it, and code that cares can catch it
+separately.
+
+**2.** The protection proxy goes **outside**, around the lazy one:
+
+```cpp
+// Outside: the protection check. Inside: the lazy proxy, which loads only
+// when an allowed viewer asks for pixels. `true` marks the photo private;
+// `guest` is a Viewer, borrowed, so it must outlive `entry`.
+ProtectedImage entry{std::make_unique<LazyImage>(CatalogueEntry{"diary.png", {2, 2}}, disk),
+                     true, guest};
+```
+
+Then a refused viewer never causes a load: the check runs before the
+`LazyImage` is asked for anything. In a scratch program, a refused
+viewer caused 0 loads and an allowed viewer caused 1.
+
+The other order, a `LazyImage` around a `ProtectedImage`, cannot be
+built directly, because a `LazyImage` is not given an `Image`: it gets
+one from its store. The only way to get that order is a store that
+returns `ProtectedImage`s, so the check would run **after** the load.
+A refused viewer would still cost a slow load, and the private pixels
+would sit in memory. As with decorators, the order of wrappers
+is part of the design.
+
+**3.**
+
+- **In `Bitmap`:** the real image would have to know about viewers and
+  permissions, which have nothing to do with pixels, and every other
+  kind of image would need the same code.
+- **In the `ImageStore`:** the store is asked only on the **first**
+  load. After that, the `LazyImage` hands out its pixels without asking
+  anyone, so a second viewer, or a viewer whose permission was taken
+  away, is never checked.
+- **In the client:** every function that calls `pixels()` would have to
+  remember the check, which is the problem the lazy proxy solved for
+  loading, and C-1 says those functions must not change.
+
+The proxy puts the check exactly where access happens, once, without
+changing the real image or its clients.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Decorator** has the same structure and a different purpose: see [Proxy or Decorator?](#proxy-or-decorator) above, [Decorator](/patterns/decorator/), and [Decorator vs Proxy](/patterns/compare-decorator-proxy/).
+- **Adapter** also stands in front of an object, but gives it a
+  **different** interface; a proxy keeps the same one. See
+  [Adapter](/patterns/adapter/).
+- **Flyweight** shares objects to save memory; a lazy proxy avoids
+  creating them until they are needed. The two are often used together
+  in image and text systems. See [Flyweight](/patterns/flyweight/).
+- **[Cache policies and invalidation](/advanced/caching/)** decide what
+  a caching proxy keeps, what it throws away, and how it learns that a
+  result is old.
+
+## Summary
+
+- A proxy has the same interface as the real object, and controls how
+  and when calls reach it: creating it late (virtual proxy), checking
+  permission (protection proxy), keeping results (caching proxy), or
+  reaching it elsewhere (remote proxy).
+- Clients do not change, because they cannot tell a proxy from the
+  real object.
+- A lazy proxy in C++ owns the real object through a `mutable`
+  `std::unique_ptr`, sets it only after a load fully succeeds, and
+  needs a lock if threads share it.
+- The real object's lifetime is shorter than the proxy's: views into it
+  dangle when it is freed.
+- Do not use a proxy when everything is needed anyway, when only one
+  place needs the control, or when hiding the cost would mislead.
+
+## Related pages
+
+<RelatedPages />

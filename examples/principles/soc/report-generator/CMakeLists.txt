@@ -1,0 +1,8 @@
+add_library(principles_report_lib STATIC report.cpp)
+target_include_directories(principles_report_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_report SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_report PRIVATE principles_report_lib)
+
+lld_add_test(principles_report_tests SOURCES test_report.cpp)
+target_link_libraries(principles_report_tests PRIVATE principles_report_lib)

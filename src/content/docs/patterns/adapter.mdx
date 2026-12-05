@@ -1,0 +1,765 @@
+---
+title: Adapter
+description: How the Adapter pattern lets code use a class whose interface does not fit, by putting one small translating class between them. Shown with a C++ shop that charges cards through an old vendor library it cannot change - amounts as text, numeric codes, and a vendor exception - wrapped behind the shop's own payment interface.
+pageId: PAT-06
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, PRN-12]
+concepts:
+  [
+    adapter pattern,
+    object adapter,
+    class adapter,
+    system boundary,
+    exception translation,
+    target interface,
+  ]
+related: [PAT-25, ARC-04, PAT-10, PRN-12, PRN-07, PAT-34]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Adapter is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The shop example is original (examples/patterns/adapter/legacy-payment-gateway). The vendor library, oldpay::Terminal, is a stub written for this example; no real payment service is contacted. The direct-call version, the PaymentGateway interface, the OldPayGateway adapter, the checkout, and their tests are compiled, run, and tested. These claims were checked in scratch programs in /tmp, not in the examples - a temporary Terminal passed to OldPayGateway's constructor is rejected by GCC 11.4 and Clang 14; a class adapter (public PaymentGateway, private oldpay::Terminal) and a lambda held in a std::function compile and give the expected results. The exercise answer (NovaPayGateway) was compiled and run against a stub of the exercise's vendor API with GCC 11.4 and Clang 14 under AddressSanitizer and UndefinedBehaviorSanitizer.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Adapter pattern is for: using a class that does the right
+  job but has the **wrong interface**, without changing either side.
+- How to write an **object adapter** in modern C++: a small class that
+  implements the interface your code wants and holds the class it
+  adapts.
+- What an adapter at a **system boundary** translates: units, codes,
+  error reporting, and exceptions, so that a vendor's terms do not
+  spread through your code.
+- The other forms: the **class adapter**, a lambda as a function
+  adapter, and the adaptors in the standard library.
+- When an adapter is the wrong tool.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read the patterns overview,
+[how to study design patterns](/patterns/), and
+[the Dependency Inversion Principle](/principles/dip/): the shop's code
+owns the interface it needs, and the vendor's code is made to fit it.
+You should know what a virtual function is.
+
+</Callout>
+
+## The problem
+
+An online shop takes card payments. The payment service is **OldPay**,
+whose library the shop has used for years.
+
+1. **FR-1** Charge the customer's card for an order, and tell the
+   customer the result: **paid**, with a reference; **declined**, with
+   a reason they can read; or **not charged yet**, when the problem is
+   temporary and the shop will try again.
+2. **FR-2** Use OldPay's library to take the payment.
+3. **FR-3** Tests of the checkout must not depend on OldPay's library,
+   its test cards, or its result codes.
+4. **C-1** (constraint) The shop cannot change OldPay's library. It
+   comes from the vendor as a header and a compiled library.
+
+The shop's card form already turns the card number into a **token**, so
+the shop's own code never sees card numbers.
+
+### The vendor's interface
+
+OldPay's library is older than the shop's code, and it shows. In this
+example it is a stub written for the page, so that it can run without a
+real payment service, but its style is typical of real vendor
+libraries:
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="oldpay.hpp" region="vendor" />
+
+The stub decides the answer from the card token, the way vendors' test
+environments often do: `tok_ok` is approved, `tok_expired` returns code
+54, `tok_offline` throws. Its public `log` exists only in the stub, so
+tests can see exactly what the shop sent.
+
+Set the vendor's terms against the shop's:
+
+| Concern            | The shop thinks in                                    | OldPay expects or returns                                     |
+| ------------------ | ----------------------------------------------------- | ------------------------------------------------------------- |
+| amount             | whole cents, `std::int64_t`: `1234`                    | text in major units with two decimals: `"12.34"`               |
+| currency           | an `enum class Currency { eur, usd, gbp }`             | an ISO 4217 numeric code: `978`, `840`, `826`                  |
+| result             | paid, declined, or try again later, with a reason     | an `int` code: 0, 51, 54, 91, or any other                     |
+| "cannot reach it"  | a temporary problem: try again later                  | throws `oldpay::LinkDown`, which is **not** a `std::exception` |
+
+The two sides do the same job in different words. That mismatch, and
+not any missing behaviour, is the problem this page solves.
+
+## The straightforward solution
+
+Call the vendor directly from the checkout:
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="before.cpp" region="before-impl" />
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="main.cpp" region="before-usage" />
+
+It works, and for a program that will only ever talk to OldPay and
+needs no tests of the checkout, it would be acceptable. Look at what
+the function is doing, though:
+
+- **Three jobs in one function.** It decides what to tell the customer
+  (the shop's job), converts cents and currencies into OldPay's format,
+  and interprets OldPay's codes and exception (both about the vendor).
+- **The vendor's terms are in the shop's code.** Codes 51, 54, and 91,
+  the currency number 978, and `oldpay::LinkDown` appear in the
+  checkout. Every other place that takes a payment, such as a refund or
+  a subscription renewal, would repeat them.
+- **FR-3 fails.** A checkout test must use OldPay's library and know
+  its test tokens:
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="test_payments.cpp" region="before-tests" />
+
+The test is about the checkout's message, but it is written in the
+vendor's terms: a reader must know that `tok_expired` becomes code 54,
+and code 54 becomes "card expired".
+
+## Step 1: sort the data and the functions
+
+Ask, for each piece of data and each job, **whose terms it is in**:
+
+| Data or job                                                 | Whose terms        | Where it goes                                                            |
+| ----------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------ |
+| the order, card token, amount in cents, and currency        | the shop's         | `ChargeRequest`, a plain struct the shop defines                         |
+| paid, declined, or try again later, with a reference or reason | the shop's      | `ChargeStatus` and `ChargeResult`, defined by the shop                   |
+| "charge this request"                                       | the shop's         | the **target interface** `PaymentGateway`, which the shop owns           |
+| the message to the customer                                 | the shop's         | `pay_for_order`, which uses only `PaymentGateway`                         |
+| cents to `"12.34"`, `Currency` to `978`                     | translation        | the **adapter**                                                          |
+| code 54 to "declined, card expired"; `LinkDown` to "try again later" | translation | the **adapter**                                                          |
+| talking to the payment network                              | the vendor's       | `oldpay::Terminal`, unchanged (C-1)                                      |
+
+The shop's side and the vendor's side each stay in their own terms.
+Everything that knows **both** goes in one class: the adapter. It has
+one data member, a pointer to the `Terminal` it talks to, and no data
+of its own.
+Its functions are all translation; it makes no decisions about what to
+tell the customer.
+
+## The pattern
+
+<GlossaryTerm id="adapter-pattern">Adapter</GlossaryTerm> converts the
+interface of an existing class into the
+interface its callers expect, so that classes with mismatched
+interfaces can work together. The adapter implements the interface the
+callers want, and inside each function it calls the class it adapts,
+translating the arguments on the way in and the results on the way
+out.
+
+It has four participants:
+
+- The **target**: the interface the callers want. Here,
+  `PaymentGateway`.
+- The **client**: the code that uses the target. Here, `pay_for_order`.
+- The **adaptee**: the existing class with the wrong interface. Here,
+  `oldpay::Terminal`.
+- The **adapter**: implements the target, and holds and calls the
+  adaptee. Here, `OldPayGateway`.
+
+<Diagram
+  id="adapter-payment-classes"
+  kind="uml-class"
+  caption="The checkout depends only on the shop's interface; the adapter implements it by calling the vendor's Terminal"
+  code={`classDiagram
+  class PaymentGateway {
+    <<interface>>
+    +charge(const ChargeRequest&) ChargeResult*
+  }
+  class OldPayGateway {
+    -Terminal* terminal_
+    +OldPayGateway(Terminal&)
+    +charge(const ChargeRequest&) ChargeResult
+  }
+  class Terminal {
+    <<vendor, cannot change>>
+    +authorize(token, amount text, currency code) Response
+  }
+  class pay_for_order {
+    <<function>>
+    +pay_for_order(request, gateway) string
+  }
+  PaymentGateway <|.. OldPayGateway
+  OldPayGateway --> Terminal : terminal_ (not owned)
+  pay_for_order ..> PaymentGateway : uses`}
+>
+A class diagram. PaymentGateway is an interface with one pure virtual
+function, charge, which takes a ChargeRequest and returns a
+ChargeResult. OldPayGateway implements PaymentGateway. It holds a
+pointer to the vendor's Terminal, which it does not own, and its
+constructor takes a Terminal reference. Terminal, the vendor's class,
+which the shop cannot change, has authorize, taking a token, an amount
+as text, and a currency code, and returning a Response. The function
+pay_for_order uses PaymentGateway only; it does not know about
+OldPayGateway or Terminal.
+</Diagram>
+
+The arrow that matters is the one that is missing: nothing on the
+shop's side points at `Terminal`. Only the adapter knows the vendor
+exists.
+
+## The C++ implementation
+
+### The shop's own types
+
+The shop defines what a payment is, in its own terms:
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="payments.hpp" region="payments" />
+
+### The target interface
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="payments.hpp" region="gateway" />
+
+- **The shop owns this interface**, and it is shaped by what the shop
+  needs, not by what OldPay offers. This is the
+  [Dependency Inversion Principle](/principles/dip/) at work: the
+  vendor's code is made to fit the shop's interface, not the other way
+  round.
+- **The copy operations are protected**, so one `PaymentGateway&`
+  cannot be assigned to another, which would copy only the base part.
+  The class is abstract, so it cannot be copied on its own either.
+
+### The adapter
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="oldpay_adapter.hpp" region="adapter" />
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="oldpay_adapter.cpp" region="charge" />
+
+`charge` is the whole pattern: translate the request, call the vendor,
+translate the answer. Three details matter:
+
+- **The vendor's exception stops here.** `oldpay::LinkDown` is caught
+  inside the adapter and becomes `try_again_later`. No caller has to
+  know the type exists, and code that only catches `std::exception`
+  would not have caught it anyway, because it is not derived from
+  `std::exception`.
+- **Only the vendor's exception is caught.** The adapter does not use
+  `catch (...)`. A zero amount is the shop's own mistake, and
+  `to_vendor_amount` reports it with `std::invalid_argument` before the
+  vendor is called. Swallowing every exception would hide bugs as
+  "try again later".
+- **Unknown codes are declines, not approvals.** OldPay has many codes,
+  and may add more. The `default` case treats any code it does not know
+  as a decline, and keeps the number in the reason, so support staff
+  can look it up. Mapping an unknown code to "paid" would ship goods
+  that were never paid for.
+
+### The translations
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="oldpay_adapter.hpp" region="conversions" />
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="oldpay_adapter.cpp" region="conversions-impl" />
+
+<Walkthrough title="OldPayGateway::charge, with the three orders from main">
+
+`charge` and the three translations work together. For each order:
+
+1. **Translate the request.** `to_vendor_amount` turns the cents into
+   text, and `to_vendor_currency` turns the `Currency` into OldPay's
+   number. Both run **before** the `try`, so a zero or negative amount
+   throws `std::invalid_argument` and the vendor is never called.
+2. **Call the vendor.** `terminal_->authorize(...)` runs on the borrowed
+   `Terminal`. It either returns a `Response` or throws `LinkDown`.
+3. **Translate the answer.** A `Response` goes to `from_vendor`, which
+   picks a `ChargeStatus` and a reason from the code. A `LinkDown` is
+   caught and becomes `try_again_later`, with the vendor's `detail` in
+   the reason.
+
+**A worked example.** The three orders in `main`, through one new
+terminal:
+
+| Order  | Cents, currency | Sent to OldPay   | OldPay's answer                              | `ChargeResult`                                                                |
+| ------ | --------------- | ---------------- | -------------------------------------------- | ----------------------------------------------------------------------------- |
+| A-1001 | 1234, `eur`     | `"12.34"`, `978` | code 0, reference `OP-000001`                | `approved`, reference `OP-000001`                                             |
+| A-1002 | 5000, `eur`     | `"50.00"`, `978` | code 54 (`tok_expired`)                      | `declined`, `"card expired"`                                                  |
+| A-1003 | 805, `gbp`      | `"8.05"`, `826`  | throws `LinkDown`, "no route to the payment host" | `try_again_later`, `"payment service unreachable: no route to the payment host"` |
+
+For A-1003, `805 % 100` is 5, which is under 10, so `?:` picks `".0"`
+and the text is `"8"` + `".0"` + `"5"`, that is `"8.05"`. Only an
+approved payment uses up a reference number, so a second approval on
+the same terminal would get `OP-000002`.
+
+</Walkthrough>
+
+- **The amount is converted with whole numbers.** `1234` becomes `12`,
+  a dot, and `34`; `5` becomes `0.05`. Converting through a `double`
+  and formatting it would invite rounding errors and the wrong number
+  of decimals.
+- **The `switch` over `Currency` has no `default`**, so the compiler
+  warns (with `-Wall`) if a new currency is added to the `enum` and not
+  here. The `throw` after the `switch` handles a value outside the
+  `enum`, which C++ allows through a cast. The direct-call version used
+  a chain of `?:` instead, which gets no warning: a new currency would
+  silently be sent as 826, pounds.
+- **The translations are free functions in their own namespace**, so
+  the tests can check each mapping directly. The trade-off: they are
+  visible to the rest of the shop, which must not use them. Keeping
+  them in an unnamed namespace inside the `.cpp` would hide them, and
+  the tests would then check them only through `charge`.
+
+### The client
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="checkout.hpp" region="checkout" />
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="checkout.cpp" region="checkout-impl" />
+
+`pay_for_order` now has one job: turn the result into words for the
+customer. It does not include any OldPay header.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adapter-payment-outline"
+  caption="The shop's types and interface, the client, and the adapter"
+  code={`class ChargeRequest // a struct: the shop's terms
+- std::string order_id;
+- std::string card_token;
+- std::int64_t amount_cents = 0;
+- Currency currency = Currency::eur;
+class ChargeResult // a struct: the shop's terms
+- ChargeStatus status; // approved, declined, or try_again_later
+- std::string reference; // set when approved
+- std::string reason; // set when not approved
+interface PaymentGateway
++ virtual ChargeResult charge(const ChargeRequest& request) = 0;
+class OldPayGateway final // the adapter
+- oldpay::Terminal* terminal_; // borrowed; must outlive the adapter
++ explicit OldPayGateway(oldpay::Terminal& terminal);
++ ChargeResult charge(const ChargeRequest& request) override; // translate, call, translate back
+namespace global // not a real namespace: free functions at file scope
++ std::string pay_for_order(const ChargeRequest& request, PaymentGateway& gateway); // the client`}
+/>
+
+The outline leaves out the `oldpay_conversions` functions shown above,
+`display_amount`, which formats `12.34 EUR` for messages, and the
+defaulted `operator==` on `ChargeResult` that the tests use.
+
+## Ownership and lifetime
+
+- **The adapter borrows the terminal.** `main` owns the
+  `oldpay::Terminal` and creates it before the adapter, so it is
+  destroyed after the adapter, as the rule requires. The adapter stores
+  a pointer, and the constructor takes a non-`const` reference, so a
+  temporary cannot be passed: in a scratch program,
+  `OldPayGateway gateway{oldpay::Terminal{"x"}};` was rejected by both
+  GCC and Clang.
+- **The adapter could own the terminal instead**, as a data member
+  created from a merchant id. That is simpler when nothing else uses
+  the terminal. Borrowing is used here because tests read the stub's
+  `log` after the charge, and because a real terminal is often shared
+  by several parts of a program.
+- **Everything else is a value.** Requests and results are plain
+  structs, passed and returned by value or `const&`. The adapter keeps
+  no state between calls.
+- **Threads:** the adapter adds no shared state of its own, so it is
+  exactly as safe to call from several threads as the `Terminal` it
+  wraps. This stub is not: its `log` and reference counter are plain
+  members.
+
+## One charge, step by step
+
+<Diagram
+  id="adapter-payment-sequence"
+  kind="sequence"
+  caption="Charging order A-1001: the checkout speaks the shop's terms, the adapter translates both ways"
+  code={`sequenceDiagram
+  participant C as pay_for_order
+  participant A as OldPayGateway
+  participant T as oldpay Terminal
+  C->>A: charge(A-1001, tok_ok, 1234 cents, eur)
+  A->>A: 1234 to "12.34", eur to 978
+  A->>T: authorize(tok_ok, "12.34", 978)
+  T-->>A: Response, code 0, reference OP-000001
+  A->>A: code 0 to approved, with the reference
+  A-->>C: ChargeResult approved, OP-000001
+  C->>C: message "paid 12.34 EUR, reference OP-000001"`}
+>
+pay_for_order calls charge on OldPayGateway with order A-1001, token
+tok_ok, 1234 cents, and euros. The adapter converts 1234 cents to the
+text 12.34 and euros to 978, then calls authorize on the vendor's
+Terminal with tok_ok, "12.34", and 978. The Terminal returns a Response
+with code 0 and reference OP-000001. The adapter converts code 0 to
+approved, keeping the reference, and returns a ChargeResult to
+pay_for_order, which builds the message "paid 12.34 EUR, reference
+OP-000001".
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/adapter/legacy-payment-gateway" />
+
+Read the output against the requirements:
+
+- The three orders are paid, declined with a reason, and "not charged
+  yet" (FR-1), through OldPay's library (FR-2). Apart from the
+  `before:` prefix, the first three lines, from the direct-call
+  version, match the last three, so the adapter changed no results.
+  (Each version uses its own new terminal, so the references match
+  too.)
+- The third order's token makes the stub throw `LinkDown`. The adapter
+  turned it into a result, so `pay_for_order` did not need a `try`.
+
+The tests check the checkout with a fake gateway, in the shop's terms
+only (FR-3):
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="test_payments.cpp" region="fake" />
+
+<CodeFromExample example="patterns/adapter/legacy-payment-gateway" file="test_payments.cpp" region="tests" />
+
+- `the_checkout_reports_each_result_in_its_own_words` tests every
+  message without the vendor's library, tokens, or codes. Compare it
+  with the before-test above.
+- The other tests check the adapter on its own: the amounts and
+  currencies it sends (read from the stub's `log`), every code it maps,
+  the exception it translates, the zero amount it refuses before
+  calling the vendor, and an amount larger than OldPay accepts, which
+  comes back as a decline with the vendor's code, not as a lost error.
+- The `static_assert`s check that `PaymentGateway` is abstract and
+  cannot be copy-assigned through a reference.
+
+### Limits of the example
+
+The vendor is a stub. A real adapter would also deal with time-outs,
+duplicate charges when a request is retried (many payment services
+accept an **idempotency key** that makes a retry safe), and logging the vendor's raw answer for
+support staff. Each of those belongs in the adapter if it is about the
+vendor's terms, and in the shop's code if it is a business rule, such
+as how many times to retry.
+
+One case needs care in a real system. The stub's `LinkDown` means the
+request never left the shop, so "not charged yet" is true. A connection
+that breaks **after** the request was sent has an unknown outcome: the
+card may already have been charged. Telling the customer "not charged
+yet" and retrying is then safe only with an idempotency key, or after
+asking the vendor what happened to that order.
+
+## Other forms of Adapter
+
+### The class adapter
+
+Instead of holding the adaptee, an adapter can **inherit** from it:
+
+```cpp
+// A class adapter: it IS a PaymentGateway (public inheritance) and is
+// built ON a Terminal (private inheritance). Private means the Terminal
+// part is an internal detail: outside code cannot call authorize on it,
+// or treat an OldPayClassAdapter as a Terminal.
+class OldPayClassAdapter final : public PaymentGateway, private oldpay::Terminal {
+public:
+    // The adapter creates its own Terminal: the base class is constructed
+    // from the merchant id, which is moved in rather than copied. Nothing
+    // is borrowed, so there is no lifetime to manage, but also no way to
+    // adapt a Terminal that already exists.
+    explicit OldPayClassAdapter(std::string merchant_id)
+        : oldpay::Terminal{std::move(merchant_id)} {}
+
+    ChargeResult charge(const ChargeRequest& request) override {
+        using namespace oldpay_conversions;
+        // authorize is called as this object's own (inherited) function,
+        // with no pointer. The arguments are worked out before the call,
+        // so a zero amount still throws before the vendor is reached.
+        // Unlike OldPayGateway, there is no try: LinkDown would escape.
+        return from_vendor(authorize(request.card_token, to_vendor_amount(request.amount_cents),
+                                     to_vendor_currency(request.currency)));
+    }
+};
+```
+
+This compiled and ran in a scratch program, but it is rarely the better
+choice in C++:
+
+- It adapts **one exact class**, created by the adapter. It cannot
+  adapt a `Terminal` that already exists, or one shared with other
+  code, or a subclass chosen at run time.
+- It can only be written if the adaptee is not `final` and has a usable
+  constructor and destructor; some vendor classes are created only by
+  a factory function.
+- Its advantages are small: it can override the adaptee's virtual
+  functions, if it has any, it can reach the adaptee's protected
+  members, and it saves one pointer.
+- It hides the adaptee completely, which has a cost here: tests could
+  no longer read the stub's `log`.
+
+The private inheritance keeps the vendor's functions out of the
+adapter's public interface, which is the point of adapting. Public
+inheritance would let callers reach `authorize` directly. (The version
+above also leaves out the `LinkDown` handling, to stay short.)
+
+### Function adapters and standard library adaptors
+
+When the target is a single function, the adapter can be a lambda. A
+caller that takes a `std::function<ChargeResult(const ChargeRequest&)>`
+can be given a lambda that converts the request, calls the vendor, and
+converts the answer, with no class at all. The standard library uses
+the same idea in several places:
+
+- `std::stack`, `std::queue`, and `std::priority_queue` are called
+  **container adaptors**: they give a container such as `std::deque` or
+  `std::vector` the narrower interface of a stack or a queue.
+- The C++20 range adaptors, such as `std::views::transform` and
+  `std::views::filter`, present an existing range through a different
+  view without copying it.
+- `std::not_fn` and `std::mem_fn` are true function adapters: the first
+  turns a predicate into its opposite, the second lets a member
+  function be called like a free function.
+
+## When to use it
+
+- **A class does the right job with the wrong interface**, and you
+  cannot or should not change it: a vendor library, a legacy module,
+  another team's component, or a C API.
+- **At a system boundary**, to keep an outside system's units, codes,
+  error style, and exceptions in one place. This is where adapters
+  appear most in real programs.
+- **When tests need a fake**, and the class they would fake has no
+  interface of its own. The adapter's target interface is the seam.
+- **When a second implementation is expected**, such as a move to a
+  second payment vendor. Then the target interface already exists, and
+  the second vendor needs only its own adapter.
+
+## When not to use it
+
+- **You own both sides.** If the shop wrote the other class too, change
+  its interface instead of wrapping it.
+- **The interfaces already match**, or nearly. A wrapper that only
+  forwards each call unchanged adds a class and translates nothing.
+  [The cost of unnecessary abstraction](/principles/cost-of-abstraction/)
+  covers forwarding layers.
+- **You want to add behaviour, not change the interface**, such as
+  logging or retries around a gateway. That is a different pattern,
+  [Decorator](/patterns/decorator/), which keeps the same interface.
+- **You want one simple entry point to a whole subsystem**, not a
+  translation of one class. That is [Facade](/patterns/facade/).
+
+## Costs
+
+- **One more class**, and one more call between the client and the
+  work. For a boundary, that cost is small and paid once.
+- **Translation can lose information.** OldPay's codes 12, 13, and 14
+  (in the stub: invalid transaction, invalid amount, and invalid card
+  number) all become "declined", with only the number to tell them apart. Decide
+  on purpose what the shop needs to know, and keep the raw value
+  somewhere a person can find it.
+- **The mapping must follow the vendor.** When the vendor adds or
+  changes codes, the adapter changes. That is the point: it is the
+  **only** place that changes.
+- **Leaks are easy.** One function in the target interface that takes
+  or returns a vendor type, such as `oldpay::Response`, undoes the
+  separation.
+
+## Common misuse
+
+- **A target interface shaped like the vendor's.** If `PaymentGateway`
+  had `authorize(token, amount_text, currency_code)`, the adapter would
+  forward calls and the vendor's terms would still be everywhere.
+  Design the target from what the shop needs.
+- **Business rules in the adapter.** How many times to retry, or what
+  to tell the customer, are the shop's decisions. An adapter that makes
+  them must be rewritten, rules and all, for the next vendor.
+- **`catch (...)` to "be safe".** It turns programming errors into
+  "try again later", and the bug is never seen.
+- **Mapping the unknown to success.** Any code the adapter does not
+  recognise must be treated as a failure.
+- **An adapter for every caller.** One adapter per adaptee and target
+  is enough; two copies of the same mapping will drift apart.
+
+## When the requirements change
+
+- **"OldPay's new version renumbers its codes."** Only `from_vendor`
+  and its test change. `pay_for_order` and its tests do not.
+- **"Move some customers to a second vendor."** Write a second adapter
+  for the new vendor's interface. `pay_for_order` does not change, and
+  `main` chooses which gateway to create. The exercise below does this.
+- **"Refunds."** Add `refund` to `PaymentGateway` in the shop's terms,
+  then implement it in the adapter. The target grows from what the shop
+  needs.
+- **"Retry a temporary failure up to three times."** That is a business
+  rule, so it does not go in the adapter. It belongs in the shop's code,
+  or in a class that wraps any `PaymentGateway` and retries, which is a
+  Decorator.
+
+## Exercise
+
+<Exercise title="Adapt a second vendor">
+
+The shop will also take payments through **NovaPay**. Its library is
+newer, and different again:
+
+```cpp
+// NovaPay's library, as the vendor ships it. The adapter may use it, but
+// cannot change it.
+namespace nova {
+struct Payment {
+    std::int64_t amount_minor;  // whole cents
+    std::string currency;       // "EUR", "USD", "GBP"
+    std::string source;         // the card token
+};
+
+struct Result {
+    std::optional<std::string> id;  // set when the payment succeeded
+    std::string error;  // otherwise: "insufficient_funds", "expired_card", "rate_limited", ...
+};
+
+class Client {
+public:
+    explicit Client(std::string api_key);
+    Result create_payment(const Payment& payment);  // throws std::system_error when offline
+};
+}  // namespace nova
+```
+
+`rate_limited` means NovaPay is busy and the request can be repeated
+later.
+
+1. Write `NovaPayGateway`, an adapter from `nova::Client` to the shop's
+   `PaymentGateway`.
+2. What changes in `pay_for_order` and its tests?
+3. Compare the two adapters. Which differences between the vendors does
+   each one hide?
+
+<Fragment slot="answer">
+
+**1.**
+
+```cpp
+// The second adapter: the same target interface, a different adaptee. It
+// borrows a nova::Client, exactly as OldPayGateway borrows a Terminal.
+class NovaPayGateway final : public PaymentGateway {
+public:
+    explicit NovaPayGateway(nova::Client& client) : client_{&client} {}
+
+    ChargeResult charge(const ChargeRequest& request) override {
+        // The shop's own rule, checked before the vendor is called.
+        if (request.amount_cents <= 0) {
+            throw std::invalid_argument{"a charge must be for more than zero"};
+        }
+        // Translate the request. NovaPay already uses whole cents, so the
+        // amount passes straight through; only the currency is converted.
+        // The braces fill Payment's fields in order: amount, currency, card.
+        const nova::Payment payment{request.amount_cents, currency_code(request.currency),
+                                    request.card_token};
+        nova::Result result;  // declared outside the try, to be read after it
+        try {
+            result = client_->create_payment(payment);
+        } catch (const std::system_error&) {
+            // The one failure NovaPay documents, caught by type and turned
+            // into the shop's terms. Nothing else is caught.
+            return {ChargeStatus::try_again_later, "", "payment service unreachable"};
+        }
+        // Translate the answer. An optional converts to true when it holds
+        // a value, so this asks "did NovaPay give a payment id?"; *result.id
+        // reads the id itself.
+        if (result.id) {
+            return {ChargeStatus::approved, *result.id, ""};
+        }
+        if (result.error == "insufficient_funds") {
+            return {ChargeStatus::declined, "", "insufficient funds"};
+        }
+        if (result.error == "expired_card") {
+            return {ChargeStatus::declined, "", "card expired"};
+        }
+        if (result.error == "rate_limited") {
+            return {ChargeStatus::try_again_later, "", "payment service busy"};
+        }
+        // Any error the adapter does not know is a decline, never a payment,
+        // and keeps NovaPay's own words for support staff.
+        return {ChargeStatus::declined, "", "declined by the payment service: " + result.error};
+    }
+
+private:
+    // Currency to NovaPay's letter code. Static: it needs no adapter
+    // object. No `default`, so the compiler warns about a missed currency.
+    static std::string currency_code(Currency currency) {
+        switch (currency) {
+        case Currency::eur:
+            return "EUR";
+        case Currency::usd:
+            return "USD";
+        case Currency::gbp:
+            return "GBP";
+        }
+        throw std::invalid_argument{"unknown currency"};
+    }
+
+    nova::Client* client_;  // borrowed; must outlive the adapter
+};
+```
+
+The same rules as `OldPayGateway`: refuse a zero amount before calling
+the vendor, catch only the failure the vendor documents (`std::system_error`
+here),
+treat an unknown error as a decline and keep its text, and never let a
+NovaPay type into the result. (This answer was compiled and run against
+a stub of the API above with GCC and Clang.)
+
+**2.** Nothing. `pay_for_order` uses only `PaymentGateway`, and its
+tests use a fake. `main` decides which adapter to create for which
+customers.
+
+**3.** NovaPay already uses whole cents, so there is no amount text to
+build; `OldPayGateway` hides the `"12.34"` format. NovaPay uses letter
+currency codes; OldPay uses numbers. NovaPay reports success with an
+optional id and failure with words; OldPay uses numbers for both.
+NovaPay signals "offline" with a standard exception; OldPay with its own
+type. OldPay's only temporary code is about the card issuer; NovaPay's
+`rate_limited` is about the service itself, and both become
+`try_again_later`. Each adapter
+hides its own vendor's differences, and the shop's code sees none of
+them.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Facade** gives a whole subsystem one simpler interface; Adapter
+  makes one existing interface fit another. See
+  [Facade](/patterns/facade/).
+- **Bridge** separates an abstraction from its implementations, and is
+  designed in from the start; Adapter fits together classes that
+  already exist. See [Bridge](/patterns/bridge/) and
+  [Adapter vs Bridge](/patterns/compare-adapter-bridge/).
+- **Decorator** wraps an object and keeps its interface, to add
+  behaviour; Adapter wraps an object to change its interface. See
+  [Decorator](/patterns/decorator/).
+- **Dependency inversion** is why the target interface belongs to the
+  shop. See [the Dependency Inversion Principle](/principles/dip/).
+- **Ports and adapters** (also called hexagonal architecture) builds a
+  whole application around this idea: the core defines interfaces, and
+  adapters connect it to databases, networks, and user interfaces. A
+  page is planned.
+
+## Summary
+
+- Adapter lets code use a class whose behaviour is right and whose
+  interface is wrong, by putting a translating class between them.
+- The **target interface** belongs to the client, and is shaped by the
+  client's needs. The **adapter** implements it and calls the
+  **adaptee**.
+- At a system boundary, the adapter translates units, codes, error
+  reporting, and exceptions, and is the only code that knows the
+  outside system's terms.
+- In C++, prefer the **object adapter**: hold the adaptee (borrowed or
+  owned, with the lifetime stated), implement the target, and keep
+  business rules out.
+- Map unknown results to failure, catch only the vendor's exceptions,
+  and never let a vendor type into the target interface.
+
+## Related pages
+
+<RelatedPages />

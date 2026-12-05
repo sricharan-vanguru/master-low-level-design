@@ -1,0 +1,514 @@
+---
+title: Traces and sequence diagrams
+description: How to show one scenario step by step, first as a numbered trace and then, when several objects exchange messages, as a sequence diagram with return values, alternatives, and failures; how each step maps to a C++ call, and what the order of calls reveals about a design.
+pageId: MOD-09
+section: modeling
+difficulty: beginner
+prerequisites: [MOD-08]
+concepts:
+  [
+    trace,
+    sequence diagram,
+    participant,
+    lifeline,
+    message,
+    return value,
+    alternative fragment,
+    happy path,
+    failure path,
+  ]
+related: [REQ-06, MOD-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The numbered-trace notation is this site's own (docs/decisions.md D-014). The sequence-diagram notation is a subset of UML sequence-diagram notation, as drawn by Mermaid's sequenceDiagram syntax; it is described here from general knowledge, without quoting the UML specification or Mermaid's documentation. Examples are original (examples/modeling/sequence/checkout-book); the exercise reuses examples/modeling/responsibilities/library-loans. No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- How to write a **trace**: one scenario as numbered steps, each with the
+  state it changes. It is the quickest way to check a design.
+- When a trace is enough, and when a **sequence diagram** is clearer.
+- What both show that a class outline or entity sketch cannot.
+- The sequence-diagram notation: participants, messages, returns, and fragments for
+  alternatives, options, and loops.
+- How to draw a use case's happy path and its failure paths, and how each
+  arrow maps to a C++ call.
+- What a sequence diagram reveals about a design: who talks to whom, in which
+  order, and what happens when something fails half-way.
+
+## Two ways to show a scenario
+
+An entity sketch and a class outline show which types exist, how they are
+connected, and what each one remembers and can do. They say nothing about
+**what happens** when someone uses the program. For that, you follow one
+**scenario** (one concrete use, with concrete values) through the objects, in
+order. There are two ways to write it down:
+
+- A **trace** is a numbered list. Each step is one call, followed by what it
+  returns or changes, after an arrow (→). It takes a minute to write, needs no
+  tool, and is the quickest way to find a missing responsibility or a step in
+  the wrong order. This site uses traces wherever a design is checked.
+- A **sequence diagram** draws the same steps as arrows between the objects.
+  It earns its place when **three or more objects** exchange messages, because
+  then the picture shows at a glance who talks to whom, and when alternative
+  paths (refusals, failures) need to be seen side by side.
+
+Start with the trace. Draw the diagram when the trace becomes hard to follow.
+
+In a sequence diagram:
+
+- Each **participant** is an object (or a person, or an outside system), drawn
+  as a box at the top with a vertical **lifeline** below it.
+- **Time runs downwards.** A message drawn lower happens later.
+- A **message** is a solid arrow from caller to callee. In C++ it is almost
+  always a member function call.
+- A **return** is a dashed arrow back, labelled with what comes back. It is
+  optional: draw it when the value matters to the story.
+
+That makes a sequence diagram the natural picture of one function that
+coordinates other objects, or of one use case from the user's action to the
+result.
+
+## The example: a self-service checkout kiosk
+
+A library has self-service kiosks. A member scans their library card and a
+book's barcode. The kiosk checks that the card is registered, that the copy is
+on the shelf, and that the member is under their loan limit. Then it records
+the loan and prints a receipt with the due date.
+
+<CodeFromExample
+  example="modeling/sequence/checkout-book"
+  file="kiosk.hpp"
+  region="collaborators"
+/>
+
+Four collaborators, each knowing one thing, as in the responsibilities lesson:
+the member directory knows cards, the catalog knows copies, the ledger knows
+loans, and the printer prints.
+
+<CodeFromExample example="modeling/sequence/checkout-book" file="kiosk.hpp" region="kiosk" />
+
+The kiosk owns none of its collaborators. It holds references to them, so they
+must outlive it: `main`, and the tests' `Library`, create the four
+collaborators first and the kiosk last. `find_by_card` returns the `Member` by
+value, in a `std::optional`, so the kiosk never holds a pointer into the
+directory.
+
+<CodeFromExample example="modeling/sequence/checkout-book" file="kiosk.cpp" region="check-out" />
+
+`check_out` is the scenario. Every call it makes on a collaborator is one
+step in the trace, and one message in the diagram.
+
+## The happy path as a trace
+
+Start with the scenario where everything goes right, with the values from the
+example program: Robin (card C-100, loan limit 2, no loans yet) checks out
+_Dune_ (B-1) on day 10, and loans last 14 days.
+
+1. The member calls `kiosk.check_out("C-100", "B-1", 10)`.
+2. `members_.find_by_card("C-100")` → Robin's `Member` (ID M-1, limit 2).
+3. `catalog_.is_on_shelf("B-1")` → `true`.
+4. `ledger_.count_for("M-1")` → 0. 0 is under the limit of 2, so every check
+   has passed. **Nothing has changed yet.**
+5. `ledger_.open({"B-1", "M-1", 24})` → the ledger now holds one open loan:
+   B-1, M-1, due day 24.
+6. `catalog_.mark_lent("B-1")` → B-1 is no longer on the shelf.
+7. `catalog_.title_of("B-1")` → `"Dune"`.
+8. `printer_.print({"Robin", "Dune", 24})` → prints
+   `Receipt: Robin | Dune | due day 24`; returns `true`; the printer has no
+   paper left.
+9. `check_out` returns `Outcome::lent`.
+
+Writing the trace already shows the most important property of the design:
+steps 2 to 4 only ask, and the first change is step 5. Follow a refusal (an
+unknown card stops at step 2) and nothing has changed. Write the trace for the
+fourth attempt in `main`, the second successful checkout, and step 8 returns `false`, after the loan is recorded, which
+raises a question the code must answer (see "Alternatives and failures").
+
+Five objects take part, and three of the refusals branch off at different
+steps. That is where a picture helps.
+
+## The happy path as a sequence diagram
+
+The same steps, drawn as messages. (The diagram shows a later checkout, when
+the member already holds one loan, so `count_for` returns 1.)
+
+<Diagram
+  id="checkout-happy-path"
+  kind="sequence"
+  caption="A checkout that succeeds: every message, in order"
+  code={`sequenceDiagram
+  actor M as Member
+  participant K as Kiosk
+  participant D as MemberDirectory
+  participant C as Catalog
+  participant L as LoanLedger
+  participant P as ReceiptPrinter
+  M->>K: check_out(card, barcode, today)
+  K->>D: find_by_card(card)
+  D-->>K: member
+  K->>C: is_on_shelf(barcode)
+  C-->>K: true
+  K->>L: count_for(member.id)
+  L-->>K: 1
+  Note over K: 1 is under the limit
+  K->>L: open(loan)
+  K->>C: mark_lent(barcode)
+  K->>C: title_of(barcode)
+  C-->>K: title
+  K->>P: print(receipt)
+  P-->>K: true
+  K-->>M: lent`}
+>
+  The member asks the kiosk to check out a book, giving the card, the barcode, and today's date. The
+  kiosk asks the member directory to find the card, and gets the member back. It asks the catalog
+  whether the copy is on the shelf, and gets true. It asks the loan ledger how many loans the member
+  has, and gets 1, which is under the limit. Then it tells the ledger to open the loan, tells the
+  catalog to mark the copy as lent, asks the catalog for the title, and gets it back. It tells the
+  receipt printer to print the receipt, and gets true. The kiosk returns "lent" to the member.
+</Diagram>
+
+Read the diagram from top to bottom, and compare it with the code:
+
+- Each **solid arrow** after the first is one call made inside `check_out`, in
+  the same order. The first is the call to `check_out` itself.
+- Each **dashed arrow** is a return value that the kiosk uses to decide what
+  to do next, or, for the last one, reports to the member. `open` and
+  `mark_lent` return nothing worth drawing.
+- The **member** is an `actor`, a person outside the program, drawn as a
+  figure. Their "message" is the call that starts the scenario, which in a real
+  kiosk would come from the user interface.
+- The **note** records a decision that happens inside the kiosk, without
+  another object.
+
+Not every C++ call becomes an arrow. `std::optional`'s `operator bool`,
+`std::map::find`, and the `Member` copy are details inside one participant.
+The diagram shows the conversation between objects, not every line of code.
+
+## Alternatives and failures
+
+The happy path hides most of the design. A use case also has **alternative
+paths**: the card is unknown, the copy is out, the member is at the limit, the
+printer has no paper. A sequence diagram shows them with **fragments**, boxes
+drawn around part of the diagram:
+
+| Fragment       | Meaning                                       | C++                            |
+| -------------- | --------------------------------------------- | ------------------------------ |
+| `alt` / `else` | exactly one of these paths happens            | `if` / `else if` / `else`      |
+| `opt`          | this part happens only if the condition holds | `if` with no `else`            |
+| `loop`         | this part repeats                             | `for`, `while`                 |
+| `par`          | these parts happen at the same time           | threads, tasks (later lessons) |
+
+Each fragment is labelled with its condition in square brackets, called a
+**guard**: `[card not registered]`.
+
+<Diagram
+  id="checkout-all-paths"
+  kind="sequence"
+  caption="A checkout with its refusals and a failure after the loan is recorded"
+  code={`sequenceDiagram
+  actor M as Member
+  participant K as Kiosk
+  participant D as MemberDirectory
+  participant C as Catalog
+  participant L as LoanLedger
+  participant P as ReceiptPrinter
+  M->>K: check_out(card, barcode, today)
+  K->>D: find_by_card(card)
+  D-->>K: optional member
+  alt card not registered
+    K-->>M: unknown_card
+  else card found
+    K->>C: is_on_shelf(barcode)
+    C-->>K: on shelf?
+    alt not on shelf
+      K-->>M: not_on_shelf
+    else on shelf
+      K->>L: count_for(member.id)
+      L-->>K: loans held
+      alt at the loan limit
+        K-->>M: at_loan_limit
+      else under the limit
+        Note over K,C: every check passed, now change things
+        K->>L: open(loan)
+        K->>C: mark_lent(barcode)
+        K->>C: title_of(barcode)
+        C-->>K: title
+        K->>P: print(receipt)
+        P-->>K: printed?
+        alt out of paper
+          K-->>M: lent_without_receipt
+        else printed
+          K-->>M: lent
+        end
+      end
+    end
+  end`}
+>
+  The member asks the kiosk to check out a book. The kiosk asks the member directory for the card,
+  and gets back an optional member. If the card is not registered, the kiosk returns "unknown card"
+  to the member, and nothing else happens. Otherwise the kiosk asks the catalog whether the copy is
+  on the shelf. If it is not, the kiosk returns "not on shelf". Otherwise it asks the ledger how
+  many loans the member holds. If the member is at the limit, the kiosk returns "at loan limit".
+  Otherwise, with every check passed, it opens the loan in the ledger, marks the copy as lent in the
+  catalog, gets the title from the catalog, and asks the printer to print the receipt. If the
+  printer is out of paper, the kiosk returns "lent without receipt"; if it printed, the kiosk
+  returns "lent".
+</Diagram>
+
+### What the diagram shows about the design
+
+Drawing every path makes several design decisions visible, and some of them
+are easy to miss in the code:
+
+- **Checks before changes.** All three refusals happen before the first
+  message that changes anything (`open`). A refused checkout therefore leaves
+  every object as it was, and the kiosk needs no code to undo anything. If the
+  diagram showed `mark_lent` above `count_for`, the refusal at the limit would
+  leave a copy marked as lent with no loan, and the diagram would make that
+  plain.
+- **A failure after the change.** The printer can fail after the loan is
+  recorded. The design must decide what that means. Here, the loan stands, and
+  the member is told there is no receipt: losing the receipt is better than
+  losing the record of who has the book. The other choice, undoing the loan
+  when printing fails, would add two more messages (`close` and
+  `mark_returned`), and would have to cope with them failing too. Whichever is
+  chosen, the diagram is where it becomes a decision instead of an accident.
+  Only the printer running out of paper is modelled here. An exception after
+  `open` (building the receipt's strings could run out of memory) would also
+  leave the loan standing, with the exception reaching the caller.
+- **One coordinator.** Every arrow starts or ends at the kiosk. The
+  collaborators never call each other, which is the low coupling that
+  the lesson on drawing class designs pointed out in the loan desk. A sequence diagram where messages pass along a
+  chain (A asks B, which asks C, which asks D) suggests that A depends on
+  things it cannot see.
+- **The cost of each step.** Every message is a call; in a distributed system,
+  each one might be a network round trip. Here they are all cheap, local
+  calls, but the diagram is where to count them.
+
+## Running it
+
+<CodeFromExample example="modeling/sequence/checkout-book" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/sequence/checkout-book" />
+
+The printer starts with one sheet, so the first checkout prints a receipt (the
+receipt line comes before "lent", because `print` runs inside `check_out`). The
+second checkout tries an unknown card, and the third asks for the copy that is
+now out. The fourth is lent, but the printer has no paper left. Robin's limit
+is 2, so the fifth is refused at the limit. Each line follows one path through
+the diagram.
+
+## Testing each path
+
+<CodeFromExample example="modeling/sequence/checkout-book" file="test_kiosk.cpp" region="tests" />
+
+A sequence diagram with alternatives is a list of tests: **one test per
+path**. Each test checks the return value and which messages had an effect:
+
+- The **happy path**: a loan is opened with the right due day, the copy is no
+  longer on the shelf, and the receipt says what it should.
+- Each **refusal**: nothing changed. The loan list is empty, or unchanged, and
+  no receipt was printed. That checks "checks before changes". The
+  not-on-shelf test tries both a copy that is out and a barcode the catalog
+  does not have: `is_on_shelf` returns false for both, so both take the same
+  path.
+- The **failure after the change**: the loan stands although the printer
+  failed.
+
+The tests see the messages through their effects on real objects. A test can
+also replace a collaborator with a fake that records every call it receives,
+and then check the order of calls exactly. That needs the kiosk to depend on
+interfaces rather than concrete classes, which the principles and testing
+sections cover.
+
+## Choosing what to draw
+
+- **One scenario, or one use case with its alternatives**, per diagram. The
+  happy path alone is a good first drawing. Add the alternatives when the
+  failures are the point, as they usually are in review.
+- **Draw objects, not classes.** A participant is an object taking part in
+  this scenario. If two objects of the same class take part, they are two
+  participants (`source : Account` and `target : Account`).
+- **Leave out the details inside one participant**: standard library calls,
+  getters on values, logging.
+- **Label messages with the operation and its important arguments**, so that
+  each arrow can be found in the code, and returns with what comes back.
+- **Nesting gets deep.** Four nested `alt`s, as above, is already at the limit
+  of readability. A function whose diagram nests deeper may be doing too much, or
+  each failure path may deserve its own small diagram.
+
+Traces and sequence diagrams are also useful **before** the code exists.
+Write the use case as a trace, using the classes from the entity sketch. Each
+step that arrives at an object is a member function that class needs; add it
+to the class outline. If a step has no obvious receiver, a responsibility has
+no owner yet. That is how a trace and a class outline check each other, and it
+is how steps 3 and 4 of the delivery framework work together.
+
+<Callout kind="trade-off" title="When a sequence diagram is worth drawing">
+  A short function with two calls needs no diagram: the code, or a three-line trace, is clearer.
+  Draw one when three or more objects take part, when the order matters (changes after checks, or a
+  commit followed by a notification), when a failure half-way must be decided, or when the
+  participants are separate systems and each message is expensive. A diagram of every function is
+  out of date by the next week.
+</Callout>
+
+## Common mistakes
+
+- **Only the happy path.** The design questions are in the alternatives.
+- **Every line of code as a message.** The diagram becomes a slower way to read
+  the function.
+- **Messages that do not exist in the code**, or a different order from the
+  code. A diagram that disagrees with the code teaches the wrong design.
+- **A diagram with no starting message.** Every scenario starts with something:
+  a user action, a timer, a message from another system. Draw it.
+- **Confusing the two arrows.** A solid arrow is a call; a dashed arrow is a
+  return. A dashed arrow from the caller to the callee means nothing.
+
+## When a requirement changes
+
+New requirement: _"Members who have given an e-mail address get their receipt
+by e-mail instead of on paper."_
+
+On the diagram, the change is one `alt` fragment around the last step: if the
+member has an e-mail address, the kiosk sends the receipt to a new participant,
+`EmailSender`; otherwise it prints as before. Drawing it raises the questions
+the code must answer. What if sending fails, is it the same as running out of
+paper? Should the kiosk wait for the e-mail to be sent, or hand it to a queue
+and return at once? The second answer changes the diagram more: the kiosk's
+message to the sender becomes an asynchronous message (drawn with an open
+arrowhead, `-)` in Mermaid, meaning the caller does not wait), and sending happens later, after the
+member has gone.
+
+<Exercise title="Draw the sequence for a given function" level={2}>
+
+The responsibilities lesson's loan desk has this checkout:
+
+<CodeFromExample
+  example="modeling/responsibilities/library-loans"
+  file="loan_desk.cpp"
+  region="desk-impl"
+/>
+
+1. Write the happy path as a numbered trace, for a member with limit 3 and
+   one loan, checking out a copy that is on the shelf on day 5, with 21-day
+   loans.
+2. Draw the sequence diagram for `LoanDesk::check_out`, with every path. The
+   member account is passed in as a parameter.
+3. If the order of `open` and `mark_lent` were swapped, would any path
+   change?
+
+<Fragment slot="answer">
+
+**1. The trace.** Say the member is M-7 and the copy is C-12; the desk was
+built with 21-day loans.
+
+1. The caller calls `desk.check_out(member, "C-12", 5)`.
+2. `catalog_.owns("C-12")` → `true`.
+3. `catalog_.is_on_shelf("C-12")` → `true`.
+4. `ledger_.count_for("M-7")` → 1.
+5. `member.may_hold(2)` → `true` (2 is within the limit of 3, and the member
+   is not blocked). Every check has passed; nothing has changed yet.
+6. `ledger_.open({"C-12", "M-7", 26})` → the ledger now holds the loan, due
+   day 26.
+7. `catalog_.mark_lent("C-12")` → C-12 is no longer on the shelf.
+8. `check_out` returns `CheckoutResult::lent`.
+
+Step 5 asks "may the member hold **one more**?", so the argument is the
+current count plus one. A trace with real numbers makes that `+ 1` easy to
+check; reading the code alone, it is easy to miss.
+
+**2. The diagram.**
+
+<Diagram
+  id="loan-desk-check-out"
+  kind="sequence"
+  caption="LoanDesk::check_out with its three refusals"
+  code={`sequenceDiagram
+  participant caller
+  participant D as LoanDesk
+  participant C as Catalog
+  participant A as MemberAccount
+  participant L as LoanLedger
+  caller->>D: check_out(member, copy_id, today)
+  D->>C: owns(copy_id)
+  C-->>D: owned?
+  alt copy not owned
+    D-->>caller: no_such_copy
+  else owned
+    D->>C: is_on_shelf(copy_id)
+    C-->>D: on shelf?
+    alt not on shelf
+      D-->>caller: not_on_shelf
+    else on shelf
+      D->>L: count_for(member.id())
+      L-->>D: loans held
+      D->>A: may_hold(loans held + 1)
+      A-->>D: allowed?
+      alt not allowed
+        D-->>caller: member_may_not_borrow
+      else allowed
+        D->>L: open(loan)
+        D->>C: mark_lent(copy_id)
+        D-->>caller: lent
+      end
+    end
+  end`}
+>
+  The caller asks the loan desk to check out a copy for a member. The desk asks the catalog whether
+  it owns the copy. If not, it returns "no such copy". Otherwise it asks the catalog whether the
+  copy is on the shelf; if not, it returns "not on shelf". Otherwise it asks the ledger how many
+  loans the member holds, then asks the member account whether the member may hold one more. If not,
+  it returns "member may not borrow". Otherwise it opens the loan in the ledger, marks the copy as
+  lent in the catalog, and returns "lent".
+</Diagram>
+
+Points to check in your drawing:
+
+- The **caller** is not an actor here: the desk is called by other code. Any
+  name for it is fine.
+- `member.id()` is a getter on the account. You may draw it as a message to
+  the account, or leave it out as a detail; either is reasonable. The call to
+  `may_hold` is a decision the account makes, so it should be drawn.
+- `open`'s return value is not drawn, because the code does not use it.
+
+**3. Swapping `open` and `mark_lent`** changes no path: both happen after every
+check, so a refusal still changes nothing. It does change one failure that the
+diagram does not show. `open` can throw if memory runs out. In the code's order,
+nothing has changed when it throws. In the swapped order, the copy would already
+be marked as lent with no loan recorded. The code's comment says exactly this.
+A diagram can show an exception as an `alt` or a note, but most leave it out;
+this is a case where it would have earned its place.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A trace shows one scenario as numbered steps, each with what it returns or
+  changes. Write one whenever you check a design; it is the fastest way to find
+  a missing responsibility or a change made before a check.
+- A sequence diagram shows one scenario: participants, and the messages between
+  them, in time order from top to bottom.
+- A solid arrow is a call; a dashed arrow is a return. `alt`, `opt`, and `loop`
+  fragments show `if`/`else`, `if`, and loops, each with a guard.
+- Draw the happy path first, then the alternatives. The alternatives show the
+  design: checks before changes, what happens after a failure half-way, and who
+  talks to whom.
+- Each path through the diagram is a test.
+- Draw a sequence diagram when several objects take part and the order or the
+  failures matter; leave the details inside each participant out.
+
+## Related pages
+
+<RelatedPages />

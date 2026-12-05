@@ -1,0 +1,8 @@
+add_library(arch_enrollment_v0_lib STATIC registrar.cpp)
+target_include_directories(arch_enrollment_v0_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(arch_enrollment_v0 SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(arch_enrollment_v0 PRIVATE arch_enrollment_v0_lib)
+
+lld_add_test(arch_enrollment_v0_tests SOURCES test_registrar.cpp)
+target_link_libraries(arch_enrollment_v0_tests PRIVATE arch_enrollment_v0_lib)

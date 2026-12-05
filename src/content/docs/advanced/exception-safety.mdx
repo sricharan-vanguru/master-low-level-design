@@ -1,0 +1,821 @@
+---
+title: Exception safety and failure atomicity
+description: What a C++ function promises about the state it leaves when it fails, and how to design for that promise. Covers the basic, strong, and nothrow guarantees, which steps of an operation can throw, copy-and-swap, the prepare, record, commit order that gives the strong guarantee without copying everything, why at most one step may both fail and be impossible to undo, what noexcept promises and where it belongs, and a test that makes every allocation fail in turn. Shown with a transfer of stock between two warehouses.
+pageId: ADV-02
+section: advanced
+difficulty: advanced
+prerequisites: [CPP-14, CPP-08]
+concepts:
+  [
+    exception safety,
+    basic guarantee,
+    strong guarantee,
+    nothrow guarantee,
+    failure atomicity,
+    copy-and-swap,
+    commit and rollback,
+    noexcept,
+    fault injection,
+  ]
+related: [ARC-14, CPP-14, CPP-08, CPP-06, REQ-08, ADV-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 standard's rules for exceptions, noexcept, and the standard containers, and from general practice, in our own words. The basic, strong, and nothrow guarantees and copy-and-swap are long-established terms; no text is reproduced. The warehouse requirements are invented for teaching. The example is original (examples/advanced/exception-safety/inventory-transfer), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The fault-injection test replaces the global operator new in its own test program and is single-threaded. The answer code for part 2 of the exercise was compiled as a member of a copy of the example's Warehouse with GCC 11.4 and Clang 14 and run with a short check under AddressSanitizer. The "no guarantee" version, the scope guard, and the exercise's starting code are illustrative and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the **basic**, **strong**, and **nothrow** guarantees promise,
+  and how to tell from the requirements which one an operation needs.
+- How to find **every step that can throw** in an operation, including
+  the ones that are easy to miss, such as memory allocation.
+- **Copy-and-swap**: the simplest way to the strong guarantee, and what
+  it costs.
+- The **prepare, record, commit** order, which gives the strong
+  guarantee without copying everything, and why at most **one** step
+  may both fail and be impossible to undo.
+- What `noexcept` promises, and where it is **correct** to write it.
+- How to **test** failure paths by making each allocation fail in turn.
+
+<Callout kind="prerequisite">
+  This page builds on the failure contract and the three guarantee names
+  from [Errors and failure contracts](/cpp/errors-and-contracts/), and
+  on `noexcept` moves from [Copy and move
+  semantics](/cpp/copy-and-move/). [Transaction and persistence
+  boundaries](/architecture/transaction-boundaries/) used the strong
+  guarantee for a whole use case with a store's transaction; this page
+  shows how to build it inside one C++ operation, with no database to
+  help.
+</Callout>
+
+## The problem: a transfer that fails halfway
+
+A small stock system moves items between warehouses. Its requirements:
+
+- **T1** A transfer moves several **lines** (an item and a quantity)
+  from one warehouse to another.
+- **T2** A transfer is **all or nothing**. If any line cannot be moved,
+  no line is moved.
+- **T3** Every transfer is **recorded** in an audit store. The store
+  can be unavailable. A transfer that was not recorded must not have
+  happened.
+- **T4** No count is ever **negative**.
+- **T5** Stock is never **created or lost** by a transfer: the total of
+  both warehouses is the same afterwards.
+
+T4 and T5 are invariants: they must hold after **every** call,
+whether it succeeded or not. T2 and T3 are stronger: they say what a
+failed call must leave behind. The obvious loop meets none of the
+failure requirements:
+
+<Callout kind="flawed-example" title="Flawed: no guarantee at all">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// Flawed: it checks nothing, and it changes North before a step that
+// can throw. Each problem is marked where it happens.
+void Warehouse::send(Warehouse& to, const std::vector<Line>& lines, AuditSink& audit) {
+    for (const Line& line : lines) {
+        // No check that North has enough: 4 nuts minus 5 is simply -1. For an
+        // item North does not have, operator[] first adds it with 0.
+        stock_[line.sku] -= line.quantity;   // may go below zero
+        // North has already lost the quantity. If South lacks this item,
+        // operator[] must allocate a new entry; if that throws, the
+        // quantity has left North and arrived nowhere. Nothing checks for
+        // int overflow either.
+        to.stock_[line.sku] += line.quantity;   // may throw std::bad_alloc
+        // If a later line throws, the lines before it stay moved.
+    }
+    // Last, after every change: if the audit store is down, the moves
+    // stay and nothing records them.
+    audit.record(describe(*this, to, lines));
+}
+```
+
+</Callout>
+
+- If North has too few of an item, its count goes **negative** (T4).
+- If `to.stock_[line.sku]` has to add a new entry to the map and the
+  allocation fails, the quantity has already been taken from North and
+  never arrives anywhere: stock is **lost** (T5).
+- If the second line fails, the first has moved (T2).
+- If the audit store is down, everything has moved, but nothing was
+  recorded (T3).
+
+The first two break invariants, so the warehouses are left
+**invalid**. The last two leave them valid, but in a state the caller
+did not ask for. Those are two different failures, and C++ has a name
+for each level of promise.
+
+## The three guarantees
+
+An operation that can fail by throwing gives one of these promises
+about what it leaves behind:
+
+| Guarantee        | If it throws                                                                  | Meets                   |
+| ---------------- | ----------------------------------------------------------------------------- | ----------------------- |
+| none             | objects may be invalid or leaked; nothing can be relied on                   | nothing                 |
+| **basic**        | no leaks, every invariant holds, but the state may have **changed**          | T4, T5                  |
+| **strong**       | the state is **exactly as before** the call: all or nothing                  | T2, T3, T4, T5          |
+| **nothrow**      | it never throws; it always succeeds                                           | everything, if possible |
+
+Some points that are easy to get wrong:
+
+- **Basic is the minimum** for any function. A function without it
+  is a bug, because after a failure nobody can use the object safely,
+  not even to destroy it.
+- **Strong is about state you can observe**, not about every bit of
+  memory. If your operation calls `reserve` on a vector and then
+  fails, the extra capacity is usually acceptable, because no caller
+  can see a difference in behavior.
+- **Strong is a property of one call**, not a lock. It says nothing
+  about another thread seeing the objects halfway; that is a
+  concurrency question, for the planned pages on thread safety and
+  synchronization.
+- **Nothrow is only possible for operations that cannot fail**:
+  destructors, swaps, moves of most types, and the final step of a
+  commit. An operation that needs memory or another system can fail,
+  and the honest promise for it is basic or strong.
+
+T2 and T3 ask for the **strong** guarantee. The rest of the page builds
+it two ways, after first building the basic one.
+
+## Step 1: find every step that can throw
+
+Before choosing an order, list each kind of step the transfer does and
+whether it can fail. The standard says which library operations throw;
+the rest follows from the types involved.
+
+| Step                                       | Can it throw?                                                     | Can it be undone?         |
+| ------------------------------------------ | ----------------------------------------------------------------- | ------------------------- |
+| check a quantity or a count                | yes, by design: that is how a check reports a problem              | nothing to undo           |
+| look up an item in a `std::map` (`find`)   | only if comparing keys throws; comparing `std::string` keys does not | nothing to undo           |
+| add an entry to a `std::map` (`[]`, `emplace`) | yes, `std::bad_alloc`                                          | yes, by erasing it        |
+| build a `std::string`, such as the record  | yes, `std::bad_alloc`                                             | nothing to undo           |
+| `audit.record`                             | yes, anything; the store may be down                              | **no**: it was written    |
+| add or subtract two `int` counts           | no, but the result can overflow, which is undefined behavior     | yes, by subtracting       |
+| move nodes with `std::map::merge`          | only if comparing keys throws; it allocates nothing                | yes, but never needed     |
+| `swap` two maps or two strings             | no (`noexcept`)                                                   | yes, by swapping back     |
+| copy a whole warehouse                     | yes, `std::bad_alloc`                                             | nothing to undo: the original is untouched |
+
+The table shows the shape of the answer. Checks, allocation, and the
+audit can fail; `find`, `merge`, `swap`, and arithmetic cannot, once
+the counts have been checked so they cannot overflow. A strong
+operation does everything in the first group **before it changes
+anything the caller can see**, and only things in the second group
+after.
+
+## The basic guarantee: line by line
+
+Here is the example's version that gets the invariants right, and no
+more:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="warehouse.cpp"
+  region="line-by-line"
+/>
+
+- Each line is **checked before** it changes anything, so no count
+  goes negative (T4).
+- `to.stock_[line.sku]`, which may add an entry and so allocate,
+  comes **before** North is changed. If it throws, nothing was
+  inserted and this line has not moved. No stock is lost (T5).
+- But a failure on line two leaves line one moved (T2), and the audit
+  comes after every change (T3). Each line is **atomic**; the transfer
+  is not.
+
+This is the **basic guarantee**: after any failure both warehouses are
+valid, and the total is kept, but the caller cannot tell what moved
+without looking.
+
+<Diagram
+  id="adv-exception-before-after"
+  kind="before-after"
+  caption="The same failing transfer (3 bolts, then 5 nuts, when North has only 4 nuts) leaves different states: line by line moves the bolts and stops; send leaves both warehouses as they were"
+  code={`flowchart LR
+  subgraph Before["Before the transfer"]
+    BN["North<br/>bolt 10, nut 4"]
+    BS["South<br/>bolt 1, nut 0"]
+  end
+  subgraph Basic["After the failure: line by line (basic)"]
+    LN["North<br/>bolt 7, nut 4"]
+    LS["South<br/>bolt 4, nut 0"]
+    LA["audit: nothing recorded"]
+  end
+  subgraph Strong["After the failure: send (strong)"]
+    SN["North<br/>bolt 10, nut 4"]
+    SS["South<br/>bolt 1, nut 0"]
+    SA["audit: nothing recorded"]
+  end
+  Before -->|"send_line_by_line throws: not enough nut"| Basic
+  Before -->|"send throws: not enough nut"| Strong`}
+>
+Before the transfer, North has 10 bolts and 4 nuts and South has 1
+bolt and no nuts. The transfer asks for 3 bolts, then 5 nuts. After
+send_line_by_line throws "not enough nut", North has 7 bolts and 4
+nuts, South has 4 bolts and no nuts, and nothing was recorded: the
+total is the same, but the bolts moved without a record, which is the
+basic guarantee. After send throws the same error, North and South
+are exactly as before and nothing was recorded, which is the strong
+guarantee.
+</Diagram>
+
+## The strong guarantee by copy-and-swap
+
+The shortest way to strong is to do the basic version on **copies**,
+then swap the copies in:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="warehouse.cpp"
+  region="by-copy"
+/>
+
+- Copying may throw, but then nothing has changed.
+- The basic version may throw part way through, but then only the
+  copies have changed, and they are destroyed on the way out.
+- If the audit succeeded, the transfer is complete on the copies, and
+  two `swap` calls that **cannot throw** put them in place.
+
+Copy-and-swap turns an operation with the basic guarantee into one
+with the strong guarantee, **if its only effects are on the copied
+objects**, plus at most one step that cannot be undone, which must come
+last. `send_by_copy` is strong only because `send_line_by_line`
+records the audit as its last step that can throw; if it recorded
+first, a failure would leave a record of a transfer that never
+happened, and no swap would remove it. The ordering rule below is the
+general form of this. Copy-and-swap also needs a `noexcept` swap,
+which the class provides:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="warehouse.hpp"
+  region="warehouse"
+/>
+
+The same idea gives the class a **strong copy assignment**.
+`operator=` takes its argument **by value**, so the copy is made by
+the caller before the function body runs; the body only swaps. A
+defaulted copy assignment (`= default`) would assign `name_` and then
+`stock_`, and if copying `stock_` threw, the warehouse would have the
+new name and a stock that may be only partly copied: only basic.
+
+The cost is the copy: both warehouses, every item, each time,
+however small the transfer. For two small maps that is nothing. For a
+warehouse with a million items, or for objects that hold resources
+that cannot be copied, it is the wrong tool.
+
+## The strong guarantee by prepare, record, commit
+
+`send` gets the same guarantee without copying anything except what it
+adds:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="warehouse.cpp"
+  region="send"
+/>
+
+The four steps follow the table from Step 1:
+
+1. **Check everything first**, changing nothing. Lines for the same
+   item are added up before checking, so two lines of 3 nuts each are
+   checked as 6. The overflow check means the commit's additions are
+   always safe.
+2. **Prepare** every allocation on objects nobody else can see: a
+   separate map with one node, of count zero, for each item the
+   destination does not have yet, and the text of the record. If
+   anything here throws, these locals are destroyed and the
+   warehouses were never touched.
+3. **Record**, the one step that cannot be undone. If the audit store
+   is down, nothing has changed, so throwing is correct (T3).
+4. **Commit** with steps that **cannot throw**. `merge` moves the
+   prepared nodes into the destination's map without allocating, and
+   the counts change with plain arithmetic on entries that are known
+   to exist.
+
+Two assumptions hold this together, and the `AuditSink` comment
+states them:
+
+- **`record` is itself all or nothing.** It writes the whole entry or
+  throws having written nothing. A remote store that can time out
+  **after** accepting a write breaks this: `send` would leave the stock
+  unchanged while a record exists. The usual fix is to give each
+  transfer an id, so the record can be retried safely and checked
+  afterwards; see [Idempotency, retries, and duplicate
+  handling](/advanced/idempotency-and-retries/).
+- **`record` does not change the warehouses.** It runs code the
+  warehouse does not control, between the checks and the commit. If it
+  changed either warehouse, the checks from step 1 would be stale, and
+  `commit` could subtract from an entry that is gone, which is
+  undefined behavior.
+
+`commit` is `noexcept`, and that is a claim with consequences: if any
+step inside it threw, the program would stop with `std::terminate`
+instead of leaving half a transfer. It is true here because every
+operation in it can only throw if comparing two `std::string` keys
+throws, which it does not.
+
+<Walkthrough title="send, traced with real values">
+
+The demo's last transfer, "send, nothing fails", starts with North at
+10 bolts and 4 nuts and South at 1 bolt and no nut entry at all. It
+asks for `{"bolt", 3}, {"nut", 4}`.
+
+| Step | What happens                                                                                     | North          | South                 |
+| ---- | ------------------------------------------------------------------------------------------------ | -------------- | --------------------- |
+| 1    | `wanted` becomes bolt 3, nut 4. North has 10 bolts (at least 3) and 4 nuts (at least 4). South's counts plus these, 1 + 3 and 0 + 4, fit in an `int`. | bolt 10, nut 4 | bolt 1                |
+| 2    | South has a bolt entry but no nut entry, so `new_items` gets one node: nut 0. `entry` becomes `"North -> South: 3 bolt 4 nut"`. | bolt 10, nut 4 | bolt 1                |
+| 3    | `audit.record(entry)` writes the record.                                                         | bolt 10, nut 4 | bolt 1                |
+| 4a   | `merge` moves the nut 0 node into South's map; `new_items` is now empty.                         | bolt 10, nut 4 | bolt 1, nut 0         |
+| 4b   | The loop subtracts and adds: bolt 10 to 7 and 1 to 4, then nut 4 to 0 and 0 to 4.                | bolt 7, nut 0  | bolt 4, nut 4         |
+
+The last row is the output's last two lines. North keeps a nut entry
+with a count of 0: `commit` only changes counts, it does not erase
+entries.
+
+**If it fails instead.** Wherever steps 1 to 3 throw, the only objects
+that changed are the locals `wanted`, `new_items`, and `entry`. The
+exception leaves `send`, those locals are destroyed, and both columns
+stay as in the first row: that is the strong guarantee. In the demo's
+"not enough nuts" run, step 1 throws at nut 5 (North has 4), before
+the bolts are touched. In the "audit fails" run, step 3 throws, and the
+prepared nut node is simply freed with `new_items`.
+
+</Walkthrough>
+
+### The ordering rule
+
+The general rule behind both strong versions:
+
+> Do everything that can fail **before** the first change that cannot
+> be undone. After it, do only things that cannot fail.
+
+It explains why the audit is step 3, not step 4. Recording last, after
+the commit, would mean an unavailable store left the stock moved and
+unrecorded: the line-by-line result. Recording first, before the
+checks, would mean a failed check left a record of a transfer that
+never happened.
+
+It also explains why an operation can have **at most one** step that
+both can fail and cannot be undone. Steps that cannot be undone but
+also cannot fail, such as `commit` itself, may follow freely. With two
+that can fail, say an audit record and a message to a
+shipping system, one of them must come second, and if it fails the
+first has already happened. No ordering fixes that. The usual designs
+are:
+
+- Make one of them **undoable**, for example by recording a
+  "cancelled" entry if the second fails. That is a **compensating
+  action**, and the state is only eventually consistent. The
+  compensation can fail too, so it must be stored and retried until it
+  succeeds, not tried once.
+- Make one of them **local and transactional** and send the other
+  later from it. That is the outbox on [Transaction and persistence
+  boundaries](/architecture/transaction-boundaries/).
+
+### Undoing instead of preparing
+
+A third way to the strong guarantee is to **make a change, and undo it
+if a later step throws**. [Ownership graphs and lifetime
+design](/advanced/ownership-graphs/) does this when adding a
+paragraph: it adds an index entry, then, if the next step throws,
+erases it in a `catch` block and rethrows.
+
+This works when each undo **cannot fail itself**, such as an `erase`
+or a `pop_back`. With several steps the `catch` blocks nest and are
+easy to get wrong; a **scope guard** runs the undo from a destructor
+unless the operation is marked complete.
+
+<Callout kind="advanced" title="A scope guard for rollback">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// A scope guard: runs an undo action when it is destroyed, unless
+// commit() was called first. Undo is the type of that action, usually a
+// lambda, so the template accepts any callable.
+template <typename Undo>
+class Rollback {
+public:
+    // Keeps the action; std::move takes it over instead of copying it.
+    explicit Rollback(Undo undo) : undo_(std::move(undo)) {}
+    // Not copyable: two guards would run the same undo twice.
+    Rollback(const Rollback&) = delete;
+    Rollback& operator=(const Rollback&) = delete;
+    // A destructor runs both when the scope ends normally and while an
+    // exception is leaving it, so the undo happens on every failure path
+    // with no catch block. Destructors are noexcept, so an undo that
+    // threw would end the program.
+    ~Rollback() { if (!done_) undo_(); }   // undo_ must not throw
+    // Called once every step has worked: the destructor then does nothing.
+    void commit() noexcept { done_ = true; }
+private:
+    Undo undo_;
+    bool done_ = false;
+};
+
+// Using it, in four steps: (1) add the index entry and keep its position
+// (emplace returns a pair; .first is the position); (2) arm a guard that
+// erases that entry, its Undo type deduced from the lambda; (3) the step
+// that may throw: if it does, the guard's destructor erases the entry;
+// (4) everything worked, so commit and keep the entry. This assumes
+// the id is new: if emplace found it already there (.second is false),
+// nothing was added, and the guard must not be armed, or it would erase
+// an entry that was there before.
+
+// const auto entry = index_.emplace(id, raw).first;
+// Rollback undo([&]() noexcept { index_.erase(entry); });
+// owner.paragraphs_.push_back(std::move(paragraph));
+// undo.commit();
+```
+
+The C++20 standard library has no scope guard. The Library
+Fundamentals technical specification, which is not part of the
+standard, has `scope_exit`, which runs its function unless `release()`
+is called, like `Rollback` above, and `scope_fail`, which runs it only
+when the scope is left by an exception. Several libraries offer
+similar types, and writing the small class above is common.
+
+</Callout>
+
+Preparing is usually clearer than undoing when the changes can be
+built on the side, as here. Undoing is clearer when the change must be
+made in place to find out whether the next step works.
+
+## Where `noexcept` belongs
+
+`noexcept` is a promise that no exception leaves the function. If one
+tries, the program ends. So the promise must hold **for every input,
+including when memory runs out**. In the example:
+
+| Function                    | `noexcept`? | Why                                                                                   |
+| --------------------------- | ----------- | ------------------------------------------------------------------------------------- |
+| `swap`                      | yes         | it exchanges the pointers inside the members; nothing allocates                     |
+| move constructor            | yes, here   | it is defaulted, so it is `noexcept` exactly when moving a `std::string` and a `std::map` is; see below |
+| `operator=(Warehouse)`      | yes         | the copy is made before the call; the body only swaps                               |
+| `commit`                    | yes         | merge, find, and arithmetic on checked values; the strong guarantee depends on it  |
+| `count`, `total`, `name`    | yes         | they read and cannot fail                                                             |
+| copy constructor            | no          | it allocates                                                                          |
+| `receive`, `send`           | no          | they allocate, check, and call the audit store                                        |
+
+The move constructor is the subtle one. It takes over the members'
+pointers, but the standard does not require `std::map`'s move
+constructor to be `noexcept`: libstdc++ and libc++ make it so, and
+some other standard libraries allocate in it. So the class does not
+write `noexcept` on it; it leaves it defaulted, and the tests check
+at compile time that, with the library in use, it is `noexcept`:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="tests/test_transfer.cpp"
+  region="noexcept-checks"
+/>
+
+These matter outside this class too. A `std::vector<Warehouse>` that
+grows moves its elements only if the move constructor is `noexcept`;
+otherwise it copies them, to keep its own strong guarantee, as [Copy
+and move semantics](/cpp/copy-and-move/) showed.
+
+Two mistakes are common. Writing `noexcept` on a function that can
+allocate turns an out-of-memory error, which a caller might handle,
+into an immediate end of the program. And leaving it off a move
+constructor or swap that cannot throw makes containers copy instead
+of move, and stops other code from building strong operations on top.
+
+## Running it
+
+`main` makes the same failures happen to each version and prints what
+is left:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="advanced/exception-safety/inventory-transfer" />
+
+Reading the output:
+
+- **Not enough nuts.** Line by line moves the 3 bolts and then
+  throws: North has 7 and South 4, with no record. `send` throws in
+  its check step, and nothing has moved.
+- **Audit fails.** Line by line has moved everything and cannot
+  record it, which breaks T3. `send_by_copy` and `send` throw from the
+  audit with both warehouses as they were.
+- **Nothing fails.** One record, every line moved, and South gains a
+  `nut` entry it did not have before, from the prepared node.
+
+## Testing every failure point
+
+Tests with a failing audit store and a short count check the failures
+you can cause on purpose:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="tests/test_transfer.cpp"
+  region="strong-tests"
+/>
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="tests/test_transfer.cpp"
+  region="basic-tests"
+/>
+
+Memory allocation is harder: it almost never fails in a test. The
+example's second test program **replaces the global `operator new`**
+with one that can be told to fail on a chosen call:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="tests/failing_allocation.cpp"
+  region="failing-new"
+/>
+
+Then a loop runs the transfer once per allocation: make the first
+allocation fail, then the second, and so on, until a run gets through
+with no failure. After each failure it compares both warehouses with
+copies taken before:
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="tests/test_failing_allocation.cpp"
+  region="every-failure"
+/>
+
+<CodeFromExample
+  example="advanced/exception-safety/inventory-transfer"
+  file="tests/test_failing_allocation.cpp"
+  region="fault-tests"
+/>
+
+- For `send` and `send_by_copy`, **every** failure point leaves both
+  warehouses unchanged and nothing recorded. That is the strong
+  guarantee, checked at each allocation the call really makes, with
+  this standard library.
+- For `send_line_by_line`, every failure keeps the total (basic), and
+  at least one failure leaves a change behind (not strong).
+- The loop does not hard-code how many allocations there are. That
+  number depends on the standard library and the build, so a test
+  that expected an exact count would break for reasons that have
+  nothing to do with the design.
+
+<Walkthrough title="fail_each_allocation, run by run">
+
+Each pass of the loop is one complete run of the transfer, with its
+own fresh warehouses, built **before** the failure is armed so that
+setting up never fails.
+
+1. **Arm.** `fault::fail_after(n)` lets the next `n` allocations
+   succeed and makes the one after fail. On run 0 the very first
+   allocation inside the call fails; on run 1 the second; and so on.
+2. **Run.** The call `(north.*send)(south, lines, audit)` runs
+   whichever version was passed in. If the chosen allocation is
+   reached, `operator new` throws `std::bad_alloc`, and the `catch`
+   sets `failed`.
+3. **Disarm.** `fault::stop()` turns failures off, so the checks
+   that follow can allocate freely.
+4. **Judge.** If the call threw, the run is one more failure point.
+   It counts as unchanged only if both warehouses equal the copies
+   taken before and the audit holds no entry. The loop also notes
+   whether the total stock is still 15.
+5. **Stop.** When `n` reaches the number of allocations the call
+   makes, no failure is reached and the call succeeds. The loop checks
+   that no failure was reached and caught inside the call, and that
+   South now has its 2 nuts, and returns.
+
+So if a call makes, say, eight allocations, runs 0 to 7 each fail a
+different one, and run 8 succeeds. The real number depends on the
+standard library, which is why the loop finds it rather than being
+told. The three tests then compare the counts: for a strong version,
+`unchanged` must equal `failure_points`; for the line-by-line version,
+some failure must have left a change.
+
+</Walkthrough>
+
+The limits of this test:
+
+- It replaces only the single-object, non-aligned **`operator new`**.
+  The standard's own array and `nothrow` forms call that one, so they
+  are counted too; the aligned forms are not, and this code does not
+  use them. The audit's failure
+  is tested separately; a failing comparison or copy of a user type
+  would need its own test double.
+- The replacement counter is a plain global, so it only works in a
+  **single-threaded** test program, and it is kept in its own program
+  so that it cannot affect other tests.
+- It runs one input. A different transfer may allocate in other
+  places; the guarantee comes from the code's structure, and the test
+  checks that structure on one path.
+
+## The class at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-exception-outline"
+  caption="Warehouse and its collaborator; members summarized"
+  code={`class inv::Warehouse // invariant: every count is at least zero
++ Warehouse& operator=(Warehouse other) noexcept; // copy-and-swap
++ friend void swap(Warehouse& a, Warehouse& b) noexcept;
++ int count(const Sku& sku) const noexcept;
++ void receive(const Sku& sku, int quantity); // strong
++ void send_line_by_line(Warehouse& to, lines, AuditSink& audit); // basic
++ void send_by_copy(Warehouse& to, lines, AuditSink& audit); // strong
++ void send(Warehouse& to, lines, AuditSink& audit); // strong
+- void commit(Warehouse& to, wanted, new_items) noexcept;
+- std::string name_;
+- std::map<Sku, int> stock_;
+interface inv::AuditSink // may throw; cannot be undone
++ virtual void record(const std::string& entry) = 0;
+class inv::Line // a struct
++ Sku sku;
++ int quantity;`}
+/>
+
+## Choosing a guarantee
+
+- **Every function: basic.** No leaks, no broken invariants. RAII,
+  checking before changing, and changing the safe side first, as the
+  line-by-line version does, usually get there.
+- **Strong when the requirements say all or nothing**, or when a
+  caller cannot sensibly continue from a partly changed state: a
+  transfer, a configuration reload, an undo, an edit the user can
+  cancel. Do not make everything strong; it costs copies or
+  preparation, and many operations, such as appending to a log, are
+  fine with basic.
+- **Nothrow for the building blocks**: destructors, swap, moves,
+  commit steps, and simple reads. Other code builds its strong
+  guarantees out of these.
+- **Document it.** Write the guarantee in the header next to the
+  function, as the example does. A caller cannot see it from the
+  signature.
+
+## Common mistakes
+
+- **Changing first, checking later.** Every check belongs before the
+  first change.
+- **Forgetting allocation.** "This cannot fail" is rarely true of code
+  that adds to a container or builds a string.
+- **Calling the irreversible step last.** It belongs just before a
+  commit that cannot fail.
+- **Two steps that can fail and cannot be undone, hoping both work.**
+  Design a compensation or an outbox instead.
+- **`noexcept` on a function that allocates**, or missing on a move or
+  swap that cannot throw.
+- **Catching and ignoring.** `catch (...) {}` turns a failure into a
+  silent wrong result. Undo and rethrow, or report it.
+- **Throwing from a destructor.** Destructors are `noexcept` by
+  default; a throw ends the program, and during another exception it
+  always does.
+
+## When the requirements change
+
+- **"Also notify the shipping system."** That is a second step that
+  cannot be undone. Record the transfer and an outgoing message
+  together, then send the message later, with retries; see the outbox
+  on [Transaction and persistence
+  boundaries](/architecture/transaction-boundaries/) and
+  [Idempotency, retries, and duplicate handling](/advanced/idempotency-and-retries/).
+- **"Warehouses live in different databases."** No C++ ordering gives
+  the strong guarantee across two stores. Use a transaction in one
+  store and a message to the other, or a sequence of steps with
+  compensations. A two-phase commit between the stores exists, but it
+  needs both stores to support it and is rarely the right choice.
+- **"Several threads send at once."** The strong guarantee does not
+  stop another thread from reading during `commit`. The transfer
+  needs a lock on both warehouses, taken in a fixed order to avoid
+  deadlock, covered on the planned page on deadlocks and lock
+  ordering.
+- **"Partial transfers are allowed, and the result says which lines
+  moved."** Then basic is the requirement, not a defect. Return the
+  lines that moved, and record what actually happened.
+
+## Exercise
+
+<Exercise title="Upgrade to the strong guarantee" level={3}>
+
+A delivery adds several lines to one warehouse at once. This version
+is written with `receive`, which has the strong guarantee for one line:
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// Adds every line to this warehouse. receive(sku, quantity) adds one
+// line, with the strong guarantee for that one line; the loop calls it
+// once per line, in order.
+void Warehouse::receive_all(const std::vector<Line>& lines) {
+    for (const Line& line : lines) receive(line.sku, line.quantity);
+}
+```
+
+1. Which guarantee does `receive_all` give? Describe an input for which
+   a failure leaves the warehouse changed.
+2. Rewrite it to give the **strong** guarantee **without** copying the
+   whole warehouse. Say which steps can throw and which cannot.
+3. A colleague suggests `try { … } catch (...) { /* subtract the lines
+   already added */ throw; }`. When does that work, and why is the
+   prepared version simpler here?
+
+<Fragment slot="answer">
+
+1. **Basic.** Each line is all or nothing, but the loop is not. With
+   lines `{"bolt", 5}, {"nut", 0}`, the bolts are added and then the
+   second line throws `std::invalid_argument`. With `{"bolt", 5}` for a
+   new item followed by a line whose count would overflow, the same
+   happens with `std::overflow_error`. Running out of memory while
+   adding a new item in a later line leaves the earlier lines added.
+
+2. Check, prepare, then commit, the same shape as `send`. This was
+   compiled as a member of a copy of the example's `Warehouse` with
+   GCC 11.4 and Clang 14, and run with a short check under
+   AddressSanitizer:
+
+   ```cpp
+   // Strong guarantee: check, prepare, commit, the same shape as send.
+   void Warehouse::receive_all(const std::vector<Line>& lines) {
+       // Check. The total per item goes in a local map, so two lines of
+       // the same item are checked together.
+       std::map<Sku, int> wanted;   // check: may throw, changes nothing
+       for (const Line& line : lines) {
+           check_line(line);  // a quantity must be positive
+           int& sum = wanted[line.sku];  // starts at 0 for a new item
+           sum = add_checked(sum, line.quantity);
+       }
+       // Would any count overflow? The result is not needed, only the
+       // check.
+       for (const auto& [sku, quantity] : wanted) add_checked(count(sku), quantity);
+
+       // Prepare. Make, on the side, an entry of 0 for each item this
+       // warehouse lacks: these are the only allocations the commit needs.
+       std::map<Sku, int> new_items;   // prepare: may throw, changes nothing
+       for (const auto& [sku, quantity] : wanted) {
+           if (!stock_.contains(sku)) new_items.emplace(sku, 0);
+       }
+
+       // Commit. merge relinks the prepared nodes without allocating; then
+       // every item is present, and each addition was checked above.
+       stock_.merge(new_items);   // commit: nothing below can throw
+       for (const auto& [sku, quantity] : wanted) stock_.find(sku)->second += quantity;
+   }
+   ```
+
+   The checks, the two local maps, and their allocations can throw;
+   all of them happen before `stock_` changes. `merge`, `find`, and
+   the additions cannot throw, the additions because they were checked
+   for overflow. There is no step that cannot be undone, so no audit
+   ordering is needed.
+
+3. Undoing works if every undo **cannot fail** and the code knows
+   exactly what was done. Subtracting a count cannot fail, but the
+   undo must also **erase** entries that were created for new items,
+   or it leaves zero-count entries that were not there before. To know
+   what to undo, it must keep a list of the lines and new entries
+   already added, and building that list can itself allocate and
+   throw. The prepared version has
+   nothing to undo, because nothing the caller can see changes until
+   the commit.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- The **basic** guarantee keeps invariants after a failure; the
+  **strong** guarantee keeps the whole state; the **nothrow** guarantee
+  means the operation cannot fail. Every function needs basic.
+- Find **every step that can throw**, including allocation, before
+  choosing an order.
+- **Copy-and-swap** turns basic into strong, at the cost of a copy,
+  using a `noexcept` swap. Taking `operator=`'s argument by value
+  gives a strong copy assignment the same way.
+- **Prepare, record, commit**: do everything that can fail on objects
+  nobody can see, then the one step that cannot be undone, then only
+  steps that cannot fail.
+- An operation can have at most **one** step that both can fail and
+  cannot be undone. More need compensation or an outbox.
+- `noexcept` is a promise that ends the program if broken. It belongs
+  on destructors, swaps, moves, commit steps, and reads, and not on
+  anything that allocates.
+- **Fault injection**, such as making each allocation fail in turn,
+  tests failure paths that would otherwise never run.
+
+## Related pages
+
+<RelatedPages />

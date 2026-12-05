@@ -1,0 +1,1036 @@
+---
+title: 'Testing concurrent code and its limits'
+description: How to test code that other threads share, so the tests give the same result on every run. Makes a bounded queue testable with a stand-in condition variable and a count of waiting threads, then tests it three ways, scripted in one thread, with real threads that wait for a state, and under stress, and shows what each way and ThreadSanitizer catch and miss on two real bugs.
+pageId: TST-04
+section: testing
+difficulty: advanced
+prerequisites: [ADV-05, ADV-06, ADV-07, ADV-08]
+concepts:
+  [
+    deterministic test,
+    interleaving,
+    scripted condition variable,
+    spurious wakeup,
+    waiting for a state,
+    stress test,
+    ThreadSanitizer,
+    flaky test,
+  ]
+related: [CS-10, CS-11, ADV-05, ADV-08, TST-02, TST-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from common practice in testing concurrent code and this site's own test harness, in our own words; no text is reproduced. The log shipper and the exercise are invented for teaching. The example (examples/testing/concurrency/bounded-queue-tests) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer and ThreadSanitizer. The demo output is the example's recorded expected output, which the build compares with the real output. The failures, hangs, and ThreadSanitizer report shown were produced on this machine by scratch copies of the queue that are not part of the example; paths in them are shortened, long stack frames are cut, and the ThreadSanitizer report also leaves out the process id, module offsets, and build id; cut lines are marked with an ellipsis. The scripted failures were the same with GCC and Clang on every run. The cause of the stress test's hang was found by a scratch copy of the stress test with a watchdog thread that printed the queue's state after five seconds. Timings are from this machine and only show orders of size. The exercise's starting code and its answer were compiled with both compilers and run, and the answer was also run under ThreadSanitizer. Relacy and CDSChecker are named from general knowledge and were not used. An independent review led to corrections in the account of the stress test against the waiting bug (most runs print failed stop counts for earlier rounds before the hang, which a later set of runs confirmed), the claims about what scripted tests cover (one waiter, so notify_one and notify_all look the same; a scratch copy of close using notify_one passed the scripted and thread tests and hung the stress test in every run), the data race definition, the causes of races TSan misses, the commands for running the tests, a third exercise test that checks the real wait's lower bound, and the stand-in condition variable, which now takes the lock back however its wait ends; the reviewer reproduced the scripted failures, the TSan report, and the timings.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why tests of concurrent code are hard to trust: the order in which
+  threads run changes from run to run, and most orders are never tried.
+- Two design choices that make a shared class testable: a **seam for
+  waiting**, so a test can decide what other threads do while one
+  waits, and a **report of who is waiting**, so a test can wait for a
+  state instead of for time.
+- How to write **scripted tests** that play out one interleaving of
+  threads, the same way on every run, in a single thread.
+- How to write tests with real threads that are not
+  <GlossaryTerm id="flaky-test">flaky</GlossaryTerm>, and why their
+  checks belong on the test's own thread.
+- What a <GlossaryTerm id="stress-test">stress test</GlossaryTerm>
+  finds, and why, when it finds something, it often says little about
+  where.
+- What ThreadSanitizer finds, and what it cannot.
+- Why a passing test run, of any kind, does not prove concurrent code
+  correct, and what else to lean on.
+
+<Callout kind="prerequisite">
+
+This page builds on the advanced concurrency pages:
+[thread safety](/advanced/thread-safety/) for mutexes, condition
+variables, and the two kinds of race;
+[deadlocks](/advanced/deadlocks/);
+[cancellation and shutdown](/advanced/async-cancellation-shutdown/)
+for `std::jthread` and stop tokens; and
+[backpressure](/advanced/backpressure/) for bounded queues. It also
+uses the idea of a seam from
+[test doubles and seams](/testing/test-doubles-and-seams/).
+
+</Callout>
+
+## The problem: a queue between threads
+
+A service writes log lines from several threads. Sending each line
+over the network as it is written would make every writer wait for
+the network, so the writers put lines into a queue, and one
+**shipper** thread takes them off and sends them in batches. The queue
+has room for a fixed number of lines; when it is full, a writer waits.
+That wait is the backpressure the backpressure page describes: a slow
+network slows the writers down instead of filling memory.
+
+The queue's requirements:
+
+- **Q1.** `push` waits while the queue is full.
+- **Q2.** `pop` waits while the queue is empty.
+- **Q3.** `close` wakes every waiting thread. After it, `push` refuses
+  its item and returns `false`; `pop` still returns the items already
+  queued, then `std::nullopt`.
+- **Q4.** No item is lost or delivered twice, and the items from one
+  producer come out in the order that producer pushed them.
+
+The last requirement is the one that matters most to the people
+reading the logs, and it is the hardest to test, because it is about
+every possible order in which the threads might run.
+
+The queue's interface, with the two additions this page is about:
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="bounded_queue.hpp" region="queue" />
+
+And its two operations. Each waits in a loop on its own condition
+variable, as the backpressure page explains, and notifies after
+letting go of the lock:
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="bounded_queue.hpp" region="push-pop" />
+
+<Walkthrough title="push and pop, step by step">
+
+Both functions have the same four parts. Here is `push`; `pop` is the
+mirror image, with "empty" for "full" and `not_empty_` for `not_full_`.
+
+1. **Take the lock.** `std::unique_lock lock(mutex_)` locks the mutex.
+   From here until the inner block's closing brace, no other thread can
+   read or change `items_` or `closed_`, except while the wait in step 2
+   has let go of the lock.
+2. **Wait, only if there is a reason to.** If the queue is open and
+   full, the producer is counted by a `Waiting` guard and calls
+   `not_full_.wait(lock, ready)`. That call lets go of the lock while it
+   sleeps, which is what lets a consumer get in and take an item, and
+   it has the lock again whenever it checks `ready` or returns. It
+   returns only once the queue is closed or has room. A wakeup that
+   finds neither, because another producer filled the slot first or
+   nobody notified at all, just waits again. When the `if` block ends,
+   the guard is destroyed and the count goes back down, still under the
+   lock.
+3. **Decide, still holding the lock.** A closed queue refuses the item
+   and returns `false`; `lock` is released as the function returns.
+   Otherwise the item is moved into the back of the deque.
+4. **Release, then notify.** The inner block ends, so `lock` is
+   destroyed and the mutex is free. Only then does `notify_one` wake one
+   consumer that may be waiting, which can take the lock at once.
+
+`pop` makes one choice differently in step 3: it checks for an item
+before it looks at `closed_`. A closed queue that still holds items
+hands them out, and only a closed **and** empty queue gives
+`std::nullopt`, which is requirement Q3.
+
+**Where the item lives.** `push` receives its own copy of the item (or
+the caller's, moved in), moves it into the deque, and the deque owns it
+while it is queued. `pop` moves it from the front of the deque into the
+local `std::optional`, removes the moved-from element, and returns the
+optional to the caller. The `static_assert` at the top of the class
+refuses item types whose move could throw, so this last step cannot
+fail after the item has left the queue.
+
+</Walkthrough>
+
+The demo has three writer threads push 100 lines each through a queue
+with room for 8, while a shipper thread pops them. It prints only a
+summary, so its output is the same however the threads ran:
+
+<ExampleOutput example="testing/concurrency/bounded-queue-tests" />
+
+## Why concurrent tests are hard to trust
+
+A test of single-threaded code runs the same instructions in the same
+order every time. A test with threads does not. Each run, the
+operating system decides when each thread runs and for how long, and
+those decisions depend on the load on the machine, the number of
+cores, and timing nobody controls. Each possible order is an
+**interleaving**. Three problems follow:
+
+- **A bug may live in a rare interleaving.** If a consumer can fail
+  only when another consumer takes an item in the few microseconds
+  between a notify and the moment the first consumer wakes, a test
+  may run thousands of times without that happening, or make it
+  happen often, but never on demand, at a chosen point.
+- **A test that waits for time is slow, and still not sure.** The
+  [thread safety](/advanced/thread-safety/) and
+  [backpressure](/advanced/backpressure/) pages each have a test that
+  sleeps so that another thread is "probably" waiting by the time it
+  goes on. Both pages say it plainly: the sleep makes that likely, not
+  certain. Make the sleep longer and the test gets slower; make it
+  shorter and it more often tests something other than what it says.
+- **A failure may not repeat.** A test that fails once in a hundred
+  runs is a flaky test. People learn to rerun it, and then a real bug
+  that fails once in a hundred runs is rerun too.
+
+The way out is not cleverer sleeping. It is to change the design so
+that a test can decide, or at least see, what the threads are doing.
+
+## Design for determinism
+
+The queue has two features that exist mainly for its tests. Both are
+cheap, and both are worth asking about before adding them to your own
+code.
+
+**The condition variable is a template parameter.** `BoundedQueue<T>`
+uses `std::condition_variable`, so production code is unchanged:
+`BoundedQueue<std::string> queue(8)` is how the demo builds one. A test
+can name a different type, `BoundedQueue<int, ScriptedCondVar>`, whose
+`wait` does not block at all, and instead runs steps the test wrote,
+as if other threads ran them while this one waited. This is a
+**seam**, in the sense of the test doubles page: a place where a test
+can put something else, here chosen at compile time. The constructor
+passes any extra arguments on to both condition variables, which is
+how the scripted one gets its script; `std::condition_variable` takes
+none, so ordinary code passes none.
+
+**The queue counts the threads waiting in it.** `stats()` reports how
+many producers are blocked in `push` and how many consumers in `pop`.
+A test with real threads can wait until a producer is counted as
+waiting, and then know, rather than hope, that it is blocked. The
+count is kept by a small private RAII class, `Waiting`, which adds one
+when it is created and takes one away when it is destroyed, so a wait
+that ends by an exception is still uncounted.
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="bounded_queue.hpp" region="stats" />
+
+`stats()` takes the lock, like every other member that reads the
+queue's state. Later on this page, a copy of the queue that skips the
+lock here shows what that costs.
+
+<Callout kind="trade-off" title="Is a seam in production code worth it?">
+
+The template parameter costs little at run time, since the compiler
+sees the real type, but it is not free in other ways. (It does not
+force the queue into a header; as a template on its item type, it
+lives there already.) `BoundedQueue<int>` and
+`BoundedQueue<int, ScriptedCondVar>` are different types, so a test
+cannot hand a scripted queue to code written for the real one; the
+scripted tests here test the queue alone. And the queue now has a
+documented requirement on its condition variable, `wait(lock, ready)`,
+`notify_one()`, and `notify_all()`, that someone has to keep true.
+
+The waiting counts cost one increment and one decrement per wait,
+under a lock that is already held. They are not only for tests: a service that reports
+"3 writers blocked on the log queue" on a monitoring page is telling
+its operators the network is too slow, which is exactly what a bounded
+queue is for.
+
+For a class this small and this central, both pay for themselves. For
+code that only uses a queue, the better seam is usually higher up: test
+it with a queue it owns and controls, and leave the waiting to the
+queue's own tests.
+
+</Callout>
+
+## Scripted tests: one interleaving per test
+
+Here is the stand-in condition variable. Its `wait` lets go of the lock,
+as a real wait does, and then runs the next steps of a `Script`, in
+order, in the same thread, until a step notifies it. Then it takes the
+lock back and returns. If the script runs out while it is still waiting,
+nothing will ever wake it, which with real threads would be a hang; here
+it throws `BlockedForever` instead, so the test fails, or checks for it.
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="tests/scripted_cond_var.hpp" region="scripted" />
+
+<Walkthrough title="ScriptedCondVar::wait">
+
+The queue calls `wait(lock, ready)`, which loops: while `ready()` is
+false, it calls the one-argument `wait(lock)`. One call of that inner
+`wait` does this, all in the test's own thread:
+
+1. **Refuse a nested wait.** If the script is already marked as
+   waiting, a step has called something that waits, which this
+   stand-in cannot play out, so it throws `std::logic_error`.
+2. **Forget old notifies.** `notified_ = false`. A notify made before
+   the wait started is lost, as it would be with a real condition
+   variable.
+3. **Let go of the lock** and mark the script as waiting. Now steps
+   can call the queue, which takes the same lock.
+4. **Arrange to take the lock back.** The `Relock` guard's destructor
+   relocks and clears the waiting mark. It runs however `wait` ends:
+   by returning, or by an exception from a step or from
+   `BlockedForever`.
+5. **Run steps until a notify.** Each turn of the loop takes the next
+   step off the front of the script. If there is none, nothing will
+   ever wake this thread, so it throws `BlockedForever`. An empty step
+   is a spurious wakeup: leave the loop without a notify. Otherwise run
+   the step. If the step called `notify_one` or `notify_all` on **this**
+   condition variable, `notified_` is now true and the loop ends.
+6. **Return with the lock held** (the `Relock` destructor), and the
+   outer loop checks `ready()` again.
+
+Because `notified_` is checked only between steps, a single step can
+notify and then undo the reason for the notify before the waiter looks.
+That is how the next tests put another thread's action between a
+notify and the moment the waiter has the lock again.
+
+</Walkthrough>
+
+Each step stands for something another thread does. A step runs while
+the waiting thread has let go of the lock, so a step can call the
+queue's members, which take the lock themselves. The script also
+offers a **spurious wakeup**, a return from `wait` that nobody asked
+for, which the standard allows a real condition variable to do at any
+time. A real one rarely does, so a real test almost never sees it;
+a script can produce one on demand.
+
+The first tests check Q1 and Q2: that a thread waits when it should,
+and wakes when it should.
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="tests/test_scripted.cpp" region="blocking-tests" />
+
+- **A consumer on an empty queue waits.** With nothing in the script,
+  `pop` throws `BlockedForever`: it waited, and nothing came. The
+  waiting count is back to 0 afterwards, because `Waiting` was
+  destroyed as the exception left `pop`.
+- **A push wakes it.** The script's one step pushes 1, which notifies
+  the consumer, and `pop` returns 1. `script.finished()` checks that
+  every step ran, so a test cannot pass by accident without the
+  interleaving it describes.
+- **A full queue makes a producer wait** until a step takes an item.
+  The third push, `push(3)`, then has nobody left to make room, and throws.
+
+The checks inside steps run on the test's thread, like the rest of a
+scripted test, so they are safe; that will matter when real threads
+appear.
+
+The next tests are the reason for scripting. Each plays out an
+interleaving that a test with real threads may or may not produce,
+and never at a chosen point on every run:
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="tests/test_scripted.cpp" region="interleaving-tests" />
+
+<Walkthrough title="Trace: an item taken by another consumer">
+
+The test `a_consumer_that_loses_the_item_to_another_waits_again`, with
+room for 2 items and two steps in the script. "The consumer" is the
+`pop` that the test calls at the end; everything happens in one thread.
+
+| #   | What runs                                                   | `items_` after | What the consumer's `pop` does                                                  |
+| --- | ----------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------- |
+| 1   | `pop()`: locks; the queue is open and empty                 | empty          | counted as waiting (1); `ready()` is false, so it waits and lets go of the lock |
+| 2   | step 1: `push(1)`                                           | `1`            | `not_empty_` is notified; the step has not finished, so it keeps waiting       |
+| 3   | step 1, continued: `pop()` by another consumer returns 1    | empty          | still waiting; the other `pop` found an item, so it did not wait                |
+| 4   | step 1 ends                                                 | empty          | it was notified: takes the lock back; `ready()` is false, so it waits again     |
+| 5   | step 2: `push(2)`                                           | `2`            | notified again                                                                  |
+| 6   | step 2 ends                                                 | `2`            | takes the lock back; `ready()` is true; no longer counted (0)                   |
+| 7   | `pop()` continues                                           | empty          | moves out 2, unlocks, notifies `not_full_`, returns 2                           |
+
+Row 4 is the point of the test: woken, the consumer found the queue
+empty and open, and waited again instead of returning. A `pop` that
+waited once, without the loop, would have returned `std::nullopt` at
+row 4, and the check `queue.pop() == 2` would fail.
+
+</Walkthrough>
+
+- **An item taken by another consumer.** While the consumer waits, a
+  producer pushes 1 and notifies; before the consumer wakes, a second
+  consumer, one that was not waiting, takes the 1. The woken consumer
+  finds the queue empty again and must go back to waiting, until a
+  second push. With real threads, the window for this is the time
+  between a notify and the moment the woken thread gets the lock. The
+  push and the other consumer's pop share one step because the
+  stand-in acts on a notify only when a step ends: that is the only way
+  to put something between the notify and the relock.
+- **A spurious wakeup.** The consumer wakes with nothing in the queue,
+  and must not treat that as an item, or as the queue being closed.
+- **Close wakes a waiting consumer and a waiting producer** (Q3). The
+  producer's item is refused, and what was queued before the close
+  can still be popped.
+
+These tests finish in a few milliseconds and are the same on every
+run. They do not need a timeout, a sleep, or luck.
+
+### What a scripted test catches
+
+To see what these tests are worth, a scratch copy of the queue, not
+part of the example, made one plausible change to `pop`: it waits
+once, without a loop. It compiled without warnings with both
+compilers:
+
+<Callout kind="flawed-example" title="Flawed: a wait without a loop">
+
+Compiled as a scratch copy of `bounded_queue.hpp`, with GCC 11.4 and
+Clang 14, and tested with the example's tests.
+
+```cpp
+// FLAWED (do not copy): the changed part of pop().
+if (!closed_ && items_.empty()) {
+    const Waiting waiting(waiting_consumers_);
+    // The one-argument wait returns after any wakeup: a notify for an item
+    // that another consumer has already taken, or a spurious wakeup with no
+    // notify at all. Nothing checks the queue again before going on.
+    not_empty_.wait(lock);  // waits once: no check after waking
+}
+// Where it goes wrong: after such a wakeup the queue can be empty and still
+// open, and this line then tells the consumer the queue is finished.
+if (items_.empty()) {
+    return std::nullopt;  // meant for "closed, and every item has been taken"
+}
+```
+
+</Callout>
+
+It looks reasonable: the consumer waits until something happens, and
+then looks at the queue. But "something happened" is not "there is an
+item". The scripted tests, with either compiler, on every run (path
+shortened):
+
+```text
+test_scripted.cpp:76: check failed: queue.pop() == 2
+test_scripted.cpp:85: check failed: queue.pop() == 3
+8 test(s), 2 failure(s)
+```
+
+Line 76 is the item taken by another consumer, and line 85 the
+spurious wakeup. In both, `pop` woke to an empty queue that was not
+closed and returned `std::nullopt`, which tells a consumer the queue
+is finished. The failures name the interleaving, and rerunning the
+test gives the same failure under a debugger. The other six tests,
+which never wake a consumer to an empty queue that is still open,
+still passed.
+
+<Callout kind="warning" title="A script tests only the interleavings someone wrote">
+
+Scripting replaces luck with choice, and choice is only as good as the
+person choosing. These tests found the bug because someone thought to
+script a stolen item and a spurious wakeup. They also model only one
+waiting thread at a time; two threads blocked at once, such as two
+producers on a full queue, cannot be scripted with this stand-in. For
+the same reason, `notify_one` and `notify_all` do the same thing in it:
+both wake the one waiter. A bug in which waiter wakes, or how many, is
+invisible to these tests.
+
+The approach fits the queue because every member holds the one mutex
+while it reads or changes the state. Another thread can then get
+between the steps of an operation only where that operation waits, so
+the waits are the moments worth scripting; the script covers the ones
+someone wrote, with one waiter. Code that shares state without a lock,
+through atomics, has interleavings at every load and store, and a
+script cannot reach them.
+
+</Callout>
+
+## Real threads, waiting for a state
+
+Scripted tests use a stand-in, so they cannot show that the queue
+works with `std::condition_variable` and real threads. A few tests
+must use both. The rule for those is: **wait for a state, never for an
+amount of time.**
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="tests/eventually.hpp" region="eventually" />
+
+`eventually` checks a condition over and over until it is true, giving
+up after a limit. The limit is not a guess about how long things take;
+it only matters when something is wrong, so it is generous. A test
+that uses it goes on as soon as the state is reached, which is usually
+at once, and if a bug means the state is never reached, the test fails
+with a message instead of hanging until the test runner kills it.
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="tests/test_threads.cpp" region="thread-tests" />
+
+- **A producer blocks while the queue is full.** The test fills the
+  queue, starts a producer, and waits until the queue counts one
+  waiting producer. That count is not a hint: the producer is counted
+  only inside `push`, and the test can read the count only when the
+  producer has let go of the lock, which, inside `push`, it does only
+  while it waits. So when the test sees 1, the producer is blocked,
+  and `returned` must still be false. Then one `pop` makes room, and
+  after the join the producer has returned and its item is queued.
+- **Close wakes a consumer blocked on an empty queue.** The same idea:
+  wait until it is counted as waiting, close, join, check.
+
+Compare this with the sleeping tests on the earlier pages. Those were
+not wrong, and they say what they cannot promise; but here the test
+knows the thread is blocked, so it tests the wakeup every time, and it
+does not wait a moment longer than it must. Both tests together take
+a few hundredths of a second, under ThreadSanitizer too.
+
+Two more details make these tests safe:
+
+- **Checks run on the test's own thread.** This site's harness is not
+  thread-safe: two threads failing a check at once could corrupt its
+  count of failures. So the threads only do work and record results,
+  and the checks happen on the test's thread. `returned` is a
+  `std::atomic<bool>` because the test reads it while the producer may
+  still be running. `received` is a plain `std::optional<int>` because
+  it is read only after `join`, and a join makes everything the thread
+  wrote visible to the thread that joined it.
+- **Threads are `std::jthread`s.** If the test leaves early, because
+  something in it throws, the `jthread`'s destructor still joins, so
+  the harness reports the exception instead of the program ending in
+  `std::terminate`, as it would with a joinable `std::thread`. A thread that will never
+  finish, as with a bug that leaves it blocked, is the case that is
+  left: then the destructor waits forever, and the test runner's
+  timeout, 120 seconds in this site's build, is what ends it.
+
+## Stress tests: many threads, many interleavings
+
+Scripted and state-waiting tests check the interleavings someone
+thought of. A stress test looks for the ones nobody did: many threads,
+doing many operations, with checks of what must be true however they
+were interleaved.
+
+<CodeFromExample example="testing/concurrency/bounded-queue-tests" file="tests/test_stress.cpp" region="stress" />
+
+<Walkthrough title="One round of the stress test, thread by thread">
+
+`run_round` uses eight threads: the test's own thread, three consumers,
+and four producers.
+
+1. **The test's thread sets up.** A queue with room for 4, one empty
+   list per consumer, the two atomics, and a latch that counts down
+   from 7. All of them are declared before any thread starts, so they
+   outlive every thread.
+2. **It starts the three consumers**, then the four producers. Each
+   new thread first calls `start.arrive_and_wait()`, counting the latch
+   down by one and blocking until it reaches 0. The seventh thread to
+   arrive releases all seven together.
+3. **Each producer**, numbered 0 to 3, pushes 500 numbers, from `p * 500`
+   to `p * 500 + 499`: producer 2 pushes 1000 to 1499. With room for
+   only 4 items, producers block in `push` often.
+4. **Each consumer** pops until `pop` returns `std::nullopt`, appending
+   each number to its own list. No two threads write the same list.
+5. **The test's thread waits for the producers.** The inner block ends,
+   and each producer's `jthread` destructor joins it. Now every one of
+   the 2000 numbers has been pushed.
+6. **It closes the queue.** First `closing = true`, then `close()`.
+   The consumers drain whatever is left and then see `std::nullopt`.
+   One that saw `std::nullopt` while `closing` was still false would
+   count itself in `stopped_early`.
+7. **It waits for the consumers.** The outer block ends and their
+   `jthread`s join. Only now are the lists read, in the test's thread.
+
+The checks then use only facts that hold for every interleaving. Say
+one consumer's list begins `500, 0, 501, 1, 1500`. That is in order:
+for producer 1 it is `500, 501`, for producer 0 it is `0, 1`, and
+`1500` is the first from producer 3. A list with `501` before `500`
+would not be. And sorting every list together must give exactly
+`0, 1, 2, ..., 1999`: a lost number leaves a gap, and a repeated one
+shifts everything after it.
+
+</Walkthrough>
+
+Its choices, each for a reason:
+
+- **The queue is small**, room for four items, so producers and
+  consumers block often; most bugs in a blocking queue are in the
+  blocking.
+- **A `std::latch` starts every thread at once.** Without it, the first
+  threads started might finish before the last ones begin, and the
+  test would mostly test one thread at a time.
+- **It checks what of Q4 can be observed**: every item arrives
+  exactly once, and each consumer saw each producer's items in
+  increasing order. With three consumers, the order across consumers
+  cannot be seen, so that part of Q4 is not checked. It
+  also checks that no consumer was told "closed" before `close` was
+  called.
+- **It repeats**, 20 rounds, because each round produces different
+  interleavings.
+- **It is fast enough for every build**, about a third of a second on
+  this machine, half a second under ThreadSanitizer. A stress test
+  that takes minutes belongs in a separate, longer run, like the slow
+  property tests on the
+  [property-based testing page](/testing/property-and-table-tests/).
+
+Against the scratch queue with the waiting bug, it did find something,
+but not in a helpful form. Built with GCC and run 30 times, each with a
+10-second limit, the stress test **hung in all 30 runs**; the correct
+queue passed all 30. In a later set of 10 runs, 6 first printed
+failures of the check that no consumer stops early, from one to eight
+of them, for rounds that finished, and then hung; the other 4 hung
+with nothing printed. Each failure looked like this:
+
+```text
+  actual:   2
+  expected: 0
+test_stress.cpp:134: check failed: result.stopped_early == 0
+```
+
+(This site's harness prints the two values first, then the line that
+failed.) The test runner reports a timeout, with any such lines in
+its output. A scratch copy of the stress test with a watchdog thread,
+which printed the queue's state after five seconds, showed what
+happened at the hang. In each of 6 runs, the round that hung had all
+three consumers stopped early, a full queue, and three producers
+waiting; in 5 of them, earlier rounds had already finished with two
+consumers stopped early. The end of one run:
+
+```text
+...
+round 1: a consumer stopped early
+round 1: a consumer stopped early
+round 1: a consumer stopped early
+after 5 s, round 1: size 4, waiting producers 3, waiting consumers 0
+```
+
+Each consumer had woken to an empty queue, taken `std::nullopt` to
+mean "closed", and stopped. While at least one consumer was left, the
+round finished and the check failed; once all three had stopped, the
+producers waited forever for room, and the round never reached
+`close`, or its checks. Built with Clang and ThreadSanitizer, which
+runs the threads more slowly, the pattern was the same: four rounds
+finished with two consumers stopped early, and then a round hung.
+
+That is typical of stress tests. They find real bugs, and they are
+worth having, but the same bug can show up as a hang, a wrong count,
+or nothing at all, depending on the machine and the build. When a
+stress test fails, the next step is to work out the interleaving and
+write a scripted test for it, which then fails the same way every time.
+
+## ThreadSanitizer: what it finds and what it misses
+
+ThreadSanitizer (TSan) watches a running program's memory accesses and
+synchronization, and reports a
+<GlossaryTerm id="data-race">data race</GlossaryTerm>: two threads
+touching the same memory, at least one writing and at least one not
+atomic, with nothing ordering the two. It was silent on the waiting bug above, and that is correct:
+every access there was under the mutex. The bug was a wrong decision,
+a <GlossaryTerm id="race-condition">race condition</GlossaryTerm> in
+the logic, not a data race, and TSan does not know what the queue is
+supposed to do.
+
+For a bug it does find, a second scratch copy of the queue left the
+lock out of `stats()`, with the comment "Only reads three numbers, so
+no lock." That is a data race, since the waiting counts are written by
+other threads under the lock while `stats()` reads them without it,
+and so it is undefined behaviour. Built with GCC without sanitizers,
+the thread tests **passed in 100 runs out of 100**: on this machine
+the reads happen to give sensible numbers. Built with Clang and TSan,
+the same tests reported two data races, the first like this (paths
+shortened, and most stack frames cut):
+
+```text
+WARNING: ThreadSanitizer: data race
+  Read of size 8 at 0x7ffe1d8ed128 by main thread:
+    #0 shipping::BoundedQueue<int, std::condition_variable>::stats() const bounded_queue.hpp:194:28
+    #1 a_producer_blocks_while_the_queue_is_full()::$_2::operator()() const test_threads.cpp:42:5
+    ...
+  Previous write of size 8 at 0x7ffe1d8ed128 by thread T1 (mutexes: write M0):
+    #0 shipping::BoundedQueue<int, std::condition_variable>::Waiting::Waiting(unsigned long&) bounded_queue.hpp:86:73
+    #1 shipping::BoundedQueue<int, std::condition_variable>::push(int) bounded_queue.hpp:122:27
+    #2 a_producer_blocks_while_the_queue_is_full()::$_0::operator()() const test_threads.cpp:37:33
+    ...
+SUMMARY: ThreadSanitizer: data race bounded_queue.hpp:194:28 in shipping::BoundedQueue<int, std::condition_variable>::stats() const
+```
+
+The report names both sides: the read in `stats()`, from the test's
+`eventually` check, and the write in `Waiting`'s constructor, inside
+`push`, on the producer's thread, which held mutex `M0`. The program's
+own checks all passed, `2 test(s), 0 failure(s)`, but TSan made the
+process exit with status 66, so the test runner counts it as a
+failure.
+
+"It gave sensible numbers" is not a defence. Because a data race is
+undefined behaviour, the compiler may assume no other thread changes
+the counts while `stats()` runs, and a different compiler, optimization
+level, or platform is free to make the result wrong. The fix is the one line
+the example has: take the lock.
+
+The experiments side by side. The third row is a later one, suggested
+in review: `close` calling `notify_one` instead of `notify_all`, so
+only one of the threads waiting is told the queue closed:
+
+| Bug                              | Scripted tests                 | Thread tests            | Stress test                         | TSan                              |
+| -------------------------------- | ------------------------------ | ----------------------- | ----------------------------------- | --------------------------------- |
+| `pop` waits once, without a loop | Fail on every run, at the line | Pass, 30 of 30 runs     | Often a wrong count of stops in early rounds, then always a hang | Nothing reported: no data race    |
+| `stats()` reads without the lock | Pass                           | Pass, 100 of 100 runs   | Pass: it never calls `stats()`      | Two data races, in the thread tests |
+| `close` notifies one waiter, not all | Pass                       | Pass                    | Hang, 5 of 5 runs                   | Nothing reported: no data race    |
+
+No single column catches all three. That is the practical case for using
+more than one kind of test on concurrent code.
+
+<Callout kind="warning" title="TSan sees only what happens in the run">
+
+TSan reports races in the accesses that the run actually made. A race
+in code that a test never reached can go unreported, and so can one
+whose two accesses happened to be ordered in that run by some
+unrelated synchronization, such as a lock both threads took for
+another reason, or were so far apart that TSan's limited history of
+accesses had forgotten the first. Running every
+concurrency test under TSan, in the normal build, is cheap insurance;
+a clean TSan run is still evidence, not proof. TSan also slows a
+program down several times and uses much more memory, and it cannot be
+combined with AddressSanitizer in one build, which is why this site
+has a separate `tsan` preset.
+
+</Callout>
+
+## Why passing tests do not prove correctness
+
+Every test on this page passed with the correct queue, many times, and
+under TSan. That is good evidence. It is not proof, for reasons that
+apply to any test of concurrent code:
+
+- **Only some interleavings ran.** The number of possible orders grows
+  very fast with the number of threads and steps. A stress test
+  samples a tiny fraction of them, and the same few, the ones this
+  machine's scheduler tends to produce, over and over.
+- **The machine hides some bugs.** x86 processors, like the one these
+  tests ran on, keep most memory operations in program order. Code
+  that uses atomics with too weak an ordering can pass every test on
+  x86 and fail on an ARM processor, which reorders more. The queue
+  here uses only a mutex and condition variables, which give the same
+  guarantees everywhere, which is one reason to prefer them.
+- **Tests check what someone wrote down.** A requirement nobody turned
+  into a check, such as fairness between producers, is not tested by
+  any number of runs.
+
+So the main evidence for concurrent code is still the argument for
+why it is right, and tests check the argument. For this queue the
+argument is short. Every read and write of the state is under one
+mutex, so each operation sees the state as a whole. Each wait is in a
+loop that rechecks its condition, so a thread goes on only when the
+condition holds. Every change that could let a waiting thread go on
+notifies: `push` notifies consumers, `pop` notifies producers, and
+`close` notifies everyone. A design that keeps the argument this short
+is easier to test, and easier to trust when the tests pass.
+
+<Callout kind="advanced" title="Tools that try interleavings on purpose">
+
+Some tools go further than running threads and hoping. Systematic
+concurrency testers take over scheduling, and run a test again and
+again, choosing a different order of threads each time, so that a
+failing order can be found and replayed. Model checkers for C++
+atomics, such as Relacy and CDSChecker, explore the orders the C++
+memory model allows, including the ones a given processor never
+produces. They are named here from general knowledge and were not
+used for this page. They are most worth their setup for small,
+lock-free pieces of code where an argument is hard to make and easy
+to get wrong.
+
+</Callout>
+
+## Running them
+
+The example labels its tests by kind. From the `examples` directory,
+after the presets have been configured and built:
+
+```sh
+ctest --preset gcc-debug -L unit          # the scripted tests, among others
+ctest --preset gcc-debug -L concurrency   # tests with real threads, including the stress test
+ctest --preset gcc-debug -L stress        # only the stress test
+ctest --preset tsan                       # every test labelled concurrency, under ThreadSanitizer
+```
+
+The last needs its own build first, `cmake --preset tsan` and then
+`cmake --build --preset tsan`.
+
+The `tsan` test preset runs the tests labelled `concurrency`; the
+tests with real threads from the advanced concurrency pages have the
+same label. On this machine, the six of them take about a second and
+a half under TSan in all, so there is no reason to skip them.
+
+## When this approach fits, and when it does not
+
+Scripted tests fit when shared state is guarded by one mutex and the
+interesting moments are the waits: queues, pools, latches, rate
+limiters. They are the cheapest way to pin down how a class behaves in
+the interleavings that matter, and they are as fast and repeatable as
+any unit test.
+
+They fit less well when:
+
+- **The code is lock-free**, with atomics. Interleavings happen at
+  every load and store; the tools in the callout above are a better
+  match, together with a careful argument.
+- **The class waits on something other than a condition variable**,
+  such as a socket or a timer. The seam then belongs at that wait: a
+  clock or a connection the test controls, as on the test doubles
+  page.
+- **The waits are private details that change often.** A script
+  describes exactly where a thread waits, so it is tied to the design.
+  For a class whose waiting is still being reworked, a few
+  state-waiting tests and a stress test may be the better first step.
+
+Tests with real threads are always needed, at least a few, because
+only they test the real condition variable. Stress tests are worth
+having for any shared class, as long as their failures are followed up
+with a scripted test.
+
+## Common mistakes
+
+- **Sleeping to make an interleaving "certain".** A sleep makes it
+  likely. Wait for a state the code reports, or script the
+  interleaving.
+- **Checking from another thread.** Unless the test harness says it is
+  thread-safe, record results in the threads and check them on the
+  test's thread, after a join or through an atomic.
+- **No limit on a wait.** A test that waits for a state with no limit
+  turns a bug into a hang. `eventually` gives up; the build's timeout
+  is the last line of defence.
+- **A stress test with weak checks.** Many threads and no check of
+  "each item exactly once" is a test that passes as long as nothing
+  crashes.
+- **Treating a stress failure as noise.** A failure that happened once
+  is a real interleaving that will happen again in production. Find
+  it, and script it.
+- **Trusting a clean TSan run as proof.** It found no data race in
+  what ran. It says nothing about logic, or about code that did not
+  run.
+- **Leaving out the lock "because it is only a read".** That is a data
+  race, so undefined behaviour, even when every test passes.
+
+## When the requirements change
+
+- **"When the queue is full, drop the oldest line instead of
+  waiting."** That is the drop-oldest policy from the backpressure
+  page. `push` never waits, so the scripted tests of a waiting
+  producer go, and new ones check which item was dropped. The stress
+  test's "exactly once" check becomes "every item is delivered once
+  or counted as dropped", which needs the queue to count what it
+  drops. The checks follow the requirements, not the code.
+- **"A consumer should give up after a second with nothing to take."**
+  `pop` gains a time limit and uses `wait_for`. The stand-in condition
+  variable then needs a `wait_for` too, and a script step that means
+  "the time ran out", so that the test, not the clock, decides when
+  the time is up. That is the clock seam from the test doubles page,
+  arriving at the condition variable.
+- **"Several shippers, one per destination."** More consumers changes
+  nothing in the scripted tests, but the stress test should use the
+  new numbers, and Q4's "in order" becomes "in order per consumer",
+  which is what the test already checks.
+
+## Exercise
+
+<Exercise title="Make a concurrent test deterministic" level={3}>
+
+A service sends a heartbeat, "beat 1", "beat 2", and so on, once per
+period, from its own thread. This is the code and its test, as compiled
+for this exercise; the test passes:
+
+```cpp
+// Sends "beat 1", "beat 2", ... once per period, on its own thread, until
+// it is destroyed.
+class Heartbeat {
+public:
+    // send: what to do with each beat, such as writing it to the network.
+    // The jthread starts last and runs run() on its own thread. A jthread
+    // passes its stop token as the first argument to a function that takes
+    // one; its destructor requests a stop and then joins.
+    Heartbeat(std::function<void(std::string)> send, std::chrono::milliseconds period)
+        : send_(std::move(send)), period_(period), thread_([this](std::stop_token stop) { run(stop); }) {}
+
+private:
+    // Runs on the heartbeat's thread. `for (int n = 1;; ++n)` has no
+    // condition, so it loops until the return below.
+    void run(std::stop_token stop) {
+        for (int n = 1;; ++n) {
+            // Wait one period, then check whether the owner asked to stop.
+            std::this_thread::sleep_for(period_);
+            if (stop.stop_requested()) return;
+            send_("beat " + std::to_string(n));
+        }
+    }
+
+    std::function<void(std::string)> send_;
+    std::chrono::milliseconds period_;
+    std::jthread thread_;  // last: stopped and joined before the members it uses go
+};
+
+// Starts a heartbeat with a 100 ms period, lets 350 ms pass, destroys it,
+// and expects exactly three beats. 100ms and 350ms are std::chrono
+// literals: durations written with their unit.
+LLD_TEST(three_beats_in_350_milliseconds) {
+    std::vector<std::string> sent;  // read only after the heartbeat's thread is joined
+    {
+        // The lambda is the send function: it stores each beat in `sent`.
+        Heartbeat heartbeat([&](std::string beat) { sent.push_back(std::move(beat)); }, 100ms);
+        std::this_thread::sleep_for(350ms);
+    }  // the heartbeat is destroyed here: its thread is stopped and joined
+    const std::vector<std::string> expected{"beat 1", "beat 2", "beat 3"};
+    LLD_CHECK(sent == expected);
+}
+```
+
+1. The test passed every time it was run on this machine. What is
+   wrong with it anyway? Give at least two problems.
+2. The test hides a problem in `Heartbeat` itself. What is it? (Think
+   about a period of an hour.)
+3. Change the design so that the loop's behaviour can be tested in one
+   thread, with no time passing, and so that the problem from part 2
+   is fixed. Then write the tests.
+
+<Fragment slot="answer">
+
+1. Problems with the test:
+   - **It depends on timing.** It expects beats at 100, 200, and 300
+     ms, and the end of the test at 350 ms, so a pause of about 50 ms
+     in the wrong place, on a busy build machine, under a sanitizer,
+     or in a debugger, changes the number of beats. It passed every
+     time on this machine, even sharing one core with eight busy
+     loops, but that says how this machine behaves, not that the test
+     is sound.
+   - **It is slow.** It took about 400 ms on this machine: 350 ms of
+     sleep, then, as part 2 explains, up to one more period in the
+     destructor. A test suite of such tests takes minutes.
+   - **It tests the clock as much as the code.** The interesting
+     behaviour, a numbered beat after each period, has nothing to do
+     with real time.
+
+2. **Destroying a `Heartbeat` can take a whole period.** `sleep_for`
+   does not notice a stop request, so the `jthread`'s destructor asks
+   the thread to stop and then waits for it to finish its sleep. With
+   a 100 ms period, the test does not notice. With a period of an hour,
+   shutting the service down takes up to an hour.
+
+3. Separate the loop from the waiting, and make the wait a seam. The
+   real wait uses `std::condition_variable_any`, whose `wait_for` can
+   take a stop token and returns early when a stop is requested. This
+   was compiled with both compilers and run, and also run under
+   ThreadSanitizer, which reported nothing:
+
+   ```cpp
+   // The loop, with the waiting as a seam: wait(stop) returns true after one
+   // period, or false once a stop has been requested.
+   // Wait is any callable that takes a stop token and returns bool: the real
+   // PeriodWait below, or a lambda in a test. The loop sends beat n after
+   // each period and ends as soon as wait returns false.
+   template <typename Wait>
+   void run_heartbeat(std::stop_token stop, Wait& wait,
+                      const std::function<void(std::string)>& send) {
+       for (int n = 1; wait(stop); ++n) {
+           send("beat " + std::to_string(n));
+       }
+   }
+
+   // The real wait: one period, cut short by a stop request.
+   class PeriodWait {
+   public:
+       explicit PeriodWait(std::chrono::milliseconds period) : period_(period) {}
+
+       // operator() makes a PeriodWait callable like a function: wait(stop).
+       bool operator()(std::stop_token stop) {
+           // condition_variable_any waits need a locked lock, even though
+           // there is no shared data here.
+           std::unique_lock lock(mutex_);
+           // Nothing notifies this condition variable; it is here so that a
+           // stop request can end the wait early.
+           // This wait_for returns when the period has passed or a stop is
+           // requested, whichever comes first. Its predicate is never true,
+           // so nothing else ends it; its result is ignored on purpose.
+           static_cast<void>(stopped_.wait_for(lock, stop, period_, [] { return false; }));
+           // true: a full period passed; false: the owner asked to stop.
+           return !stop.stop_requested();
+       }
+
+   private:
+       std::mutex mutex_;
+       std::condition_variable_any stopped_;
+       std::chrono::milliseconds period_;
+   };
+
+   class Heartbeat {
+   public:
+       Heartbeat(std::function<void(std::string)> send, std::chrono::milliseconds period)
+           : send_(std::move(send)),
+             wait_(period),
+             thread_([this](std::stop_token stop) { run_heartbeat(stop, wait_, send_); }) {}
+
+   private:
+       std::function<void(std::string)> send_;
+       PeriodWait wait_;
+       std::jthread thread_;  // last: stopped and joined before the members it uses go
+   };
+
+   // The loop's behaviour, in one thread: no time passes.
+   LLD_TEST(a_beat_follows_each_period_numbered_from_one) {
+       std::vector<std::string> sent;
+       int periods = 0;
+       // A fake wait: returns at once, true for the first three calls
+       // (periods 1, 2, 3) and false on the fourth, which ends the loop.
+       auto three_periods = [&periods](std::stop_token) { return ++periods <= 3; };
+       // A default-constructed stop_token can never be asked to stop; the
+       // fake wait ignores it anyway. No thread is started: the loop runs
+       // here, on the test's thread.
+       run_heartbeat(std::stop_token{}, three_periods,
+                     [&sent](std::string beat) { sent.push_back(std::move(beat)); });
+       const std::vector<std::string> expected{"beat 1", "beat 2", "beat 3"};
+       LLD_CHECK(sent == expected);
+   }
+
+   // The real wait ends early on a stop: with an hour's period, destroying the
+   // heartbeat at once must not take an hour, and nothing is sent.
+   LLD_TEST(destroying_a_heartbeat_stops_it_without_waiting_for_the_period) {
+       std::vector<std::string> sent;  // read only after the heartbeat's thread is joined
+       const auto started = std::chrono::steady_clock::now();
+       {
+           Heartbeat heartbeat([&sent](std::string beat) { sent.push_back(std::move(beat)); }, 1h);
+       }  // destroyed at once: the stop request must cut the hour's wait short
+       LLD_CHECK(std::chrono::steady_clock::now() - started < 10s);
+       LLD_CHECK(sent.empty());
+   }
+
+   // A lower bound on real time is safe to test: wait_for with a predicate
+   // that is never true cannot return before the period has passed.
+   LLD_TEST(a_real_period_lasts_at_least_the_period) {
+       PeriodWait wait(20ms);
+       // Called directly on this thread, with a token that is never stopped,
+       // so it must wait the full period and then return true.
+       const auto started = std::chrono::steady_clock::now();
+       LLD_CHECK(wait(std::stop_token{}));
+       LLD_CHECK(std::chrono::steady_clock::now() - started >= 20ms);
+   }
+   ```
+
+   The three tests together took about 20 milliseconds. The first is a plain
+   unit test of the loop: the fake wait says "a period passed" three
+   times, then "stopped". The second uses the real wait and a real
+   thread, but waits for nothing: it checks only that a stop ends the
+   wait at once, which was the bug. Its 10-second bound is not a
+   timing guess; it is there so that, if the bug comes back, the test
+   fails rather than taking an hour, or, if the wait never ends, the
+   build's timeout fails it. The third checks the real wait from the
+   other side: `PeriodWait` is this code, and a predicate that is
+   always true would make the heartbeat send beats in a busy loop
+   while the first two tests still passed. A scratch copy with that
+   mistake failed it. Its bound is safe because it is a lower one: the
+   wait cannot end early, but it can end late on a busy machine, so a
+   test that the period is not too long would be flaky.
+
+   The `jthread` is the last member, so it is destroyed first: its
+   destructor requests a stop and joins before `wait_` and `send_`,
+   which the thread uses, are destroyed.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Tests of concurrent code are hard to trust because the order of
+  threads changes from run to run. Sleeping to make an order likely is
+  slow and still not certain.
+- Design for testing: a seam where threads wait, so a test can script
+  what happens meanwhile, and a report of who is waiting, so a test
+  with real threads can wait for a state.
+- Scripted tests play out one interleaving each, in one thread, the
+  same way every run. They catch the bugs someone thought to script,
+  and name them precisely.
+- Tests with real threads wait for states, with a limit, keep their
+  checks on the test's thread, and use `std::jthread` so a failure
+  still joins.
+- Stress tests find interleavings nobody thought of, but report them
+  as hangs or odd counts. Follow up every stress failure with a
+  scripted test.
+- ThreadSanitizer finds data races in what ran, and nothing else. A
+  logic race passed it; an unlocked read that passed every ordinary
+  run failed it.
+- Passing tests are evidence, not proof. Keep the design simple
+  enough that the argument for its correctness is short.
+
+## Related pages
+
+<RelatedPages />

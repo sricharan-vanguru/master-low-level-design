@@ -1,0 +1,640 @@
+---
+title: Visitor
+description: How the Visitor pattern adds operations to a fixed set of classes without changing them, using double dispatch, and how the compiler then lists every operation that must change when a new class is added. Shown with a C++ expression tree in two forms, classic visitors and std::variant with std::visit, and with an honest account of the trade-off between new operations and new types.
+pageId: PAT-23
+section: patterns
+difficulty: advanced
+prerequisites: [PAT-08, CPP-13]
+concepts:
+  [
+    visitor pattern,
+    double dispatch,
+    std::variant,
+    std::visit,
+    expression problem,
+  ]
+related: [PAT-08, PAT-15, PAT-16, CPP-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Visitor is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The expression-tree example is original (examples/patterns/visitor/expression-tree), with a before-version, a classic form, and a std::variant form, all compiled, run, and tested, and checked against each other in the tests. The compiler errors described in the exercise answer were produced with GCC 11.4 on a scratch copy of the example in /tmp, not kept in the repo, with a Subtract node added to the node list but not to the operations. The count_nodes answer was compiled and run in a scratch program against the example's variant form with GCC 11.4 (with AddressSanitizer and UndefinedBehaviorSanitizer) and Clang 14, printing 6 for (x + 2) * -y, and refused by GCC without the explicit return types; a version using std::visit<std::size_t> without them also printed 6 on both compilers. The claim that Clang 14 needs the deduction guide for `overloaded` was checked by compiling a small program without it with Clang 14 (refused) and GCC 11.4 (accepted).
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Visitor pattern is for: adding **operations** to a set of
+  classes that rarely changes, without editing those classes each
+  time.
+- How **double dispatch** picks the right code from two types at once:
+  the kind of node, and the kind of operation.
+- The trade-off at its heart: new operations become easy, and new
+  kinds of node become harder, but the compiler tells you every place
+  that needs a change.
+- The modern C++ alternative, `std::variant` with `std::visit`, and
+  when to prefer it.
+
+<Callout kind="prerequisite">
+
+This page builds on [Composite](/patterns/composite/) (a tree of nodes
+behind one interface) and on
+[templates and polymorphism](/cpp/templates-and-polymorphism/) (virtual
+functions, overloading, and templates). It is the planned answer to a
+cost named on the Composite and [Interpreter](/patterns/interpreter/)
+pages: every operation on a tree is one more virtual function in every
+node class.
+
+</Callout>
+
+## The problem
+
+A calculator, a spreadsheet, or a pricing engine holds formulas as
+trees: numbers, variables, `+`, `*`, and unary minus. The kinds of node
+change rarely; what changes is what the program **does** with a tree.
+
+1. **FR-1** Evaluate a formula, given values for its variables.
+2. **FR-2** Show a formula as text, with explicit grouping.
+3. **FR-3** List the variables a formula uses, so that a form can ask
+   for their values.
+4. **FR-4** More operations will follow: simplifying, checking units,
+   turning a formula into code. Each should be written in one place,
+   without changing the node classes.
+5. **FR-5** When a new kind of node is added, **every** operation must
+   handle it, and forgetting one must not go unnoticed.
+
+## The straightforward solution
+
+The node classes are kept as plain data. Each operation is a free
+function, which asks the node which kind it is with `dynamic_cast`:
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="before.cpp" region="before-impl" />
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="main.cpp" region="before-usage" />
+
+The first line of the output, under [Check](#check), shows the problem:
+the formula `(x + 2) * -y` has two variables, and `variables` finds
+only `x`.
+
+- **This design does meet FR-4.** A new operation is one new function,
+  and the node classes do not change. That is worth keeping.
+- **It fails FR-5, silently.** `Negate` was added after `variables`
+  was written. `evaluate` was updated and `variables` was not, and
+  nothing said so: an unknown node falls through the `if` chain and is
+  treated like a number. The compiler cannot help, because nothing in
+  the code says which kinds of node exist.
+- **Each call tries the kinds in turn.** A `dynamic_cast` per kind, per
+  node visited. With five kinds that is cheap; it grows with the list.
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="test_visitor.cpp" region="before-tests" />
+
+The other obvious design, a virtual function per operation in every
+node class (as on the [Interpreter](/patterns/interpreter/) page),
+fails the other way: FR-5 is checked by the compiler, but every new
+operation changes every node class (FR-4).
+
+## The pattern
+
+<GlossaryTerm id="visitor-pattern">Visitor</GlossaryTerm> puts each
+operation on a set of classes into a class of its own, a **visitor**,
+with one function per kind of element. Each element has a single
+`accept` function, which calls the visitor's function for its own
+kind.
+
+Its participants:
+
+- The **visitor interface**: one `visit` function per kind of element.
+  Here, `Visitor`, with five.
+- **Concrete visitors**: one per operation. Here, `Evaluator`,
+  `Printer`, and `VariableCollector`.
+- The **element interface**: one function, `accept`, that takes any
+  visitor. Here, `Expr`.
+- **Concrete elements**: the node classes. Each implements `accept` by
+  calling `visitor.visit(*this)`.
+- The **object structure**: the tree, which the visitors walk.
+
+The list of kinds is written once, in the visitor interface. That list
+is what gives FR-5 its check: a visitor that does not handle every kind
+is an abstract class and cannot be created.
+
+<Diagram
+  id="visitor-expression-classes"
+  kind="uml-class"
+  caption="Nodes accept any Visitor; each operation is one Visitor class with a visit function per kind of node"
+  code={`classDiagram
+  class Visitor {
+    <<abstract>>
+    +visit(Number) void
+    +visit(Variable) void
+    +visit(Add) void
+    +visit(Multiply) void
+    +visit(Negate) void
+  }
+  class Evaluator
+  class Printer
+  class VariableCollector
+  class Expr {
+    <<abstract>>
+    +accept(visitor) void
+  }
+  class Number {
+    -double value_
+  }
+  class Variable {
+    -string name_
+  }
+  class Add {
+    -ExprPtr left_
+    -ExprPtr right_
+  }
+  class Multiply {
+    -ExprPtr left_
+    -ExprPtr right_
+  }
+  class Negate {
+    -ExprPtr operand_
+  }
+  Visitor <|-- Evaluator
+  Visitor <|-- Printer
+  Visitor <|-- VariableCollector
+  Expr <|-- Number
+  Expr <|-- Variable
+  Expr <|-- Add
+  Expr <|-- Multiply
+  Expr <|-- Negate
+  Expr ..> Visitor : accept calls visit`}
+>
+A class diagram in two halves. On one side, the abstract class Visitor
+has five functions, one visit for each kind of node: Number, Variable,
+Add, Multiply, and Negate. Three classes derive from it, one per
+operation: Evaluator, Printer, and VariableCollector. On the other
+side, the abstract class Expr has one function, accept, which takes a
+visitor. Five node classes derive from it: Number holds a value;
+Variable holds a name; Add and Multiply each hold a left and a right
+operand; and Negate holds one operand. A dashed arrow from Expr to
+Visitor shows that accept calls a visit function. Adding an operation
+adds one class on the Visitor side; adding a kind of node adds one
+class on the Expr side and one function to Visitor and to every class
+derived from it.
+</Diagram>
+
+## The classic C++ implementation
+
+### The two interfaces
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="classic.hpp" region="visitor" />
+
+- **The node classes are declared before `Visitor`**, but not defined,
+  so that `visit` can take them by reference. `Visitor` is the one
+  place that lists every kind of node.
+- **`visit` is overloaded on the node type.** All five functions have
+  the same name; the compiler picks one by the static type of the
+  argument.
+- **`accept` takes a non-`const` `Visitor&`** because visitors build
+  their results as they go; it is itself `const` because visiting does
+  not change the tree.
+- **`Visitor`'s copy operations are protected**, so `a = b`, with both declared as `Visitor&`, does not compile; it would copy only the `Visitor` part (slicing). Derived visitors can still be copied as themselves.
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="classic.hpp" region="nodes" />
+
+Each `accept` is the same one line, `visitor.visit(*this)`, and it
+cannot be moved into the base class. Inside `Number::accept`, the type
+of `*this` is `const Number&`, so the compiler picks
+`visit(const Number&)`. In a base-class function, `*this` would be a `const Expr&`, and there is no `visit(const Expr&)` to call.
+
+### Double dispatch
+
+A virtual call chooses code by **one** type: the object's. Visitor
+needs to choose by **two**: the kind of node and the kind of operation.
+It gets there with two calls, which is why the technique is called
+<GlossaryTerm id="double-dispatch">double dispatch</GlossaryTerm>:
+
+1. `node.accept(visitor)` is a virtual call on the **node**, so it
+   runs, say, `Multiply::accept`.
+2. Inside it, the type of `*this` is known **at compile time**, so overload resolution picks `visit(const Multiply&)`. That call is virtual on the **visitor**, so at run time it runs, say, `Printer::visit(const Multiply&)`.
+
+<Diagram
+  id="visitor-double-dispatch"
+  kind="sequence"
+  caption="Describing -y: two virtual calls pick Printer's code for Negate, then the same again for the child"
+  code={`sequenceDiagram
+  participant Client as describe()
+  participant N as Negate node
+  participant P as Printer
+  participant V as Variable node
+  Client->>N: accept(printer)
+  N->>P: visit(this Negate)
+  P->>P: append "-"
+  P->>V: accept(this printer)
+  V->>P: visit(this Variable)
+  P->>P: append "y"
+  P-->>V: return
+  V-->>P: return
+  P-->>N: return
+  N-->>Client: return
+  Client->>P: text() gives "-y"`}
+>
+A sequence diagram with four participants: the describe function, a
+Negate node, a Printer, and a Variable node. describe calls accept on
+the Negate node, passing the printer. The Negate node calls the
+printer's visit function for a Negate, passing itself. The printer
+appends a minus sign, then calls accept on the Negate's operand, the
+Variable node, passing itself. The Variable node calls the printer's
+visit function for a Variable. The printer appends "y". The calls
+return in reverse order, and describe then reads the printer's text,
+which is "-y".
+</Diagram>
+
+### The operations
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="classic.hpp" region="operations" />
+
+The public interface is three free functions. The visitors themselves
+are hidden in `classic.cpp`, in an unnamed namespace: callers do not
+need to know that this is a Visitor.
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="classic.cpp" region="evaluator" />
+
+<Walkthrough title="Evaluator, step by step">
+
+`evaluate` makes one `Evaluator` and calls `tree.accept(evaluator)`.
+From then on, the same evaluator travels down the tree: each `visit`
+that has children calls `of(child)`, which makes the child accept the
+evaluator and then reads `result_`. Take `(x + 2) * -y` with `x = 3` and
+`y = 4` (the values in `main.cpp`):
+
+| Step | Running                    | What it does                          | `result_` after |
+| ---- | -------------------------- | ------------------------------------- | --------------- |
+| 1    | `visit(const Multiply&)`   | needs `of(left)` and `of(right)`      | 0 (not set yet) |
+| 2    | `visit(const Add&)`, left  | needs `of(x)` and `of(2)`             | 0               |
+| 3    | `visit(const Variable&)`, `x` | `values_.at("x")`                     | 3               |
+| 4    | `visit(const Number&)` 2   | the number itself                     | 2               |
+| 5    | back in `Add`              | 3 + 2                                 | 5               |
+| 6    | `visit(const Negate&)`     | needs `of(y)`                         | 5               |
+| 7    | `visit(const Variable&)`, `y` | `values_.at("y")`                     | 4               |
+| 8    | back in `Negate`           | −4                                    | −4              |
+| 9    | back in `Multiply`         | 5 × −4                                | −20             |
+
+`evaluate` then returns `evaluator.result()`, which is −20.
+
+The table runs the left side first. C++ does not promise that order for
+`of(a) + of(b)`: the compiler may run the right side first. The answer is
+the same either way, because each `of` copies `result_` into its return
+value straight after its own visit, before the other call can overwrite
+it. If `y` had no value, step 7 would throw `std::out_of_range`, and the
+exception would pass up through every `visit` and out of `evaluate`.
+
+</Walkthrough>
+
+- **`visit` returns `void`**, because one interface serves every
+  operation, and they return different things (a number, a string, a
+  set). So each visitor keeps its result in a member, and the small
+  helper `of` turns "visit, then read the result" into an expression.
+  In `of(left) + of(right)`, the two calls may run in either order, and
+  each overwrites `result_`, but each returns its own copy first, so
+  the sum is right.
+- **`Evaluator` holds a reference to the values.** It is safe because
+  an `Evaluator` lives only inside `evaluate`, below, while the caller's
+  `Variables` exists.
+- **The visitor walks the children itself.** The nodes' `accept` does
+  not visit children. That lets each operation choose the order, as
+  `Printer` does (left, operator, right), or skip parts.
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="classic.cpp" region="collector" />
+
+`VariableCollector` handles `Negate` (FR-3), unlike the
+before-version. It did not get that by being written carefully: the program could not have compiled without it. A `VariableCollector` without `visit(const Negate&)` is abstract, so `variables` could not create one.
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="classic.cpp" region="operations-impl" />
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="visitor-classic-outline"
+  caption="The visitor interface, one node, and one operation"
+  code={`class Visitor // abstract: one visit per kind of node
++ virtual void visit(const Number& node) = 0;
++ virtual void visit(const Variable& node) = 0;
++ virtual void visit(const Add& node) = 0;
++ virtual void visit(const Multiply& node) = 0;
++ virtual void visit(const Negate& node) = 0;
++ virtual ~Visitor() = default;
+- Visitor(const Visitor&) = default; // protected, with operator=: no slicing
+class Expr // abstract; non-copyable; owned through ExprPtr
++ virtual void accept(Visitor& visitor) const = 0;
++ virtual ~Expr() = default;
+class Add final // Multiply has the same shape
+- ExprPtr left_;
+- ExprPtr right_;
++ Add(ExprPtr left, ExprPtr right); // throws std::invalid_argument if null
++ const Expr& left() const;
++ const Expr& right() const;
++ void accept(Visitor& visitor) const override; // visitor.visit(*this)
+class Evaluator final // one operation; in an unnamed namespace
+- const Variables& values_; // borrowed for one evaluate() call
+- double result_;
++ explicit Evaluator(const Variables& values);
++ double result() const;
++ void visit(const Add& node) override; // and one for each other kind`}
+/>
+
+The outline leaves out `Number`, `Variable`, `Negate`, the other two
+visitors, and the functions that build trees (`number`, `add`, and so
+on).
+
+## The std::variant form
+
+When the kinds of node are a fixed list, C++ can say so directly: a
+`std::variant` holds exactly one of a list of types. The nodes become
+plain structs, and there is no base class and no `accept`.
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="variant_form.hpp" region="variant-nodes" />
+
+- **A node cannot contain itself by value**, so `Add` still holds its children through `std::unique_ptr`, and `Node` is declared first so that `NodePtr` can name it. `Node` is a struct around the variant, not a `using` alias, because an alias cannot be declared before it is defined. The variant removes the class hierarchy,
+  not the ownership question.
+- **The list of kinds is in one place**, the variant's template
+  arguments, just as it was in `Visitor`.
+
+An operation is a call to `std::visit` with a callable that accepts
+every type in the variant. The usual way to write one is a set of
+lambdas, combined into one object:
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="variant_form.cpp" region="overloaded" />
+
+`overloaded` derives from every lambda type it is given, and `using
+Fs::operator()...` brings all their call operators into one overload
+set, so `std::visit` can pick the one for the type the variant holds.
+The second line, a deduction guide, lets you write `overloaded{...}`
+without naming the lambda types.
+
+<Callout kind="later-standard">
+
+C++20 can deduce an aggregate's template arguments without a guide, so
+GCC 11 accepts `overloaded{...}` with the second line removed. Clang 14,
+one of this site's compilers, does not yet: it refuses with "no viable
+constructor or deduction guide". Keep the guide while you support
+compilers like that.
+
+</Callout>
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="variant_form.cpp" region="variant-ops" />
+
+- **Each operation is one function**, with all its cases side by side,
+  instead of a class with five overrides.
+- **The functions can return a value**, so there is no `result_`
+  member to keep. All the lambdas in one `std::visit` must return the
+  same type.
+- **A missing case is a compile error** (FR-5), just as in the classic
+  form, but the message is much harder to read; see the exercise.
+
+### Which form?
+
+| Question                                | Classic visitor                                           | `std::variant` and `std::visit`                     |
+| --------------------------------------- | --------------------------------------------------------- | --------------------------------------------------- |
+| Where is the list of kinds?             | in `Visitor`, one `visit` each                            | in the `std::variant`'s template arguments          |
+| New operation                           | one new visitor class                                     | one new function                                    |
+| New kind of node                        | a class, a `visit` in `Visitor`, one override per visitor | a struct, a type in the variant, one lambda per operation |
+| Forgotten case                          | compile error, naming the visitor                         | compile error, deep in the standard library         |
+| Can code outside add kinds of node?     | no, without changing `Visitor`                            | no, without changing the variant                    |
+| Nodes need a common base class?         | yes                                                       | no; nodes can be plain structs                      |
+| Returning a value from an operation     | stored in the visitor, read afterwards                    | returned directly                                   |
+| Cost per node visited                   | two virtual calls                                         | one `std::visit`: a lookup on the stored index (a `switch` or a table of function pointers, depending on the library) |
+
+Prefer the **variant** when you control the whole list of kinds and
+the nodes are just data. Prefer the **classic** form when the elements
+are already a class hierarchy with behaviour of their own, or when the
+operations are large enough to want a class each, with their own state
+and helpers.
+
+## Check
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/visitor/expression-tree" />
+
+- **Both forms find both variables** (FR-3); the before-version found
+  only `x`.
+- **All three operations agree with each other and across forms**:
+  `((x + 2) * -y)` with x = 3 and y = 4 is (3 + 2) × −4 = −20 (FR-1,
+  FR-2).
+- **A variable without a value is refused.** `values.at` throws
+  `std::out_of_range`, and the last line shows it caught.
+
+<CodeFromExample example="patterns/visitor/expression-tree" file="test_visitor.cpp" region="tests" />
+
+`the_classic_and_variant_forms_agree` builds the same formula both ways
+and checks that every operation gives the same answer in both.
+
+## The trade-off
+
+Visitor does not make change free; it **chooses which change is
+cheap**:
+
+| Change                 | A virtual function per operation | Visitor (either form)                  | `dynamic_cast` chains              |
+| ---------------------- | -------------------------------- | -------------------------------------- | ---------------------------------- |
+| Add an operation       | every node class changes         | one new visitor or function            | one new function                   |
+| Add a kind of node     | one new class                    | every operation changes                | every function should change       |
+| A forgotten case | compile error (if the base function is pure virtual) | compile error | **nothing: a silent wrong answer** |
+
+Making both kinds of change easy at once, without editing existing code and with the compiler still checking every case, is a well-known hard problem, called the **expression problem**.
+Visitor is the right side of it when **the kinds are stable and the
+operations keep coming**: compilers, formula engines, document
+formats. If new kinds of node arrive as often as new operations, or
+from code you do not control (plugins), use virtual functions instead.
+
+## When to use it
+
+- The set of element classes is **stable**, and you expect to keep
+  adding **operations** over it.
+- The operations are **unrelated** to each other and to the elements'
+  main job (printing, checking, exporting), and you do not want each
+  to add a function to every element class.
+- You want the compiler to **check that every operation handles every
+  kind**.
+
+## When not to use it
+
+- **The kinds of element change often.** Every new kind changes every
+  visitor.
+- **There are only one or two operations.** A virtual function in each
+  class is simpler and easier to follow.
+- **Kinds are added by other people**, such as plugins. A visitor
+  interface has to list every kind, so code outside cannot add one.
+- **The operation needs the elements' private data.** A visitor sees
+  only the public interface. Making visitors friends, or adding getters
+  for them, gives away the encapsulation the classes had.
+
+## Costs
+
+- **Two calls per node**, `accept` and `visit`, and code that is harder
+  to follow in a debugger, since control bounces between the node and
+  the visitor.
+- **Every element needs a public interface for visitors**: here,
+  `left()`, `right()`, `value()`, and `name()`.
+- **The classic form has nowhere to put a return value**, so visitors
+  hold state, which makes them awkward to reuse, and unsafe to share
+  between threads while running.
+- **Circular dependencies in the classic form:** the visitor names
+  every node, and every node names the visitor. Forward declarations
+  handle it, but the two always change together.
+
+## Common misuse
+
+- **A default `visit` that does nothing.** A base visitor with empty
+  defaults, so that each visitor overrides only what it needs, is
+  convenient, and it throws away FR-5: a new kind of node is silently
+  skipped, exactly as in the before-version. The same goes for a
+  generic `[](const auto&) {}` lambda in a `std::visit` call. If you
+  want defaults, make each visitor say which kinds it ignores.
+- **A visitor for a hierarchy that keeps growing.** Then every kind
+  added is a change to every visitor; use virtual functions.
+- **Using Visitor to avoid one `dynamic_cast`.** If one function needs
+  to know about one kind of node, a single cast is simpler than a
+  pattern.
+- **Visiting while changing the tree.** A visitor that adds or removes
+  nodes while walking can destroy the node it is in. Build a new tree,
+  or collect the changes and apply them afterwards.
+
+## When the requirements change
+
+- **"Simplify formulas: `x * 1` becomes `x`."** One new visitor, or one
+  new function in the variant form, which builds and returns a new
+  tree. No node class changes.
+- **"Add division."** A new kind of node: one class, one `visit` in
+  `Visitor`, and one override in each of the three visitors, each found
+  by the compiler. See the exercise.
+- **"Plugins can add their own functions, like `sqrt`."** Kinds from
+  outside: a visitor cannot list them. Give the tree a general
+  `Call{name, arguments}` node, with the plugin's code looked up by
+  name, so the list of kinds stays fixed.
+
+## Exercise
+
+<Exercise title="Add a node type, and count the changes">
+
+Add `Subtract` (`a - b`) to the formula language, in both forms.
+
+1. List every change you must make in the classic form, and in the
+   variant form. Which ones will the compiler find for you if you
+   forget them?
+2. Now add an operation instead: `count_nodes`, which returns the
+   number of nodes in a tree. List the changes in each form again.
+3. In the before-version, what would adding `Subtract` take, and what
+   would the compiler say if you forgot `variables`?
+4. What would the compiler say about a missing case in each form?
+   Which message would you rather read?
+
+<Fragment slot="answer">
+
+**1.** In the **classic** form:
+
+1. Declare `class Subtract;` before `Visitor`.
+2. Add `virtual void visit(const Subtract& node) = 0;` to `Visitor`.
+3. Write `class Subtract final : public Expr`, with a constructor that refuses null operands, `left()`, `right()`, and `accept` (the usual one line).
+4. Add a builder, `subtract(left, right)`.
+5. Add `visit(const Subtract&)` to `Evaluator`, `Printer`, and
+   `VariableCollector`.
+
+The compiler finds every miss in step 5: once `Visitor` has the new
+pure virtual function, each visitor that lacks it is abstract, and
+`evaluate`, `describe`, and `variables` cannot create one. The scratch
+build with GCC 11.4 reported, for each, "cannot declare variable
+'evaluator' to be of abstract type" (and the same for `printer` and
+`collector`). Steps 1 to 4 are found as soon as you try to use
+`Subtract`.
+
+In the **variant** form:
+
+1. Write `struct Subtract { NodePtr left, right; };`.
+2. Add `Subtract` to the variant in `Node`.
+3. Add a builder, `subtract(left, right)`.
+4. Add a `Subtract` lambda to the `std::visit` call in `evaluate`,
+   `describe`, and `variables`.
+
+The compiler finds every miss in step 4: a `std::visit` call whose
+callable cannot accept a `Subtract` does not compile.
+
+**2.** Classic: one new visitor class (with five `visit` functions)
+and one function `count_nodes` that runs it. Variant: one function with
+one `std::visit` call and five lambdas. In neither form does any node
+change. A sketch of the variant form:
+
+```cpp
+// How many nodes the tree under n has, counting n itself.
+std::size_t count_nodes(const Node& n) {
+    return std::visit(
+        overloaded{
+            // A leaf is one node. `-> std::size_t` sets the return type,
+            // so it matches the other lambdas (see below).
+            [](const Number&) -> std::size_t { return 1; },
+            [](const Variable&) -> std::size_t { return 1; },
+            // A node with children: itself, plus the count of each child.
+            // 1 + a std::size_t is a std::size_t, so no `->` is needed here.
+            [](const Add& x) { return 1 + count_nodes(*x.left) + count_nodes(*x.right); },
+            [](const Multiply& x) { return 1 + count_nodes(*x.left) + count_nodes(*x.right); },
+            [](const Negate& x) { return 1 + count_nodes(*x.operand); },
+        },
+        n.kind);
+}
+```
+
+The `-> std::size_t` on the first two lambdas matters: `1` alone is an
+`int`, and every lambda in one `std::visit` must return the same type. Alternatively, name the result type once, as `std::visit<std::size_t>(…)` (C++20), which converts each lambda's result to it.
+
+**3.** The before-version needs a new class and a new `if` in each
+function. Forget one, and the compiler says nothing: that is what
+happened to `Negate` in `variables`.
+
+**4.** The classic form's message names the visitor that is missing a
+function: `cannot declare variable 'evaluator' to be of abstract type 'classic::{anonymous}::Evaluator'`. The variant form's message, in the same scratch build,
+began deep in the standard library: `no type named 'type' in 'struct std::invoke_result<…overloaded<…>…, const alt::Subtract&>'`, followed by more errors from inside `<variant>`. It does name
+`Subtract` and the function, but you have to look for them. Most
+people would rather read the first one; the variant form's advantages
+are elsewhere.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Composite:** the structure a visitor most often walks. Composite
+  gives the tree; Visitor adds operations over it without growing the
+  node classes. See [Composite](/patterns/composite/).
+- **Interpreter:** a tree whose nodes are a grammar's rules. Its
+  operations (evaluate, describe) can be visitors when there are many
+  of them. See [Interpreter](/patterns/interpreter/).
+- **Iterator:** decides the order of elements; a visitor decides what
+  to do with each one. They combine when a structure is walked in a
+  fixed order and each element is visited. See
+  [Iterator](/patterns/iterator/).
+
+## Summary
+
+- Visitor moves each operation on a stable set of classes into a class
+  of its own, with one `visit` function per kind of element.
+- Double dispatch picks the code from two types: `accept` is virtual on
+  the element, and `visit` is virtual on the visitor, called with the
+  element's exact type.
+- New operations become one class; new kinds of element change every
+  visitor, but the compiler finds each one.
+- In modern C++, a `std::variant` of plain structs with `std::visit`
+  gives the same trade-off with less code, when you own the whole list
+  of kinds.
+- Do not add default "do nothing" cases: they bring back the silent
+  misses that Visitor exists to prevent.
+
+## Related pages
+
+<RelatedPages />

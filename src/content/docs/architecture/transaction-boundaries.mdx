@@ -1,0 +1,1003 @@
+---
+title: Transaction and persistence boundaries
+description: Deciding which changes must be kept together and which part of a C++ program begins, commits, and rolls back. Covers failure atomicity and the strong guarantee, an RAII transaction over an in-memory store, one transaction per use case owned by the application, the one-aggregate-per-transaction guideline and when to break it, conflicts that rerun the whole use case, and an outbox with at-least-once delivery and an idempotent receiver instead of writing to two stores at once.
+pageId: ARC-14
+section: architecture
+difficulty: advanced
+prerequisites: [ARC-10]
+concepts:
+  [
+    transaction,
+    failure atomicity,
+    strong exception guarantee,
+    rollback,
+    optimistic concurrency,
+    outbox,
+    at-least-once delivery,
+    idempotency,
+  ]
+related: [ARC-10, ARC-09, ARC-12, CPP-06]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. "Outbox", "at-least-once delivery", "optimistic concurrency", and the basic, strong, and nothrow exception guarantees are common names in the field and are explained here in this site's own words; no text is reproduced. The guideline of changing one aggregate per transaction is a common domain-driven design heuristic, stated and questioned in our own words. The example is original (examples/architecture/enrollment/transactions), reuses the domain library of examples/architecture/enrollment/aggregate unchanged, and is compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The store is an in-memory stand-in for a database, single-threaded, and copies every table per transaction; statements about databases describe common behaviour in general and were not measured. The two-writes code is illustrative and was not compiled. The exercise's shop is invented; the answers are judgements, not measurements.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What **failure atomicity** means: a use case either happens
+  completely or leaves no trace, and how C++ code gets there by
+  changing a copy and committing with steps that cannot throw.
+- **Who begins, commits, and rolls back**: the application's use case,
+  not the domain, not the repositories, and not the caller.
+- The guideline of **one aggregate per transaction**, why it exists,
+  and when to break it on purpose.
+- What to do when two transactions overlap: **refuse the second
+  commit and rerun the whole use case**.
+- How to change **two stores** without a transaction spanning both:
+  an **outbox** in the first store, delivery **at least once**, and a
+  receiver that ignores a message it has already handled.
+
+<Callout kind="prerequisite">
+  This page continues [Repository and Unit of
+  Work](/architecture/repository-and-unit-of-work/), which keeps all of
+  one command's changes or none, and uses the `Course` and
+  `StudentLoad` aggregates from [DDD building
+  blocks](/architecture/ddd-building-blocks/), unchanged. It relies on
+  [RAII](/cpp/raii/) for the rollback. [Errors and failure
+  contracts](/cpp/errors-and-contracts/) introduces the exception
+  guarantees; the parts needed here are repeated below, and a planned
+  page on exception safety goes further.
+</Callout>
+
+## The problem: one request, several changes, two stores
+
+The registrar now charges a fee of 100 for each seat, including a
+seat taken by promotion from the waitlist. Billing is
+another part of the system, with **its own store**: it may be a
+separate module of a [modular monolith](/architecture/modular-monolith/)
+with its own data, or a separate service. Enrolling a student must now:
+
+1. seat or waitlist them in the `Course`;
+2. count the course in their `StudentLoad`, which allows at most three;
+3. charge their billing account, if they were seated.
+
+Dropping a seat can promote the next student from the waitlist, who
+must then be charged too.
+
+Each step can fail on its own: the disk can be full, the connection
+lost, or the process stopped. Two requests can also arrive at once.
+The [overview's](/architecture/) question returns here: if telling
+another part of the system fails, should the change stand?
+
+<Callout kind="flawed-example" title="Flawed: one write after another">
+
+This is **illustrative** and was not compiled; `Storage`,
+`BillingClient`, and their functions are invented for the sketch.
+
+```cpp
+// Enrolls a student and charges them, as two separate writes to two stores.
+// The comments say what state is left if the program fails at each point.
+std::string enroll(Storage& storage, BillingClient& billing,
+                   const domain::StudentId& student, const domain::CourseCode& code) {
+    auto unit = storage.begin();  // a unit of work on the enrollment store
+    // find returns an optional; value() throws if the id is unknown. Each
+    // aggregate is copied out, so the domain changes the copies.
+    domain::StudentLoad load = unit->loads().find(student).value();
+    domain::Course course = unit->courses().find(code).value();
+    const domain::EnrollDecision decision = domain::enroll(load, course);
+    // A failure up to here keeps nothing: the unit is never committed.
+    unit->loads().add(load);
+    unit->courses().add(course);
+    unit->commit();                                  // write 1: the seat is kept
+    // From here on the seat is kept whatever happens next. If the process
+    // stops on this line, the student has a seat and no charge, and a retried
+    // request is refused as already_in_course, so the charge is never made.
+    if (decision.status == domain::EnrollStatus::seated) {
+        // A second store, outside the unit: if this throws, the seat stays
+        // and the charge is lost; if it succeeded but the reply was lost,
+        // calling charge again would charge twice. A student promoted by a
+        // later drop is never charged at all: nothing here sees that promotion.
+        billing.charge(student, 100);                // write 2: another store
+    }
+    return "done";
+}
+```
+
+</Callout>
+
+The enrollment store is changed safely, but billing is a second
+write, and every way of ordering the two writes is wrong in some case:
+
+- **Commit, then charge.** If the charge fails, or the process stops
+  between the two lines, the student has a seat and was never
+  charged. Retrying the request does not help: enrolling again says
+  `already_in_course`, so the charge is never reached.
+- **Charge, then commit.** If the commit fails, the student was
+  charged for a seat they do not have.
+- **A retried charge.** If the charge reached billing but the reply
+  was lost, calling it again charges twice.
+- **Promotions are forgotten.** The promoted student is decided
+  inside `Course::drop`, so a caller that charges on `enroll` alone
+  never charges them.
+- **Overlapping requests.** If another request enrolls someone in the
+  same course between this one's `find` and `commit`, one of the two
+  enrollments is lost, as the repository page described.
+
+## Step 1: classify the changes
+
+List every change one use case makes, the store it lives in, and what
+it must be kept with:
+
+| Change                         | Store      | Must be true together with              |
+| ------------------------------ | ---------- | --------------------------------------- |
+| The course's seat or waitlist  | enrollment | the student's load (the three-course limit) |
+| The student's load             | enrollment | the course's seat or waitlist           |
+| "Charge S1 for CS101" recorded | enrollment | the seat: committed in the same transaction |
+| The account's amount owed      | billing    | the recorded charge, **eventually**     |
+
+Two kinds of "together" appear:
+
+- **Immediately**: no reader may ever see a seat without the load, or
+  the limit could be broken. These changes belong in **one
+  transaction**, which needs them in one store.
+- **Eventually**: the account may be updated a moment after the seat,
+  as long as it is updated **exactly once in effect** and the
+  intention to charge can never be lost. Changes in another store are
+  made this way, by a **message**.
+
+The rest of the page builds both: one transaction per use case for
+the first kind, and an outbox for the second.
+
+## Failure atomicity: the basics
+
+An operation that can fail offers one of three **exception
+guarantees**:
+
+- **Basic**: if it throws, nothing leaks and every object is still
+  valid, but its state may have changed.
+- **Strong**: if it throws, the state is exactly as before. The
+  operation is **atomic with respect to failure**: all or nothing.
+- **Nothrow**: it never fails.
+
+`domain::enroll` gives the basic guarantee across its two objects: it
+changes the load first and the course second, so if the course's
+change threw, for example because memory ran out, the load would
+already be changed. Each aggregate is valid, but the two disagree.
+
+The usual way to get the strong guarantee is:
+
+1. **Copy** the state.
+2. Make every change, which may throw, **on the copy**.
+3. **Commit** by replacing the original with the copy, using only
+   operations that **cannot throw**, such as a `noexcept` move or
+   swap.
+
+If anything in step 2 throws, the copy is dropped and the original was
+never touched. This is the idea behind copy-and-swap, and it is what
+the store below does for a whole use case. [Exception safety and
+failure atomicity](/advanced/exception-safety/) builds these
+guarantees inside a single C++ operation, without a store.
+
+## The store and its transactions
+
+The example's store is an **in-memory stand-in for a database**: it
+holds one set of tables, and only a transaction can change them.
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="store/store.hpp"
+  region="store"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="store/store.hpp"
+  region="transaction"
+/>
+
+<Walkthrough title="Two transactions on one store, step by step">
+
+This trace follows the test `the_second_of_two_overlapping_commits_is_refused`
+on a `Store<Numbers>`, whose tables are one `std::vector<int>`. "Store"
+is what `committed()` shows; `version_` starts at 0.
+
+| Step                     | Store `values` | `version_` | `first` copy | `second` copy | What happens                                                    |
+| ------------------------ | -------------- | ---------- | ------------ | ------------- | --------------------------------------------------------------- |
+| `first` is made          | `{}`           | 0          | `{}`, base 0 |               | the constructor copies the tables and notes version 0           |
+| `second` is made         | `{}`           | 0          | `{}`, base 0 | `{}`, base 0  | a second, independent copy                                      |
+| both push a value        | `{}`           | 0          | `{1}`        | `{2}`         | only the copies change; a reader still sees `{}`                |
+| `first.commit()`         | `{1}`          | 1          | moved-from   | `{2}`         | version 0 matches, no failure is due: the copy is moved in      |
+| `second.commit()` throws | `{1}`          | 1          | moved-from   | `{2}`         | version 1 is not base 0: `Conflict`, and nothing is changed     |
+| end of the test          | `{1}`          | 1          |              |               | `second` is destroyed uncommitted, so `rollbacks()` becomes 1  |
+
+Three things to take from it:
+
+1. **Nothing reaches the store before `commit`.** A transaction only
+   ever writes to its own `working_`, so a reader of `committed()`
+   never sees a half-made change, and "rollback" is just letting the
+   copy be destroyed.
+2. **The version is the whole conflict check.** Each commit adds one to
+   `version_`. A transaction that began at version 0 and finds version
+   1 knows its copy was made from tables someone else has since
+   replaced, so keeping it would erase their work.
+3. **The failure paths leave exactly this state.** After `Conflict` or
+   `Refused`, the committed tables and `version_` are as they were
+   (`Refused` has also used up the requested failure). The transaction
+   is still uncommitted, so its destructor counts one rollback when it
+   goes out of scope. Calling `commit` a second time on a committed
+   transaction throws `std::logic_error` and changes nothing at all.
+
+</Walkthrough>
+
+
+How it works:
+
+- **Beginning is construction.** The constructor copies the committed
+  tables into `working_` and remembers the store's `version_`.
+- **Rollback is destruction without a commit.** The destructor does
+  not need to undo anything: the store was never changed, and the
+  copy is destroyed with the transaction. Returning early, a refusal,
+  and an exception all roll back by the same path, as RAII promises.
+  The counter is there only so the example can show it.
+- **`commit` checks before it changes anything.** It refuses a
+  second commit, refuses with `Conflict` if another transaction
+  committed since this one began, and can be told to fail, as a full
+  disk would. After those checks, the remaining steps cannot throw.
+- **The `static_assert`** makes "cannot throw" a compile-time fact
+  for the move. A standard container's move assignment is `noexcept`
+  when its allocator is always equal, as `std::allocator` is, and its
+  comparison object moves without throwing. A custom allocator or
+  comparator could change that, and the assertion would then stop the
+  build instead of letting a commit fail halfway.
+- **`std::exchange`** reads the "fail next commit" flag and clears it
+  in one expression, so the forced failure happens once.
+
+On ownership: the transaction holds a **non-owning pointer** to the
+store, so the store must outlive it; in the example, every transaction
+is a local variable inside a call on a store that lives in `main`. The
+copy operations are deleted, which also removes the moves: a copied
+transaction could commit twice, and a moved-from one would still roll
+back in its destructor. `Store` deletes its copies too: a copy would
+be a second store that silently stops seeing the first one's commits.
+
+<Callout kind="trade-off" title="A copy per transaction is for teaching">
+
+Copying every table on every transaction makes the store easy to
+read and the guarantee easy to see, and it costs time proportional to
+all the stored data. A database gets the same all-or-nothing effect
+without copying everything, typically by recording the changes made
+and applying or discarding them as a unit. The part of this design
+that carries over is the **shape**: begin, change, commit or roll
+back, behind a small interface.
+
+</Callout>
+
+## Who owns the transaction
+
+There are four candidates, and only one knows enough:
+
+- **The domain** does not know a store exists, and should not:
+  `Course` would then be untestable without storage.
+- **A repository** knows one aggregate, not which changes belong to
+  one use case. A repository that commits on every save gives the
+  flawed example's problem: the load is kept and the course is not.
+- **The caller**, such as a web handler, knows when a request starts
+  and ends, but not what storage is. If it opened transactions, it
+  might also hold one open while waiting for a user, which keeps
+  copies stale and makes conflicts likely.
+- **The application's use case** knows what one business action is:
+  "enroll this student in this course". **One use case, one
+  transaction**, begun and committed in one place.
+
+In the example, that one place is a small function every use case
+calls:
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="app/in_transaction.hpp"
+  region="in-transaction"
+/>
+
+<Walkthrough title="in_transaction: every way one call can end">
+
+Each time round the loop, one `Transaction` is a local variable of the
+loop body. Leaving the body, by `return`, by `throw`, or by reaching
+its end, destroys it, and the destructor counts a rollback unless the
+commit finished.
+
+| What happens on this attempt          | Committed? | What `in_transaction` does            | State of the store afterwards                     |
+| ------------------------------------- | ---------- | ------------------------------------- | ------------------------------------------------- |
+| the work returns `changed == false`   | no         | returns that `Result`                 | unchanged; one rollback counted                   |
+| the work throws                       | no         | lets the exception out                | unchanged; one rollback counted                   |
+| commit succeeds                       | yes        | returns the `Result`                  | the copy is now the committed tables; version + 1 |
+| `Conflict`, attempts left             | no         | goes round again with a fresh copy    | unchanged by this attempt; one rollback counted   |
+| `Conflict` on the last attempt        | no         | `throw;` rethrows it to the caller    | unchanged by this attempt; one rollback counted   |
+| `Refused` (or any other exception)    | no         | lets the exception out, no retry      | unchanged; one rollback counted                   |
+
+Two details are easy to miss:
+
+1. **`for (int attempt = 1;; ++attempt)` has no condition**, so the
+   loop never ends by itself. Every row of the table above leaves by
+   `return` or `throw`, except "`Conflict`, attempts left", which
+   reaches the end of the loop body and goes round again.
+2. **A retry calls `work` again from the start**, on a new copy of the
+   tables. That is why the work may only change the tables it is given:
+   anything else it did, such as sending a message, would be done once
+   per attempt, including attempts whose changes were thrown away.
+
+In `a_conflict_reruns_the_whole_work_on_fresh_tables`, the first run
+sees an empty copy and pushes 10, but another transaction commits `{1}`
+meanwhile, so the commit throws `Conflict`. The second run's copy is
+`{1}`, it pushes 11, and the commit succeeds: the store holds `{1, 11}`
+and the work ran twice.
+
+</Walkthrough>
+
+
+Its decisions:
+
+- **The work runs on the transaction's tables** and returns a
+  `Result`: the reply, and whether anything changed. A use case that
+  refused, or only read, commits nothing.
+- **A `Conflict` reruns the whole work**, not only the commit. The
+  work's decisions, such as "the course has a free seat", were made on
+  tables that another commit has since replaced, so they must be made
+  again on fresh ones. After `attempts` tries, the `Conflict` goes to
+  the caller.
+- **Any other exception propagates**, including `store::Refused`. The
+  transaction's destructor has already rolled back by the time the
+  caller sees it. A refused commit is not retried here: a real store
+  may fail for a reason that will not pass, and the caller is better
+  placed to decide.
+- **The work must have no effects outside the tables.** Because it
+  may run more than once, a work that sent an email or called billing
+  would do so once per attempt, and also when the commit then failed.
+  Anything that leaves the store has to wait until the commit, which
+  is what the outbox below arranges.
+
+<Callout kind="warning" title="A failed commit is not always a commit that did nothing">
+
+This store either keeps everything or throws before changing
+anything, so a failure always means "nothing was kept". With a real
+database, a connection lost **while** committing leaves the outcome
+unknown: the commit may have happened, and only the reply was lost.
+Code that retries such a failure must be safe to run twice, for
+example because the request carries an id the store remembers; the
+last item under "When the requirements change" returns to this.
+
+</Callout>
+
+<Diagram
+  id="arc-tx-sequence"
+  kind="sequence"
+  caption="One enroll use case: the transaction copies the tables, the domain changes the copy, and the commit either keeps everything, reruns the work after a conflict, or keeps nothing"
+  code={`sequenceDiagram
+  participant C as caller
+  participant R as Registrar enroll
+  participant T as Transaction
+  participant D as domain enroll
+  participant S as enrollment Store
+  C->>R: enroll S1 in CS101
+  R->>T: begin, inside in_transaction
+  T->>S: copy the committed tables, note the version
+  R->>D: enroll, on the copied load and course
+  D-->>R: seated
+  R->>T: add a charge message to the copied outbox
+  R->>T: commit
+  alt the version is unchanged and the store accepts
+    T->>S: move the copy in, a step that cannot throw
+    R-->>C: seated
+  else another transaction committed first
+    T-->>R: Conflict
+    Note over R,T: the copy is dropped, and the whole work runs again on a fresh copy
+  else the store refuses the commit
+    T-->>R: store Refused
+    Note over T,S: the destructor drops the copy, and the store is unchanged
+    R-->>C: the exception propagates
+  end`}
+>
+A sequence diagram with five participants: the caller, Registrar
+enroll, the Transaction, domain enroll, and the enrollment Store. The
+caller asks to enroll S1 in CS101. The registrar begins a transaction
+inside in_transaction, and the transaction copies the committed tables
+from the store and notes the store's version. The registrar calls
+domain enroll on the copied load and course, which replies seated. The
+registrar adds a charge message to the copied outbox and calls commit.
+There are three alternatives. If the version is unchanged and the store
+accepts, the transaction moves the copy into the store in a step that
+cannot throw, and the caller is told seated. If another transaction
+committed first, commit throws Conflict to the registrar; the copy is
+dropped and the whole work runs again on a fresh copy. If the store
+refuses the commit, commit throws store Refused; the destructor
+drops the copy, the store is unchanged, and the exception propagates to
+the caller.
+</Diagram>
+
+## The use case: three changes, one transaction
+
+The enrollment store's tables hold the two aggregates and an
+**outbox**, a queue of messages for billing:
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="app/tables.hpp"
+  region="tables"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="app/enrollment_app.hpp"
+  region="registrar"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="app/enrollment_app.cpp"
+  region="enroll"
+/>
+
+<Walkthrough title="One enroll request through the layers, and a failed commit">
+
+This follows the run's third request, `enroll S3 MA101, and the commit
+fails`, from `main` down to the store and back. Before it, the five
+set-up calls and the first two enrollments have made 7 commits, so the store's
+`version_` is 7, the outbox holds `m1` (S1 CS101), and `next_message`
+is 2.
+
+**Who owns what.** `main` owns both stores as local variables. The
+`Registrar` holds a non-owning pointer to the enrollment store. The
+`Transaction` is a local variable inside `in_transaction`, and owns its
+copy of the tables. The domain objects being changed are entries in
+that copy. Nothing below `main` owns the store.
+
+1. **`main` to the application.** `step` runs its lambda, which calls
+   `registrar.enroll(S3, MA101)`.
+2. **The use case hands its work to `in_transaction`.** `enroll`
+   passes the store and a lambda; this is the only place the use case
+   meets transactions.
+3. **Begin.** `in_transaction` makes a `Transaction`, which copies all
+   of `EnrollmentTables` (both courses, the three loads, the outbox
+   with `m1`, and `next_message` 2) and notes base version 7.
+4. **The work, on the copy.** The lambda finds MA101 and S3 in the
+   copy. `domain::enroll` adds MA101 to the copied load and seats S3 in
+   the copied course, which records `StudentSeated`. The result is
+   `seated`, so `changed` is true, and `queue_charges` turns the event
+   into `m2` (S3 MA101, amount 100) at the back of the copied outbox and
+   moves the copied `next_message` to 3.
+5. **Commit fails.** `commit` checks: not yet committed; version 7
+   still equals base 7; but `fail_next_commit_` is true, so
+   `std::exchange` clears it and `commit` throws `store::Refused`.
+6. **Unwinding.** `Refused` is not caught by the `catch` for `Conflict`,
+   so it leaves the loop body. The `Transaction` is destroyed: one
+   rollback, and the copy holding S3's seat, S3's load change and `m2`
+   is freed. The exception then leaves `in_transaction` and
+   `Registrar::enroll` without a reply, and `step` catches it and prints
+   `failed: the store refused the commit`.
+
+**State after the failure.** The committed tables are exactly as
+before the request: MA101 seats no one, S3 takes no course, the outbox
+holds only `m1`, and `next_message` is still 2, so the next message
+will be `m2` again. `version_` is still 7, the forced failure is used
+up, and the store has counted one rollback. The next request, `enroll
+S3 CS101`, begins from version 7 and commits normally, making it 8.
+
+</Walkthrough>
+
+
+`queue_charges` takes the course's events and adds a `ChargeMessage`
+for each student who was seated or promoted, in the same tables. The
+message carries the **amount**, the registrar's fee at the time, so a
+fee changed later does not change a charge already decided. It uses
+an overloaded visitor with one handler per event type, as on the DDD
+page, so a new event type is a compile error until someone decides
+whether it is charged. The message is therefore committed **in the same
+transaction as the seat**: if the commit fails, neither exists, and if
+it succeeds, both do. A
+promotion during `drop` produces a `StudentPromoted` event, so the
+promoted student's charge is queued by the same code, which fixes the
+flawed example's forgotten promotions.
+
+`domain::enroll` only gives the basic guarantee, as noted above, but
+it works on the transaction's copy. If it threw halfway, the copy
+would be dropped, so the use case as a whole has the strong guarantee.
+
+### One aggregate per transaction, and when not
+
+A common guideline in domain-driven design is to **change one
+aggregate per transaction**. Its reasons are real:
+
+- an aggregate is drawn around the rules that must hold immediately,
+  so a rule spanning two aggregates is often a sign the boundary is
+  wrong;
+- a smaller transaction overlaps with fewer others, so it conflicts,
+  or waits, less often;
+- aggregates in one transaction must live in one store, which stops
+  them being stored apart later.
+
+`enroll` breaks the guideline on purpose. The three-course limit
+lives in `StudentLoad`, the seats live in `Course`, and the [DDD
+page](/architecture/ddd-building-blocks/) chose to keep them as two
+aggregates with a domain service between them. Both changes must be
+true together, immediately, and here both are in one store, so one
+transaction is the simple and correct choice.
+
+The alternative is to follow the guideline: change one aggregate in
+one transaction, and the other in a second, triggered by a message.
+The **order** matters. Change first the aggregate whose rule can
+refuse: `StudentLoad::join` can say `at_limit`, while `Course::enroll`
+always seats or waitlists a student it does not already hold. Joining
+the load first and enrolling in the course by message never breaks
+the limit, and needs no undo for it. The other order, seat first and
+count second, allows a moment in which a student holds four courses,
+and needs code to undo the seat.
+
+Even in the good order, two transactions cost something: a moment in
+which the load counts a course whose list does not yet show the
+student, a message to deliver and make idempotent, and more failure
+cases to test. That is worth paying when the two aggregates **must**
+live in different stores, or when one transaction would conflict too
+often. The charge already follows
+the guideline: the account is changed in its own transaction, in its
+own store.
+
+## The outbox and the relay
+
+The account belongs to billing:
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="billing/account.hpp"
+  region="account"
+/>
+
+The two stores share no transaction, so moving a message from the
+outbox to billing takes **two**: one that charges the account, and one
+that removes the message.
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="app/enrollment_app.hpp"
+  region="relay"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="app/enrollment_app.cpp"
+  region="deliver"
+/>
+
+<Walkthrough title="BillingRelay::deliver, and what each failure leaves">
+
+`deliver` reads the **committed** outbox, takes a copy of its oldest
+message, and runs two separate `in_transaction` calls, one per store.
+Neither store knows about the other, so there is no moment at which
+both changes are kept together. The order is chosen so that any
+failure leaves the message in the outbox.
+
+| Where it fails                   | Billing afterwards                   | Enrollment outbox afterwards | What the next `deliver` does                        |
+| -------------------------------- | ------------------------------------ | ---------------------------- | --------------------------------------------------- |
+| billing's commit (transaction 1) | nothing kept, not even a new account | the message is still first   | charges it, then removes it                         |
+| the removal (transaction 2)      | the charge is kept                   | the message is still first   | billing ignores the repeat, then it is removed      |
+| no failure                       | the charge is kept                   | the message is removed       | moves on to the next message                        |
+
+In every row a throw leaves `deliver` at once, so later messages wait
+too. Here is the run's own sequence. Before the first call the outbox
+holds `m1` (S1 CS101) and `m2` (S2 CS101), the enrollment store has
+committed 9 times, and its next commit is set to fail.
+
+| Call and message | Transaction 1 (billing)                            | Transaction 2 (enrollment)              | Result                         |
+| ---------------- | -------------------------------------------------- | --------------------------------------- | ------------------------------ |
+| first, `m1`      | S1's account is created, charged 100, committed    | removing `m1` is refused: rollback      | `failed`; S1 owes 100          |
+| second, `m1`     | `m1` already taken: `changed` false, no commit     | `m1` is first, removed, commit 10       | loop goes on                   |
+| second, `m2`     | S2's account is created, charged 100, committed    | `m2` is first, removed, commit 11       | outbox empty: `2 delivered`    |
+
+`delivered` counts `m1` on the second call even though billing charged
+nothing for it: it counts messages handled, not charges made. The
+enrollment store ends the run with 11 commits and 2 rollbacks, the two
+forced failures, which is the last line of the output.
+
+</Walkthrough>
+
+
+The **order** of the two transactions decides what can go wrong:
+
+- **Charge, then remove** (the example). If the removal fails, the
+  message is still waiting and is delivered again: delivery happens
+  **at least once**. The account remembers each charge id it has taken,
+  so a repeat changes nothing; the receiver is **idempotent**. Together
+  they behave as "exactly once in effect".
+- **Remove, then charge.** If the charge fails, the message is gone and
+  the student is never charged: **at most once**. That is acceptable
+  only for messages it is fine to lose.
+
+Two smaller choices:
+
+- **`message` is a copy**, not a reference into the outbox. A commit
+  to the enrollment store replaces its committed tables. If the
+  removal's work were rerun after a conflict, another commit would
+  already have replaced the tables a reference pointed into, and it
+  would refer to destroyed data.
+- **The message is read outside a transaction**, which "Common
+  mistakes" below warns against. It is safe here because nothing is
+  decided from that read alone: the charge ignores a repeat, and the
+  removal checks the id again inside its own transaction.
+- The removal checks that the front message **is still the one just
+  delivered**. If something else, such as a second relay, already
+  removed it, nothing is removed and nothing is committed.
+
+This also answers the overview's question. A drop **stands** even if
+telling another part of the system fails: the drop and its message
+are committed together, and the message is delivered later, again if
+needed.
+
+The same outbox could carry "you have a seat" emails for promoted
+students, but an email shows where idempotency stops. The account can
+ignore a repeat because remembering the id and changing the amount
+**commit together**, in billing's transaction. An email sender cannot
+make "send" and "remember that I sent" one step: remembering first
+loses the email if it crashes before sending, and sending first sends
+it twice if it crashes before remembering. Unless the email provider
+accepts an idempotency key of its own, a rare duplicate is the price
+of never losing one.
+
+<Diagram
+  id="arc-tx-relay-sequence"
+  kind="sequence"
+  caption="The relay delivers a charge twice after a failed removal, and the account charges it once"
+  code={`sequenceDiagram
+  participant R as BillingRelay
+  participant E as enrollment Store
+  participant B as billing Store
+  participant A as Account S1
+  R->>E: read the first committed message, m1 for S1
+  R->>B: transaction 1 begins, copying billing's tables
+  R->>A: charge m1, 100
+  A-->>R: charged, m1 is now taken
+  R->>B: commit, S1 owes 100
+  R->>E: transaction 2, remove m1 from the outbox
+  E-->>R: the commit fails, m1 stays
+  Note over R,E: deliver runs again later
+  R->>E: read the first committed message, m1 again
+  R->>A: charge m1, 100
+  A-->>R: already taken, nothing changes and nothing is committed
+  R->>E: remove m1, commit`}
+>
+A sequence diagram with four participants: the BillingRelay, the
+enrollment Store, the billing Store, and S1's Account. The relay reads
+the first committed message from the enrollment store, m1 for S1. It
+begins transaction 1 in the billing store, which copies billing's
+tables, and asks the account to charge m1 for 100. The account replies
+charged and records m1 as taken, and the relay commits, so S1 owes 100.
+The relay then runs transaction 2 in the enrollment store to remove m1
+from the outbox, but that commit fails and m1 stays. Later, deliver
+runs again. The relay reads the first committed message, which is m1
+again, and asks the account to charge m1 for 100. The account replies
+that m1 is already taken, so nothing changes and nothing is committed.
+The relay removes m1 and commits.
+</Diagram>
+
+<Callout kind="bad-solution" title="Bad: a transaction per step">
+
+Committing the course, then the load, then calling billing makes
+every line a place where the system can stop with half a use case
+kept. Each later step then needs code to notice and repair the
+earlier ones, and that code is rarely tested. Retrying such a use
+case is also unsafe, because the first steps already happened.
+
+</Callout>
+
+<Callout kind="good-solution" title="Good: one transaction per use case, and messages for the rest">
+
+The application begins one transaction per use case, in one place.
+Everything that must be true together goes in it, including a record
+of what other parts of the system must be told. Delivery happens after
+the commit, at least once, to receivers that ignore repeats. A
+conflict reruns the whole use case on fresh data.
+
+</Callout>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-tx-outline"
+  caption="The transactions example: the store and its transactions, the application's use cases and relay, and billing's account; members are summarized"
+  code={`class store::Store<Tables> // the committed tables
++ const Tables& committed() const;
++ int commits() const; // and rollbacks()
++ void fail_next_commit(); // for the demonstration and the tests
+- Tables tables_;
+- std::uint64_t version_; // counts commits
+class store::Transaction<Tables> // RAII, begun on construction
++ explicit Transaction(Store<Tables>& store); // copies the tables, the store must outlive this
++ ~Transaction(); // a rollback, if not committed
++ Tables& tables(); // the private copy
++ void commit(); // throws Conflict or Refused, or keeps everything
+- Store<Tables>* store_; // non-owning
+- Tables working_;
+- std::uint64_t base_version_;
+namespace app // one transaction per use case
++ Result in_transaction(store::Store<Tables>& store, Work work, int attempts = 3); // template
++ struct EnrollmentTables { courses; loads; outbox; next_message; };
+class app::Registrar // the use cases
++ Registrar(store::Store<EnrollmentTables>& store, int fee);
++ std::string enroll(const domain::StudentId& student, const domain::CourseCode& course);
++ std::string drop(const domain::StudentId& student, const domain::CourseCode& course);
+- store::Store<EnrollmentTables>* store_; // non-owning
+- int fee_; // copied into each charge message
+class app::BillingRelay // outbox to billing, at least once
++ int deliver(); // returns how many were delivered
+- store::Store<EnrollmentTables>* enrollment_; // non-owning
+- store::Store<billing::BillingTables>* billing_; // non-owning
+class billing::Account // its own aggregate, in its own store
++ bool charge(const std::string& charge_id, int amount); // once per id
+- int owed_;
+- std::set<std::string> taken_; // charge ids already applied`}
+/>
+
+## Running it
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/enrollment/transactions" />
+
+Reading the output:
+
+- S1 takes CS101's only seat, and S2 is waitlisted. Only S1's seat
+  queues a charge, `m1`.
+- Enrolling S3 in MA101 changes a copy of all three tables, and the
+  commit fails. The report shows that nothing was kept: MA101 has no
+  one seated, S3's load does not count it, and there is no charge
+  message for it.
+- S3 is then waitlisted for CS101. A waitlisted course counts towards
+  the load, so the report shows `S3 takes CS101`.
+- Dropping S1 promotes S2, and the same transaction queues `m2` for
+  S2.
+- The first `deliver` charges S1 for `m1` in billing, and then the
+  removal of `m1` fails, so the exception stops the loop. S1 owes
+  100, and `m1` is still in the outbox.
+- The second `deliver` sends `m1` again, which the account ignores,
+  and then `m2`. S1 still owes 100, not 200, and the outbox is empty.
+- S1 dropped CS101 and still owes 100: in this example the fee is not
+  refunded. A refund would be one more message, queued by `drop` when
+  a seat is left, in the same transaction.
+- The enrollment store saw 11 commits and 2 rollbacks: the two
+  forced failures. A transaction that changes nothing also ends in a
+  rollback, since there is nothing to keep; the relay's repeated
+  charge did that in the billing store, which is not counted here.
+
+## Testing
+
+**The store**, with a table of plain numbers, so the tests are about
+transactions and not about courses. The conflict test makes another
+transaction commit while the work is running, and checks that the
+work ran twice and the second run saw the other's change. The last
+test is overtaken on every attempt, and checks that `in_transaction`
+gives up after three and lets the `Conflict` through:
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="tests/test_store.cpp"
+  region="store-tests"
+/>
+
+**The use cases**, checking all three tables after each one. A forced
+failed commit must leave the course, the load, and the outbox as they
+were:
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="tests/test_registrar.cpp"
+  region="registrar-tests"
+/>
+
+**The relay**, with a failure between its two transactions and a
+failure in the first:
+
+<CodeFromExample
+  example="architecture/enrollment/transactions"
+  file="tests/test_relay.cpp"
+  region="relay-tests"
+/>
+
+The forced failure is what makes these tests possible: each failure
+point can be reached on purpose, in a test that runs in milliseconds.
+A store adapter for a real database would need the same ability, for
+example by wrapping its connection in a test double that fails on
+request.
+
+## The costs, and when this fits
+
+The design costs:
+
+- **A function every use case goes through**, and work written as a
+  lambda that may run more than once.
+- **An outbox and a relay**: another table, another loop to run and
+  monitor, and a delay before billing is up to date.
+- **Remembered ids** in every receiver. The account's set of charge
+  ids grows forever; a real receiver keeps them for a bounded time, or
+  in a table that is cleaned up.
+- **Retries that can fail** after `attempts` tries, which the caller
+  must report.
+- **A message that always fails blocks the queue.** `deliver` stops
+  at the first failure, so a message billing can never accept would
+  stop every later one. Real relays count attempts and move such a
+  message aside, to a "dead letter" queue that people look at.
+
+It fits when:
+
+- a use case changes **more than one thing that must agree**, such as
+  a seat and a load;
+- **other parts of the system** must hear about changes, and losing or
+  doubling a message has a cost, as charging does;
+- **more than one request** can change the same data at a time.
+
+It is more than needed when:
+
+- each use case changes **one record** in a store that already makes
+  single writes atomic;
+- the program has **one user and no other systems**, and a lost change
+  can simply be made again;
+- the store's own transactions are used directly by **one small
+  application layer**: there, a function like `in_transaction` over
+  the database's transaction is all that is needed, without a store of
+  your own.
+
+## Common mistakes
+
+- **Calling another system inside the transaction.** The call happens
+  even if the commit then fails, and again on every retry. Record the
+  intention in an outbox and act after the commit.
+- **Retrying only the commit.** After a conflict, the decisions in the
+  work are out of date. Rerun the whole work, on fresh data.
+- **Retrying on every exception.** A refused rule or a bug will fail
+  the same way each time. Retry what is known to be temporary, such as
+  a conflict.
+- **Reading outside the transaction and writing inside it.** Checking
+  `store.committed()` for a free seat and then seating in a transaction
+  makes the check invisible to the conflict detection. Read what the
+  decision depends on through the transaction's tables.
+- **Holding references into committed data across a commit.** A
+  commit replaces the tables, so the references dangle. Copy what is
+  needed, as `deliver` copies the message.
+- **Transactions that wait for people.** Opening a transaction when a
+  form is shown and committing when it is submitted keeps stale copies
+  for minutes and conflicts with everyone else. Begin it when the
+  request arrives.
+- **A receiver that trusts delivery to happen once.** With at-least-once
+  delivery, repeats are normal, not errors.
+
+## When the requirements change
+
+- **A real database replaces the in-memory store.** `Transaction`
+  becomes a wrapper around the database's transaction, and the
+  database's "could not serialize" or "row changed" failure is
+  translated into `Conflict`. Many databases report such failures only
+  at a stricter isolation level than their default, or when each row
+  carries a version that an update checks, so that must be chosen on
+  purpose. The domain and the shape of `in_transaction` carry over.
+  The work does not: it changes whole in-memory maps here, and would
+  instead go through repositories, as on the repository page, while
+  the relay and the report would read through a transaction instead
+  of `committed()`.
+- **Unrelated enrollments conflict too often.** This store has one
+  version for everything, so any two overlapping commits conflict,
+  even for different courses. Give each aggregate its own version, as
+  the repository page describes, and refuse a commit only if an
+  aggregate it read has changed.
+- **Billing becomes a separate service over a network.** The relay
+  sends the message instead of opening billing's store, and billing
+  keeps the charge ids. Nothing in the enrollment use cases changes:
+  they still only write to the outbox.
+- **Several relays run at once.** Each message may then be delivered
+  by two relays, which idempotency already allows; the removal's id
+  check keeps them from removing the wrong message. To avoid the
+  duplicated work, a relay can claim a message in a transaction
+  before delivering it.
+- **The client retries a request whose reply was lost.** The same
+  problem appears one level up: enrolling twice is harmless, because
+  the domain answers `already_in_course`, but a request such as "pay
+  100" is not. The request then needs an id of its own, kept like the
+  account's charge ids; [Idempotency, retries, and duplicate
+  handling](/advanced/idempotency-and-retries/) covers this.
+
+## Exercise
+
+<Exercise title="Assign transaction ownership" level={3}>
+
+A small shop's **place order** use case must reserve stock for each
+item (an `Inventory` aggregate per product), create an `Order`
+aggregate, take payment through an external payment provider, and
+send a confirmation email. Inventory and orders are in one database.
+
+1. Which code begins and commits the transaction, and why not the
+   `Order` class or the `InventoryRepository`?
+2. Which changes go in one transaction?
+3. Where does the call to the payment provider go, relative to the
+   transaction?
+4. Where does the email go, and what must the email sender do?
+5. Two customers try to buy the last unit at once. What happens, and
+   which code handles it?
+6. The order's items span several products. Does "one aggregate per
+   transaction" apply, and what would following it cost?
+
+<Fragment slot="answer">
+
+1. **The application's place-order use case**, through one function
+   like `in_transaction`. `Order` does not know there is a database,
+   and the repository knows one aggregate, not which changes make up
+   one order. The web handler calls the use case and hears the result.
+2. **The stock reservations, the new order, and an outbox message**
+   asking for the payment. They must be true together: an order
+   with no reserved stock, or reserved stock with no order, is wrong
+   at once.
+3. **Outside, after the commit**, driven by an outbox message, with
+   the order's id as the payment's idempotency key so a repeat is not
+   charged twice. The outcome comes back as another use case, such as
+   "payment confirmed" or "payment failed", which updates the order in
+   its own transaction and, on failure, releases the stock. Calling
+   the provider inside the transaction would charge the card even when
+   the commit failed, and again on each retry.
+4. **In the outbox too**, but queued by the "payment confirmed" use
+   case, in its transaction, so no email confirms an unpaid order.
+   Delivery is at least once, and sending an email cannot commit
+   together with remembering that it was sent, so a rare duplicate is
+   possible unless the email provider accepts an idempotency key. The
+   sender can remember ids to make duplicates rarer; accepting the
+   rest is a decision to write down.
+5. With optimistic concurrency, as in this page's store, both
+   transactions read one unit and reserve it; the first to commit
+   wins, and the second gets a **conflict**. (With locking, the second
+   would wait, then read zero.) `in_transaction` reruns the second
+   customer's whole use case on fresh data, where the domain now
+   refuses: out of stock. The store detects the conflict, the
+   application retries, and the domain decides. A real database
+   detects it only if it is asked to, by its isolation level or by a
+   version on the stock row.
+6. The guideline would put each product's reservation and the order in
+   separate transactions, linked by messages. That allows moments in
+   which an order exists with only some items reserved, and needs code
+   to undo reservations when a later one fails. With everything in one
+   database and orders of a few items, one transaction is simpler; the
+   guideline becomes worth its cost if inventory moves to its own
+   store or popular products conflict too often.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **Failure atomicity**, the strong guarantee: a use case happens
+  completely or leaves no trace. Change a copy, then commit with steps
+  that cannot throw.
+- **The application's use case owns the transaction**: one use case,
+  one transaction, begun and committed in one place. The domain and the
+  repositories do not commit, and the caller does not open one.
+- An RAII transaction makes **rollback the default**: return, refuse,
+  or throw, and nothing is kept.
+- **One aggregate per transaction** is a good default that keeps
+  transactions small; break it on purpose when a rule spans two
+  aggregates in one store.
+- A **conflict reruns the whole use case** on fresh data, so the work
+  must have no effects outside the store.
+- To change **another store**, write a message to an **outbox** in the
+  same transaction, deliver it **at least once**, and make the receiver
+  **idempotent**.
+
+## Related pages
+
+<RelatedPages />

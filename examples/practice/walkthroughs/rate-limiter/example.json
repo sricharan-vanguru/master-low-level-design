@@ -1,0 +1,12 @@
+{
+  "id": "practice/walkthroughs/rate-limiter",
+  "pages": ["PRC-10"],
+  "kind": "runnable",
+  "tests": [
+    "prc_rate_step1_tests",
+    "prc_rate_step2_tests",
+    "prc_rate_step1_demo.output",
+    "prc_rate_step2_demo.output"
+  ],
+  "notes": "An in-process token-bucket rate limiter built in two steps, each a complete program with its own tests and demo. step-1: one Limit (capacity, tokens_per_second, both 1 to 1000000, checked when the limiter is built) for every client key; try_acquire(key) returns a Decision value (allowed, no_tokens, or too_many_clients, the tokens left, and a retry_after hint in whole milliseconds, rounded up so that retrying exactly then succeeds if nobody else spent the token). Time comes from an injected Clock (SteadyClock in production, ManualClock in tests and demos, so nothing sleeps) and is used as integer milliseconds. Refill is lazy, on access, and exact: part tokens are carried as credit in units of 1/1000 token (one millisecond at one token a second), never rounded, so ten 100 ms steps at 1 a second make exactly one token; a full bucket stops at capacity and drops its credit, so it is identical to a fresh bucket; a time earlier than the last one earns nothing. The table holds at most max_clients buckets: when a new client arrives and it is full, every bucket that is full by now is dropped (losslessly), and if none is, the new client is refused with too_many_clients and the time until the first bucket is full, rather than dropping a bucket that would then get a second burst. One std::mutex protects the bucket map; every public member holds it for the whole call and reads the clock under it. step-2 (the change) adds tiers (a fixed TierTable of named Limits and a default tier) and set_tier(key, tier) at run time: the bucket is first brought up to date at the old rate, then keeps what it has used (tokens = new capacity - used), so an upgrade is not paid out backwards, a burst never adds up to more than the largest capacity held, switching back and forth forgives nothing, and a downgrade can leave the client owing tokens (tokens below zero). Assignments live outside the buckets and are never dropped. The same one mutex protects buckets and assignments. All tests use the manual clock; the threaded tests (std::latch start, exact counts or exact used-count relations) carry the concurrency label, so the tsan preset runs them."
+}

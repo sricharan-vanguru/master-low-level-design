@@ -1,0 +1,11 @@
+# Section 3: object-oriented thinking and domain modeling.
+add_subdirectory(responsibilities/library-loans)
+add_subdirectory(kinds/money-and-member)
+add_subdirectory(identity/member-id)
+add_subdirectory(relationships/course-catalog)
+add_subdirectory(lifecycle/order-lines)
+add_subdirectory(invariants/bank-free-account)
+add_subdirectory(concepts/event-tickets)
+add_subdirectory(sequence/checkout-book)
+add_subdirectory(state/loan-status)
+add_subdirectory(class-design/gym-check-in)

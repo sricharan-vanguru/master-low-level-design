@@ -1,0 +1,308 @@
+---
+title: Decorator vs Proxy
+description: Decorator and Proxy have the same shape, one object wrapping another behind the same interface, and different purposes. This page compares them using the data-stream and lazy-image examples, with the questions that tell them apart, who creates and owns the wrapped object in C++, the cases that blur, and when a wrapper is not needed at all.
+pageId: PAT-26
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-09, PAT-12]
+concepts: [decorator pattern, proxy pattern, wrapper, ownership, choosing a pattern]
+related: [PAT-09, PAT-12, PAT-13, PAT-06]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. This page adds no new example; the code shown is taken from the compiled and tested examples patterns/decorator/data-stream and patterns/proxy/lazy-image. The exercise's three wrappers are described in prose and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why [Decorator](/patterns/decorator/) and [Proxy](/patterns/proxy/)
+  look the same in code, and what actually separates them: the
+  **purpose** of the wrapper.
+- The questions that tell them apart when you meet a wrapper in real
+  code, or are about to write one.
+- How each one usually creates, owns, or borrows the object it wraps,
+  in C++.
+- The cases that sit between the two, and when neither is needed.
+
+<Callout kind="prerequisite">
+
+Read [Decorator](/patterns/decorator/) and [Proxy](/patterns/proxy/)
+first. This page reuses their examples, a chain of byte sinks and a
+gallery of lazily loaded images, and does not explain them again.
+
+</Callout>
+
+## The short answer
+
+Both put an object in front of another object **with the same
+interface**, so the caller cannot tell the wrapper from the real thing.
+
+- A **decorator adds work**: it changes or watches what the wrapped
+  object does. `RleSink` compresses the bytes before passing them on;
+  `CountingSink` counts them. The caller gets **different or extra**
+  results, and usually asked for them.
+- A **proxy controls access**: it decides **when, whether, or where** the
+  real object is reached. `LazyImage` loads the real image only when
+  its pixels are first needed. The caller gets **the same answers**,
+  but at a different time, at a different cost, or only if allowed.
+
+If you remove a decorator, the program does less (no compression, no
+count). If you remove a proxy, the program does the same thing, but
+loads every image up front, or lets everyone in.
+
+## Side by side
+
+The two base classes, from the two examples:
+
+<CodeFromExample
+  example="patterns/decorator/data-stream"
+  file="decorators.hpp"
+  region="decorator"
+/>
+
+<CodeFromExample example="patterns/proxy/lazy-image" file="lazy_image.hpp" region="proxy" />
+
+<Walkthrough title="Reading the two classes line by line">
+
+Both classes have the same skeleton: `: public` the interface, and a
+`std::unique_ptr` to another object of that interface. The intent shows
+in four places around that pointer.
+
+1. **Where the wrapped object comes from.** `SinkDecorator`'s
+   constructor takes a `std::unique_ptr<Sink>`: the caller builds the
+   next sink and hands it over. `LazyImage`'s constructor takes a
+   catalogue entry and a store, not an `Image`: the proxy fetches its
+   real image itself, later, by calling `store_->load(...)`.
+2. **Whether the pointer may be null.** `SinkDecorator`'s constructor
+   throws `std::invalid_argument` for a null pointer, so `next()` can
+   use `*next_` with no check: a decorator always has somewhere to
+   write. `LazyImage`'s `real_` starts null, is filled on the first
+   call to `pixels()`, and is null again after `unload()`. `loaded()`
+   simply asks whether it is null.
+3. **`mutable` on the proxy's pointer.** `pixels()` is `const`, because
+   to the caller, reading pixels does not change the image. Loading is
+   a hidden detail, so `real_` is `mutable`, which lets a `const`
+   function fill it in. A decorator needs no such thing: its `next_` is
+   set once in the constructor and never changes.
+4. **Who may reach the wrapped object.** `SinkDecorator` gives derived
+   decorators `next()`, a reference they can write to but cannot take
+   away, because each decorator's job is to do its step and then pass
+   the bytes on. `LazyImage` keeps `real()` private, and adds
+   `loaded()` and `unload()`, which are not part of `Image`: only code
+   that knows it holds a proxy, such as a memory manager or a test, can
+   ask about loading.
+
+</Walkthrough>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="compare-decorator-outline"
+  caption="Decorator: CountingSink wraps any Sink it is given, and owns it"
+  code={`class SinkDecorator // abstract base of every decorator; derives from Sink
+- std::unique_ptr<Sink> next_; // owned; given by the client; never null
+- explicit SinkDecorator(std::unique_ptr<Sink> next); // protected; throws if null
+- Sink& next(); // protected: for derived decorators
+class CountingSink final // a decorator: same bytes, plus a count
+- std::size_t count_;
++ explicit CountingSink(std::unique_ptr<Sink> next);
++ void write(std::string_view bytes) override; // counts, then next().write(bytes)
++ std::size_t count() const; // an extra query the Sink interface does not have`}
+/>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="compare-proxy-outline"
+  caption="Proxy: LazyImage loads its real image when first needed, and owns it"
+  code={`class LazyImage final // a proxy: same answers, loaded late; derives from Image
+- CatalogueEntry entry_; // copied: name and size, known without loading
+- ImageStore* store_; // borrowed: must outlive the proxy
+- mutable std::unique_ptr<Image> real_; // owned; loaded by the proxy from the store; null until needed
++ LazyImage(CatalogueEntry entry, ImageStore& store);
++ const std::string& name() const override; // never loads
++ Size size() const override; // never loads
++ std::span<const std::uint8_t> pixels() const override; // loads on first use
++ bool loaded() const;
++ void unload(); // frees the pixels; spans from pixels() dangle`}
+/>
+
+The structure is almost the same: a class that derives from the
+interface and holds a `std::unique_ptr` to another object of that
+interface. What differs is everything around that pointer.
+
+| Question                               | Decorator (`CountingSink`, `RleSink`)                                  | Proxy (`LazyImage`)                                                                                   |
+| -------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| What is it for?                        | add a step: compress, encrypt, count                                   | control access: load late, free, check, cache                                                         |
+| Who creates the wrapped object?        | the **client**, which passes it in                                     | often the **proxy**, here loaded from the store when first needed                                     |
+| Is the wrapped object always there?    | yes; the constructor refuses null                                      | no; `real_` is null until it is needed, and again after `unload`                                      |
+| Does the result change?                | yes, or something extra is done: compressed bytes, a count, a log line | no: the same pixels, only later                                                                       |
+| How many are stacked?                  | often several, and their **order matters** (compress, then encrypt)    | usually one, sometimes two (a protection proxy around a lazy one)                                     |
+| Does the client know it has a wrapper? | yes: it built the chain, and may keep a reference (to read the count)  | ideally not: only `open_gallery` builds them; `listing` and `average_grey` take `Image` and never ask |
+
+## Questions that tell them apart
+
+<Diagram
+  id="compare-decorator-proxy-decision"
+  kind="flowchart"
+  caption="Three questions, asked in order, about a wrapper around another object"
+  code={`flowchart TD
+  Q1{"Can the wrapper be used<br/>wherever the object<br/>inside is used?"}
+  Q1 -- "no" --> A["Closer to an Adapter"]
+  Q1 -- "yes" --> Q2{"Does it decide when, whether,<br/>or where the real object<br/>is reached, with the<br/>same answers?"}
+  Q2 -- "yes" --> P["Proxy"]
+  Q2 -- "no" --> Q3{"Does it add work:<br/>change the results, or do<br/>something extra such as<br/>counting or logging?"}
+  Q3 -- "yes" --> D["Decorator"]
+  Q3 -- "no" --> N["Probably no wrapper is needed"]`}
+>
+  A decision flowchart with three questions and four outcomes. The first question: can the wrapper
+  be used wherever the object inside it is used? If not, it is closer to an adapter than to either
+  of these. If so, ask the second question: does it decide when, whether, or where the real object
+  is reached, while the answers stay the same? If yes, it is a proxy. If no, ask the third question:
+  does it add work, by changing the results or doing something extra such as counting or logging? If
+  yes, it is a decorator. If no, probably no wrapper is needed at all. A fourth question, about who
+  creates the wrapped object, is a clue explained in the text, not a branch.
+</Diagram>
+
+1. **Can it be used wherever the inner object is used?** A decorator
+   or proxy implements the same interface, and may add a few extra
+   functions such as `count()`. If the wrapper offers a **different**
+   interface instead, it is closer to an [Adapter](/patterns/adapter/).
+2. **Does it decide when, whether, or where the real object is
+   reached, with the same answers?** Loading late, refusing a caller,
+   answering from a cache, or sending the call to another process are
+   all access decisions, and that is what a proxy is for. Take
+   `LazyImage` out and give the gallery `Bitmap`s: the gallery shows the
+   same pictures, only after a longer start.
+3. **Does it add work?** Changing the results (compressing,
+   encrypting) or doing something extra (counting, logging, timing) is
+   a decorator. Take `RleSink` out of the chain and the file is bigger;
+   take `CountingSink` out and there is no count.
+4. **Who creates the wrapped object?** This is a clue, not a rule. A
+   decorator is nearly always **given** the object, because the client
+   chooses what to wrap. A lazy proxy **obtains** its own, from the store, because
+   getting it late is the whole point. But a protection proxy, like the
+   one in the Proxy page's exercise, is given its object, just as a
+   decorator is.
+
+## Ownership in C++
+
+The C++ choices follow from the purpose:
+
+- **A decorator owns what it is given.** `SinkDecorator` takes a
+  `std::unique_ptr<Sink>`, so a chain is built from the inside out and
+  destroyed from the outside in; it refuses null, so every decorator
+  always has something to pass the bytes to. If the client
+  wants to read a decorator's extra state, such as the count, it keeps
+  a **reference** before handing ownership to the chain, and must not
+  use it after the chain is gone.
+- **A lazy proxy owns what it creates, and borrows what it creates it
+  from.** `LazyImage` owns `real_`, which is null until needed;
+  it borrows the `ImageStore`, which must outlive every proxy.
+  `real_` is `mutable` because loading is an access detail, invisible
+  to a `const` caller; that also means two threads calling `pixels()`
+  on one proxy at once need a lock and a thread-safe store, as the Proxy
+  page explains.
+- **A proxy for an object others also use borrows it**, by reference
+  or pointer, and must not outlive it: a proxy in front of a shared
+  connection, for example.
+
+## The cases that blur
+
+Some wrappers fit both descriptions, and teams name them differently.
+That is fine, as long as the code says what it does.
+
+- **Caching.** A wrapper that remembers answers is usually called a
+  **caching proxy**: it decides whether the real object is asked at
+  all. But if the cache can return **stale** answers, callers can
+  notice it, and it is changing results, like a decorator. Whatever you
+  call it, document how stale an answer can be.
+- **Logging and timing.** A wrapper that writes every call to a log
+  changes no result, so a caller cannot tell it is there. It is still a
+  decorator: it adds work (question 3) and controls nothing
+  (question 2). Many libraries call this a logging proxy; by the
+  questions on this page it is a decorator, because it controls
+  nothing. It is easy to mistake for "no wrapper needed", because
+  the work it adds is for someone other than the caller.
+- **Retrying.** A wrapper that retries a failed call three times
+  decides how often the real object is reached, which sounds like a
+  proxy, but it also changes what callers see: fewer failures, and
+  calls that sometimes take three times as long. It is often described
+  either way; what matters is that retrying is only safe for calls that
+  can be repeated (_idempotent_ calls), such as reading a price, and not for charging a card
+  twice.
+- **Remote objects.** A class that implements an interface by sending
+  each call over the network, with no local object inside it at all,
+  is a **remote proxy**: it stands in for an object in another process.
+
+## When neither is needed
+
+- **The behaviour is always wanted.** If every sink must count its
+  bytes, put the count in the sink. A wrapper earns its place when the
+  step is **optional** or **combined differently** in different places.
+- **There is only one place that calls it.** A function that loads an
+  image when needed, at the one place that needs it, is simpler than a
+  proxy class.
+- **The interface is large.** A wrapper must forward every function.
+  With twenty functions and one to change, it is a lot of code that
+  can fall out of step with the interface; consider whether the change
+  belongs in the class itself, or in the code that calls it.
+
+## Exercise
+
+<Exercise title="Classify three wrappers">
+
+Each of these classes implements the same interface as the object it
+stands for. For each, say whether it is a decorator or a proxy, using the
+questions above, and say what it should own.
+
+1. `TimingSink` wraps a `Sink`, measures how long each `write` takes,
+   and adds the time to a `Metrics` object that the program reads once
+   a minute.
+2. `RemoteInventory` implements the shop's `Inventory` interface by
+   sending each call to a stock server and returning its answer.
+3. `CachedPriceList` wraps a `PriceList`, and remembers each price it
+   looks up for 60 seconds.
+
+<Fragment slot="answer">
+
+**1. A decorator.** It offers the same interface (question 1), it
+controls nothing about when or whether the sink is reached
+(question 2), and it adds work: timing each call (question 3). Callers
+see the same bytes written; the timings are for someone else, as with
+logging. It should own the `Sink` it wraps, as `SinkDecorator` does,
+and **borrow** the `Metrics` object, which the program owns and reads,
+and which must outlive the sink.
+
+**2. A proxy**, a remote one. It decides **where** the real inventory
+is reached: in another process. There is no local object inside it to
+own. It owns its connection to the server, or borrows a shared one; and
+its interface must make room for failures that a local inventory never
+has, such as timeouts.
+
+**3. Usually called a caching proxy**: it decides whether the real
+price list is asked at all (question 2). But for up to 60 seconds it can
+return a price that has already changed, so the answers are **not**
+always the same. Strictly, it fails question 2, and question 3 calls it
+a decorator that changes results. The name matters less than the
+decision: write down that prices may be up to 60 seconds old, and check
+that every caller can accept that. If it is given a price list that
+only it uses, it owns it, as a decorator would; if other code also uses
+that price list, it borrows it; if it opens the price list itself, when
+first needed, it owns that, as `LazyImage` does.
+
+</Fragment>
+
+</Exercise>
+
+## Related pages
+
+<RelatedPages />

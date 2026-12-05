@@ -1,0 +1,1 @@
+add_executable(flawed_manual_close manual_close.cpp)

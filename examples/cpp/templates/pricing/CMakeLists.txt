@@ -1,0 +1,8 @@
+add_library(templates_pricing_lib STATIC pricing.cpp)
+target_include_directories(templates_pricing_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(templates_pricing SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(templates_pricing PRIVATE templates_pricing_lib)
+
+lld_add_test(templates_pricing_tests SOURCES test_pricing.cpp)
+target_link_libraries(templates_pricing_tests PRIVATE templates_pricing_lib)

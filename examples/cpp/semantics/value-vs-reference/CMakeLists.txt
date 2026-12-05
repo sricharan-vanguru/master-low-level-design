@@ -1,0 +1,5 @@
+lld_add_example(semantics_value_vs_reference SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_include_directories(semantics_value_vs_reference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_test(semantics_value_vs_reference_tests SOURCES test_semantics.cpp)
+target_include_directories(semantics_value_vs_reference_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

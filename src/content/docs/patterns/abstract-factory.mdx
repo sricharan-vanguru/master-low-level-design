@@ -1,0 +1,675 @@
+---
+title: Abstract Factory
+description: When objects must come from the same family to work together, give the client one factory object that creates every kind it needs. Shown with C++ widgets drawn as text or HTML, with the pattern's central trade-off (a new family is cheap, a new product kind is not) and when plain data or a factory function is the better fit.
+pageId: PAT-02
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-01, CPP-07]
+concepts:
+  [
+    abstract factory pattern,
+    product families,
+    product kinds,
+    concrete factory,
+    adding a family vs adding a kind,
+    choosing the family once,
+  ]
+related: [PAT-01, PAT-24, PAT-07, PAT-05, PRN-07, PRN-09, CPP-07]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Abstract Factory is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The widget example is original (examples/patterns/abstract-factory/ui-theme-widgets); the before-version with the mixed-up login screen, the factory interface, both families, the family chooser, and the fake family are compiled, run, and tested. The exercise answers (a Field product kind and a Markdown family) were compiled and run with GCC 11.4 under AddressSanitizer and UndefinedBehaviorSanitizer in a scratch directory, together with a check that a factory missing make_field is rejected by the compiler where an object of it is created; they are not part of the examples.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Abstract Factory solves, shown before the pattern is
+  named: objects that only work **together**, created one at a time by
+  code that can mix them up.
+- How one factory object, chosen once, makes every object a screen
+  needs, so the screen cannot mix families.
+- The pattern's central trade-off: adding a **family** is cheap, and
+  adding a **kind of product** touches every family.
+- How it relates to [Factory Method](/patterns/factory-method/), and
+  when plain data, or one factory function per kind, is the better
+  design.
+
+<Callout kind="prerequisite">
+
+This page builds on [Factory Method](/patterns/factory-method/): a
+creator that returns `std::unique_ptr` to an interface, so the caller
+owns the object and never names its class. It also assumes
+`std::unique_ptr` from [smart pointers](/cpp/smart-pointers/) and
+virtual functions from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/).
+
+</Callout>
+
+## The problem
+
+A small tool configures a fleet of devices. Administrators use it in
+two ways: in a terminal, over SSH, and in a web browser. Each screen of
+the tool (settings, login, and more to come) is drawn as **text** in
+the terminal and as **HTML** in the browser.
+
+**Requirements:**
+
+1. **FR-1** Every screen can be drawn in text mode and in HTML. A
+   screen has buttons and checkboxes.
+2. **FR-2** A screen drawn for one UI uses **only** that UI's widgets.
+   A text-mode checkbox inside a web page shows raw `[ ]` characters
+   and cannot be clicked, so a mixed screen is a bug.
+3. **FR-3** The UI is chosen once, when the tool starts, from a
+   setting. An unknown UI is an error that names the supported ones.
+4. **FR-4** New screens are added often, by different people. Writing
+   a screen must not mean knowing how each UI draws its widgets.
+
+**Non-functional requirement:**
+
+- **NFR-1** A screen's contents (which widgets, with which labels and
+  states) can be tested without rendering real text or HTML.
+
+<Diagram
+  id="abstract-factory-context"
+  kind="component"
+  caption="The UI is chosen once; every screen must then use that UI's widgets only"
+  code={`flowchart LR
+  SETTING["start-up setting<br/>text or html"] -->|"chooses the UI"| UI["the UI in use"]
+  UI -->|"text"| TEXT["text widgets<br/>button, checkbox"]
+  UI -->|"html"| HTML["HTML widgets<br/>button, checkbox"]
+  SCREENS["screens<br/>settings, login, ..."] -.->|"need a button<br/>and checkboxes"| UI`}
+>
+A solid arrow is a flow, and a dashed arrow means "uses". A start-up
+setting, text or html, chooses the UI in use. That UI means the text
+widgets (a button and a checkbox) or the HTML widgets (a button and a
+checkbox). The screens, settings, login, and more, need a button and
+checkboxes, and must get them from the UI in use.
+</Diagram>
+
+**Where Abstract Factory shows up in requirements.** Listen for
+"**look and feel**", "**platform**" (draw with Windows, macOS, or GTK
+controls), "**backend**" or "**driver**" (a database connection,
+statement, and transaction that must all come from the same driver),
+and above all "these must **match**" or "never **mix**". The signal is
+**several kinds** of object that come in **several families**, where a
+mix is a bug. It comes up **rarely**: most programs have one family,
+or kinds that never need to match.
+
+## The straightforward solution
+
+The widget classes already exist: an abstract `Button` and `Checkbox`,
+and one concrete class per kind per UI (the code is shown below). Each
+screen picks the classes itself:
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="before.cpp" region="before" />
+
+`settings_screen` is right, but only because its author was careful in
+both branches. `login_screen` was written later, by someone who
+assumed a checkbox looks the same everywhere. A test pins down what the
+HTML login screen does today:
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="test_widgets.cpp" region="before-tests" />
+
+It fails three requirements:
+
+- **FR-2 fails.** The HTML login screen contains a text-mode checkbox.
+  Nothing stops this: every screen names concrete classes, so every
+  screen can name the wrong one.
+- **FR-4 fails.** Each screen author must know every UI and write one
+  branch per UI. A third UI means editing every screen.
+- **NFR-1 fails.** The screens construct concrete widgets, so a test
+  can only look at real rendered text or HTML.
+
+And FR-3 is spread out: "which UI are we in?" is asked again in every
+screen, through a `Ui` value passed to each one.
+
+<Callout kind="trade-off" title="When the branches are fine">
+
+If there is **one** screen, or the program has only one UI, the `if`
+in that one place is the simplest correct design. If the kinds never
+need to match (a report can use any chart with any table), there is no
+family to protect, and a [factory function](/patterns/factory-method/)
+per kind is enough. Abstract Factory pays for itself only when there
+are several kinds, several families, **and** a mix is a bug.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+Before choosing a pattern, give each piece of knowledge one owner:
+
+| Knowledge or job                                    | Who should own it                                     | Why                                                                        |
+| --------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------- |
+| what a checkbox **is**: a label, checked or not     | the product kind, `Checkbox`                          | it is the same in every UI, so it is written once                          |
+| how a checkbox **looks** in HTML                    | one concrete product, `HtmlCheckbox`                  | it changes only when the HTML look changes                                 |
+| **which family** this run uses                      | one object, chosen once at start-up                   | FR-3: decided once; FR-2: everything comes from it, so nothing can be mixed |
+| which widgets a settings screen has, in which order | the screen function                                   | FR-4: a screen author thinks about content, not looks                      |
+| the widgets of one screen, once created             | the `Screen`, through `std::unique_ptr`               | they live exactly as long as the screen                                    |
+
+The first two rows sort the members of the product classes:
+
+- **Data members that every family needs** (`label_`, `checked_`) go
+  in the kind's base class, `Checkbox`, with non-virtual functions
+  that use them (`label()`, `checked()`, `toggle()`). Writing them
+  once per family would be the duplicated knowledge this page is
+  trying to remove.
+- **The one function whose body depends on the family**, `render`, is
+  virtual, and each concrete product overrides it. The concrete
+  products have no data members of their own.
+
+The third row is the one this page is about. "Which family?" becomes
+**an object**, and screens get every widget by asking that object.
+
+## The pattern
+
+<GlossaryTerm id="abstract-factory-pattern">Abstract Factory</GlossaryTerm>
+gives the client one object, the factory, with a creation function for
+**each kind** of product. Each concrete factory creates the products of
+**one family**. A client that gets all its products from one factory
+gets them all from one family, without naming a family anywhere.
+
+The roles:
+
+- **Abstract products:** `Button` and `Checkbox`, one per **kind**.
+- **Concrete products:** `TextButton`, `TextCheckbox`, `HtmlButton`,
+  `HtmlCheckbox`, one per kind **per family**.
+- **Abstract factory:** `WidgetFactory`, with `make_button` and
+  `make_checkbox`, one function per kind.
+- **Concrete factories:** `TextWidgets` and `HtmlWidgets`, one per
+  family.
+- **Client:** the screen functions, which take a `const WidgetFactory&`
+  and use only the abstract products.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="abstract-factory-outline"
+  caption="Kinds, families, the factory interface, and the client functions"
+  code={`interface Widget // anything that can be drawn
++ virtual std::string render() const = 0;
+class Button // abstract product: a kind; is a Widget
+- std::string label_; // the same in every family
++ const std::string& label() const;
+class Checkbox // abstract product: a kind; is a Widget
+- std::string label_;
+- bool checked_;
++ const std::string& label() const;
++ bool checked() const;
++ void toggle();
+class HtmlCheckbox final // concrete product; also TextCheckbox, TextButton, HtmlButton
++ std::string render() const override; // the only part that differs by family
+interface WidgetFactory // the abstract factory: one function per kind
++ virtual std::unique_ptr<Button> make_button(std::string label) const = 0;
++ virtual std::unique_ptr<Checkbox> make_checkbox(std::string label, bool checked) const = 0;
+class HtmlWidgets final // a concrete factory: one family; also TextWidgets
++ std::unique_ptr<Button> make_button(std::string label) const override; // creates an HtmlButton
++ std::unique_ptr<Checkbox> make_checkbox(std::string label, bool checked) const override;
+class Screen final // owns the widgets of one screen
+- std::vector<std::unique_ptr<Widget>> widgets_;
++ void add(std::unique_ptr<Widget> widget); // throws std::invalid_argument for null
++ std::string render() const;
+namespace global // not a real namespace: free functions at file scope
++ std::unique_ptr<WidgetFactory> widgets_for(std::string_view ui); // chooses the family once
++ Screen settings_screen(const WidgetFactory& widgets, const Settings& settings); // a client
++ Screen login_screen(const WidgetFactory& widgets); // a client`}
+/>
+
+<Diagram
+  id="abstract-factory-classes"
+  kind="flowchart"
+  caption="The client uses only the factory interface and the product kinds; each concrete factory creates its own family"
+  code={`flowchart TB
+  CLIENT["settings_screen<br/>client"] -.->|"asks for widgets"| WF["WidgetFactory<br/>abstract factory"]
+  CLIENT -.->|"uses"| KINDS["Button, Checkbox<br/>product kinds"]
+  TW["TextWidgets"] ==>|implements| WF
+  HW["HtmlWidgets"] ==>|implements| WF
+  TW -->|creates| TP["TextButton,<br/>TextCheckbox"]
+  HW -->|creates| HP["HtmlButton,<br/>HtmlCheckbox"]
+  TP ==>|implement| KINDS
+  HP ==>|implement| KINDS`}
+>
+A solid arrow means "creates", a dashed arrow means "uses", and a thick
+arrow means "implements". The client, settings_screen, asks the
+WidgetFactory interface for widgets and uses them only as the product
+kinds Button and Checkbox. TextWidgets and HtmlWidgets implement
+WidgetFactory. TextWidgets creates TextButton and TextCheckbox;
+HtmlWidgets creates HtmlButton and HtmlCheckbox. Both families
+implement the product kinds Button and Checkbox.
+</Diagram>
+
+## The C++ implementation
+
+### The products
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="widgets.hpp" region="products" />
+
+- **`Widget` is not copyable.** Widgets are created by a factory and
+  owned through `std::unique_ptr`, so nothing needs to copy one, and
+  deleting the copy operations rules out slicing one widget into
+  another through a base reference.
+- **The kinds hold the shared data.** `Button` and `Checkbox` are still
+  abstract (they do not override `render`), and their constructors are
+  protected: only a family's class can create one.
+
+Each family is a set of small classes that only decide the look:
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="families.hpp" region="text-family" />
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="families.hpp" region="html-family" />
+
+`HtmlButton` and `HtmlCheckbox` escape their labels, so a label such
+as `Save & <exit>` cannot break the page.
+
+### The factory
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="widget_factory.hpp" region="factory" />
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="widget_factory.cpp" region="factory-impl" />
+
+Some details matter in C++:
+
+- **Each creation function returns the kind, not `Widget`.**
+  `make_checkbox` returns `std::unique_ptr<Checkbox>`, so the caller
+  can call `toggle()` without a cast. Returning `std::unique_ptr<Widget>`
+  from one `make(kind)` function would throw that away.
+- **The caller owns each product.** As with any factory, the result is
+  a `std::unique_ptr`, and the factory keeps nothing.
+- **The factories have no state**, so their functions are `const`, and
+  one factory can serve every screen for the whole run.
+- **Each creation function is a factory method:** a virtual function
+  that a derived class overrides to choose the concrete type. (In the
+  classic Factory Method, the base class calls it from its own work;
+  here the client calls it.) An abstract factory is a set of them that
+  must agree on a family.
+
+### Choosing the family, once
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="widget_factory.hpp" region="choose" />
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="widget_factory.cpp" region="choose-impl" />
+
+This is the one place in the program that names the families (FR-3). It
+is a plain [factory function](/patterns/factory-method/) whose product
+happens to be a factory.
+
+### The client: screens
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="screens.hpp" region="screens" />
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="screens.cpp" region="screens-impl" />
+
+<Walkthrough title="settings_screen with the HTML factory">
+
+Follow one call, `settings_screen(*widgets, settings)`, where `widgets_for("html")`
+made the factory and `settings` has `usage_reports` false and `auto_update` true,
+as in `main`.
+
+1. **The factory is borrowed.** The parameter `widgets` is a
+   `const WidgetFactory&` that refers to the `HtmlWidgets` object owned by
+   `main`. `settings_screen` does not know, or need to know, that it is the
+   HTML family.
+2. **A virtual call picks the family.** `widgets.make_checkbox(...)` is a
+   call to a virtual function, so at run time it goes to the version in the
+   object's real class: `HtmlWidgets::make_checkbox`. With a `TextWidgets`
+   object, the same line would run `TextWidgets::make_checkbox`.
+3. **One widget is created, and its ownership passes along.**
+   `std::make_unique<HtmlCheckbox>` creates the checkbox and returns a
+   `std::unique_ptr<HtmlCheckbox>`. It becomes a `std::unique_ptr<Checkbox>`
+   as the function returns, then a `std::unique_ptr<Widget>` as it is passed
+   to `add`. These are three views of the **same** object, and at each step
+   exactly one pointer owns it.
+4. **The screen takes it.** `add` checks the pointer is not empty, then
+   `push_back(std::move(widget))` moves it into the screen's vector. From now
+   on the screen owns the widget, and destroying the screen deletes it.
+   Because `Widget` has a virtual destructor, that deletion runs
+   `HtmlCheckbox`'s destructor, even though the vector only knows `Widget`.
+
+The three requests, in order:
+
+| Call, with the values from `settings` filled in      | Function that runs           | Object created              | Stored at     |
+| ------------------------------------------------------ | ---------------------------- | --------------------------- | ------------- |
+| `make_checkbox("Send usage reports", false)`            | `HtmlWidgets::make_checkbox` | an unchecked `HtmlCheckbox` | `widgets_[0]` |
+| `make_checkbox("Install updates automatically", true)`  | `HtmlWidgets::make_checkbox` | a checked `HtmlCheckbox`    | `widgets_[1]` |
+| `make_button("Save")`                                   | `HtmlWidgets::make_button`   | an `HtmlButton`             | `widgets_[2]` |
+
+When `main` calls `render()` on the returned screen, `Screen::render` calls
+each widget's own `render` in that order, which gives the three HTML lines
+under `== html ==` in the output below, ending with `<button>Save</button>`.
+The factory is not involved any more: the screen holds everything it needs.
+
+</Walkthrough>
+
+The screen functions now say only **what** is on the screen. They take
+the factory as a `const WidgetFactory&`: they borrow it for one call and
+keep no pointer to it. There is no `if` on the UI and no concrete class
+name: `screens.cpp` does not even include `families.hpp`. Getting every
+widget from the factory is now the easy path, and one a reviewer can
+check by looking at the includes, so the login screen no longer mixes
+families (FR-2), and a new screen needs no UI knowledge at all (FR-4).
+The concrete classes are still public, so nothing **forces** this. To
+turn the rule into a build error, keep `families.hpp` private to the
+widget library, so screen code cannot include it.
+
+## Ownership and lifetime
+
+| Object                     | Owner                                             | Lives                                                     |
+| -------------------------- | ------------------------------------------------- | --------------------------------------------------------- |
+| the factory for this run   | `main`, through the `std::unique_ptr` from `widgets_for` | the whole run, or one loop pass in the example     |
+| a widget                   | the `Screen` it was added to, through `std::unique_ptr<Widget>` | as long as that screen                     |
+| a `Screen`                 | whoever called the screen function; returned by value | until the caller lets it go                           |
+| the factory, in a screen function | borrowed as `const WidgetFactory&`         | only during the call                                      |
+
+The widgets do not point back to the factory that created them, so a
+screen may outlive its factory. That is a choice worth keeping: if a
+widget kept a reference to its factory (for example, to create child
+widgets later), the factory would have to outlive every screen.
+
+## One screen, step by step
+
+<Diagram
+  id="abstract-factory-sequence"
+  kind="sequence"
+  caption="Drawing the HTML settings screen: the family is chosen once, and every widget comes from it"
+  code={`sequenceDiagram
+  participant M as main
+  participant S as settings_screen
+  participant F as HtmlWidgets
+  participant C as HtmlCheckbox
+  M->>F: widgets_for(html) creates it
+  M->>S: settings_screen(factory, settings)
+  S->>F: make_checkbox(Send usage reports, false)
+  F->>C: creates
+  F-->>S: unique_ptr to a Checkbox
+  S->>F: make_checkbox(...) and make_button(Save)
+  F-->>S: a Checkbox and a Button
+  S-->>M: a Screen that owns the three widgets
+  M->>C: render, through Screen render
+  C-->>M: the HTML for the checkbox`}
+>
+main calls widgets_for with html, which creates an HtmlWidgets factory.
+main calls settings_screen with that factory and the settings.
+settings_screen asks the factory to make a checkbox, "Send usage
+reports", unchecked; the factory creates an HtmlCheckbox and returns a
+unique_ptr to it as a Checkbox. settings_screen asks for a second
+checkbox and a "Save" button the same way. It returns a Screen that
+owns the three widgets. main renders the screen, which calls render on
+each widget; the HtmlCheckbox returns its HTML.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/abstract-factory/ui-theme-widgets" />
+
+Read the output against the requirements:
+
+- Each screen is drawn in both UIs from the same screen function
+  (FR-1).
+- Every HTML line is HTML, including the login screen's "Remember me"
+  checkbox, which the before-version drew as text (FR-2).
+- `voice` is refused with an error that lists `html, text` (FR-3).
+- And, as the code above shows, the screen functions contain no UI
+  names (FR-4).
+
+For NFR-1, a test supplies a **fake family**. Its widgets render as
+plain descriptions such as `button:Save`, so a test sees what a screen
+asked for, without any real text or HTML:
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="test_widgets.cpp" region="fake" />
+
+<CodeFromExample example="patterns/abstract-factory/ui-theme-widgets" file="test_widgets.cpp" region="tests" />
+
+## The central trade-off: a new family or a new kind
+
+Lay the products out as a table, with kinds as rows and families as
+columns. Abstract Factory makes one direction cheap and the other
+expensive:
+
+| kind / family | text                       | HTML                       | a new family (Markdown)          |
+| ------------- | -------------------------- | -------------------------- | -------------------------------- |
+| button        | `TextButton`               | `HtmlButton`               | one new class (`MarkdownButton`)   |
+| checkbox      | `TextCheckbox`             | `HtmlCheckbox`             | one new class (`MarkdownCheckbox`) |
+| a new kind (field) | one new class (`TextField`) | one new class (`HtmlField`) |                                  |
+
+On top of the table: a new family also needs one new factory, and a new
+kind needs one new function in **every** factory.
+
+- **A new family is cheap.** Add one concrete product per kind, one
+  concrete factory, and one branch in `widgets_for` (and its error
+  message). No screen, no interface, and no other family changes. This
+  direction is [open for extension](/principles/ocp/): the only existing
+  code that changes is the chooser.
+- **A new kind is expensive.** Add the kind's class, one concrete
+  product **per family**, and one function to `WidgetFactory`, which
+  every concrete factory must then implement: the text and HTML
+  factories, the tests' fake, and any factory written outside your
+  code. The interface everyone depends on has changed.
+
+The expensive direction has one good property in C++: the new function
+is **pure virtual**, so a factory that does not implement it is
+abstract, and the compiler refuses to create one. The error appears
+where an object of that factory is created (in `widgets_for`, or in a
+test), not where the class is defined; Clang also warns at the
+definition, because an abstract class marked `final` can never be
+used. You cannot ship a family that silently lacks the new kind. Do not soften this with a
+default implementation that throws or returns null; that moves the
+error to run time, in the family nobody tested.
+
+So choose Abstract Factory when you expect **families** to be added
+more often than **kinds**. If the kinds keep growing and the families
+are fixed, the pattern makes every change touch every family.
+
+## When to use it
+
+Use Abstract Factory when:
+
+- several kinds of object must come from **the same family**, and a mix
+  is a bug;
+- the family is chosen at run time, once, and much code must follow
+  that choice without knowing it;
+- families are added more often than kinds;
+- clients should be testable with a fake family.
+
+## Costs
+
+- **Many small classes:** one per kind per family, plus a factory per
+  family. Two kinds and two families is already four concrete products
+  and two concrete factories, plus the factory interface.
+- **A new kind touches everything**, as described above.
+- **An indirection.** To see what a screen draws, a reader must know
+  which factory it was given. The family chooser is the one place to
+  look.
+
+## Common misuse
+
+- **Families that differ only in data.** A "light" and a "dark" theme
+  that differ only in colours are **one** family with two `Palette`
+  values (a struct of colours passed to the widgets), not two families
+  of classes. Use classes only when the behaviour (here, the whole
+  rendering) differs.
+- **An abstract factory with one kind.** A factory interface with only
+  `make_button` has no family to keep consistent. A
+  [factory function](/patterns/factory-method/), or a maker such as
+  `std::function<std::unique_ptr<Button>()>` passed in, does the same
+  job with less code.
+- **One `make(kind)` function returning `std::unique_ptr<Widget>`.**
+  It looks smaller, but every caller must cast the result back to
+  `Checkbox` to use it, and a family that cannot make some kind fails
+  at run time.
+- **A global "current factory".** Making the factory a
+  [Singleton](/patterns/singleton/) or a global variable lets any code
+  reach it, hides which code depends on the UI, and makes it hard for a
+  test to pass in a fake. Create it in `main` and
+  [pass it in](/principles/dependency-injection/).
+- **Branching on the family anyway.** A screen that checks
+  `dynamic_cast<const HtmlWidgets*>(&widgets)` to do something special
+  has undone the pattern. If one UI really needs different content,
+  give that UI its own screen function instead of a cast inside a
+  shared one.
+
+## When the requirements change
+
+- **"Add a third UI, for generated help pages in Markdown."** A new
+  family: cheap. See the exercise.
+- **"Screens need a text field."** A new kind: every family and every
+  factory changes. See the exercise.
+- **"High-contrast mode for the web UI."** If only colours and sizes
+  change, it is data for the HTML family, not a new family.
+- **"Each logged-in user picks their own UI."** Create one factory per
+  session instead of one per run, and pass it to that session's
+  screens. Nothing in the screens changes, because they only borrow a
+  factory.
+
+## Exercise
+
+<Exercise title="Add a product, then add a family">
+
+1. Screens need a **field**: a label and an editable text value. Add a
+   `Field` kind. List every class and function that changes, and write
+   the new code for the text and HTML families.
+2. The team wants a third UI, **Markdown**, for generated help pages: a
+   button is `**Save**`, a checkbox is `- [x] label`, and a field is
+   ``label: `value` ``. List every class and function that changes.
+3. Compare your two lists. Which change did the pattern make cheap, and
+   why does that matter when deciding whether to use it?
+4. A teammate proposes a `LightWidgets` and a `DarkWidgets` factory,
+   whose widgets differ only in colour. What would you suggest instead?
+
+<Fragment slot="answer">
+
+**1.** The kind holds the data every family needs:
+
+```cpp
+// The new kind: a label and an editable text value. Like Button and
+// Checkbox, it holds the data every family needs, does not override
+// render() (so it stays abstract), and has a protected constructor.
+class Field : public Widget {
+public:
+    const std::string& label() const { return label_; }
+    const std::string& value() const { return value_; }
+    // Takes the new value by value and moves it in, as the constructors do.
+    void set_value(std::string value) { value_ = std::move(value); }
+
+protected:
+    Field(std::string label, std::string value)
+        : label_{std::move(label)}, value_{std::move(value)} {}
+
+private:
+    std::string label_;
+    std::string value_;
+};
+
+// The text family's field draws as "label: [value]".
+class TextField final : public Field {
+public:
+    TextField(std::string label, std::string value) : Field{std::move(label), std::move(value)} {}
+    std::string render() const override { return label() + ": [" + value() + "]"; }
+};
+
+// The HTML family's field: a text input inside a label element.
+class HtmlField final : public Field {
+public:
+    HtmlField(std::string label, std::string value) : Field{std::move(label), std::move(value)} {}
+    std::string render() const override;  // in families.cpp, next to escaped()
+};
+
+// In families.cpp, because escaped() is private to that file. Both the
+// label and the value are escaped; the value sits inside value="...", so
+// a quote in it must become &quot;, which escaped() does.
+std::string HtmlField::render() const {
+    return "<label>" + escaped(label()) + " <input type=\"text\" value=\"" + escaped(value()) +
+           "\"></label>";
+}
+
+// In WidgetFactory: one more pure virtual function, so every concrete
+// factory that does not add make_field becomes abstract and cannot be
+// created.
+virtual std::unique_ptr<Field> make_field(std::string label, std::string value) const = 0;
+
+// In TextWidgets (and the same in HtmlWidgets, with HtmlField):
+std::unique_ptr<Field> TextWidgets::make_field(std::string label, std::string value) const {
+    return std::make_unique<TextField>(std::move(label), std::move(value));
+}
+```
+
+What changes: the new `Field` class; `TextField` and `HtmlField`;
+`WidgetFactory`; **every** concrete factory, which here means
+`TextWidgets`, `HtmlWidgets`, and the tests' `FakeWidgets` (with a
+`FakeField`); and any factory another team wrote. A factory that was
+not updated is abstract, so the compiler stops at the line that
+creates one (`const FakeWidgets fake;`, or the `std::make_unique` in
+`widgets_for`). The screens that want a field change too, which is the
+point of the request.
+
+**2.** A Markdown button, checkbox, and field class; one
+`MarkdownWidgets` factory with three functions; one more `if` in
+`widgets_for`, and `markdown` in its error message. That is all: no
+screen, no kind, no other family, and no existing unit test changes
+(the expected output of the example changes only because the error
+message now lists `markdown`), and every existing screen can be drawn
+in Markdown at once.
+
+**3.** The new family was cheap, and the new kind touched every family.
+Abstract Factory fits when families are added more often than kinds. If
+this tool expects a new kind of widget every month and a new UI every
+few years, the pattern makes the common change the expensive one; it
+may still be worth it if mixing families is a real risk, but the cost
+should be a known choice.
+
+**4.** One family, with the colours as data: a `Palette` struct (for
+example, background, text, and accent colours) passed to the HTML
+widgets or the factory when it is created. Light and dark are then two
+`Palette` values. Two factory classes would duplicate every widget
+class to change a few strings, and a third theme would mean a third
+copy.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Factory Method:** each creation function of an abstract factory is
+  a factory method, and the family chooser, `widgets_for`, is a factory
+  function. See [Factory Method](/patterns/factory-method/).
+- **Bridge:** this design still needs one class per kind **per
+  family**. Bridge separates the two hierarchies, so the kinds and the
+  ways of drawing can vary without a class for every pair. Its cost is
+  one drawing interface whose operations every kind can be expressed
+  in, so a new kind is cheap only while those operations are enough. The
+  two are often combined, with a factory creating the right drawing
+  implementation. See [Bridge](/patterns/bridge/).
+- **Singleton:** a concrete factory is often made a singleton. It does
+  not need to be; create one and pass it in. See
+  [Singleton](/patterns/singleton/) for why to avoid it.
+- **Builder:** assembles one object from many parts, where a factory
+  chooses which class to create. See [Builder](/patterns/builder/), and [Factory Method vs Abstract Factory vs Builder](/patterns/compare-creational/).
+
+## Summary
+
+- Abstract Factory fits when **several kinds** of object come in
+  **several families**, and mixing families is a bug.
+- The client gets every product from **one** factory object, chosen
+  once, so it cannot mix families and never names one.
+- In C++, each creation function returns `std::unique_ptr` to the
+  **kind** (`Button`, `Checkbox`), and the caller owns the result.
+- A new family is cheap; a new kind changes every factory. Choose the
+  pattern when families grow more often than kinds.
+- Families that differ only in data are one family with different
+  values. A single kind needs only a factory function or a maker.
+
+## Related pages
+
+<RelatedPages />

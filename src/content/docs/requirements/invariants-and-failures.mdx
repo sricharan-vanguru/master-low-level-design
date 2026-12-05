@@ -1,0 +1,540 @@
+---
+title: Invariants and failure scenarios
+description: How to derive invariants from requirements, list the ways each step and each outside system can fail, decide how each failure is detected and handled, and implement the decisions in C++ so that a printer jam never loses or repeats a page and never charges for pages that were not printed.
+pageId: REQ-08
+section: requirements
+difficulty: intermediate
+prerequisites: [REQ-06, MOD-06]
+concepts:
+  [
+    invariant,
+    cross-object invariant,
+    failure scenario,
+    detection,
+    handling,
+    refund,
+    fail closed,
+    contract violation,
+    state diagram,
+  ]
+related: [ADV-02, ADV-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Deriving invariants and walking through failure scenarios is general design practice, written from general knowledge without quoting any source. The failure decisions follow the print-release running example's confirmed answers (Q15, Q17) and assumptions (A2, A4). Examples are original (examples/requirements/failures/printer-offline). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to derive <GlossaryTerm id="invariant">invariants</GlossaryTerm> from
+  requirements, and decide which class (if any) can enforce each one.
+- How to list <GlossaryTerm id="failure-scenario">failure
+  scenarios</GlossaryTerm> by walking each step and each outside system.
+- How to decide, for each failure, how it is **detected**, how it is
+  **handled**, and what the user sees.
+- How the decisions look in C++: refunds, keeping the unprinted rest of a job,
+  and a boundary contract that says what each failure means.
+
+## Why the happy path is not the design
+
+The use-case lesson's example assumed that printing always succeeds. Flow 5a
+said: _"The printer jams or goes offline during a job. The pages not printed
+must not be lost (FR-9). Designed in the invariants and failures lesson."_
+This is that lesson.
+
+Most of the design work in a real service is in the failures. The happy path
+of a release is six lines. Deciding what happens when the printer stops after
+4 of 10 pages raises questions about quotas, page numbers, expiry, and what
+the panel says. The way to answer them is to first write down what must
+**always** be true, and then check every failure against it.
+
+## The naive version
+
+Here is the use-case example's release loop, with a printer that can now jam:
+
+> Charge the job's pages. Send the job to the print server. Remove the job.
+
+When the printer jams after 4 of 10 pages, one of two things happens,
+depending on where the code stops:
+
+- **The job is removed anyway.** Pages 5 to 10 are lost (breaking FR-9), and
+  Robin has been charged for 10 pages but received 4.
+- **The job is kept, as it was.** Robin releases it again at another printer.
+  Pages 1 to 4 print a **second** time, and the quota is charged 10 pages
+  again: 20 pages charged, 14 printed.
+
+Neither is what anybody wants. Both are bugs a happy-path test would never
+find.
+
+## From requirements to invariants
+
+An invariant is a statement that is true at every moment the system can be
+observed. To find them, read the requirements for words like _always_,
+_never_, _only_, _must not_, and _each_, and for numbers that must agree.
+
+| ID  | Invariant                                                                                    | From                   | Enforced by                                                          |
+| --- | -------------------------------------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------- |
+| I-1 | Every page of a submitted job is either printed, still held, or deleted by expiry.            | FR-1, FR-7, FR-9       | the release logic (no page is dropped)                               |
+| I-2 | No page of a job is printed twice.                                                            | G3, REQ-01             | the release logic, with `HeldJobs` keeping the next page number       |
+| I-3 | A user's used pages equal the pages printed for them this month (under A3).                  | FR-4, G3               | the release logic, by refunding what did not print                    |
+| I-4 | A user's used pages are never negative and never more than their quota plus extra pages.     | FR-4, FR-5             | `QuotaAccount` alone (it refuses any charge, refund, or grant that would break it) |
+| I-5 | A job prints only on its owner's badge.                                                       | FR-8, NFR-3            | the release logic, using only `BadgeDirectory` for identity          |
+| I-6 | Every held job has at least one page left, and is deleted 24 hours after it was first submitted. | FR-7, Q10           | `HeldJobs` (the page rule and the expiry rule), plus a timer that calls `expire` often enough |
+
+The last column is the important design result. **Some invariants belong to
+one class**: `QuotaAccount` can keep I-4 true by refusing a charge, refund,
+or grant that would break it, exactly as the encapsulation lesson showed. **Others
+span several objects.** I-3 links the quota (in `Quotas`) to what the printer
+did (reported by `PrintServer`); no single class sees both. A
+**cross-object invariant** has to be
+kept by the code that coordinates the objects, here `ReleaseStation`, and
+checked by tests that look at all of them.
+
+Two more things to notice:
+
+- **I-6 contains a decision.** When a jam leaves pages 5 to 10 held, is the
+  24-hour limit counted from the original submission, or from the jam? The
+  security officer set the limit (Q10) to limit how long confidential jobs
+  wait, so the original submission is the answer that serves the goal. That
+  is worth confirming, and the example tests it.
+- **I-3 rests on an assumption.** "Pages printed" can only be known if the
+  printer reports it (assumption A2). If A2 is rejected, I-3 has to be
+  weakened, as the assumptions lesson worked through.
+
+## Listing failure scenarios
+
+A failure scenario is one specific way something can go wrong, with its
+effect. To find them, walk two lists.
+
+**Each step of the use case.** For UC-2: badge read, badge lookup, finding
+jobs, charging, printing, removing. For each, ask: _what if it fails? What if
+it is slow? What if it gives a wrong answer?_
+
+**Each outside system on the context diagram.** The badge system, the print
+server, the printers, and the service's own server. For each, ask: _what if
+it is down? Slow? Sends something twice? Sends something impossible?_
+
+For the print-release service:
+
+| ID  | Failure                                                     | Detected by                                              | Handling                                                                                       | User sees                                           | Protects |
+| --- | ----------------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------- | -------- |
+| F-1 | The badge system is down or does not answer in time         | The lookup times out (NFR-1); `BadgeSystemUnavailable`   | Release nothing, change nothing (Q17: fail closed)                                             | "Badge system unavailable. Try again later."        | I-5      |
+| F-2 | The printer jams part-way through a job                     | The printer's report: jammed after _n_ pages             | Keep pages _n_+1 onwards held; refund them; stop this release                                  | "Printer problem: … still held; try another printer." | I-1, I-2, I-3 |
+| F-3 | The printer goes offline, before or during a job            | The printer's report: offline after _n_ pages (maybe 0)   | Same as F-2                                                                                    | Same as F-2                                         | I-1, I-2, I-3 |
+| F-4 | The print server cannot be reached                          | `PrintServerUnavailable` from the print call             | Refund the job; it is still held; stop this release                                            | Same as F-2                                         | I-1, I-3 |
+| F-5 | The service itself restarts during a release                | On start-up                                              | Needs saved state (NFR-4, A4); not in this example                                             | Jobs still held after the restart                   | I-1      |
+| F-6 | The same printer report arrives twice                       | A report ID seen before                                  | Ignore the second (idempotency); not possible in this single-threaded example                  | Nothing                                             | I-3      |
+| F-7 | A report that is impossible (e.g. "jammed" after all pages) | `HeldJobs::keep_unprinted` checks the numbers             | Treated as a bug in the print-server code: throw before the job changes; log it                 | The release throws; the caller logs it (see below)    | I-6      |
+| F-8 | The user walks away while their pages print                 | Not detectable by the service                            | Accepted risk; the release records show who released them                                      | n/a                                                 | (G2)     |
+
+Each row is a small design decision. A few of them are worth explaining.
+
+**F-1 fails closed.** The security officer decided (Q17) that no badge system
+means no releases. The opposite choice, releasing to anyone when the badge
+system is down, would keep printing going but would break G2. Choosing between
+them was not the designer's decision; finding the question was.
+
+**F-2 stops the release.** Robin has two jobs; the first jams. Should the
+service send the second job to the same printer? The printer has just jammed,
+so it is likely to fail again, and Robin is about to walk to another printer.
+The example stops: later jobs are `not_attempted`, not charged, and still
+held. That is a design choice the facilities manager should see, and it is
+written as a criterion so a test pins it.
+
+**F-7 is a bug, not a failure.** The print server's interface promises that a
+"jammed" report has fewer pages than the job. A report that breaks that
+promise means the code talking to the printers is wrong. There is no correct
+way to handle it: the service does not know what printed. So it **detects**
+the problem before changing the job, and lets the exception go up. The code
+that calls `release` (the part that talks to the printers' network, not shown
+in the example) logs it and alerts IT. One more effect to know: if earlier
+jobs in the same release had already printed, they have been removed and
+charged correctly, but the `ReleaseResult` that would have reported them is
+lost with the exception, so the panel cannot say so. The release records
+(when built) are what would show it. The example's
+`f7_an_impossible_report_through_the_station_keeps_the_full_charge` test
+checks this path through `ReleaseStation`.
+
+The `completed` report is trusted: the station does not check that
+`pages_printed` equals the job's pages. That is a choice: the contract says
+so, and a check would have no better answer than F-7's. This is the difference between a failure the requirements
+describe (handle it) and a broken
+contract (detect it loudly).
+
+**F-8 is accepted.** Not every failure can be handled. Writing it down still
+matters: it tells the security officer what the design does not protect, and
+the release records (the change scenario in REQ-01) are the mitigation.
+
+## Choosing how to handle a failure
+
+For each failure, the handling is usually one of a few choices:
+
+- **Refuse**, changing nothing (F-1): when going on would break an invariant.
+- **Undo** what was done (F-4's refund): when a step was taken and the next
+  one failed.
+- **Keep the rest for later** (F-2, F-3): when part of the work succeeded.
+- **Retry**: when the failure is likely to be brief, and repeating is safe
+  (idempotent). The example does not retry printing: a jammed printer needs a
+  person, and the user can move to another printer.
+- **Accept and record** (F-8): when the system cannot detect or prevent it.
+
+And for each, decide what the user sees. A panel that says "Error" after a jam
+leaves the user unsure whether their confidential pages are lying in the
+printer. "Printer problem: 2 job(s) still held; try another printer" tells
+them what happened and what to do.
+
+## The job's states, with failures
+
+<Diagram
+  id="held-job-failure-states"
+  kind="state"
+  caption="The states of a print job, including the transitions for failures"
+  code={`stateDiagram-v2
+  [*] --> Held: job reported
+  Held --> Held: release, does not fit / nothing changes
+  Held --> Printing: release, fits / charge its pages
+  Printing --> Printed: completed / remove the job
+  Printing --> Held: jammed or offline after n pages / keep pages from n+1, refund them
+  Printing --> Held: print server unreachable / refund all its pages
+  Held --> Expired: 24 hours after first submission
+  Printed --> [*]
+  Expired --> [*]`}
+>
+A job starts in the Held state when the print server reports it. A release
+whose quota check fails leaves it Held and changes nothing. A release whose
+pages fit charges them and moves the job to Printing. From Printing: if the
+printer reports completed, the job is removed and becomes Printed, which is
+final. If the printer reports jammed or offline after n pages, the job goes
+back to Held, keeping the pages from n+1 onwards, and those pages are refunded.
+If the print server cannot be reached, the job goes back to Held and all its
+pages are refunded. A Held job becomes Expired 24 hours after it was first
+submitted, which is also final.
+</Diagram>
+
+The diagram shows one job. The rule "stop this release after a printer
+problem" (F-2) is about the other jobs in the same release: they make no
+transition at all. They stay Held, uncharged, marked `not_attempted` in the
+result.
+
+Compare this with the state-diagram lesson's loan states. The new parts are
+the two arrows from **Printing back to Held**, each with an action that keeps
+I-3 true. Drawing them first makes the code obvious: each arrow is one branch
+in `print_one`. In this single-threaded example, Printing lasts only for the
+duration of the print call. In a concurrent service it is a stored state, so
+that a second badge read cannot release a job that is printing (the quality
+constraints lesson explains why).
+
+## The design in C++
+
+The example `requirements/failures/printer-offline` extends the use-case
+example with the failure paths. First, the boundary now says what each
+failure means:
+
+<CodeFromExample example="requirements/failures/printer-offline" file="release_station.hpp" region="boundary" />
+
+The comments on `PrintServer::print` are a **contract**: they say what the
+station may rely on. "Throws `PrintServerUnavailable` only if no page was
+sent" is what makes the refund in F-4 correct. If the real print server
+cannot promise that, the contract is wrong, and the failure table must
+change. A contract on a boundary is where an assumption (here, A2) becomes
+code.
+
+The job now remembers where it got to:
+
+<CodeFromExample example="requirements/failures/printer-offline" file="jobs.hpp" region="jobs" />
+
+`first_page` and `pages` together say which pages are left. After a jam,
+`keep_unprinted` moves the start forward:
+
+<CodeFromExample example="requirements/failures/printer-offline" file="jobs.cpp" region="keep-unprinted" />
+
+It checks the report **before** changing anything. If the numbers are
+impossible (F-7), it throws `std::logic_error` and the job is exactly as it
+was. That is the **strong guarantee** for this function: it succeeds, or it
+changes nothing. `submitted_at` is not touched, so the rest of the job still
+expires 24 hours after the original submission (I-6).
+
+The quota gains a refund, which keeps I-4 on its own:
+
+<CodeFromExample example="requirements/failures/printer-offline" file="quota.hpp" region="quota" />
+
+The release loop now stops sending jobs after a printer problem:
+
+<CodeFromExample example="requirements/failures/printer-offline" file="release_station.cpp" region="release" />
+
+<Walkthrough title="ReleaseStation::release, with failures">
+
+1. **Ask the badge system, carefully.** `user` is declared before the `try`
+   block, so it still exists after it. If `owner_of` throws
+   `BadgeSystemUnavailable`, the `catch` block returns
+   `badge_system_unavailable`. Only that exception type is caught.
+2. **Unknown badge, or nothing held.** Two early returns, exactly as in the
+   use-case example.
+3. **The loop, with one flag.** `printer_ok` starts `true`. For each job:
+   - if `printer_ok` is already `false`, the job is recorded as
+     `not_attempted`: it is neither charged nor sent, and stays held for
+     another printer;
+   - otherwise `try_charge` tries to charge the whole job. If it does not
+     fit, it is `over_quota`, and the flag is left alone, because a full
+     quota says nothing about the printer;
+   - otherwise `print_one` sends it and returns its result. Any result other
+     than `printed` turns the flag `false`.
+
+**A worked example.** In the demonstration, Robin has 500 pages and two
+held jobs, and the printer at 2-East will jam after 4 pages.
+
+| Job              | `printer_ok` before | What happens                                             | Recorded as             | Pages used after |
+| ---------------- | ------------------- | -------------------------------------------------------- | ----------------------- | ---------------- |
+| 1, report.pdf, 10 pages | `true`       | charged 10; jams after page 4; pages 5 to 10 kept; 6 refunded | `interrupted`, 4 pages | 4                |
+| 2, notes.txt, 2 pages   | `false`      | skipped: not charged, not sent                           | `not_attempted`         | 4                |
+
+Both jobs are still held, so the panel says "Printer problem: 2 job(s)
+still held; try another printer.", and Robin has 496 pages left.
+
+</Walkthrough>
+
+F-1 is handled first, before anything has changed, so "refuse" needs no undo.
+The rest of the loop is the use-case version with one extra flag.
+
+The failure decisions are in one function:
+
+<CodeFromExample example="requirements/failures/printer-offline" file="release_station.cpp" region="print-one" />
+
+<Walkthrough title="print_one">
+
+When `print_one` starts, the whole job has already been charged. Its job is
+to make the charge and the held job match what really came out of the
+printer. Here are its endings for a 10-page job starting at page 1. The
+rows marked with a failure ID match the tests shown later on this page.
+
+| Print server says                    | Held job afterwards              | Refund         | Charged in the end | Result         |
+| ------------------------------------ | -------------------------------- | -------------- | ------------------ | -------------- |
+| throws `PrintServerUnavailable` (F-4) | unchanged                       | 10             | 0                  | `not_sent`     |
+| `completed`, 10 pages                | removed                          | none           | 10                 | `printed`      |
+| `jammed`, 4 pages (F-2)              | first page 5, 6 pages left       | 10 - 4 = 6     | 4                  | `interrupted`  |
+| `offline`, 0 pages (F-3)             | unchanged: first page 1, 10 pages | 10 - 0 = 10   | 0                  | `interrupted`  |
+| `jammed`, 10 pages (F-7, impossible) | unchanged: `keep_unprinted` throws | never runs   | 10                 | `std::logic_error` thrown |
+
+In every row but the last, the pages charged equal the pages printed
+(I-3), and the pages not printed are still held, starting from the next
+one (I-2). The last row is the contract being broken: the exception leaves
+`print_one` and `release` before the refund line, so the job keeps its full
+charge, as described below.
+
+</Walkthrough>
+
+Read it against the state diagram: each `return` is one arrow out of
+Printing. Two details:
+
+- **Catch only what the contract names.** `print_one` catches
+  `PrintServerUnavailable`, not every exception. An unexpected exception
+  means something the failure table does not describe; it is not safe to
+  assume "nothing was sent", so it is not caught here.
+- **The order matters for F-7.** `keep_unprinted` runs before `refund`. If the
+  report is impossible, `keep_unprinted` throws, and the refund never
+  happens. The job keeps its full charge and all its pages. That is not
+  correct either, but it is the safer wrong: the user may be short of pages
+  until the bug is fixed, but no page is lost and none is free. Since there is
+  no correct answer, the service reports the bug loudly instead of hiding it.
+
+<Callout kind="advanced" title="Exception safety across several objects">
+`print_one` changes two objects, `HeldJobs` and `QuotaAccount`. Making a
+change to several objects all-or-nothing is the subject of [Exception
+safety and failure atomicity](/advanced/exception-safety/). The pattern here (do the step that can
+fail first, then the steps that cannot) is one of its main techniques: once
+`keep_unprinted` has succeeded, `refund` cannot fail, because the pages it
+refunds were charged a moment before.
+</Callout>
+
+## Running it
+
+<CodeFromExample example="requirements/failures/printer-offline" file="main.cpp" region="usage" />
+
+<ExampleOutput example="requirements/failures/printer-offline" />
+
+Reading the output against the failure table:
+
+1. The badge system is down: nothing happens (F-1).
+2. Robin's report jams after 4 pages at 2-East. Robin is charged 4 pages
+   (496 left), and both jobs stay held: the rest of the report, and the notes,
+   which were not attempted (F-2).
+3. At 3-West, the report prints **from page 5**, then the notes. Robin has
+   been charged 12 pages for 12 pages printed (I-2, I-3).
+4. 3-West goes offline before Kim's memo starts: nothing is charged, and the
+   memo stays held (F-3). At 2-East it prints.
+
+## Tests named after failures
+
+<CodeFromExample example="requirements/failures/printer-offline" file="test_failures.cpp" region="tests" />
+
+The fake print server follows a **script** of reports, so each test can make
+the printer fail at exactly the page it wants. It also records every page
+that comes out, as a job ID and page number. That makes I-2 checkable
+directly: `no_page_twice` turns the list into a set and compares sizes. Tests
+of cross-object invariants need fakes that **record**, because the invariant
+is about what happened outside the class under test.
+
+The test names start with the failure or invariant they check. The
+traceability lesson connects them back to FR-9, NFR-3, and the rest.
+
+## What this example does not handle
+
+Being clear about the gaps is part of the design:
+
+- **F-5, restarts.** Nothing is saved. NFR-4 (assumption A4) needs storage
+  behind an interface, and a decision about jobs that were Printing at the
+  moment of the restart: the service cannot know how many pages came out.
+  That is a new question for IT and the printer supplier.
+- **F-6, duplicate reports.** The print call returns its report directly, so
+  a duplicate cannot arrive. A real printer sends reports over the network,
+  and the service would need report IDs.
+- **Time limits.** The example's `BadgeDirectory` throws when told to; a real
+  one would throw after a timeout. The interface does not change.
+- **Concurrency.** One thread, no locks.
+
+## When not to
+
+- **Do not handle failures that cannot happen.** If the print server is a
+  library in the same process, "unreachable" is not a failure scenario. Each
+  handler is code to test and maintain.
+- **Do not add retries everywhere.** A retry is only safe when repeating the
+  action is harmless. Retrying a print after a jam would print pages twice.
+- **Do not catch everything.** `catch (...)` that turns every exception into
+  "printer problem" hides bugs like F-7 behind a message that sounds normal.
+- **Do not make every invariant a runtime check.** I-2 is guaranteed by the
+  design (the next page number only moves forward) and checked by tests; a
+  check on every page in production would add cost and no safety.
+
+## Trade-offs
+
+A full failure table takes time, and some rows (F-5, F-6) lead to real work:
+storage, report IDs. Leaving them out keeps the first version small but
+leaves a known gap, which the table makes visible. Stopping a release after a
+printer problem is simple and safe but makes the user walk to another printer
+even if only one job failed. Keeping the full charge on an impossible report
+protects the quota but can leave one user short. Each choice is recorded with
+its reason, so that it can be revisited when a stakeholder disagrees.
+
+## Common mistakes
+
+- **Designing only the happy path**, and discovering failures in testing or
+  in use.
+- **Invariants that no code owns.** If nobody can say which class or function
+  keeps an invariant true, nothing does.
+- **Undoing in the wrong order**, so that a second failure during the undo
+  leaves the state worse than before.
+- **Treating every exception the same**, so that bugs look like expected
+  failures.
+- **Messages that do not tell the user what to do.**
+- **Not writing down what is not handled.**
+
+## When a requirement changes
+
+The facilities manager decides: _"If a printer jams, the user should not be
+charged for that job at all. It was our printer's fault."_
+
+- **Invariants:** I-3 changes from "used pages equal pages printed" to "used
+  pages equal pages printed, minus pages printed by jobs that jammed". That is
+  harder to state, which is a hint that the rule should be confirmed with
+  finance (G3 is about cost).
+- **Failure table:** F-2's handling becomes "refund all the pages of this
+  job, including the ones that printed". When the rest prints later, is it
+  charged? The new rule should say.
+- **Code:** in `print_one`, the jam branch refunds `job.pages` instead of
+  `job.pages - report.pages_printed`. One line, because the decision lives in
+  one place. Since offline shares that branch, the same rule would apply to a
+  printer going offline; facilities should confirm that too.
+- **Tests:** `f2_a_jam_keeps_the_unprinted_pages_and_charges_only_printed_ones`,
+  `f2_after_a_jam_the_rest_prints_without_repeating_a_page`, and
+  `f2_jobs_after_a_jam_are_not_attempted_or_charged` all check the used
+  pages, so all three change; the first two need new names, since they now
+  check a different rule. The example's expected output changes too: Robin
+  has 500 pages left after the jam, and 492 after the rest prints.
+
+<Exercise title="Failure scenarios for a parcel locker" level={2}>
+
+An office has a parcel locker. A courier puts a parcel in a free locker door
+and enters the recipient's staff ID. The recipient gets an email with a
+six-digit code. At the locker, they type the code, and their door opens.
+Parcels not collected in 5 days are returned to the courier.
+
+1. Write three or four invariants, and say which object could enforce each.
+2. List at least six failure scenarios, by walking the steps and the outside
+   systems (the email system, the door hardware, the courier).
+3. For each, say how it is detected, how it is handled, and what the user
+   sees. Mark any decision that belongs to a stakeholder.
+
+<Fragment slot="answer">
+
+**Invariants** (one reasonable set):
+
+- **L-1** Each door holds at most one parcel. Enforced by a `Locker` object
+  that refuses to assign a parcel to an occupied door.
+- **L-2** Each parcel is in exactly one place: in a door, collected, or
+  returned. Kept by the code that coordinates deposits and collections.
+- **L-3** A door opens for collection only with the code of the parcel inside
+  it. Enforced by the `Locker` (it compares the code with its door's parcel).
+- **L-4** A code works at most once. Enforced by the parcel record: a
+  collected parcel has no valid code.
+
+**Failure scenarios:**
+
+| Failure                                             | Detected by                                     | Handling                                                                         | User sees                                     |
+| --------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------- |
+| The email system is down when the parcel arrives     | The send fails or times out                     | Keep the parcel; retry the email later (an email sent twice is harmless)         | The email arrives late                        |
+| The recipient's staff ID is wrong                    | The ID is not in the staff directory            | Refuse the deposit; the courier keeps the parcel                                  | Courier: "Unknown staff ID"                   |
+| The door does not open when the code is right        | The door's sensor does not report "open"        | Keep the parcel and its code valid (do not mark collected); alert facilities     | "Door problem; facilities has been told"      |
+| The door opens but the recipient takes nothing       | Cannot be detected without a sensor in the door | Accepted risk, or add a sensor (a stakeholder decision about cost)                | n/a                                           |
+| Someone tries many codes                             | Repeated wrong codes at one locker              | Lock the keypad for a while after five wrong codes (a security decision)          | "Too many attempts; try again in 10 minutes"  |
+| The door is left open after collection               | The sensor reports "open" for too long          | Alarm; mark the door as not usable until checked                                  | Alarm sound                                   |
+| The power fails during collection                    | On start-up, a door is recorded "opening"       | Do not mark collected; facilities checks the door (a decision for facilities)    | n/a                                           |
+| The 5-day return happens while the parcel is being collected | Collection and return at the same moment | Collection wins if the code was accepted first; do it under one lock              | Normal collection                             |
+
+What to check in your answer:
+
+- **Did you find the "door does not open" case**, and keep the code valid?
+  Marking the parcel collected when the door did not open breaks L-2: the
+  system says it was collected but it is still inside.
+- **Did you separate detection from handling?** "The door is broken" is not
+  a detection; "the sensor does not report open" is.
+- **Did you mark the stakeholder decisions?** How many wrong codes, whether a
+  sensor is worth its cost, and what happens after a power failure are not
+  the designer's to choose.
+- **Did you note what cannot be detected?** An empty door after collection is
+  only detectable with extra hardware.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Derive invariants from the requirements' _always_, _never_, and _only_, and
+  from numbers that must agree. For each, name the class or function that
+  keeps it true.
+- Invariants inside one class are enforced by that class. Invariants across
+  objects are kept by the code that coordinates them and checked by tests
+  with recording fakes.
+- List failure scenarios by walking each step and each outside system, asking
+  what happens if it fails, is slow, repeats, or answers impossibly.
+- For each failure, decide detection, handling (refuse, undo, keep for later,
+  retry, accept), and what the user sees; mark the decisions that belong to
+  stakeholders.
+- Put the failure decisions in one place, matching the state diagram's arrows;
+  catch only the exceptions the boundary contract names; detect contract
+  violations loudly.
+- Write down what is not handled.
+
+## Related pages
+
+<RelatedPages />

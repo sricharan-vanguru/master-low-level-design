@@ -1,0 +1,828 @@
+---
+title: Composite
+description: How the Composite pattern lets code treat a single object and a group of objects through one interface, so that trees of parts and wholes can be built and used without asking what each node is. Shown with a C++ tree of files and folders that owns its nodes through std::unique_ptr, points back to parents without owning them, and refuses to put a folder inside itself.
+pageId: PAT-08
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, CPP-07]
+concepts:
+  [
+    composite pattern,
+    part-whole hierarchy,
+    leaf and composite,
+    tree ownership,
+    parent pointer,
+    cycle prevention,
+  ]
+related: [PAT-23, PAT-16, PAT-04, CPP-07, CPP-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Composite is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The file-tree example is original (examples/patterns/composite/file-tree); it models a tree in memory and does not touch the disk. The value-struct version, the Node, File, and Folder classes, and their tests are compiled, run, and tested. These claims were checked in scratch programs in /tmp that are not kept in the repo - with add taking std::unique_ptr<Node> by value, a refused add destroyed the folder it was called on, and the next use of a reference to it was reported as heap-use-after-free by AddressSanitizer with GCC 11.4 and Clang 14; the std::variant value tree compiles and runs with both; the exercise answer (size, with an overflow check) was compiled and run with both under AddressSanitizer and UndefinedBehaviorSanitizer and gave 502198 bytes for the example's tree.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Composite pattern is for: a **part-whole tree**, where a
+  group can contain single items and other groups, and most code should
+  not care which it has.
+- How to give a leaf and a group **one interface**, so that one call
+  works on a single file or a whole folder.
+- How to own a tree in modern C++: each folder owns its children
+  through `std::vector<std::unique_ptr<Node>>`, and each child points
+  back to its parent **without** owning it.
+- How to keep the tree a tree: refusing a folder inside itself, and
+  leaving a refused node with its caller.
+- When a plain value tree, or a `std::variant`, is the simpler choice.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read
+[how to study design patterns](/patterns/) and
+[smart pointers](/cpp/smart-pointers/): it uses `std::unique_ptr` to
+own objects and moves ownership with `std::move`. It also uses raw
+pointers that observe without owning; see
+[references, pointers, and ownership](/cpp/references-pointers-ownership/).
+
+</Callout>
+
+## The problem
+
+A file-sync app shows the user's files as a tree before uploading them.
+The tree lives in memory; reading the real disk is a separate job.
+
+1. **FR-1** A folder holds files and other folders, **in the order they
+   were added**.
+2. **FR-2** List the whole tree, indented; count the files in any
+   folder, at any depth; and show the full path of any file or folder.
+3. **FR-3** Move a file, or a folder with everything in it, to another
+   folder.
+4. **FR-4** A folder must never end up inside itself, directly or
+   through one of its own folders.
+5. **C-1** (constraint) Names are not empty, do not contain `/`, and
+   are unique within a folder.
+
+More kinds of entry are expected later, such as shortcuts to other
+folders.
+
+## The straightforward solution
+
+A folder is a struct with two lists, one for files and one for
+folders:
+
+<CodeFromExample example="patterns/composite/file-tree" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/composite/file-tree" file="before.cpp" region="before-impl" />
+
+<CodeFromExample example="patterns/composite/file-tree" file="main.cpp" region="before-usage" />
+
+This is a reasonable design, and for some programs it is the right one
+(see [When not to use it](#when-not-to-use-it)). For this app, it has
+problems:
+
+- **Every function has a loop per kind.** `file_count` handles files,
+  then folders; so does `listing`; so will every function written
+  later. A third kind, such as a shortcut, means a third `vector` in
+  `Folder` and a third loop in every function.
+- **The order is lost (FR-1).** Files are always listed before folders,
+  whatever order the user added them in, because they are in different
+  lists.
+- **"A file or a folder" has no type.** Moving an entry (FR-3) needs one
+  function for files and another for folders, and so does anything else
+  that takes "an entry".
+- **There is no way up.** A path (FR-2) needs each entry's parent, and a
+  value struct cannot safely point at its parent: the parent is an
+  element of a `std::vector`, which moves its elements when it grows,
+  so a stored pointer would dangle.
+
+<CodeFromExample
+  example="patterns/composite/file-tree"
+  file="test_tree.cpp"
+  region="before-tests"
+/>
+
+## Step 1: sort the data and the functions
+
+Ask, for each piece of data and each job, **which kinds of entry it
+applies to**:
+
+| Data or job                     | Applies to                   | Where it goes                                                               |
+| ------------------------------- | ---------------------------- | --------------------------------------------------------------------------- |
+| a name                          | every entry                  | the common base, `Node`                                                     |
+| the folder it is in             | every entry                  | `Node`, as a pointer that observes the parent                               |
+| its full path                   | every entry, the same way    | `Node`, a non-virtual function that follows the parents                     |
+| how many files it contains      | every entry, **differently** | `Node`, a virtual function: a file answers 1; a folder adds up its children |
+| one line per entry in a listing | every entry, differently     | `Node`, a virtual function                                                  |
+| a file's size in bytes          | files only                   | `File`                                                                      |
+| the children, in order          | folders only                 | `Folder`, which **owns** them                                               |
+| add, remove, and find a child   | folders only                 | `Folder`                                                                    |
+
+The rows that apply to every entry become the shared interface. Some of
+them are the same for every kind (name, path), so they are written once
+in the base. Others are answered differently by each kind (file count,
+listing), so they are virtual. The rows that apply to one kind stay in
+that kind's class.
+
+## The pattern
+
+<GlossaryTerm id="composite-pattern">Composite</GlossaryTerm> arranges objects in a tree of parts
+and wholes, and gives single objects and groups of objects the same interface. Code that uses the
+tree calls the same function on a single item or a whole group; a group answers by calling the same
+function on each of its children.
+
+It has four participants:
+
+- The **component**: the interface every node has. Here, `Node`.
+- The **leaf**: a node with no children. Here, `File`.
+- The **composite**: a node that holds other nodes, leaves and
+  composites alike. Here, `Folder`.
+- The **client**: code that uses nodes through the component's
+  interface. Here, `main` and the tests.
+
+<Diagram
+  id="composite-file-tree-classes"
+  kind="uml-class"
+  caption="File and Folder share Node's interface; a folder owns any number of nodes, and each node observes its parent folder"
+  code={`classDiagram
+  class Node {
+    <<abstract>>
+    -string name_
+    -Folder* parent_
+    +name() string
+    +parent() const Folder*
+    +path() string
+    +file_count() size_t*
+    +list(string& out, int depth) void*
+  }
+  class File {
+    -uint64_t bytes_
+    +bytes() uint64_t
+  }
+  class Folder {
+    -vector~unique_ptr~Node~~ children_
+    +add(unique_ptr~Node~&&) Node&
+    +remove(name) unique_ptr~Node~
+    +find(name) Node*
+  }
+  Node <|-- File
+  Node <|-- Folder
+  Folder *-- "0..*" Node : children_ (owns)
+  Node --> Folder : parent_ (observes)`}
+>
+  A class diagram. Node is an abstract class holding a name and a pointer to its parent Folder. It
+  has name, parent, and path functions, and two pure virtual functions: file_count, and list, which
+  appends lines to a string at a given depth. File derives from Node and holds a size in bytes.
+  Folder derives from Node and holds a vector of unique pointers to Node; it has add, which takes a
+  unique pointer by rvalue reference and returns a Node reference, remove, which returns a unique
+  pointer, and find, which returns a Node pointer. A filled-diamond composition line shows that a
+  Folder owns zero or more Nodes, through children_. A plain arrow from Node to Folder shows that
+  each node observes, without owning, the folder it is in, through parent_.
+</Diagram>
+
+The diagram has a loop in it, and the loop is the point: a `Folder` is a
+`Node`, and it holds `Node`s. That is what lets a folder hold folders,
+to any depth, without a separate list for each kind.
+
+A tree built from these classes, as `main` builds it, looks like this:
+
+<Diagram
+  id="composite-file-tree-objects"
+  kind="flowchart"
+  caption="The objects in main's tree: each solid arrow is a folder owning a child; the dashed arrow is one child's parent pointer"
+  code={`flowchart TB
+  M(["main: unique_ptr"]) --> H["Folder home"]
+  H --> D["Folder docs"]
+  H --> N["File notes.txt"]
+  H --> P["Folder photos"]
+  D --> R["File report.txt"]
+  D --> Dr["Folder drafts"]
+  Dr --> I["File idea.txt"]
+  P --> C["File cat.jpg"]
+  I -.->|parent_| Dr`}
+>
+  An object diagram of the tree in main. A unique pointer in main owns the folder home. Home owns,
+  in order, the folder docs, the file notes.txt, and the folder photos. Docs owns the file
+  report.txt and the folder drafts. Drafts owns the file idea.txt. Photos owns the file cat.jpg.
+  Every one of those is a solid arrow: one owner per node. One dashed arrow, from idea.txt back to
+  drafts, shows a parent pointer; every node except home has one, pointing at the folder that owns
+  it, and they are left out of the drawing to keep it readable.
+</Diagram>
+
+## The C++ implementation
+
+### The component: Node
+
+<CodeFromExample example="patterns/composite/file-tree" file="tree.hpp" region="node" />
+
+- **Shared data lives in the base.** Every node has a name and a
+  parent, so `Node` holds them, and `name()`, `parent()`, and `path()`
+  are written once. `Node` is still abstract: its two virtual functions
+  are pure.
+- **The constructor checks the name (C-1)** and is `protected`, so a
+  `Node` is only ever made as a `File` or a `Folder`.
+- **Nodes cannot be copied or moved.** Copying is deleted, which also
+  stops the compiler from generating move operations. This is
+  deliberate. Each child's `parent_` holds its folder's address; a
+  moved or copied folder would be at a new address, and its children
+  would still point at the old one. Nodes are only ever handled through
+  `std::unique_ptr`, which moves the **pointer** and leaves the node
+  where it is.
+- **Only a folder can change a node's parent.** `parent_` is private,
+  and `Folder` is a `friend` of `Node`. A `protected` setter would let
+  any derived class, including a future one, set a parent without
+  adding the node to a folder, and the two facts could disagree.
+
+`path()` follows the parent pointers up to the root:
+
+<CodeFromExample example="patterns/composite/file-tree" file="tree.cpp" region="path" />
+
+### The leaf: File
+
+<CodeFromExample example="patterns/composite/file-tree" file="tree.hpp" region="file" />
+
+A file's answers are simple: it contains one file, itself, and it lists
+as one line.
+
+### The composite: Folder
+
+<CodeFromExample example="patterns/composite/file-tree" file="tree.hpp" region="folder" />
+
+<CodeFromExample example="patterns/composite/file-tree" file="tree.cpp" region="folder-impl" />
+
+<Walkthrough title="Folder::file_count and Folder::list on the tree in main">
+
+Take the tree that `main` builds, before anything is moved:
+
+```text
+home/
+  docs/
+    report.txt
+    drafts/
+      idea.txt
+  notes.txt
+  photos/
+    cat.jpg
+```
+
+`home->file_count()` asks each of its three children in turn and adds up
+the answers. Each child decides for itself how to answer:
+
+| Call         | Asks                          | Answer        |
+| ------------ | ----------------------------- | ------------- |
+| `report.txt` | nobody: it is a file          | 1             |
+| `idea.txt`   | nobody: it is a file          | 1             |
+| `drafts`     | `idea.txt`                    | 1             |
+| `docs`       | `report.txt`, `drafts`        | 1 + 1 = 2     |
+| `notes.txt`  | nobody: it is a file          | 1             |
+| `cat.jpg`    | nobody: it is a file          | 1             |
+| `photos`     | `cat.jpg`                     | 1             |
+| `home`       | `docs`, `notes.txt`, `photos` | 2 + 1 + 1 = 4 |
+
+The rows are in the order the answers are finished: a folder's answer
+is ready only after all of its children have answered, so `home`, the
+first to be asked, is the last to answer. That 4 is the `files: 4` line
+in the output.
+
+`list` follows the same shape, but it writes on the way **down**. Each
+folder appends its own line first, then asks each child with
+`depth + 1`. So `home` writes `home/` at depth 0, `docs` writes `docs/`
+at depth 1 (two spaces), `report.txt` writes its line at depth 2 (four
+spaces), and so on. Because each folder writes its own line before its
+children's, a folder always appears just above its contents, and the
+children come out in the order they were added.
+
+Neither function contains an `if` about the kind of node. The choice
+between "I am a file" and "I am a folder" is made by the virtual call
+`child->file_count()`, which runs the version belonging to the child's
+real class.
+
+</Walkthrough>
+
+This is the heart of the pattern. `file_count` and `list` call **the
+same function** on each child, without asking whether the child is a
+file or a folder. A file answers for itself; a folder answers by asking
+its own children. The recursion stops at the leaves.
+
+`add_file` and `add_folder` create a child in place and return a
+reference to it, so a tree can be built in a few lines, as `main` does.
+Both go through `add`, so the checks are in one place.
+
+### Adding and removing: keeping it a tree
+
+<CodeFromExample example="patterns/composite/file-tree" file="tree.cpp" region="add" />
+
+<Walkthrough title="Folder::add and Folder::remove, traced through main">
+
+**`add` in four steps.**
+
+1. **Is there a node?** An empty pointer is refused.
+2. **Is the name free here?** `find` looks only at this folder's own
+   children.
+3. **Would it make a loop?** Start at `this` and climb the parent
+   pointers to the root. If any folder on the way up is the node being
+   added, refuse.
+4. **Take it.** Set the child's parent, move the pointer into
+   `children_`, and return the node.
+
+Steps 1 to 3 only read; each one that fails throws before anything has
+changed. Step 4 is the only one that changes anything, and it starts
+only after every check has passed.
+
+**`remove`, in order.** Find the child by name (or return null),
+move its `std::unique_ptr` out of the vector into `removed`, erase the
+now-empty slot, clear the parent, and hand `removed` to the caller.
+
+**Trace 1: moving `drafts` up to `home`**, from
+`home->add(docs.remove("drafts"))`.
+
+- `docs.remove("drafts")`: the children of `docs` are `report.txt`,
+  `drafts`. `find_if` stops at `drafts`. After the move and the erase,
+  `docs` has only `report.txt`, and `drafts` has no parent.
+- `home->add(...)`: the pointer is not empty; `home` has `docs`,
+  `notes.txt`, and `photos`, so the name `drafts` is free; the climb
+  visits only `home` (its parent is null), which is not `drafts`. All
+  checks pass: `drafts` gets `home` as its parent and goes to the end of
+  the list.
+- `idea.path()` now climbs `drafts`, then `home`: `home/drafts/idea.txt`.
+
+**Trace 2: the refused cycle**, from `archive.add(std::move(taken))`.
+By then `docs` has been removed from `home` (so its parent is null) and
+`archive` has been made inside `docs`.
+
+| Step       | What it looks at                     | Result           |
+| ---------- | ------------------------------------ | ---------------- |
+| empty?     | `taken` owns `docs`                  | not empty: go on |
+| name free? | `archive` has no children            | free: go on      |
+| climb, 1st | `folder` is `archive`; is it `docs`? | no: go up        |
+| climb, 2nd | `folder` is `docs`; is it `docs`?    | yes: **throw**   |
+
+The throw happens before the two lines of step 4, so `taken` was never
+moved from and still owns `docs`. That is why `main` can add it back to
+`home` on the next line.
+
+</Walkthrough>
+
+`add` is where the tree's rules are kept:
+
+- **The cycle check (FR-4).** A folder must not be added to itself, or
+  to any folder inside it. `add` walks up from `this` through the
+  parents; if it meets the node being added, the node contains `this`,
+  and adding it would make a loop that no one could ever destroy. The
+  walk costs one step per level of depth.
+- **`std::unique_ptr<Node>&&`, not a by-value parameter.** The usual
+  advice is to take a `std::unique_ptr` by value when a function takes
+  ownership. Here that would be a trap. With a by-value parameter, the
+  node is moved out of the caller's pointer **before** `add` runs; if
+  `add` then refuses it, the parameter is destroyed, and the node with
+  it. In the cycle case, that node **contains the folder `add` was
+  called on**. In a scratch program (not kept with the examples) with a
+  by-value `add`, a refused cycle destroyed the folder, and the next use
+  of a reference to it was reported by AddressSanitizer as
+  heap-use-after-free, with both GCC and Clang. A refused duplicate name
+  would lose the caller's node in the same way, without the crash.
+  Taking an rvalue reference and moving from it only after every check
+  passes means a refused node is still the caller's.
+- **Using `taken` after `std::move(taken)`.** `main` does this on
+  purpose, and it is usually a mistake, so it needs a word. `std::move`
+  moves nothing: it only lets the pointer bind to the `&&` parameter.
+  The pointer is emptied only when `add` itself moves from it, which
+  `add` promises to do only on success. Because that is a promise of
+  this one function, not a rule of the language, the comment on `add`
+  in `tree.hpp` states it; tools such as clang-tidy's use-after-move check may still
+  warn about the caller.
+- **`remove` hands ownership back.** It returns the
+  `std::unique_ptr<Node>`, with its parent cleared. The caller can drop
+  it (the node and everything in it are destroyed) or add it elsewhere,
+  which is how a move (FR-3) works. Removing a missing name returns
+  null.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="composite-file-tree-outline"
+  caption="The file tree: the Node component, the File leaf, and the Folder composite that owns its children"
+  code={`class Node // the component: abstract; not copyable or movable
+- std::string name_; // checked: not empty, no '/'
+- Folder* parent_; // observer: the folder that owns this node; null for a root
++ const std::string& name() const;
++ const Folder* parent() const;
++ std::string path() const; // follows the parents to the root
++ virtual std::size_t file_count() const = 0;
++ virtual void list(std::string& out, int depth) const = 0;
+class File final // the leaf
+- std::uint64_t bytes_;
++ File(std::string name, std::uint64_t bytes);
++ std::uint64_t bytes() const;
+class Folder final // the composite: owns its children
+- std::vector<std::unique_ptr<Node>> children_; // in the order added
++ File& add_file(std::string name, std::uint64_t bytes);
++ Folder& add_folder(std::string name);
++ Node& add(std::unique_ptr<Node>&& child); // throws, leaving child with the caller
++ std::unique_ptr<Node> remove(std::string_view name); // null if absent
++ Node* find(std::string_view name); // observer; null if absent`}
+/>
+
+The outline leaves out the constructors of `Node` and `Folder`, the
+`const` overload of `find`, and the overrides of `file_count` and
+`list`.
+
+## Ownership and lifetime
+
+- **One owner per node.** `main` owns the root through a
+  `std::unique_ptr<Folder>`; every folder owns its children through
+  `std::unique_ptr<Node>`. Destroying the root destroys the whole tree,
+  with no leaks.
+- **Parent pointers observe.** A child's `parent_` never owns. It stays
+  valid because a child attached to a folder cannot outlive it: the
+  folder destroys its children in its own destructor, and `remove`
+  clears the pointer before handing the child out.
+- **Ownership cannot form a cycle.** With one owner per node, a loop of
+  `std::unique_ptr`s would own itself, and nothing outside could ever
+  destroy it. That is why FR-4 is not only a business rule: a cycle
+  would leak every node in the loop, and any code that walked the loop,
+  such as `file_count`, would recurse until the stack ran out.
+- **References survive moves of ownership.** `add_folder` and `find`
+  return a reference or pointer to the node. It stays valid while the
+  node exists, **even if the node is removed and added elsewhere**,
+  because moving a `std::unique_ptr` does not move the node. `main`
+  relies on this: `idea` still names the same file after its folder has
+  moved, and `idea.path()` gives the new path.
+- **References dangle when the node is destroyed**, for example when a
+  removed node's `std::unique_ptr` is dropped. Hold them only as long
+  as you know the node is in the tree.
+- **Deep trees recurse.** `file_count`, `list`, and destruction each
+  go a few function calls deeper per level (destroying a folder runs
+  the destructors of its `std::vector` and each `std::unique_ptr`,
+  which destroy the next folder). A file tree is a few dozen levels
+  deep at most, which is no problem; a tree tens of thousands of levels
+  deep could run out of stack, and would need loops with an explicit
+  stack instead, including a hand-written destructor that takes the
+  children out before they are destroyed.
+- **Threads:** several threads may read the same tree at once, but
+  nothing here locks. Any thread that adds, removes, or moves must have
+  the tree to itself.
+
+## Check
+
+<CodeFromExample example="patterns/composite/file-tree" file="main.cpp" region="usage" />
+
+<Walkthrough title="What main does to the tree, step by step">
+
+The children of `home` and `docs`, in order, after each step:
+
+| Step                                   | `home` holds                            | `docs` holds            |
+| -------------------------------------- | --------------------------------------- | ----------------------- |
+| tree built                             | `docs`, `notes.txt`, `photos`           | `report.txt`, `drafts`  |
+| `home->add(docs.remove("drafts"))`     | `docs`, `notes.txt`, `photos`, `drafts` | `report.txt`            |
+| `taken = home->remove("docs")`         | `notes.txt`, `photos`, `drafts`         | `report.txt`            |
+| `docs.add_folder("archive")`           | `notes.txt`, `photos`, `drafts`         | `report.txt`, `archive` |
+| `archive.add(std::move(taken))` throws | unchanged                               | unchanged               |
+| `home->add(std::move(taken))`          | `notes.txt`, `photos`, `drafts`, `docs` | `report.txt`, `archive` |
+
+The last row is the final listing in the output. Three things to notice:
+
+- **Who owns `docs` changes twice** (`home`, then `taken`, then `home`
+  again), but the folder itself never moves in memory. That is
+  why the reference `docs` is still usable after `remove`: it names the
+  same object, which `taken` now owns.
+- **A move goes to the end.** `add` always appends, so `drafts` and
+  then `docs` come after the entries that stayed put.
+- **The refused add changed nothing.** `taken` still owns `docs`, and
+  `archive` is still empty. Using `taken` after `std::move(taken)` is
+  safe here only because `add` threw before it moved from the pointer.
+
+</Walkthrough>
+
+<ExampleOutput example="patterns/composite/file-tree" />
+
+Read the output against the requirements:
+
+- The first tree lists `docs` before `notes.txt`, because it was added
+  first (FR-1). The before-version listed `notes.txt` first, although
+  `docs` was added first, because its files and folders are in
+  different lists.
+- `files: 4` counts the files at every depth with one call on the root
+  (FR-2); the same call works on any folder, or on a single file.
+- The path of `idea.txt` changes from `home/docs/drafts/idea.txt` to
+  `home/drafts/idea.txt` when `drafts` is moved (FR-2, FR-3). The file
+  was not touched: its folder's parent changed.
+- Putting `docs` inside its own `archive` folder is refused (FR-4), and
+  because `add` did not take it, `taken` still owns `docs`, which is
+  put back at the end of `home`, with `archive` inside it.
+
+<CodeFromExample example="patterns/composite/file-tree" file="test_tree.cpp" region="tests" />
+
+- `files_and_folders_are_counted_the_same_way` calls `file_count` on a
+  folder, a sub-folder, and a file, through the same interface.
+- `the_listing_keeps_the_order_of_entries` is the before-test's case,
+  now correct.
+- `a_folder_cannot_be_put_inside_itself` checks the refusal **and**
+  that the caller still owns the node afterwards.
+- The `static_assert`s check that `Node` is abstract and that a
+  `Folder` can be neither copied nor moved.
+
+### Limits of the example
+
+The tree is in memory only. For the real disk, C++17's
+`std::filesystem` already provides paths, directory iteration, and file
+sizes; a tree like this one would be filled from it. Names are compared
+exactly, so `Notes.txt` and `notes.txt` are different names here, which
+is not true on every file system.
+
+## Safety or uniformity: where `add` is declared
+
+In this design, `add`, `remove`, and `find` are on `Folder` only. Code
+holding a `Node&` cannot add to it without first knowing it is a folder.
+
+The other choice is to put them on `Node`, so that every node has them
+and a `File` refuses at run time (by throwing). That makes the
+interface completely **uniform**: clients never need to know which kind
+they have. But it lets clients write code that can only fail, such as
+adding a child to a file, and the compiler cannot catch it.
+
+This page chooses **safety**: the operations that only make sense for
+folders are only on folders, and the compiler rejects the rest. The
+operations that make sense for every node (`file_count`, `list`,
+`path`) are on `Node`. Descriptions of the pattern often lean the other
+way, towards uniformity; this page prefers mistakes that the compiler
+reports to mistakes that a test must find. Choose uniformity only when clients really must add children to nodes they
+know nothing about.
+
+## Another form: a value tree with `std::variant`
+
+When the set of kinds is **fixed and small**, and the program owns all
+of them, a value tree avoids the class hierarchy, the heap allocation
+per node, and the virtual calls:
+
+```cpp
+// Plain data, held by value: no base class and no virtual functions.
+struct File {
+    std::string name;
+    std::uint64_t bytes = 0;
+};
+// "There is a struct called Folder; its members come below." Entry needs
+// the name before Folder is complete.
+struct Folder;
+// An Entry holds exactly one of the listed types at a time: a File or a
+// Folder. It is a value, not a pointer, so no heap allocation per entry.
+using Entry = std::variant<File, Folder>;
+// One list for both kinds, so the order of adding is kept.
+struct Folder {
+    std::string name;
+    std::vector<Entry> entries;  // files and folders, in order
+};
+
+// Declared first, because the Folder version below calls it before its
+// body appears.
+std::size_t file_count(const Entry& entry);
+
+// A folder's count is the sum of its entries' counts.
+std::size_t file_count(const Folder& folder) {
+    std::size_t count = 0;
+    for (const Entry& entry : folder.entries) {
+        count += file_count(entry);  // calls the Entry version
+    }
+    return count;
+}
+
+// An entry asks which kind it holds. std::get_if<Folder> returns a pointer
+// to the Folder if the variant holds one, and nullptr if it holds a File.
+// The `if` with a declaration runs its body only for a non-null pointer.
+std::size_t file_count(const Entry& entry) {
+    if (const auto* folder = std::get_if<Folder>(&entry)) {
+        return file_count(*folder);  // a folder: count what is inside it
+    }
+    return 1;  // not a folder, so it is a file: it counts as one
+}
+```
+
+This keeps the order (one list), and whole trees can be copied like
+values (comparing them needs an `operator==` for each struct). It
+compiled and ran with GCC and Clang in a scratch program.
+
+<Callout kind="warning">
+
+`Folder` holds a `std::vector<Entry>`, and `Entry` holds a `Folder`,
+which is not complete yet at that point. `std::vector` has allowed an
+incomplete element type since C++17, but `std::variant` is not on the
+standard's list of templates that do, so the standard does not promise
+that this compiles. It works with the major standard libraries. A
+version the standard does guarantee holds each folder through a
+pointer, for example `std::unique_ptr<Folder>`, at the cost of copying
+by value: the copy would then have to be written by hand.
+
+</Callout>
+
+The costs are the mirror image of Composite's:
+
+- **A new kind changes every function** that looks inside an `Entry`,
+  though `std::visit` with an overload for each kind makes the compiler
+  report the ones you missed.
+- **No parent pointers**, for the reason given above: entries live in
+  `std::vector`s and move when they grow. Paths must be built on the
+  way down instead.
+- **Moving a folder copies or moves its values**, so references into
+  the tree are not stable.
+
+Choose the class hierarchy when kinds will be added (by you or by
+others), when nodes need stable identity and parent links, or when
+operations differ a lot between kinds. Choose the value tree when the
+kinds are fixed and the tree is data.
+
+## When to use it
+
+- **The data is a part-whole tree**: folders and files, menus and menu
+  items, a drawing's groups and shapes, an order's bundles and items,
+  an organisation's departments and people.
+- **Most code should treat one item and a group the same way**: "how
+  many files", "draw", "total price".
+- **Groups contain groups**, to any depth, so a fixed number of levels
+  will not do.
+- **New kinds of node are expected**, and each should need only its
+  own class.
+
+## When not to use it
+
+- **The depth is fixed.** An order with lines, and nothing deeper, is a
+  `std::vector<OrderLine>`. No tree is needed.
+- **All nodes behave the same.** If every node is just a name and some
+  children, one `struct Node { std::string name; std::vector<Node>
+children; }` is enough.
+- **The kinds are fixed and the tree is data.** Use the value tree
+  with `std::variant` shown above.
+- **The structure is not a tree.** If a node can have two parents, or
+  links can form loops (a web of pages, a road network), it is a graph,
+  and needs a different ownership plan: often one container owning all
+  nodes, with links as ids or observer pointers.
+
+## Costs
+
+- **One heap allocation per node**, and a virtual call per node per
+  operation. For a file-sync app's tree this is nothing; for millions
+  of tiny nodes, measure.
+- **Ownership must be designed.** Unique owners, observer parent
+  pointers, and refusing cycles are all needed to make the tree safe;
+  this page spends a whole section on them.
+- **Operations multiply in the base.** Every operation that must work
+  on every node is a virtual function in `Node`. Ten operations mean
+  ten functions in every node class. When operations are added more
+  often than kinds, the [Visitor](/patterns/visitor/) pattern moves them
+  out of the classes.
+- **Kind-specific work needs a cast.** Code that holds a `Node&` and
+  needs a `File`'s size must ask, with `dynamic_cast`. Some of that is
+  normal; a lot of it means the interface is missing an operation.
+
+## Common misuse
+
+- **`std::shared_ptr` for children "to be safe".** Shared ownership
+  lets a node have two owners, which is not a tree, and a child holding
+  a `std::shared_ptr` to its parent creates a cycle that is never
+  freed. A tree has one owner per node: `std::unique_ptr`.
+- **An owning parent pointer.** The parent owns the child, so the child
+  must not own the parent. Use a raw pointer (or reference) that
+  observes.
+- **Checking kinds in the client.** A loop that asks
+  `dynamic_cast<Folder*>` for every child, to decide what to do, has
+  rebuilt the before-version. Add the operation to `Node` instead.
+- **Forgetting the cycle check.** Without it, `add` can be given an
+  ancestor, and the tree becomes a loop that owns itself.
+- **Making nodes copyable by default.** A copied folder with the same
+  children's `std::unique_ptr`s cannot compile; a copied folder whose
+  children still point at the original is a bug. If copies are needed,
+  write a deliberate deep copy, such as a `clone` function (see
+  [Prototype](/patterns/prototype/)), that also sets the new parents.
+
+## When the requirements change
+
+- **"Add shortcuts to folders."** A new leaf class, `Shortcut`, holding
+  an observer pointer (or a path) to its target. It answers
+  `file_count` with 0, so it does not count its target twice, and it
+  lists as `name -> target`. `Folder` and the existing classes do not
+  change.
+- **"Show sizes."** A new operation on every node: the exercise below.
+- **"Sort the listing by name."** A change inside `Folder::list` only,
+  or a sorted copy of the children for display, leaving the stored
+  order alone.
+- **"Walk the tree without recursion"**, for example to show it one
+  page at a time. That is an iterator over the tree; see
+  [Iterator](/patterns/iterator/).
+
+## Exercise
+
+<Exercise title="Add size computation safely">
+
+The app must show how many bytes each folder holds, counting
+everything inside it at every depth, before an upload starts.
+
+1. Add `size()` to the tree. A file's size is its `bytes()`; a
+   folder's size is the total of everything in it; an empty folder's
+   size is 0.
+2. Your function adds up numbers it did not choose. What can go wrong,
+   and what should happen then?
+3. Someone suggests caching each folder's size in a data member, so
+   that it is not recomputed. What must then change, and is it worth
+   it?
+4. Why can `size()` assume that it will finish?
+
+<Fragment slot="answer">
+
+**1.** A new virtual function in `Node`, answered by each kind:
+
+```cpp
+// In Node: pure virtual, so every kind of node must answer it.
+virtual std::uint64_t size() const = 0;
+
+// In File: a file's size is its own byte count.
+std::uint64_t size() const override { return bytes_; }
+
+// In Folder (declared in the class, defined in tree.cpp):
+// the total of its children's sizes; 0 for an empty folder.
+std::uint64_t Folder::size() const {
+    std::uint64_t total = 0;
+    for (const auto& child : children_) {
+        const std::uint64_t part = child->size();  // a file or a whole folder
+        // Would total + part go past the largest std::uint64_t? Asked this
+        // way round, the test itself cannot overflow: max() - total is
+        // never negative, because total never exceeds max().
+        if (part > std::numeric_limits<std::uint64_t>::max() - total) {
+            throw std::overflow_error{"the size of " + path() + " is too large to count"};
+        }
+        total += part;
+    }
+    return total;
+}
+```
+
+For the tree in `main`, before `drafts` is moved, `home->size()` is
+502198, `docs` is 2078, and `photos` is 500000. (This answer was compiled and run with GCC and
+Clang; `<limits>` and `<stdexcept>` are needed in `tree.cpp`.)
+
+**2.** Unsigned arithmetic **wraps** silently: if the total passes the
+largest `std::uint64_t`, it starts again from 0, and the app would
+report a tiny size for a huge folder. Real file sizes will not reach
+that limit, but the sizes come from outside (the disk, or a server),
+and a corrupt value can. The check before each `+=` turns that into an
+`std::overflow_error` naming the folder. A test with two files of just
+over half the maximum each shows the check working.
+
+**3.** Every change below a folder must reach the cache of **every
+folder above it**: adding, removing, or moving a node, and changing a
+file's size if that becomes possible. With the parent pointers that is
+possible (walk up and mark each cache stale), but every function that
+changes the tree must remember to do it, and a single miss shows a
+wrong size with no error. For a tree of a few thousand entries,
+recomputing on each call is fast enough, so do not cache until a
+measurement says you must.
+
+**4.** Because `add` refuses cycles (FR-4), every path down the tree
+ends at a leaf or an empty folder, so the recursion stops. A
+`Shortcut` that followed its target in `size()` could bring the cycle
+back, which is one more reason for it to answer 0. Without that
+check, a folder inside itself would make `size()`, `file_count()`, and
+`list()` recurse until the stack ran out.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Visitor** moves operations out of a stable set of node classes, so that new operations do not change them. It is often used with Composite when operations change more often than kinds. See [Visitor](/patterns/visitor/).
+- **Iterator** walks a tree without the client knowing its structure.
+  See [Iterator](/patterns/iterator/).
+- **Prototype** gives the nodes a deep `clone`, when copies of
+  subtrees are needed. See [Prototype](/patterns/prototype/).
+- **Decorator** has the same shape as a composite with exactly one
+  child: it wraps one object and keeps its interface, to add behaviour
+  rather than to group. See [Decorator](/patterns/decorator/).
+
+## Summary
+
+- Composite gives single objects (**leaves**) and groups
+  (**composites**) one interface, the **component**, so that code
+  works on a part or a whole the same way.
+- A composite answers an operation by calling the same operation on
+  each child; the recursion ends at the leaves.
+- In C++, own the tree with `std::unique_ptr`: each folder owns its
+  children in a `std::vector<std::unique_ptr<Node>>`, and a child's
+  parent pointer only observes.
+- Keep it a tree: refuse cycles, make nodes non-copyable and
+  non-movable when children point at their parent, and leave a refused
+  node with its caller by moving from it only after every check.
+- When the kinds are fixed and the tree is plain data, a value tree
+  with `std::variant` is simpler.
+
+## Related pages
+
+<RelatedPages />

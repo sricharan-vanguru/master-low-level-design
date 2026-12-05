@@ -1,0 +1,391 @@
+---
+title: Containers and complexity basics
+description: How to choose between std::vector, std::array, std::deque, std::map, std::unordered_map, and std::set, what Big-O says about their common operations, and which operations invalidate references and iterators, with a member index that uses each container for one job.
+pageId: CPP-12
+section: cpp
+difficulty: beginner
+prerequisites: [CPP-03]
+concepts:
+  [
+    std::vector,
+    std::array,
+    std::deque,
+    std::map,
+    std::unordered_map,
+    std::set,
+    Big-O,
+    amortized cost,
+    iterator invalidation,
+    reference invalidation,
+  ]
+related: [ADV-11, CS-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 standard library's container requirements, complexity guarantees, and invalidation rules. Examples are original (examples/cpp/containers/member-index, examples/flawed/containers/dangling-after-growth). No external sources consulted; no timings are claimed.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the six most common standard containers are each good at.
+- How to read Big-O for container operations, and what it leaves out.
+- Which operations make existing references, pointers, and iterators into a
+  container invalid.
+- How to choose a container from the way the data is used.
+
+## Choosing a container is a design decision
+
+A container decides more than where data is stored. It decides which questions
+can be answered quickly ("who has ID M-1003?", "which names start with Ada?",
+"who has waited longest?"), whether the data has an order, and whether code
+elsewhere may keep a reference into it. So the first question is not "which
+container is fastest?" but **"how will this data be used?"**:
+
+- Will it be looked up by position, by key, or only walked through in order?
+- Does it need to stay sorted?
+- Is it added to at the end, at the front, or anywhere?
+- Is its size fixed when the code is written?
+- Will other code keep references or pointers to its elements?
+
+## Big-O in one paragraph
+
+Big-O describes how the cost of an operation **grows** as the container grows,
+with _n_ the number of elements:
+
+- **O(1), constant:** the same cost for 10 elements or 10 million.
+- **O(log n), logarithmic:** grows very slowly. Doubling _n_ adds one more step;
+  a million elements need about 20.
+- **O(n), linear:** proportional to the size; doubling _n_ doubles the cost.
+- **Amortized O(1):** usually constant, occasionally much more, but constant
+  _on average_ over many operations. `std::vector::push_back` is the standard
+  example: it sometimes reallocates and moves every element, but rarely enough
+  that the average stays constant.
+- **Average O(1):** constant for typical inputs, but O(n) in the worst case. Hash
+  tables are like this.
+
+Big-O hides constant factors. Walking through a `std::vector` touches memory in
+order, which processors handle very efficiently; the node-based containers
+(`std::map`, `std::set`, `std::list`, and, in practice, the unordered containers) follow
+pointers between separate allocations. For small containers, a plain vector
+searched from start to end can beat a map whose Big-O is better. Choose by Big-O
+for growth, and measure when speed really matters.
+
+## The six containers
+
+| Container               | What it is                                        | Good at                                                      | Costly or missing                                        |
+| ----------------------- | ------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------- |
+| `std::vector<T>`        | A resizable array, elements next to each other    | Index O(1); add or remove at the end amortized O(1); walking | Insert or erase in the middle O(n); find by value O(n)   |
+| `std::array<T, N>`      | A fixed-size array, size part of the type         | Index O(1); no allocation; size known when compiling         | Cannot grow or shrink                                    |
+| `std::deque<T>`         | A double-ended queue in fixed-size blocks         | Add or remove at **both** ends O(1); index O(1)              | Insert in the middle O(n); not one contiguous block      |
+| `std::map<K, V>`        | Key-value pairs kept sorted by key (a tree)       | Find, insert, erase O(log n); ordered walks; range queries   | Slower lookups than a hash table; one allocation per node |
+| `std::unordered_map<K, V>` | Key-value pairs in a hash table                | Find, insert, erase average O(1)                             | No order; worst case O(n); needs a hash for the key      |
+| `std::set<T>`           | Unique values kept sorted (a tree)                | "Is it there?" O(log n); unique; ordered                     | Values cannot be changed in place                        |
+
+There are companions: `std::multimap` and `std::multiset` allow repeated keys,
+`std::unordered_set` is the hash-table set, and `std::list` is a doubly linked
+list, rarely the best choice. The default for "a sequence of things" is
+`std::vector`. Reach for another container when an operation you need often is
+one the vector is bad at.
+
+## Example: a member index
+
+A library needs to look up members by ID (often), find members whose name starts
+with some text (sometimes, sorted), and list them in the order they joined. No
+single container does all three well, so the index uses three, each for one
+job:
+
+<CodeFromExample example="cpp/containers/member-index" file="member_index.hpp" region="index" />
+
+- **`std::vector<Member>` owns the members**, in joining order, by value. That
+  makes `in_join_order` free and keeps the members together in memory.
+- **`std::unordered_map<std::string, std::size_t>`** maps an ID to the member's
+  **position** in the vector, for average O(1) lookup by ID. IDs have no useful
+  order, so a hash table fits.
+- **`std::multimap<std::string, std::size_t, std::less<>>`** maps names to
+  positions, kept sorted. Names can repeat, so it is a _multi_map. Sorting is what
+  makes prefix search fast: all names starting with "Ada" sit next to each other.
+  `std::less<>` lets the map compare its `std::string` keys directly with a
+  `std::string_view` prefix, without building a temporary string.
+
+The maps store positions, not `Member&` or `Member*`. The reason is the most
+important rule on this page, and it comes next.
+
+<CodeFromExample example="cpp/containers/member-index" file="member_index.cpp" region="index-impl" />
+
+<Walkthrough title="MemberIndex::add and names_starting_with">
+
+**`add`, when everything works.** With the four members from `main` below,
+each `add` appends to the vector and records the new position in both maps:
+
+| Call                           | `members_` position | `by_id_` gains   | `by_name_` gains      |
+| ------------------------------ | ------------------- | ---------------- | --------------------- |
+| `add({"M-1001", "Ada Lovelace"})` | 0                | `M-1001 → 0`     | `Ada Lovelace → 0`    |
+| `add({"M-1002", "Alan Turing"})`  | 1                | `M-1002 → 1`     | `Alan Turing → 1`     |
+| `add({"M-1003", "Grace Hopper"})` | 2                | `M-1003 → 2`     | `Grace Hopper → 2`    |
+| `add({"M-1004", "Ada Yonath"})`   | 3                | `M-1004 → 3`     | `Ada Yonath → 3`      |
+| `add({"M-1002", "Someone Else"})` | none: returns `false` at the first line | nothing | nothing |
+
+**`add`, when something throws.** The nested `try` blocks undo exactly the
+steps that already happened:
+
+| What throws                | Already done              | Undone by                                  | Result                 |
+| -------------------------- | ------------------------- | ------------------------------------------ | ---------------------- |
+| `members_.push_back`       | nothing                   | nothing needed: the vector is unchanged    | index as before        |
+| `by_id_.emplace`           | member stored             | outer `catch`: `pop_back`                  | index as before        |
+| `by_name_.emplace`         | member stored, ID indexed | inner `catch`: `erase` the ID; then outer `catch`: `pop_back` | index as before |
+
+In every row the exception still reaches the caller (in the last two rows,
+`throw;` passes it on),
+so a failure is never hidden; it just leaves no half-added member behind.
+
+**`names_starting_with("Ada")`.** `by_name_` keeps its keys sorted, so it holds
+`Ada Lovelace`, `Ada Yonath`, `Alan Turing`, `Grace Hopper`, in that order.
+
+1. `lower_bound("Ada")` jumps, in O(log n), to the first name that is not less
+   than `"Ada"`: `Ada Lovelace`.
+2. Its first 3 characters are `Ada`: copy member 0 (M-1001) into the result.
+3. `Ada Yonath` starts with `Ada`: copy member 3 (M-1004).
+4. `Alan Turing` starts with `Ala`, not `Ada`: `break`. Because the names are
+   sorted, no later name can start with `Ada`, so `Grace Hopper` is never
+   looked at.
+
+The result is M-1001, M-1004, as the output below shows.
+
+</Walkthrough>
+
+`add` keeps the three containers in step, which is the class's invariant. If
+inserting into one of the maps throws (for example, out of memory), the
+`catch` blocks undo the earlier steps before passing the exception on, so a
+failed `add` leaves the index as it was. (The `Member` passed in is consumed
+either way, because `add` takes it by value.) `names_starting_with` uses
+`lower_bound`, which finds in O(log n) the first name that is not less than the
+prefix, and walks forward while names still start with it.
+
+## Example: a waitlist
+
+A waitlist for a popular book must serve members in arrival order and refuse to
+add someone twice:
+
+<CodeFromExample example="cpp/containers/member-index" file="waitlist.hpp" region="waitlist" />
+
+<Walkthrough title="Waitlist, step by step">
+
+The calls from `main` below, and what each container holds afterwards:
+
+| Call               | Returns        | `queue_` (front first) | `waiting_` (sorted) |
+| ------------------ | -------------- | ---------------------- | ------------------- |
+| `join("M-1004")`   | `true`         | M-1004                 | M-1004              |
+| `join("M-1001")`   | `true`         | M-1004, M-1001         | M-1001, M-1004      |
+| `join("M-1004")`   | `false`: `insert(...).second` is `false`, nothing else runs | M-1004, M-1001 | M-1001, M-1004 |
+| `next()`           | `"M-1004"`     | M-1001                 | M-1001              |
+| `next()`           | `"M-1001"`     | empty                  | empty               |
+| `next()`           | `std::nullopt` | empty                  | empty               |
+
+After every call, both containers hold the same IDs: that is the invariant.
+The deque keeps arrival order (the set would sort M-1001 first, which is
+wrong for a queue), and the set makes the duplicate check O(log n) instead of a
+walk through the whole queue.
+
+</Walkthrough>
+
+`std::deque` fits the queue: members join at the back and leave from the front,
+and both ends are O(1). A `std::vector` would need `erase(begin())` to remove the
+first member, which moves every other element: O(n). The `std::set` answers "is
+this member already waiting?" in O(log n) instead of searching the queue. The
+price of two containers is an invariant to keep: both must hold the same IDs.
+
+<CodeFromExample example="cpp/containers/member-index" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/containers/member-index" />
+
+## Invalidation: when references into a container stop being valid
+
+A reference, pointer, or iterator to an element is **invalidated** when the
+element moves or is destroyed. Using it afterwards has
+<GlossaryTerm id="undefined-behaviour">undefined behaviour</GlossaryTerm>: it may
+print the right value, print garbage, or crash. This is the most common way to
+create a <GlossaryTerm id="dangling-reference">dangling reference</GlossaryTerm>
+with containers.
+
+The classic case is a vector growing:
+
+<CodeFromExample
+  example="flawed/containers/dangling-after-growth"
+  file="dangling_after_growth.cpp"
+  region="dangling"
+/>
+
+A vector keeps its elements in one block. When `push_back` needs more room than
+the block has (its **capacity**), the vector allocates a bigger block, moves the
+elements there, and frees the old one. `first` still refers into the freed block.
+GCC 11 and Clang 14 compile this without any warning under this site's flags, and
+it may even appear to work, which is why it is compiled to show it but never run.
+
+The rules for the containers on this page:
+
+| Container          | Adding elements                                                                                      | Removing elements                                                           |
+| ------------------ | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `std::vector`      | If it reallocates: **everything** invalid. If not: elements at and after the insertion point invalid | Elements at and after the erased one invalid                                |
+| `std::deque`       | At either end: iterators invalid, but references and pointers stay valid. In the middle: everything | At either end: only the erased elements (and `end()`). In the middle: everything |
+| `std::map`, `std::set` | Nothing invalidated                                                                              | Only the erased elements                                                    |
+| `std::unordered_map` | If it rehashes: iterators invalid, but references and pointers stay valid                          | Only the erased elements                                                    |
+| `std::array`       | Cannot add                                                                                           | Cannot remove                                                               |
+
+Ways to stay safe, from most to least common:
+
+- **Do not keep references into a container across changes to it.** Look the
+  element up again afterwards.
+- **Store a key or position instead,** as `MemberIndex` does. A position stays
+  correct while elements are only added at the end, and the test below checks it
+  through a thousand additions. It would not survive erasing from the middle: see
+  the requirement change below.
+- **Use `reserve(n)`** when the final size is known: a vector does not reallocate
+  until it holds more than its capacity. This is fragile as a safety measure,
+  because it depends on nobody adding one more element later.
+- **Choose a container whose rules fit:** `std::map` and `std::set` never
+  invalidate other elements, so references into them survive any insertion.
+
+`find` in `MemberIndex` returns a `const Member*`, and its comment says the
+pointer is valid only until the next `add`. A function that hands out references
+or pointers into a container must say how long they stay valid.
+
+## Testing the choices
+
+<CodeFromExample example="cpp/containers/member-index" file="test_containers.cpp" region="tests" />
+
+The first test adds a thousand members, forcing the vector to reallocate many
+times, and checks that lookups still find the right members, which would be unsafe if
+the map stored pointers: undefined behaviour that might even pass, and that the
+AddressSanitizer build would be likely to catch. The others pin down the behaviour each container was
+chosen for: sorted and exact prefix search with repeated names, and first come,
+first served without duplicates.
+
+## Choosing a container
+
+Start from the access pattern:
+
+| If you mostly…                                              | Use                                              |
+| ----------------------------------------------------------- | ------------------------------------------------ |
+| keep a sequence and walk it, adding at the end              | `std::vector`                                    |
+| have a fixed number of elements known when compiling        | `std::array`                                     |
+| add and remove at both ends (a queue)                       | `std::deque` (or `std::queue`, which wraps one)  |
+| look up by key, and never need the keys in order            | `std::unordered_map` / `std::unordered_set`      |
+| need keys in sorted order, ranges, or "first key ≥ x"       | `std::map` / `std::set`                          |
+| ask "is it there?" about a small or rarely changing group   | a sorted `std::vector` with `std::binary_search`, or `std::set` |
+
+<Callout kind="trade-off" title="Several containers for one set of data">
+`MemberIndex` keeps the same members reachable through three containers. That
+makes each question fast, but every change must update all three, the ID and name
+strings are stored twice, and the class must guarantee the containers agree. Add
+an extra index only for a question that is asked often enough to need it; for a
+few hundred members searched occasionally, one vector and a linear search may be
+the better design.
+</Callout>
+
+## Common mistakes
+
+- **Keeping a reference, pointer, or iterator across `push_back` or `insert`.**
+  Look it up again, or store a key.
+- **Erasing from a container while walking it with a range-`for`.** The loop's
+  iterator is invalidated. Use the iterator that `erase` returns, or
+  `std::erase_if` (C++20).
+- **`map[key]` to check whether a key exists.** `operator[]` _inserts_ a
+  default value when the key is missing. Use `find`, `count`, or `contains`
+  (C++20).
+- **Using `std::list` "because inserting is O(1)".** Finding the place to insert
+  is O(n), and walking a list is slow. Measure before choosing it.
+- **Choosing by Big-O alone for small data.** For a handful of elements, a vector
+  is usually simplest and fast.
+
+## When a requirement changes
+
+New requirement: _"Members can leave the library, and must then disappear from the
+index."_
+
+Erasing from the middle of `members_` would shift every later member down one
+position, so every stored position after it would be wrong. Options:
+
+- **Swap and pop:** move the last member into the removed member's slot, `pop_back`,
+  and update that one member's entries in both maps. O(1) for the vector, but
+  `in_join_order` no longer preserves joining order.
+- **Store members in a node-based container,** such as
+  `std::unordered_map<std::string, Member>` keyed by ID, with the name index
+  storing IDs. Erasing one member then invalidates nothing else, at the cost of
+  losing joining order unless it is stored separately (for example, a join number
+  in each member).
+- **Mark members as left** instead of erasing them, if the library must keep
+  their history anyway. Positions never change, and lookups filter out former
+  members.
+
+Which is right depends on whether joining order and history matter, which is a
+question for the library, not a container detail.
+
+<Exercise title="Pick containers for five access patterns" level={2}>
+
+Choose a container for each, and say which operation drove the choice.
+
+1. Opening hours for each day of the week.
+2. Books looked up by ISBN thousands of times a day; nobody lists them by ISBN.
+3. Open loans, which must be printed in due-date order every morning, and are
+   opened and closed all day.
+4. The last 20 pages a member has viewed, newest added at the end, the oldest
+   dropped when there are more than 20.
+5. The tags on one book (typically 3 to 10), shown in alphabetical order, checked
+   for duplicates when a tag is added.
+
+<Fragment slot="answer">
+
+1. **`std::array<OpeningHours, 7>`.** There are always exactly seven days, known
+   when the code is written, and access is by index (day of the week). No
+   allocation, and the size cannot drift.
+2. **`std::unordered_map<std::string, Book>`** (or ISBN to position or ID). The
+   operation that matters is lookup by exact key, average O(1), and the keys never
+   need an order.
+3. **`std::set<std::pair<Date, LoanId>>`**, sorted by due date and then ID.
+   Opening and closing a loan are O(log n) insertions and removals, because a
+   closing loan knows its own due date, and printing in due-date order is a walk
+   through the set. (If loans had to be found by ID alone, add a second index from
+   ID to due date, as `MemberIndex` does.) If loans were printed rarely, a vector sorted
+   just before printing would also be reasonable.
+4. **`std::deque<PageId>`.** Pages are added at the back and dropped from the
+   front, both O(1). A vector would need to erase its first element, moving the
+   other 19, which for 20 elements is cheap too, so a vector is also defensible;
+   the deque says "queue" more clearly.
+5. **A `std::vector<std::string>` kept sorted**, or a `std::set<std::string>`. With
+   ten elements, either is fine; the vector is smaller and simpler, and a
+   duplicate check by `std::binary_search` (or even a plain search) costs nothing
+   noticeable. `std::set` saves writing the "keep sorted, refuse duplicates" code.
+
+The point of the exercise is the reasoning: name the operation that happens most,
+choose the container that makes it cheap, and check that it does not make another
+frequent operation expensive.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Choose a container from how the data is used: by position, by key, in sorted
+  order, at the ends, or with a fixed size.
+- `std::vector` is the default; `std::array` for fixed sizes; `std::deque` for
+  queues; `std::unordered_map` for fast lookup by key; `std::map` and `std::set`
+  for sorted data and range questions.
+- Big-O describes growth, not speed for small data; contiguous storage is often
+  faster than its Big-O suggests.
+- Adding to or removing from a container can invalidate references, pointers,
+  and iterators into it. Do not keep them across changes; store keys or
+  positions, and document how long any reference you hand out stays valid.
+
+## Related pages
+
+<RelatedPages />

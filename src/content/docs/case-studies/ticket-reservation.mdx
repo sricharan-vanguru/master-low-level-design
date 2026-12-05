@@ -1,0 +1,1872 @@
+---
+title: 'Case study: ticket reservation'
+description: A complete design of a seat reservation service in C++, from a vague request to tested code. Seats as a small state machine, holds that are all or nothing and expire on an injected clock, one lock per show, a payment taken with no lock held and checked again afterwards, confirmation that is safe to repeat, tests with real threads, and a later change, group bookings.
+pageId: CS-10
+section: case-studies
+difficulty: advanced
+prerequisites: [ADV-06, ADV-09, ARC-14]
+sidebar:
+  label: Ticket reservation
+concepts:
+  [
+    seat state machine,
+    all-or-nothing hold,
+    lazy expiry,
+    injected clock,
+    one mutex per show,
+    check-then-act,
+    no lock during a payment,
+    re-check after the payment,
+    idempotent confirmation,
+    request id,
+    refund,
+    std::latch,
+    group booking,
+  ]
+related: [ADV-06, ADV-09, ARC-14, ADV-05, TST-04, ADV-04, ADV-02, CS-07, CS-08]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. This is an educational model of a seat reservation service, not a description of any real ticketing system or payment provider. The example is examples/case-studies/ticket-reservation in two steps (31 and 45 tests; both demos checked against expected output). After the review's code changes, both steps were built and their tests and demos passed on gcc-debug, clang-debug, and asan-ubsan, and the tsan preset ran both test programs ten times each with no failure (2026-11-28). A mutation check of the example, run when the example was built and not rerun for this page, was reported as 14 of 14 mutants killed. The six flawed sketches compile against the step 1 headers with g++ and clang++ (syntax only, rechecked in the review) and were not run. The exercise answer was reported, when the page was written, as checked in a scratch copy of step 1 with three extra tests (34 in all) under AddressSanitizer with UndefinedBehaviorSanitizer and ThreadSanitizer; it is not part of the example and was not rerun for the review. The AC-6.6 figures (50 of 50 and 20 of 20) come from a scratch copy of step 1 built by hand with g++ during the review. Independently reviewed 2026-11-28.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to model a seat as a tiny state machine (available, held,
+  booked) whose illegal moves throw, so that a bug cannot quietly sell
+  a seat that was never held.
+- Why a customer first **holds** seats for a few minutes, and how a
+  hold of several seats is made all or nothing: check every seat, then
+  mark every seat, under one lock.
+- How holds expire with no timer thread: the service reads an injected
+  clock inside the lock and expires what is due at the start of each
+  call.
+- Why the lock is one `std::mutex` per show, and when finer locking
+  would be worth its cost.
+- Why the payment is taken with **no lock held**, the race that opens,
+  and the re-check after the payment that closes it, with a refund when
+  the hold was lost in the meantime.
+- How a request id makes confirmation safe to repeat: a retry gets the
+  first answer and is never charged twice, even while the first try is
+  still paying.
+- How to test all of this, first with a fake payment gateway that plays
+  out the race in one thread, then with real threads started together
+  by a `std::latch`, and what those tests can and cannot prove.
+- How a change (group bookings) lands as a new way to **choose** seats
+  that returns an ordinary hold, so that expiry, payment, and
+  idempotency apply to it unchanged.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[Deadlocks and lock ordering](/advanced/deadlocks/),
+[Idempotency, retries, and duplicate handling](/advanced/idempotency-and-retries/),
+and [Transaction and persistence boundaries](/architecture/transaction-boundaries/).
+It also leans on
+[Thread safety and synchronization](/advanced/thread-safety/) and
+[Testing concurrent code and its limits](/testing/concurrency-testing/).
+Those pages build each idea on its own; this one needs them together,
+in a program where many customers want the same seat at the same
+moment and money moves through a service that is slow and may fail.
+
+<Callout kind="warning" title="A model for learning, not a ticketing system">
+
+Real ticketing systems run on many machines, keep their state in a
+database, and talk to payment providers with their own rules for
+retries, refunds, and disputes. This example is one process with its
+state in memory and a fake payment gateway. The aim is the design
+reasoning: what must happen under one lock, what must not, and how to
+make a request that may arrive twice do its work once.
+
+</Callout>
+
+## The request
+
+> "We sell seats for shows. When a popular show opens, thousands of
+> people try at once, and last season two customers were sold the same
+> seat more than once. Some customers were also charged twice when
+> their app timed out and they pressed 'Pay' again. Can you design the
+> part that holds seats while a customer pays, and books them?"
+
+Two complaints again. One is about **concurrency**: two customers saw
+the same seat as free, and both took it. The other is about
+**retries**: one customer asked twice, and the system did the work
+twice. They look different, but both come from doing a check in one
+moment and acting on it in another, and assuming nothing happened in
+between.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                     | Answer (from the team)                                                                                      | What it changes                                                                                                                         |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Does a customer pick seats, or ask for "two seats"?          | They pick seats on a seat map. (Groups come later.)                                                         | A hold names its seats. Choosing seats for a customer is the change, below.                                                             |
+| What happens between picking and paying?                     | The seats are kept for the customer for a few minutes, five by default.                                     | A **hold** with an expiry time. Held seats are not free for anyone else.                                                                |
+| If one of the chosen seats is taken, what then?              | Nothing. Customers pick seats that go together; two out of three is useless.                                | A hold of several seats is **all or nothing**.                                                                                          |
+| Who takes the money?                                         | An outside payment service. It takes a second or two, and sometimes much longer, and it can decline a card. | A `PaymentGateway` interface, called with no lock held, and a fake for tests.                                                           |
+| What if the hold runs out while the payment is going through? | The customer must not get seats someone else now has. Refund them.                                         | A re-check after the payment, and a refund when the hold was lost.                                                                      |
+| What does the app do when a payment request times out?       | It sends the same request again, with the same id. It cannot tell a slow answer from a lost one.            | Every confirm carries a **request id** chosen by the app, and a repeat gets the first answer.                                           |
+| Can the payment service spot a repeated charge?              | Yes, if we send it a key with each charge.                                                                  | The request id goes to the gateway as that key too.                                                                                     |
+| How many shows, and how many customers at once?              | Hundreds of shows on sale; for a big show, thousands of customers in the first minutes.                     | Shows must not wait for each other: one lock per show. Calls must be short under the lock.                                              |
+| Can a customer cancel a booking?                             | Not in this release.                                                                                        | A booked seat never changes. (See the [Exercise](#exercise).)                                                                           |
+| Does the order of arrival decide who gets a seat?            | Whoever asks first should get it, as far as is reasonable.                                                  | Whoever gets the lock first wins. The design does not promise fairness beyond that, and says so.                                        |
+| One process or many?                                         | For this design, one process. A database comes later.                                                       | State in memory, protected by mutexes. Many processes would need the database to do this job; see [Production limitations](#production-limitations). |
+
+Three answers decide the shape. "All or nothing" means a hold of
+several seats must check and mark every seat as one step. "A second or
+two, and sometimes much longer" means the payment cannot happen under
+the lock that every other customer of the show needs. "It sends the
+same request again" means confirm must be safe to repeat, and so must
+the charge it makes.
+
+## Scope
+
+**Confirmed:**
+
+- Shows with rows of seats, a price per seat, and a hold time.
+- Holding one or more named seats, all or nothing, until the hold
+  expires.
+- Releasing a hold.
+- Confirming a hold: taking the payment and booking the seats.
+- A payment service that may decline, may be slow, and may throw.
+- Many customers at once, on many threads.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- The app makes a new request id for each attempt to pay, and sends the
+  same id again only when it retries that same attempt.
+- A request id is unique within a show. The service keeps request ids
+  per show.
+- Shows are set up before the service starts taking requests.
+
+**Out of scope:** seat maps with sections and prices per seat, user
+accounts, cancellations and refunds that a customer asks for, waiting
+lists, a database, and several processes. Group bookings arrive as a
+change, below.
+
+## Requirements
+
+**Functional requirements.**
+
+- **FR-1 Seats.** A show has rows A, B, … of seats numbered from 1. Each
+  seat is available, held, or booked. A seat is booked only after it
+  was held and paid for.
+- **FR-2 Hold.** A customer can hold one or more seats of a show for a
+  fixed time. Either every seat asked for is held, or none is, and the
+  reply says why not.
+- **FR-3 Expiry.** A hold that has not been confirmed ends at its expiry
+  time, to the second, and its seats are free again. A booking never
+  expires.
+- **FR-4 Release.** A customer can give back a hold before it expires.
+- **FR-5 Confirm.** Confirming a live hold charges its price and books
+  its seats. A declined payment frees the seats at once.
+- **FR-6 No seat sold twice.** Whatever the timing, a seat is in at most
+  one live hold or booking.
+- **FR-7 Paid, but too late.** If a hold is lost while its payment is
+  going through (it expired, or it was released), nothing is booked and
+  the payment is refunded.
+
+**Non-functional requirements.**
+
+- **NFR-1 Safe to repeat.** A confirm sent again with the same request
+  id gets the same answer and is charged at most once, even if the
+  first is still in progress.
+- **NFR-2 Thread-safe.** Any number of threads may call hold, release,
+  and confirm at once.
+- **NFR-3 No lock during a payment.** A slow payment for one customer
+  never makes another customer of the same show wait for it.
+- **NFR-4 Testable without waiting.** Time and payment are interfaces,
+  so a five-minute hold is tested to the second without sleeping, and
+  a race is played out on demand.
+- **NFR-5 Exact money.** Prices are integer cents.
+
+FR-6 is the first complaint, and NFR-1 the second. NFR-3 is the
+constraint that makes FR-6 hard: once the lock is let go during a
+payment, the world can change before it is taken again.
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Set up a show.**
+
+- **AC-1.1** A new show has every seat available.
+- **AC-1.2** A seat moves only along the legal transitions, and an
+  illegal move throws and changes nothing.
+- **AC-1.3** A bad layout (no rows, more than 26 rows, more than 99
+  seats in a row, a negative price, a hold time that is not positive)
+  or a repeated show id is refused.
+
+**UC-2 Hold seats.**
+
+- **AC-2.1** A hold marks its seats held, until its expiry, and costs
+  the price per seat times the number of seats.
+- **AC-2.2** A held seat is refused to everyone else.
+- **AC-2.3** A hold of several seats is all or nothing.
+- **AC-2.4** A bad request (unknown show, no seats, a seat that does not
+  exist, a seat twice) is refused with a reason and changes nothing.
+- **AC-2.5** Release frees the seats, once.
+
+**UC-3 Let a hold expire.**
+
+- **AC-3.1** A hold expires exactly at its expiry time.
+- **AC-3.2** A confirm after expiry is refused and charges nothing.
+- **AC-3.3** A confirm one second before expiry books.
+- **AC-3.4** An expired hold cannot be released or revived.
+
+**UC-4 Confirm, and confirm again.**
+
+- **AC-4.1** Confirm charges the hold's amount and books its seats.
+- **AC-4.2** The same request id gets the same result and pays once.
+- **AC-4.3** A request id used again for another hold is refused.
+- **AC-4.4** A second request id for a confirmed hold is refused.
+- **AC-4.5** A refusal is repeated too.
+- **AC-4.6** An unknown hold or show is refused.
+
+**UC-5 Pay.**
+
+- **AC-5.1** A declined payment releases the hold.
+- **AC-5.2** A hold that expires during payment is refunded, not booked.
+- **AC-5.3** A hold released during payment is refunded, not booked.
+- **AC-5.4** A second request id during a payment is refused and not
+  charged.
+- **AC-5.5** A decline after the hold expired during payment refunds
+  nothing.
+- **AC-5.6** A gateway that throws leaves the hold for a retry.
+
+**UC-6 Many customers at once** (real threads).
+
+- **AC-6.1** Of many threads holding one seat, exactly one wins.
+- **AC-6.2** Overlapping holds of several seats never share a seat.
+- **AC-6.3** Concurrent repeats of one request pay once and agree.
+- **AC-6.4** Concurrent confirms of one hold book it once.
+- **AC-6.5** The lock is not held while the gateway is called.
+- **AC-6.6** A repeat during a payment waits for the first answer.
+- **AC-6.7** Random customers never double-book, and the money kept
+  matches the bookings.
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 Seats move legally.** A seat goes available to held, held to
+  available, or held to booked, and nothing else. Kept by `can_move`
+  and `Seat::move_to`, the only code that changes a seat's state.
+- **INV-2 A seat and its hold agree.** A held seat belongs to exactly
+  one live (active or paying) hold that lists it; a booked seat belongs
+  to exactly one confirmed hold; an available seat belongs to none.
+  Kept by `Show`, which changes a seat and its hold record in the same
+  locked call. Checked by `Show::invariants_hold`.
+- **INV-3 One hold per paying request.** A hold is `paying` for at most
+  one request id at a time. Kept by `begin_confirm`, which moves
+  `active` to `paying` under the lock and refuses a second id while it
+  is `paying`.
+- **INV-4 Only a hold that is still ours is booked.** `finish_confirm`
+  books only a hold whose status is still `paying` when the payment
+  returns. Anything else is refunded if the money was taken.
+- **INV-5 One answer per request id.** Once a request id is decided, its
+  answer never changes, and no second charge is made for it. Kept by
+  `decide` and the check at the top of `begin_confirm`.
+- **INV-6 Money matches bookings.** Approved charges minus refunds equal
+  the price of the bookings. A consequence of INV-3 and INV-4, checked
+  by the random thread test.
+
+## Entities and relationships
+
+The nouns from the answers: _show, seat, row, seat map, customer, hold,
+expiry, price, payment, card, refund, request, retry, booking_.
+Filtered:
+
+- **Show** is a `Show`: its layout, its seats, its holds, and its
+  confirm requests, behind one mutex.
+- **Seat** is a `Seat` (state and holder) named by a `SeatId` (row
+  letter and number). **Row** and **seat map** are just the layout.
+- **Hold** is a `Hold` value returned to the customer, and a private
+  `HoldRecord` inside the show that remembers how it ended.
+- **Expiry** is a time in the hold, compared with a `Clock`.
+- **Payment**, **card**, and **refund** become the `PaymentGateway`
+  interface and its `PaymentResult`.
+- **Request** and **retry** become a `RequestId` and the show's record
+  of each one.
+- **Booking** is a `Booking` value.
+- **Customer** is not a class. Nothing in the rules depends on who the
+  customer is, only on which hold and which request id they use.
+
+<Diagram
+  id="ticket-classes"
+  kind="uml-class"
+  caption="Classes in step 1. Filled diamond: owns. Plain arrow: uses, not owned"
+  code={`classDiagram
+  class BookingService {
+    -const Clock& clock_
+    -PaymentGateway& payments_
+    -map~ShowId, unique_ptr~ shows_
+    +add_show(id, rows, seats_per_row, price)
+    +hold(show, seats) HoldResult
+    +release(show, HoldId) bool
+    +confirm(request, show, HoldId, card) ConfirmResult
+  }
+  class Show {
+    -mutex mutex_
+    -condition_variable done_
+    -vector~Seat~ seats_
+    -map~HoldId, HoldRecord~ holds_
+    -map~RequestId, RequestRecord~ requests_
+    +hold(seats) HoldResult
+    +release(HoldId) bool
+    +begin_confirm(request, HoldId) variant
+    +finish_confirm(request, HoldId, PaymentResult) Finished
+    +abandon_confirm(request, HoldId)
+  }
+  class Seat {
+    -SeatState state_
+    -HoldId holder_
+    +hold(HoldId)
+    +release()
+    +book()
+  }
+  class Hold {
+    +HoldId id
+    +vector~SeatId~ seats
+    +TimePoint expires_at
+    +Cents amount
+  }
+  class Booking {
+    +uint64_t number
+    +vector~SeatId~ seats
+    +Cents amount
+    +string payment_reference
+  }
+  class Clock {
+    <<interface>>
+    +now() TimePoint*
+  }
+  class PaymentGateway {
+    <<interface>>
+    +charge(key, amount, card) PaymentResult*
+    +refund(reference)*
+  }
+  BookingService *-- Show : shows_
+  Show *-- Seat : seats_
+  Show ..> Hold : returns
+  Show ..> Booking : returns
+  Show --> Clock : reads
+  BookingService --> Clock : passes on
+  BookingService --> PaymentGateway : charges, refunds
+  Clock <|.. ManualClock
+  PaymentGateway <|.. FakePaymentGateway`}
+>
+BookingService owns its shows, each in a unique_ptr, and holds
+references to a Clock and a PaymentGateway that it does not own. It
+offers add_show, hold, release, and confirm. Show owns a mutex, a
+condition variable, a vector of Seat, a map from HoldId to a hold
+record, and a map from RequestId to a request record. It offers hold,
+release, begin_confirm, finish_confirm, and abandon_confirm, returns
+Hold and Booking values, and reads the clock. Seat holds a SeatState and
+the HoldId of its holder, and offers hold, release, and book. Hold has
+an id, its seats, an expiry time, and an amount. Booking has a number,
+its seats, an amount, and a payment reference. Clock is an interface
+with now; ManualClock implements it. PaymentGateway is an interface
+with charge and refund; FakePaymentGateway implements it.
+BookingService, not Show, calls the gateway.
+</Diagram>
+
+Ownership is short to state. The service owns its shows. A `Show` owns
+its seats and its records, and cannot be copied or moved, because it
+owns a mutex; that is why the service keeps each one in a
+`std::unique_ptr`. The clock and the gateway are owned by whoever
+builds the service, the
+<GlossaryTerm id="composition-root">composition root</GlossaryTerm>,
+and must outlive it. A `Hold` or a `Booking` handed to a customer is a
+plain value: a copy, sharing nothing with the service.
+
+Notice which class calls the gateway. `Show` never does. It knows
+seats and holds and nothing about money leaving a card. The service
+calls the gateway **between** two calls to the show, and that one
+choice is what lets the show's lock be free during the payment.
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1
+… FR-7. Group bookings are added in
+[When the requirements change](#when-the-requirements-change).
+
+### Seats
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/seat.hpp" region="seat-state" />
+
+<Diagram
+  id="ticket-seat-states"
+  kind="state"
+  caption="The states of one seat, and the calls that move it"
+  code={`stateDiagram-v2
+  [*] --> available
+  available --> held : hold, all seats of the request free
+  held --> available : release, expiry, or a declined payment
+  held --> booked : finish_confirm, the payment approved and the hold still paying
+  booked --> [*]`}
+>
+A seat starts available. A hold moves it to held, but only when every
+seat in the same request is free. From held it goes back to available
+when the hold is released, when it expires, or when its payment is
+declined, and on to booked when the payment is approved and the hold is
+still being paid for. Booked is final in step 1: there is no
+cancellation. There is no arrow from available straight to booked.
+</Diagram>
+
+Three states, and the missing arrows matter as much as the ones drawn.
+No arrow goes from available to booked, so every booking went through
+a hold, and so through a payment. No arrow leaves booked, so nothing in
+step 1 can un-sell a seat. `can_move` is `constexpr`, a plain function
+of two values, which makes the whole table testable in a few lines
+(AC-1.2).
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/seat.hpp" region="seat" />
+
+`Seat` keeps the table honest: `hold`, `release`, and `book` all go
+through `move_to`, which throws before changing anything. The throw is
+a `std::logic_error`, because the `Show` checks every customer-facing
+rule first; a throw here means the show has a bug. That is the point of
+a state machine at this size. It turns "a seat was sold that nobody
+held" from a silent wrong answer into a loud failure in the first test
+that reaches it. For the general idea, see
+[State machines and invalid-state prevention](/advanced/state-machines/).
+
+### Holds, bookings, and refusals
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/booking.hpp" region="values" />
+
+`Hold` and `Booking` are
+<GlossaryTerm id="value-object">value objects</GlossaryTerm>: what the
+customer gets back, copied out of the show. A customer cannot change
+the service's records through them, and a test can compare them with
+`==`.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/booking.hpp" region="errors" />
+
+Every refusal has its own name. "No" is not enough for a customer who
+needs to know whether to pick another seat (`seat_held`), start again
+(`hold_expired`), or wait (`payment_in_progress`), and it is not enough
+for a test that must tell those cases apart.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/result.hpp" region="expected" />
+
+A seat already held is an ordinary answer on a busy evening, not an
+error in the program, so it is a value, not an exception. `Expected` is
+a small stand-in for C++23 `std::expected`, and `[[nodiscard]]` on the
+class makes the compiler warn when a caller ignores one. Exceptions are
+left for what really is unexpected: a bad layout, an illegal seat move,
+and a payment gateway that throws.
+
+### The clock
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/clock.hpp" region="clock" />
+
+The show never calls `std::chrono::system_clock` itself; it asks an
+injected `Clock`. That is what lets `ac_3_1` hold a seat, move the
+clock 299 seconds, see the seat still held, move it one more second,
+and see it free, all in a few microseconds. `ManualClock` keeps its
+time in a `std::atomic`, because in the thread tests one thread moves
+the clock while others read it. Without the atomic, that would be a
+<GlossaryTerm id="data-race">data race</GlossaryTerm>, even though
+every read happens under some show's lock: the clock is not guarded by
+that lock.
+
+### The payment gateway
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/payment.hpp" region="gateway" />
+
+Two things in this contract shape everything else. `charge` is slow and
+may fail, so it is called with no lock held. And it takes a `key`: the
+request id, so that a real gateway that sees the same key twice can
+answer the second time without charging again. The service does its
+own deduplication too (NFR-1), and the two work together: the service
+stops repeats it can see, and the key covers a repeat that reaches the
+gateway anyway, for example after the service itself has restarted.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/payment.hpp" region="fake-gateway" />
+
+The fake is a <GlossaryTerm id="test-double">test double</GlossaryTerm>
+with one unusual feature: `during_charge`. The hook runs inside
+`charge`, at the moment a real payment would be waiting on the network,
+and with the show's lock free. A test can put anything there: move the
+clock past the hold's expiry, let another customer take the seat,
+release the hold, or send a confirm with a second request id. It turns a race that
+happens one time in a million into a test that happens every time, on
+one thread, in the same order. The hook runs before the fake takes its
+own mutex, so code in the hook can call back into the service, and even
+into `charge`, without a deadlock. The one call it must not make on its
+own thread is a confirm with the **same** request id: that repeat would
+wait in `begin_confirm` for this very payment, which cannot finish until
+the hook returns. A repeat of the same id has to come from another
+thread, as in AC-6.6.
+
+Note what the fake records: every charge, declined or not, numbered
+in order. The reference of an approved charge is `pay-` and its
+position in that list, so a declined charge uses up a number too. In
+the demo, Erin's charge is the third, `pay-3`.
+
+### The show
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/show.hpp" region="show" />
+
+The comment at the top is the design in a paragraph. Three choices in
+it deserve a closer look.
+
+**One mutex per show.** Every public function that reads or changes
+seats, holds, or requests takes `mutex_` for its whole body, so each
+call is one indivisible step for that show. That makes the hardest
+requirement, FR-6, almost free: a hold checks its seats and marks them
+inside one call, and no other call on the same show can run in
+between. It also makes all-or-nothing (FR-2) free, because there is
+only one lock to take, and so no
+[lock ordering](/advanced/deadlocks/) to get wrong. Different shows
+have different mutexes, so a slow evening at one show never makes
+another wait.
+
+**When finer locking would be worth it.** The cost of one lock per
+show is that every customer of that show takes turns. With a few
+thousand seats and calls that do work in memory only (the longest is a
+walk over the show's seats and hold records), the turns are short, and
+that is the right trade. The walk over hold records grows with every
+hold ever made, which is one of the
+[Production limitations](#production-limitations). It stops
+being right when measurements show customers of one very large show
+waiting on this mutex, for example a stadium of 80,000 seats in the
+first minute of sale. Then one lock per section, or per row, lets
+customers in different sections proceed at once. The price is real: a
+hold that spans sections must lock several mutexes, always in a fixed
+order (see
+[Ordering by id when the set of locks is known only at run time](/advanced/deadlocks/#ordering-by-id-when-the-set-of-locks-is-known-only-at-run-time)),
+expiry and the request records need a home of their own, and choosing
+seats for a group (step 2) has to look across sections. Do it when a
+measurement asks for it, not before.
+
+**The show reads the clock, inside the lock.** Every call asks
+`clock_.now()` after it has the lock, and expires what is due before it
+does anything else. A decision is therefore made with the time at
+which it is made, not a time read before waiting for the lock; see
+[Expiry with the time of the decision](#expiry-with-the-time-of-the-decision).
+
+Two private records carry the history. A `HoldRecord` keeps a hold
+**after** it ends, with how it ended, so a late confirm hears "the hold
+has expired" rather than "no such hold". A `RequestRecord` keeps the
+answer given to each request id, which is what makes a repeat safe. In
+this teaching version, neither is ever deleted; see
+[Production limitations](#production-limitations).
+
+#### Holding seats
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/show.cpp" region="hold" />
+
+<Walkthrough title="Show::hold, twice, in the step 1 demo">
+
+The demo's show "evening" has 2 rows of 4 seats at $25.00, and holds
+last 5 minutes. The clock starts at 19:00 on 5 December 2026.
+
+**Alice asks for A1 A2.** The lock is taken, `now` is 19:00, and
+`expire_due` finds nothing to expire.
+
+| Pass | Seat | `contains` | First time in the request? | State       | What happens        |
+| ---- | ---- | ---------- | -------------------------- | ----------- | ------------------- |
+| 1    | A1   | yes        | yes                        | `available` | go on               |
+| 1    | A2   | yes        | yes                        | `available` | go on               |
+| 2    | A1   |            |                            |             | `hold(HoldId{1})`   |
+| 2    | A2   |            |                            |             | `hold(HoldId{1})`   |
+
+`next_hold_++` gives 1 and leaves 2 for the next hold. The hold is
+`{1, "evening", {A1, A2}, 19:05, 5000}`: 2 seats times 2500 cents. The
+demo prints "hold 1 on A1 A2, $50.00".
+
+**Bob asks for A2 A3.**
+
+| Pass | Seat | `contains` | First time in the request? | State  | What happens            |
+| ---- | ---- | ---------- | -------------------------- | ------ | ----------------------- |
+| 1    | A2   | yes        | yes                        | `held` | return `seat_held`      |
+
+Pass 1 stops at A2. A3 is never looked at, nothing was marked, and
+`next_hold_` is still 2, so the next hold, Carol's, is hold 2. The demo
+then asks for A3's state and gets "available": Bob's refusal took
+nothing.
+
+Two things make this all or nothing:
+
+1. **Pass 1 changes nothing.** Every early `return` leaves the show as
+   it was. The `std::set` named `seen` exists only to catch a seat
+   listed twice; without it, pass 2 would call `hold` on the same seat
+   twice and the second call would throw.
+2. **Pass 2 cannot fail part way.** When it starts, every seat is known
+   to exist, to be listed once, and to be available, and the lock has
+   been held since pass 1 looked. So every `Seat::hold` is a legal move.
+   The only lines that can throw are the two that make the hold record,
+   which allocate memory, and they run **before** any seat is marked: if
+   memory runs out, the call throws and no seat has changed.
+
+</Walkthrough>
+
+#### Expiry
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/show.cpp" region="expire" />
+
+There is no timer. A hold whose time has passed is still marked
+`active` until the next call on that show, and that call expires it
+before doing anything else. No one can tell the difference: every call
+that could observe the hold runs `expire_due` first, so no call ever
+sees a hold that should have ended. This is **lazy expiry**, and it
+has three advantages over a timer thread: no extra thread to start,
+stop, and synchronize; no race between a timer and a confirm at the
+expiry instant, because both happen under the same lock in some order;
+and tests that never sleep.
+
+The comparison is `now >= expires_at`, so a hold of 300 seconds is
+held at 299 seconds and gone at 300 (AC-3.1). One honest cost:
+`expire_due` walks every hold record, including ended ones, on every
+call. That is fine for a teaching example and a show with a few
+thousand holds; [Production limitations](#production-limitations)
+says what a real service would do instead.
+
+Note the second kind of hold that expires: `paying`. A hold does not
+stop its clock because its customer is paying. If the payment takes
+longer than the hold has left, the hold expires during it, and the
+seats can go to someone else. What happens to that customer's money is
+`finish_confirm`'s job.
+
+<Diagram
+  id="ticket-hold-statuses"
+  kind="state"
+  caption="The statuses of one hold record inside the show"
+  code={`stateDiagram-v2
+  [*] --> active : hold
+  active --> paying : begin_confirm claims it
+  paying --> active : abandon_confirm, the charge threw
+  active --> expired : expire_due, time is up
+  paying --> expired : expire_due, time is up during the payment
+  active --> released : release
+  paying --> released : release during the payment, or the payment declined
+  paying --> confirmed : finish_confirm, approved and still paying
+  expired --> [*]
+  released --> [*]
+  confirmed --> [*]`}
+>
+A hold starts active. begin_confirm moves it to paying when a request
+claims it, and abandon_confirm moves it back to active if the charge
+threw. An active hold becomes expired when its time is up, and so does
+a paying hold whose time runs out during the payment. An active hold
+becomes released when the customer releases it; a paying hold becomes
+released if the customer releases it during the payment, or if the
+payment is declined. A paying hold becomes confirmed when the payment
+is approved and the hold is still paying. Expired, released, and
+confirmed are final, and the record is kept.
+</Diagram>
+
+The seat's three states are what other customers see. The hold's five
+statuses are what the show needs to answer a confirm correctly, and
+`paying` is the one that does the work: it is how the show knows,
+after a payment, whether the hold is still the one that was paid for.
+
+#### Confirming in three parts
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/booking_service.cpp" region="confirm" />
+
+Confirm is the function the rest of the design exists to make safe.
+It is split into three parts, and the lock is held only in the first
+and the last.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/show.cpp" region="begin-confirm" />
+
+**Part 1, `begin_confirm`, locked.** It does one of three things:
+
+1. **Answers a repeat.** If this request id was decided before, it
+   returns the stored answer, booking or refusal, and the caller never
+   reaches the gateway. If the id is still in flight on another
+   thread, it **waits** on the condition variable `done_` until that
+   answer exists, then returns it. The wait gives the lock up while
+   asleep, so the first thread can finish.
+2. **Refuses.** An unknown, expired, released, or confirmed hold gets
+   its reason, and the answer is stored with `decide`, so a repeat gets
+   it too (AC-4.5). Two refusals are **not** stored, on purpose.
+   `request_reused` is a client bug about a different hold, and must
+   not overwrite the answer already stored for this id.
+   `payment_in_progress` is temporary: the other request's payment may
+   fail, and then this id, sent again, should get a chance.
+3. **Claims the hold.** It moves the hold to `paying`, which stops any
+   other request id, and stores the request with no result yet, which
+   makes repeats of this id wait. Then it returns `PaymentDue` with the
+   amount, and lets go of the lock.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/show.cpp" region="finish-confirm" />
+
+**Part 2, the charge, no lock.** `BookingService::confirm` calls
+`payments_.charge` with the request id as its key. For the second or
+more that this takes, every other customer of the show carries on.
+
+**Part 3, `finish_confirm`, locked.** It takes the lock again, expires
+what is due, and asks the one question that matters: is this hold
+**still `paying`**? While the lock was free, the hold could have
+expired (and its seats been taken by another customer), or been
+released. Only a hold still `paying` still owns its seats.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/show.cpp" region="abandon-confirm" />
+
+**If the charge throws**, there is no `PaymentResult` to finish with.
+`confirm` catches the exception, calls `abandon_confirm`, and throws it
+on. Without that, the request record would stay "in flight" for ever,
+and every repeat of the id would wait in `begin_confirm` for good.
+`abandon_confirm` forgets the request and puts a still-`paying` hold
+back to `active`, so the customer can try again with the same id
+(AC-5.6). That is safe because the gateway received the same key: if
+the exception came after the charge was made, a real gateway that
+deduplicates by key would not charge twice.
+
+<Walkthrough title="Every way out of BookingService::confirm">
+
+For one confirm of a hold, here is each path, what was charged, and
+what the caller gets.
+
+| Situation when the call arrives                      | `begin_confirm`                                 | Charged? | `finish_confirm` sees                          | Answer                         | Refund? |
+| ---------------------------------------------------- | ----------------------------------------------- | -------- | ---------------------------------------------- | ------------------------------ | ------- |
+| this id was decided, for this hold                   | the stored answer                               | no       | not called                                     | the first answer, again        | no      |
+| this id was used for another hold                    | `request_reused`, not stored                    | no       | not called                                     | `request_reused`               | no      |
+| this id is in flight on another thread               | waits, then the stored answer (if that try's charge threw, goes on as a fresh try) | no       | not called                                     | the first try's answer         | no      |
+| no such hold                                         | `unknown_hold`, stored                          | no       | not called                                     | `unknown_hold`                 | no      |
+| hold `paying` for another id                         | `payment_in_progress`, not stored               | no       | not called                                     | `payment_in_progress`          | no      |
+| hold expired, released, or confirmed                 | its reason, stored                              | no       | not called                                     | that reason                    | no      |
+| hold `active`                                        | claims it: `paying`; `PaymentDue`               | yes      | declined, still `paying`: frees the seats      | `payment_declined`             | no      |
+| hold `active`                                        | claims it                                       | yes      | declined, hold lost meanwhile                  | `payment_declined`             | no      |
+| hold `active`                                        | claims it                                       | yes      | approved, hold lost meanwhile                  | `hold_lost_during_payment`     | yes     |
+| hold `active`                                        | claims it                                       | yes      | approved, still `paying`: books the seats      | the `Booking`                  | no      |
+| hold `active`                                        | claims it                                       | threw    | not called; `abandon_confirm` instead          | the exception, rethrown        | no      |
+
+Three things to notice:
+
+1. **Only one row books**, and it is the one where the hold was still
+   `paying` after an approved payment. That is INV-4.
+2. **Only one row refunds**, and it is the one where money was taken
+   for seats the customer no longer has. That is FR-7.
+3. **"Charged?" is "yes" only for a request that claimed an `active`
+   hold**, and a hold can be claimed by one request at a time (INV-3).
+   So for any hold, at most one charge is in flight, and for any
+   request id, at most one charge is ever made, unless the gateway
+   threw and the id is tried again; then the gateway's key is what
+   prevents a second charge.
+
+The refund itself is also made with no lock held, after
+`finish_confirm` returns. If `refund` threw, the exception would reach
+the caller and the owed refund would be recorded nowhere. A real
+service would write "refund owed" to durable storage first and retry
+it until it succeeds; this example does not, and says so in its
+comment and in [Production limitations](#production-limitations).
+
+</Walkthrough>
+
+### The front door
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/booking_service.hpp" region="service" />
+
+`BookingService` finds the show and runs the three parts of confirm.
+Its own map of shows is read without a lock, which is safe only
+because `add_show` is setup, called before the service is shared. The
+comment says so: a <GlossaryTerm id="contract">contract</GlossaryTerm>
+about threads is part of the interface, as in
+[Thread-safety contracts](/advanced/thread-safety/#thread-safety-contracts).
+A service that had to add shows while selling would need a
+`std::shared_mutex` around that map, or a map built once and swapped.
+
+### Where each rule lives
+
+| Rule                                             | Where it lives                                                 |
+| ------------------------------------------------ | -------------------------------------------------------------- |
+| Which seat moves are legal                       | `can_move`, enforced by `Seat::move_to`                        |
+| A hold is all or nothing                         | `Show::hold`: pass 1 checks, pass 2 marks, one lock            |
+| When a hold ends                                 | `Show::expire_due`, run first in every call, with `clock_.now()` |
+| One request at a time pays for a hold            | `begin_confirm`, the `paying` status                           |
+| A repeat gets the first answer                   | `begin_confirm`'s wait and lookup; `decide`                    |
+| Book only a hold that is still ours              | `finish_confirm`'s `still_ours`                                |
+| Refund money taken for a lost hold               | `finish_confirm` says so; `BookingService::confirm` does it    |
+| No lock during the payment                       | `BookingService::confirm`, between the two locked calls        |
+| A thrown charge leaves the hold usable           | `BookingService::confirm`'s `catch`, `abandon_confirm`         |
+
+### Verification trace
+
+Take the last customer in the step 1 demo. Erin holds B1, and Erin's bank
+is slow: while the payment is in flight, the hold runs out and Frank
+holds the same seat.
+
+<Diagram
+  id="ticket-confirm-race-sequence"
+  kind="sequence"
+  caption="A hold that expires while its payment is in flight, and the refund"
+  code={`sequenceDiagram
+  participant E as Erin's app
+  participant S as BookingService
+  participant H as Show
+  participant G as gateway
+  participant F as Frank's app
+  E->>S: confirm(erin-1, hold 4)
+  S->>H: begin_confirm(erin-1, 4)
+  Note over H: lock, hold 4 active so now paying, unlock
+  H-->>S: PaymentDue 2500
+  S->>G: charge(erin-1, 2500, card)
+  Note over G: slow, and meanwhile the hold runs out
+  F->>S: hold(B1)
+  S->>H: hold(B1)
+  Note over H: lock, expire_due ends hold 4, B1 free, hold 5, unlock
+  H-->>F: hold 5 on B1
+  G-->>S: approved, pay-3
+  S->>H: finish_confirm(erin-1, 4, approved)
+  Note over H: lock, hold 4 expired not paying, store answer, unlock
+  H-->>S: hold_lost_during_payment, refund
+  S->>G: refund(pay-3)
+  S-->>E: refused, refunded`}
+>
+Erin's app asks the service to confirm hold 4 with request id erin-1.
+The service calls begin_confirm on the show, which takes the lock,
+finds hold 4 active, marks it paying, lets go of the lock, and returns
+payment due of 2500 cents. The service asks the gateway to charge 2500
+with key erin-1. The charge is slow, and the clock reaches 19:10, the
+hold's expiry. Meanwhile Frank's app asks to hold B1. The show takes
+the lock, expire_due ends hold 4, B1 is free, and Frank gets hold 5 on
+B1. The gateway then approves Erin's charge with reference pay-3. The
+service calls finish_confirm, which takes the lock and finds hold 4
+expired rather than paying, stores the answer, and asks for a refund.
+The service refunds pay-3 and tells Erin that the confirm was refused
+and refunded.
+</Diagram>
+
+Step by step, in the code (the times are the demo's clock):
+
+1. At 19:05, `hold({B1})` makes hold 4, expiring at 19:10. Hold 3,
+   Dan's, was released by Dan's declined payment, so B1 is free.
+2. `confirm("erin-1", "evening", 4, good_card)` calls `begin_confirm`.
+   The request id is new, `expire_due(19:05)` ends nothing, hold 4 is
+   `active`, so it becomes `paying`, and `{4, no result}` is stored
+   under `erin-1`. It returns `PaymentDue{2500}`.
+3. `charge` runs the demo's hook first. The hook moves the clock 5
+   minutes to 19:10 and calls `service.hold("evening", {B1})` on the
+   same thread. That call takes the show's lock, which it could not do
+   if `confirm` still held it: a `std::mutex` locked twice by one
+   thread is undefined behaviour, and in practice a hang.
+4. Inside that `hold`, `expire_due(19:10)` finds hold 4 `paying` with
+   `19:10 >= 19:10`, frees B1, and marks hold 4 `expired`. Pass 1
+   finds B1 available; pass 2 makes hold 5 for Frank, expiring at
+   19:15. The demo prints "frank holds B1: hold 5 on B1, $25.00".
+5. Back in `charge`, the fake records the third charge and approves it
+   as `pay-3`.
+6. `finish_confirm` finds hold 4 `expired`, so `still_ours` is false.
+   The payment was approved, so it stores `hold_lost_during_payment`
+   for `erin-1` and returns `refund = true`. B1 is untouched: it is
+   Frank's.
+7. `confirm` calls `refund("pay-3")` with no lock held, and returns the
+   refusal. The demo prints "charges: 3, refunds: 1", and the map shows
+   B1 as `h`, Frank's hold.
+
+Now move the moment of expiry. If the hold had expired **before**
+`begin_confirm`, Erin would get `hold_expired` and no charge (AC-3.2).
+If it had expired after `finish_confirm`, the seat would already be
+booked, and bookings do not expire (AC-3.3). If the payment had been
+declined, there would be nothing to refund (AC-5.5). Every timing ends
+with either a booking that was paid for, or no booking and no money
+kept.
+
+## Architecture and patterns
+
+Each design choice above answers a mistake that is easy to make. Here
+are six of them, each next to the correction the example uses. The
+flawed sketches are short on purpose, and each one was compiled
+(syntax only) against the step 1 headers; none is part of the example.
+
+### Check, then act, under one lock
+
+<Callout kind="bad-solution" title="Two locked calls: is it free? then take it">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the check and the change each lock the show, but not together.
+class TwoStepShow {
+public:
+    // Locks, looks, unlocks. The answer may be out of date by the time the
+    // caller reads it.
+    bool is_free(SeatId seat) {
+        const std::lock_guard lock(mutex_);
+        return !holder_.contains(seat);
+    }
+    // Locks again, later, and takes the seat without looking again.
+    void take(SeatId seat, HoldId by) {
+        const std::lock_guard lock(mutex_);
+        holder_[seat] = by;  // [] inserts or overwrites: a second taker wins silently
+    }
+
+private:
+    std::mutex mutex_;
+    std::map<SeatId, HoldId> holder_;  // a seat with an entry is taken
+};
+
+// Each line is safe on its own. Between the two calls the lock is free, so
+// two customers can both see A1 as free, and both "take" it.
+void customer(TwoStepShow& show, HoldId me) {
+    if (show.is_free({'A', 1})) show.take({'A', 1}, me);
+}
+```
+
+Every member function is locked, and the class still double-books. The
+lock protects each call, but the decision ("A1 is free, so take it")
+spans two calls, and another customer's `take` can run in the gap.
+Both customers are told they have A1; the second simply overwrote the
+first. This is the classic
+<GlossaryTerm id="race-condition">race condition</GlossaryTerm>, and
+ThreadSanitizer does not report it: there is no data race, because
+every access is locked. See
+[A sequence of safe calls is not safe](/advanced/thread-safety/#a-sequence-of-safe-calls-is-not-safe).
+
+</Callout>
+
+<Callout kind="good-solution" title="One call that checks and marks">
+
+`Show::hold` checks every seat and marks them inside **one** lock, so
+no other call can run between the look and the change. There is no
+public "is it free?" that a caller could build a decision on; the
+`state_of` query exists for display and tests, and its answer is only
+a snapshot. `Seat::hold` also refuses to move a seat that is not
+available, so even a bug in the show could not silently overwrite a
+holder. AC-6.1 runs 16 threads at one seat, 50 times, and checks that
+exactly one wins each time.
+
+</Callout>
+
+### No lock during the payment
+
+<Callout kind="bad-solution" title="Charge while holding the show's lock">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the whole confirm, payment included, inside the show's lock.
+class LockedConfirmShow {
+public:
+    ConfirmResult confirm(const RequestId& request, HoldId hold, const std::string& card) {
+        const std::lock_guard lock(mutex_);  // held until the function returns
+        if (!active_.contains(hold)) return ConfirmError::unknown_hold;
+        // A network call of a second or more. Every hold, release, and
+        // confirm for this show waits here for one customer's bank. If the
+        // gateway calls back into this show, the same thread locks mutex_
+        // a second time: undefined behaviour, in practice a hang.
+        const PaymentResult paid = gateway_->charge(request, active_.at(hold), card);
+        if (!paid.approved) return ConfirmError::payment_declined;
+        active_.erase(hold);
+        return Booking{1, "s", hold, {}, 0, paid.reference};
+    }
+
+private:
+    std::mutex mutex_;
+    PaymentGateway* gateway_ = nullptr;  // not owned
+    std::map<HoldId, Cents> active_;     // hold -> amount due
+};
+```
+
+This version is simple, and it has no race between the payment and
+expiry, because nothing else can happen during the payment. That is
+exactly its problem: on the first evening of a popular show, every
+customer waits in line behind one bank, one at a time. It is also the
+textbook way to make a deadlock, by calling code you do not control
+while holding a lock; see
+[Fix 3: never call unknown code while holding a lock](/advanced/deadlocks/#fix-3-never-call-unknown-code-while-holding-a-lock).
+
+</Callout>
+
+<Callout kind="good-solution" title="Claim, unlock, charge, lock, re-check">
+
+`confirm` is split: `begin_confirm` claims the hold under the lock,
+the charge runs with the lock free, and `finish_confirm` re-checks
+under the lock. The price is the re-check, because the world can
+change during the payment, and the refund when it did. AC-6.5 checks
+that the lock is free during a charge: its hook starts a second thread
+that asks the same show for a seat's state, and waits up to 10 seconds
+for the answer. If the confirm still held the show's lock, that thread
+could not get an answer until the charge returned, so the wait would
+time out and the test would fail. The demo goes further, and calls
+`hold` from inside the hook on the same thread.
+
+</Callout>
+
+### A state, not two flags
+
+<Callout kind="bad-solution" title="held and booked as two booleans">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: a seat's state as two booleans that must agree.
+struct FlagSeat {
+    // Two flags make four combinations, but a seat has only three states.
+    // held && booked means nothing, and nothing stops it.
+    bool held = false;
+    bool booked = false;
+};
+
+// Nothing checks the old state: this "books" a seat nobody held or paid
+// for, and leaves held set if it was set.
+void book(FlagSeat& seat) { seat.booked = true; }
+```
+
+Two booleans allow a fourth, meaningless state, and any function can
+set either flag at any time. The rule "only a held seat can be booked"
+lives in the head of whoever writes the next function.
+
+</Callout>
+
+<Callout kind="good-solution" title="An enum and one table of moves">
+
+`SeatState` has exactly the three states, and every move goes through
+`can_move` in `Seat::move_to`. A booked seat without a hold, or a
+release of a booked seat, is an exception at the point of the mistake.
+The same idea at the level of a hold is `HoldStatus`, with five
+statuses. See
+[State machines and invalid-state prevention](/advanced/state-machines/).
+
+</Callout>
+
+### All or nothing
+
+<Callout kind="bad-solution" title="Hold a group one seat at a time">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: a group of seats held one seat at a time.
+HoldResult hold_each(BookingService& service, const ShowId& show,
+                     const std::vector<SeatId>& seats) {
+    std::vector<Hold> got;
+    for (const SeatId seat : seats) {
+        const HoldResult one = service.hold(show, {seat});
+        // A refusal part way returns, but the seats already held stay held,
+        // in holds this caller no longer tracks: a partial hold.
+        if (!one) return one.error();
+        got.push_back(one.value());
+    }
+    // Several holds, several expiry times, several payments: not one unit.
+    return got.front();
+}
+```
+
+A family asking for A1 A2 A3, where A3 is taken, ends up holding A1 and
+A2 for five minutes without knowing, and those seats are blocked for
+everyone else. Undoing the partial holds on failure ("release what you
+got") narrows the window, but another customer can still be refused A1
+in the meantime, and the undo can itself fail half way.
+
+</Callout>
+
+<Callout kind="good-solution" title="Check everything, then mark everything">
+
+`Show::hold` makes one pass that only checks, and a second that only
+marks. The first pass can stop anywhere without having changed
+anything; the second cannot fail part way. One request makes one hold, with one
+expiry and one price. AC-2.3 checks that a refused request leaves every
+seat as it was. This is
+[failure atomicity](/architecture/transaction-boundaries/#failure-atomicity-the-basics)
+at the size of one function.
+
+</Callout>
+
+### Expiry with the time of the decision
+
+<Callout kind="bad-solution" title="A timer thread per hold, or a clock read too early">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: one sleeping thread per hold, to release it when time is up.
+class TimerShow {
+public:
+    void start_timer(HoldId id) {
+        // detach: nobody waits for this thread. If the show is destroyed
+        // first, the thread later calls release on a dead object (`this`
+        // dangles). Tests must really wait five minutes.
+        std::thread([this, id] {
+            std::this_thread::sleep_for(5min);
+            release(id);  // races with a confirm arriving at the same instant
+        }).detach();
+    }
+    void release(HoldId) {}
+};
+
+// Flawed: the time is read before waiting for the lock.
+class StaleClockShow {
+public:
+    bool still_valid(TimePoint expires_at) {
+        const TimePoint now = clock_->now();   // read first...
+        const std::lock_guard lock(mutex_);    // ...then wait, perhaps a while
+        return now < expires_at;               // decided with a time from before the wait
+    }
+
+private:
+    const Clock* clock_ = nullptr;
+    std::mutex mutex_;
+};
+```
+
+The timer version needs a thread for every hold, a way to stop them
+all before the show is destroyed, and tests that sleep. The second
+sketch is subtler. A thread can read 19:09:59, then wait two seconds
+for the lock, and decide at 19:10:01 that a hold ending at 19:10 is
+still valid, after another thread has already seen it expire.
+
+</Callout>
+
+<Callout kind="good-solution" title="Lazy expiry, with the time read under the lock">
+
+No thread at all. Every call takes the lock, then reads `clock_.now()`,
+then runs `expire_due`, and only then decides anything. Two calls
+under one lock happen in some order, and each sees the time of its own
+turn. The clock is injected, so tests move it instead of waiting. For
+the idea of a lifetime that ends at a time, see
+<GlossaryTerm id="time-to-live">time to live</GlossaryTerm>.
+
+</Callout>
+
+### A key for every confirm
+
+<Callout kind="bad-solution" title="Confirm keyed by nothing but the hold">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: confirm keyed by nothing but the hold.
+class UnkeyedShow {
+public:
+    ConfirmResult confirm(HoldId hold, const std::string& card) {
+        Cents amount = 0;
+        {
+            const std::lock_guard lock(mutex_);
+            if (!active_.contains(hold)) return ConfirmError::unknown_hold;
+            amount = active_.at(hold);  // the hold is not marked as being paid for
+        }
+        // No request id goes to the gateway, so it cannot spot a retry. An
+        // app that timed out and sent confirm again is now paying twice.
+        const PaymentResult paid = gateway_->charge("", amount, card);
+        const std::lock_guard lock(mutex_);
+        if (!paid.approved) return ConfirmError::payment_declined;
+        // The second call finds the hold gone and refuses, but its charge
+        // has been taken, and nothing refunds it.
+        if (active_.erase(hold) == 0) return ConfirmError::already_confirmed;
+        return Booking{1, "s", hold, {}, amount, paid.reference};
+    }
+
+private:
+    std::mutex mutex_;
+    PaymentGateway* gateway_ = nullptr;  // not owned
+    std::map<HoldId, Cents> active_;
+};
+```
+
+This one already unlocks during the payment, and it already re-checks
+afterwards. It still charges twice. A phone app on a train sends
+confirm, loses the reply, and sends it again. Both calls find the hold
+active, because nothing marks it as being paid for, and both charge.
+The second is then refused, and its money is kept.
+
+</Callout>
+
+<Callout kind="good-solution" title="A request id, a claim, and a stored answer">
+
+Every confirm carries a request id chosen by the app, the same id on
+every retry. `begin_confirm` answers a repeated id with the stored
+answer, makes a repeat that arrives during the payment wait for it,
+and marks the hold `paying` so that a **different** id is refused
+without a charge. The id also goes to the gateway as its key. This is
+the service's half of
+[The idempotency key: the service's half](/advanced/idempotency-and-retries/#the-idempotency-key-the-services-half).
+AC-4.2 and AC-6.3 check one charge for many repeats, in sequence and
+from 8 threads at once.
+
+</Callout>
+
+### What is not here, and why
+
+- **No State pattern classes.** A seat has three states and three
+  moves, with no behaviour that differs per state beyond "is this move
+  allowed". A table and an enum say that in a few lines; a class per
+  state would add files and hide the table. See
+  [State](/patterns/state/) for when the classes do pay.
+- **No timer thread.** Lazy expiry, for the reasons above.
+- **No lock per seat.** One mutex per show, until a measurement says
+  otherwise (see [The show](#the-show)).
+- **No exceptions for refusals.** A taken seat is a normal answer, so
+  it is a value. Exceptions are for bugs and for a gateway that fails.
+- **No database.** Everything is in memory in one process. That is the
+  largest gap between this example and a real box office, and
+  [Production limitations](#production-limitations) is honest about
+  what it costs.
+
+## Building it step by step
+
+The example has two steps, each a complete program with its own tests:
+
+- **Step 1** is the design above: seats, holds with expiry, confirm
+  with payment, idempotent repeats, and the race with expiry.
+- **Step 2** is the change: group bookings, where the service chooses
+  the seats. See [When the requirements change](#when-the-requirements-change).
+
+A good order for building step 1 yourself, with each part tested
+before the next one leans on it:
+
+1. **`SeatState` and `can_move`**, with the table test (AC-1.2). No
+   show, no clock.
+2. **`Show::hold` and `release` on one thread**, with the injected
+   clock from the start, and expiry right after (AC-2.x, AC-3.x).
+3. **The fake gateway**, with its decline list and its `during_charge`
+   hook.
+4. **Confirm**, single-threaded. Write the first race test (AC-5.2)
+   with the hook early: it is what shows that confirm must be split
+   into `begin_confirm` and `finish_confirm`.
+5. **Request ids and stored answers** (AC-4.x), then the wait for an
+   in-flight request (AC-6.6), then `abandon_confirm` (AC-5.6).
+6. **The thread tests last** (AC-6.x). By then every race they could
+   find should already have a single-threaded test with the hook that
+   plays it out on purpose.
+
+## Scenarios
+
+### The step 1 demo
+
+The demo runs one show, "evening", of 2 rows of 4 seats at $25.00, with
+holds of 5 minutes, and a clock that starts at 19:00 on 5 December
+2026. Six customers meet each rule once, and Erin meets the hardest one.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/ticket-reservation" file="step-1/expected_output.txt" />
+
+Read the output against the rules:
+
+- **Bob** asks for A2 A3 while Alice holds A2. Bob is refused, and A3,
+  which was free, is still free afterwards: all or nothing (FR-2).
+- **Alice's app retries** with the same request id, `alice-1`, and gets
+  the same booking, booking 1 with payment `pay-1`. "charges so far: 1"
+  shows that the retry did not pay again (NFR-1).
+- **Carol** waits five minutes, and the confirm is refused with no
+  charge: Carol's hold ended at 19:05, and the clock read 19:05.
+- **Dan's** card is declined, and B1 is available straight away, not
+  after Dan's hold would have run out.
+- **Erin** is the verification trace above. Erin's hold, hold 4, expires
+  while the bank is slow; Frank holds B1 as hold 5; Erin's charge,
+  `pay-3`, is refunded. That is why the totals read 3 charges (Alice,
+  Dan's declined one, Erin) and 1 refund.
+- **The seat map** shows A1 A2 booked by Alice and B1 held by Frank.
+  Everything else is free: Carol's and Dan's holds ended.
+
+## Tests
+
+Step 1 has 31 tests, one or more for each acceptance criterion, and
+they all share one small helper.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="world" />
+
+`World` builds a fresh service for each test: a show "s" of 2 rows of
+4 seats at $10.00, holds of 300 seconds, a manual clock, and a fake
+gateway that declines `bad_card`. No test shares state with another,
+and none sleeps.
+
+### The seat table
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="state-tests" />
+
+All nine pairs of states, checked against the three legal moves, then
+illegal moves on a real `Seat`, to show that each one throws and that a
+failed move changes nothing.
+
+### All or nothing, and expiry
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="all-or-nothing-test" />
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="expiry-tests" />
+
+The expiry tests are where the injected clock pays for itself. They
+move the clock to the second before expiry and to the second of
+expiry, which a test that sleeps could never hit exactly.
+
+### Repeats
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="idempotency-tests" />
+
+Each test checks two things: the **answer**, and the **number of
+charges** the fake recorded. An idempotent call that returns the right
+answer but pays twice would pass the first check and fail the second.
+
+### Races, played out on one thread
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="race-tests" />
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="payment-failure-tests" />
+
+These are the most important tests in the case study, and none of them
+starts a thread. The `during_charge` hook runs **in the middle** of the
+confirm, at the exact moment the lock is free, and does what another
+customer might have done there: moves the clock past expiry, releases
+the hold, or sends a second request id. The race happens every time,
+in the same order, and a failure points at one line. Real threads can
+only hope to hit that moment.
+
+### Real threads
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="lock-thread-tests" />
+
+<Walkthrough title="How the latch makes threads start together">
+
+Take AC-6.1, the 16 threads that all want A1.
+
+1. **`std::latch start_together(threads)`** is a counter set to 16.
+   `arrive_and_wait` takes one off and then blocks until it reaches 0.
+2. **Each `std::jthread`** starts, and its first act is
+   `arrive_and_wait`. The first 15 to arrive block; the 16th brings the
+   count to 0, and all 16 are released together. Without the latch,
+   the first thread could finish its hold before the last one has even
+   been created, and the test would be a sequence, not a race.
+3. **Each thread writes only `results[t]`**, its own element. Sixteen
+   writes to sixteen different elements are not a data race.
+4. **The closing brace** destroys the vector of `jthread`s, and each
+   destructor joins its thread. After the join, the main thread may
+   read every result: joining a thread makes its writes visible.
+5. **The checks:** exactly one result is a hold, and the other 15 are
+   `seat_held`. Then `invariants_hold()` checks that the seat map and
+   the hold records agree.
+
+The test repeats that 50 times with a fresh `World` each round,
+because one round tests one interleaving.
+
+</Walkthrough>
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="confirm-thread-tests" />
+
+AC-6.6 shows how easy it is to write a thread test that never tests
+what its name says. An earlier version started the repeat in the hook
+and let the payment finish at once. In a scratch copy built by hand
+with g++, with `begin_confirm` changed so that an in-flight repeat
+answers `payment_in_progress` instead of waiting, that version passed
+in 50 runs out of 50: starting a thread takes longer than the rest of
+the payment, so the repeat always arrived after the answer was stored
+and never met the wait. The version above keeps the payment in flight
+for 200 ms and checks that the repeat has **not** answered by then; the
+same broken `begin_confirm` failed it in 20 runs out of 20. A correct
+`begin_confirm` can never fail it, because the repeat's answer does not
+exist until the payment returns. It is still a timing argument, not a
+proof: on a machine too busy to start the repeat within 200 ms, the
+test passes without having reached the wait.
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-1/tests/test_step1.cpp" region="random-thread-test" />
+
+AC-6.7 is a <GlossaryTerm id="stress-test">stress test</GlossaryTerm>:
+eight customers make 300 random requests each, while a ninth thread
+moves the clock on 200 times by a minute, so holds can expire between a
+hold and its confirm, or during a payment. Whether, and how often, that
+happens differs on every run, and the test does not count it; the
+single-threaded hook tests are what make sure those paths run. It does
+not check particular answers, which differ on every run. It checks the
+two rules that must hold for every run: no seat is sold twice, and the
+money kept (approved charges minus refunds) equals what the bookings
+cost.
+
+### What the thread tests prove, and what they cannot
+
+They show that, on the runs that happened, with the interleavings the
+operating system chose, no seat was sold twice, no request paid twice,
+and the money added up. That is real evidence, but it is a sample:
+
+- **A pass is not a proof.** A rare interleaving may never happen on
+  the test machine. See
+  [Why passing tests do not prove correctness](/testing/concurrency-testing/#why-passing-tests-do-not-prove-correctness).
+  That is why every race this design knows about also has a
+  single-threaded test with the hook, which hits it every time.
+- **ThreadSanitizer sees only what ran.** The `tsan` preset runs these
+  tests under ThreadSanitizer; it reports a data race on a path that
+  executed, and says nothing about a path that did not.
+- **No fairness, no speed.** Nothing here shows that a customer who
+  asks first gets the seat, or how long anyone waits. `std::mutex`
+  promises neither, and the tests do not measure either.
+- **One process.** The tests cover threads sharing memory, not two
+  servers sharing a database.
+
+The example's checks, last run for the review on 2026-11-28: the
+`gcc-debug`, `clang-debug`, and `asan-ubsan` presets build both steps
+and pass every test and both demos, and the `tsan` preset ran both test
+programs 10 times in a row with no failure.
+A mutation check (changing the code on purpose and seeing a test fail)
+was reported as 14 of 14 mutants killed when the example was written;
+it was not rerun for this page.
+
+## When the requirements change
+
+The box office comes back after the first month:
+
+> "Families and school trips keep phoning us because the app makes them
+> pick seats one at a time, and someone else takes the seat next to
+> theirs while they are choosing. Let a group ask for a number of seats,
+> 'four together' or 'five anywhere', and let the system pick."
+
+One new requirement:
+
+- **FR-8** A customer can hold a group of seats by size alone. If the
+  group asks to sit together, the seats are side by side in one row;
+  otherwise they may be anywhere. The service chooses the seats by a
+  fixed, documented rule, and the group is held, paid for, and expires
+  as one unit.
+
+Two questions are worth asking before writing any code:
+
+- **Which seats, when several blocks fit?** Answer agreed with the box
+  office: the front-most row that has a block, and in it the lowest
+  seat numbers. A fixed rule means the same request on the same seat
+  map always gets the same seats, so a test can name them.
+- **What if "together" is impossible but "anywhere" would work?** The
+  service refuses with a reason, and the customer decides whether to
+  ask again without "together". The service does not quietly split the
+  group.
+
+### Use cases for the change
+
+**UC-7 Hold a group.**
+
+- **AC-7.1** A group anywhere gets the first free seats in row order.
+- **AC-7.2** A group together gets the first block in the earliest row.
+- **AC-7.3** A block never spans two rows.
+- **AC-7.4** A group together may fill a row, but not exceed it.
+- **AC-7.5** A group that cannot be met is refused and changes nothing.
+- **AC-7.6** Seats of expired holds are free for a group.
+- **AC-7.7** A group confirms as one booking and one charge.
+- **AC-7.8** A group expires, and is released, together.
+- **AC-7.9** A declined group payment releases every seat.
+- **AC-7.10** A group hold lost during payment is refunded and books
+  nothing.
+
+**UC-8 Many groups at once.**
+
+- **AC-8.1** Concurrent groups together get disjoint blocks.
+- **AC-8.2** Concurrent groups anywhere never share a seat.
+- **AC-8.3** Groups and single seats overlap safely.
+- **AC-8.4** Concurrent group confirms, with expiry, never double-book.
+
+### What moved
+
+| File                  | Change in step 2                                                          |
+| --------------------- | ------------------------------------------------------------------------- |
+| `booking.hpp`         | `GroupRequest`; four new `HoldError` values and their messages            |
+| `show.hpp`, `show.cpp` | `hold_group`, `first_block`, `first_free`, `is_free`; `place_hold` split out of `hold` |
+| `booking_service.*`   | `hold_group`, which finds the show and passes the request on              |
+| everything else       | unchanged: `seat.hpp`, `clock.hpp`, `payment.hpp`, `result.hpp`, and the whole confirm path |
+
+The confirm path, `begin_confirm`, `finish_confirm`, and
+`abandon_confirm`, did not change by a single line of code. That is the
+strongest evidence that step 1's design was split in the right places.
+
+### Asking for a group
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-2/booking.hpp" region="group-request" />
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-2/booking.hpp" region="errors" />
+
+Four new refusals, each with its own reason. `group_wider_than_row` is
+separate from `no_adjacent_block` on purpose: one says "this can never
+work in this hall", the other "not right now".
+
+### Choosing and marking under one lock
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-2/show.cpp" region="hold-group" />
+
+The comment at the top of `hold_group` is the design decision. The
+show could expose "find me a block" and let the caller then call
+`hold` with the seats it was given. That would never double-book,
+because `hold` checks again. But between the two calls another
+customer could take one of the chosen seats, and the group would be
+refused although other blocks were free. Choosing and marking under
+the same lock means a group is refused only when, at that moment, no
+block exists.
+
+`place_hold` is the second half of step 1's `hold`, moved into its own
+function so that both `hold` and `hold_group` use it. It is pass 2: it
+marks seats already known to be free, under a lock the caller already
+holds, and makes the `Hold`.
+
+<Walkthrough title="first_block in the step 2 demo">
+
+The demo's show "matinee" has 3 rows of 6 seats at $20.00. Alice holds
+A3 first. Then a group asks for 4 together.
+
+`first_block(4)` walks row A from seat 1, counting the free seats in a
+row:
+
+| Seat | Free? | `run` after | `run == 4`? |
+| ---- | ----- | ----------- | ----------- |
+| A1   | yes   | 1           | no          |
+| A2   | yes   | 2           | no          |
+| A3   | no    | 0           | no          |
+| A4   | yes   | 1           | no          |
+| A5   | yes   | 2           | no          |
+| A6   | yes   | 3           | no          |
+
+Row A ends with `run` at 3. `run` starts again at 0 for row B, which is
+why a block never spans two rows (AC-7.3): A5, A6, B1, B2 are four free
+seats in a row of the list, but not of the hall.
+
+| Seat | Free? | `run` after | `run == 4`? |
+| ---- | ----- | ----------- | ----------- |
+| B1   | yes   | 1           | no          |
+| B2   | yes   | 2           | no          |
+| B3   | yes   | 3           | no          |
+| B4   | yes   | 4           | yes         |
+
+The block ends at B4, so it starts at `4 - 4 + 1 = 1`: B1 B2 B3 B4,
+hold 2, $80.00.
+
+Next, 3 together: row A again gives runs 1, 2, 0, 1, 2, 3, and the run
+reaches 3 at A6, so the block is A4 A5 A6, hold 3. The first two seats
+of row A were free too, but a block of two is not enough, and the rule
+never considers a later row while an earlier row has a block.
+
+Then 7 together is refused before any search: 7 is more than the 6
+seats in a row, so it is `group_wider_than_row`.
+
+Then 5 anywhere: `first_free(5)` walks in row order, skipping every
+taken seat. It takes A1 and A2, skips A3 to A6 and B1 to B4, and takes
+B5, B6, and C1: hold 4, $100.00. Spread over three rows, which is what
+"anywhere" allows.
+
+</Walkthrough>
+
+### Why a group is an ordinary hold
+
+`hold_group` returns the same `Hold` as `hold`: one id, one list of
+seats, one expiry time, one amount. Everything after it works on a
+`Hold`, so the group gets, with no new code:
+
+- **Expiry together**, because the hold has one `expires_at` and
+  `expire_due` frees all its seats at once (AC-7.8).
+- **One payment**, because `begin_confirm` charges `hold.amount`, which
+  is the group's total (AC-7.7).
+- **Idempotency**, because the request id is about the confirm, not
+  about how the hold was made.
+- **The race with expiry**, because `finish_confirm` re-checks the
+  hold, whatever made it (AC-7.10).
+
+The tempting alternative is a new `GroupHold` that owns several `Hold`
+objects, one per seat. Then each of those rules would need writing
+again, for "all of them" instead of "it", and each would be a new place
+for a partial group to slip through.
+
+### Step 2 tests
+
+Step 2 has 45 tests: step 1's 31 and 14 new ones. Thirty of the old
+tests are unchanged; the random stress test, AC-6.7, now makes half of
+its holds groups, some of them side by side. The world gains a
+`group()` helper that calls `hold_group` on show "s".
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-2/tests/test_step2.cpp" region="group-tests" />
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-2/tests/test_step2.cpp" region="group-thread-tests" />
+
+The thread tests use the same latch pattern as step 1. AC-8.1 is a
+good example of why a fixed rule helps testing: eight threads each ask
+for 3 together in 2 rows of 4. Whatever order they run in, exactly two
+win, the others get `no_adjacent_block`, and the two blocks are A1 to
+A3 and B1 to B3, so the test can check the exact seats, not just "no
+overlap".
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/ticket-reservation" file="step-2/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/ticket-reservation" file="step-2/expected_output.txt" />
+
+Read it against the rules:
+
+- **The first seat map** is the walkthrough above: A3 is Alice's, A4
+  to A6 are the group of three, B1 to B4 the group of four, and A1, A2,
+  B5, B6, C1 the group of five.
+- **The group of four** confirms with one charge, `pay-1`, and its
+  retry pays nothing more.
+- **Five minutes pass**, and every hold still unpaid ends at once: the
+  group of three, and Alice's A3. The group of five had already been
+  released. The group of three is refused when it confirms late.
+- **The group of six** gets the whole of row A, now free again. Its
+  card is declined, and all six seats come back together.
+- **The group of 15** is refused: only 14 seats are free (18 minus the
+  4 booked), so it is `not_enough_seats`.
+- **The totals**: 2 charges (the group of four, and the declined group
+  of six) and no refunds.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                       | What to say                                                                                               |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask how long a hold lasts, whether a hold can span several seats, what the payment service promises, and what a retry looks like. | "If the app times out and sends confirm again, is that the same request or a new one?"                    |
+| 5 min       | Sketch `Seat`, `Show`, `BookingService`, and the `Clock` and `PaymentGateway` interfaces. Say who owns what, and where the lock is. | "One mutex per show. Different shows never wait for each other."                                          |
+| 10–15 min   | Write the seat state table, then `hold`: check every seat, then mark every seat, under one lock. State INV-1 and INV-2.          | "Pass 1 only looks, so it can stop anywhere. Pass 2 cannot fail part way."                                         |
+| 10 min      | Split confirm into three parts. Walk the race: the hold expires during the payment and someone else takes the seat.              | "After the payment I check again whether the hold is still ours. If not, the money goes back."           |
+| About 5 min | Take a change: group bookings, or cancellation.                                                                                 | "A group is one ordinary hold, so expiry, payment, and retries already work for it."                      |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                         |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | Shows and seats; a seat state enum; a hold with an expiry time; confirm that books held seats; a lock around the seat map; a few tests.                                                                                                   |
+| Mid-level | All of the above, plus: all-or-nothing holds; an injected clock; refusals as values with reasons; a payment interface with a fake; no lock during the payment; the re-check after it.                                                     |
+| Senior    | All of the above, plus: idempotent confirm keyed by a request id, with in-flight repeats waiting; the refund when a hold is lost during payment; what happens when the gateway throws; what the thread tests can and cannot show; when to use finer locks; what a database changes. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+### Questions an interviewer may ask
+
+<details>
+<summary>Why not lock each seat separately?</summary>
+
+Because a hold of several seats would have to take several locks, in a
+fixed order, to stay all or nothing, and expiry and the request records
+would still need a lock of their own. One lock per show is simpler and
+fast enough for any normal hall. Finer locks pay only when measurements
+show customers of one huge show waiting on it.
+
+</details>
+
+<details>
+<summary>Why not keep the lock during the payment? It removes the race.</summary>
+
+It does, and it makes every customer of the show wait for one bank,
+one at a time, and it calls code you do not control while holding a
+lock, which is how deadlocks are made. The race it removes is handled
+by one re-check and a refund instead.
+
+</details>
+
+<details>
+<summary>The payment was approved, but the hold expired during it. Why refund instead of booking anyway?</summary>
+
+Because the seats may already belong to someone else: an expired hold
+frees its seats at once, and another customer may have held them in
+the meantime, as Frank did in the demo. Booking anyway would sell a
+seat twice. A design that wanted to honour a late payment would have to
+stop expiry for a hold while it is paying, and then needs a deadline on
+the payment itself.
+
+</details>
+
+<details>
+<summary>What does the request id protect against that the gateway's key does not?</summary>
+
+The request id lets the service answer a repeat **without calling the
+gateway at all**, and lets a repeat that arrives during the payment
+wait for the first answer instead of racing it. The key protects
+against a repeat that reaches the gateway anyway. Both are needed:
+the service's records protect the seats, and the key protects the
+money.
+
+</details>
+
+<details>
+<summary>Your thread tests pass. Is the code thread-safe?</summary>
+
+The tests are evidence, not proof. They sample some interleavings, and
+ThreadSanitizer checks only the paths that ran. The stronger argument
+is the design: every access to a show's data is under its one mutex,
+and every known race has a single-threaded test that plays it out on
+purpose with the payment hook.
+
+</details>
+
+<details>
+<summary>How would this change with two servers?</summary>
+
+The mutex protects memory in one process; two servers do not share
+it. The seat states and request records would move into a database,
+and "check and mark under one lock" would become a transaction, or a
+conditional update such as "set held where state is available". The
+three-part confirm stays the same, with the payment outside any
+transaction.
+
+</details>
+
+## Production limitations
+
+- **Hold and request records are never deleted.** The show keeps every
+  hold it ever made and every request id it ever saw, so memory grows
+  with every customer, and `expire_due` walks every hold on every call.
+  A real service would keep holds in order of expiry (for example in a
+  `std::multimap` keyed by `expires_at`), and keep request records for
+  a stated time, such as 24 hours, after which a repeat is treated as
+  new.
+- **A refund that throws is lost.** `confirm` calls `refund` after
+  `finish_confirm`. If it throws, the exception reaches the caller and
+  nothing remembers that money is owed. A real service would record
+  "refund owed" durably before calling the gateway, and retry until it
+  succeeds, as in
+  [The outbox and the relay](/architecture/transaction-boundaries/#the-outbox-and-the-relay).
+- **One process, in memory.** Shows, holds, and requests live in one
+  process and are lost on restart. There is no database and no
+  distributed locking; two servers running this code would each sell
+  every seat.
+- **No fairness under contention.** `std::mutex` does not serve
+  threads in the order they arrived, so a customer who asked first may
+  lose the seat to one who asked a moment later. A real box office for
+  a big sale would add a queue in front of the show.
+- **Request ids are per show.** The same id used at two shows is two
+  requests. A real client would make ids unique across the service.
+- **Shows are added only at setup.** `add_show` must be called before
+  the service is shared between threads.
+- **One price per show.** Every seat costs the same, and there are no
+  discounts, fees, or seat categories.
+- **Out of memory while storing an answer.** `hold` makes its record
+  before it marks any seat, so a failed allocation there changes
+  nothing. `finish_confirm` is not as careful: if building or storing
+  the answer throws after the seats are booked, the exception reaches
+  the caller with the money taken, the request stays "in flight", and a
+  repeat of it would wait for good. A real service would prepare the
+  answer before changing anything, or treat out of memory as fatal.
+- **A charge that throws after taking money.** `abandon_confirm`
+  assumes the gateway, seeing the same key again, will not charge
+  twice. The fake does not deduplicate by key, so this case is covered
+  by the contract, not by a test.
+
+## Traceability
+
+| Requirement                       | Design element                                              | Code                                      | Tests                                                     | Status |
+| --------------------------------- | ----------------------------------------------------------- | ----------------------------------------- | --------------------------------------------------------- | ------ |
+| FR-1 seats                        | `SeatState`, `can_move`, `Seat`, the show's layout          | step 1 `seat.hpp`, `show.*`               | `ac_1_1_…` to `ac_1_3_…`                                  | Tested |
+| FR-2 hold                         | `Show::hold`, two passes, `HoldError`                       | step 1 `show.cpp`, `booking.hpp`          | `ac_2_1_…` to `ac_2_4_…`                                  | Tested |
+| FR-3 expiry                       | `expire_due`, the injected `Clock`                          | step 1 `show.cpp`, `clock.hpp`            | `ac_3_1_…` to `ac_3_4_…`                                  | Tested |
+| FR-4 release                      | `Show::release`                                             | step 1 `show.cpp`                         | `ac_2_5_…`, `ac_3_4_…`                                    | Tested |
+| FR-5 confirm                      | `begin_confirm`, the charge, `finish_confirm`, `Booking`    | step 1 `show.cpp`, `booking_service.cpp`  | `ac_4_1_…`, `ac_4_6_…`, `ac_5_1_…`                        | Tested |
+| FR-6 no seat sold twice           | one mutex per show; check and mark in one call; `paying`    | step 1 `show.*`                           | `ac_2_2_…`, `ac_6_1_…`, `ac_6_2_…`, `ac_6_4_…`, `ac_6_7_…` | Tested |
+| FR-7 paid, but too late           | `still_ours`, the refund in `confirm`                       | step 1 `show.cpp`, `booking_service.cpp`  | `ac_5_2_…`, `ac_5_3_…`, `ac_5_5_…`                        | Tested |
+| NFR-1 safe to repeat              | `RequestRecord`, `decide`, the wait on `done_`, `abandon_confirm` | step 1 `show.*`                     | `ac_4_2_…` to `ac_4_5_…`, `ac_5_4_…`, `ac_5_6_…`, `ac_6_3_…`, `ac_6_6_…` | Tested |
+| NFR-2 thread-safe                 | `mutex_` in every public `Show` call                        | step 1 `show.*`                           | `ac_6_1_…` to `ac_6_7_…`, under the `tsan` preset         | Tested |
+| NFR-3 no lock during a payment    | three-part confirm                                          | step 1 `booking_service.cpp`              | `ac_6_5_…`                                                | Tested |
+| NFR-4 testable without waiting    | `Clock`, `PaymentGateway`, and fakes                        | step 1 `clock.hpp`, `payment.hpp`         | every test                                                | Tested |
+| NFR-5 exact money                 | `Cents`                                                     | step 1 `booking.hpp`                      | `ac_4_1_…`, `ac_6_7_…`                                    | Tested |
+| FR-8 group bookings               | `GroupRequest`, `hold_group`, `first_block`, `first_free`   | step 2 `booking.hpp`, `show.cpp`          | `ac_7_1_…` to `ac_7_10_…`, `ac_8_1_…` to `ac_8_4_…`        | Tested |
+
+## Exercise
+
+<Exercise title="Let a customer cancel a booking" level={2}>
+
+The box office now wants cancellations: a customer can cancel a
+confirmed booking, the seats become available again, and the payment
+is refunded, once. Start from step 1.
+
+1. Which change to the seat state table does this need, and what else
+   does that change make legal by accident?
+2. Where is the payment reference kept, so the show knows what to
+   refund?
+3. What should a second cancel of the same booking do? And a confirm
+   repeated with the original request id, after the cancel?
+4. Where does the refund happen, and with which lock held?
+5. Write it, with a test for each answer, and a thread test of
+   concurrent cancels.
+
+<Fragment slot="answer">
+
+1. **`can_move(booked, available)` becomes true**: a cancellation.
+   But `Seat::release` also moves to available, and checks only the
+   table, so a release of a **booked** seat is now legal too. Give
+   `release` its own guard ("release needs a held seat"), and add a
+   separate `Seat::cancel` that requires booked and clears the holder.
+   Widening a transition table widens every function that uses it.
+2. **In the hold record.** Add `std::string payment;` to `HoldRecord`,
+   set to `paid.reference` when `finish_confirm` books, and add a
+   `cancelled` status to `HoldStatus`. The compiler then helps:
+   `-Wswitch` reports that `begin_confirm`'s switch does not handle the
+   new status (a new confirm of a cancelled hold is refused).
+3. **A second cancel refunds nothing.** `Show::cancel` returns
+   `already_cancelled` when the status is already `cancelled`, so the
+   status itself makes cancel safe to repeat. A confirm repeated with
+   the original request id still returns the stored booking: that
+   answer is a fact about what happened then, not about the seat now.
+   A **new** request id for the cancelled hold is refused.
+4. **Outside the lock, as in confirm.** `Show::cancel` locks, checks,
+   frees the seats, marks the hold `cancelled`, and returns the
+   payment reference. `BookingService::cancel` then calls `refund` with
+   no lock held. The limitation stays: a refund that throws is not
+   saved.
+5. Sketch of the show's half:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// The error a cancel can return instead of a payment reference
+// (in booking.hpp, beside HoldError and ConfirmError).
+enum class CancelError { unknown_hold, not_booked, already_cancelled };
+
+Expected<std::string, CancelError> Show::cancel(HoldId hold_id) {
+    const std::lock_guard lock(mutex_);  // one indivisible step, like hold
+    expire_due(clock_.now());            // the same first step as every call
+    const auto found = holds_.find(hold_id);
+    if (found == holds_.end()) return CancelError::unknown_hold;
+    HoldRecord& record = found->second;
+    // A second cancel finds `cancelled` and refunds nothing: cancel is
+    // safe to repeat because the status records that it happened.
+    if (record.status == HoldStatus::cancelled) return CancelError::already_cancelled;
+    if (record.status != HoldStatus::confirmed) return CancelError::not_booked;
+    for (const SeatId seat : record.hold.seats) seat_at(seat).cancel();
+    record.status = HoldStatus::cancelled;
+    return record.payment;  // the caller refunds it, with no lock held
+}
+```
+
+`invariants_hold` also has to skip cancelled holds, as it skips
+expired and released ones, and AC-1.2's line for booked to available
+flips from "not legal" to "legal".
+
+When the page was written, this answer was checked in a scratch copy of
+step 1; that copy is not part of the repository, and the check was not
+rerun for the review. As reported then, with these changes and three new tests
+(cancel frees the seats and refunds once; only a booking can be
+cancelled; 8 threads cancelling one booking at once, 30 rounds, refund
+once), all 34 tests passed under GCC and Clang with AddressSanitizer
+and UndefinedBehaviorSanitizer, and under GCC with ThreadSanitizer in
+three runs.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Give each seat a **state enum and one table of legal moves**, and
+  make an illegal move throw. Most double-booking bugs become loud.
+- **Check every seat, then mark every seat, under one lock.** That
+  single rule gives all-or-nothing holds and no seat sold twice.
+- **Read the time inside the lock**, from an injected clock, and
+  expire lazily at the start of every call. No timer threads, and
+  tests that never sleep.
+- **Never hold a lock during a payment.** Claim the hold, unlock,
+  charge, lock, and **check again** whether the hold is still yours.
+  If it is not, refund.
+- Key every confirm by a **request id**. Store the answer, make an
+  in-flight repeat wait for it, and send the id to the gateway as its
+  key.
+- Play races out **on one thread** with a hook in the fake, and use
+  real threads as a second, weaker line of evidence.
+- A group is **one ordinary hold**, so everything built for holds
+  already works for groups.
+
+## Related pages
+
+<RelatedPages />

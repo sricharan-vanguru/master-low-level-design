@@ -1,0 +1,8 @@
+add_library(principles_rental_lib STATIC v1.cpp v2.cpp v3.cpp)
+target_include_directories(principles_rental_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_rental SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_rental PRIVATE principles_rental_lib)
+
+lld_add_test(principles_rental_tests SOURCES test_statement.cpp)
+target_link_libraries(principles_rental_tests PRIVATE principles_rental_lib)

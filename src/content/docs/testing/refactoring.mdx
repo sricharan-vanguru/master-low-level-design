@@ -1,0 +1,1043 @@
+---
+title: 'Refactoring safely in small steps'
+description: How to change the structure of legacy code you cannot yet test. Make one small seam by hand, record a golden master over thousands of inputs, then take named refactoring steps, each checked against the recording. Uses a courier's price function, and shows two harmless-looking steps that changed prices, one caught by the recording and one caught only after the grid was improved.
+pageId: TST-05
+section: testing
+difficulty: intermediate
+prerequisites: [TST-01, PRN-14]
+concepts:
+  [
+    legacy code,
+    seam,
+    characterization test,
+    golden master,
+    introduce parameter object,
+    extract function,
+    replace conditional with polymorphism,
+    behaviour change,
+  ]
+related: [TST-06, PRN-14, TST-01, TST-02, TST-03, PAT-21]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from common refactoring practice in our own words; no text is reproduced. Introduce parameter object, extract function, and replace conditional with polymorphism are widely used names for refactorings, and golden master, characterization test, and seam are widely used terms; the page says which meaning it uses. The courier, its prices, and the exercise are invented for teaching. The example (examples/testing/refactoring/legacy-pricing) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer. The demo output is the example's recorded expected output, which the build compares with the real output. The failures shown were produced on this machine by the example's golden-master test run against scratch copies of a step that are not part of the example, with GCC and with Clang, which gave the same output; paths in them are shortened. The counts of differing lines for the nine deliberate mistakes were produced by recording scratch copies of step 1 and comparing them with the recording. The exact values of the two doubles near 18.225 were printed on this machine. Mutation testing is described from general knowledge; no mutation-testing tool was used. The prices for day 7 in steps 1 and 2, the scratch run that adds the two handling surcharges first, the 3,024-line grid without NaN, and the breakdown of step 5's 1,128 lines by grep were all run on this machine. The exercise's starting code and its answer were compiled with both compilers, and the answer's grid was run. An independent review reproduced the page's counts and outputs with both compilers; its corrections, to the label of the zone 3 mistake, the explanation of the NaN change, the hidden-input wording, the day range of the seam, and the exercise's domain and edges, have been applied and checked.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to make the first change to code that has no tests, when there
+  is nothing yet to check that change: a small
+  <GlossaryTerm id="seam">seam</GlossaryTerm>, made by hand, that
+  can be checked by reading.
+- How to build a
+  <GlossaryTerm id="golden-master">golden master</GlossaryTerm>: run
+  the code over a grid of thousands of inputs, record every result,
+  and compare every later version with the recording.
+- How to choose the grid, and how to find out how strong it is, by
+  making deliberate mistakes and counting what the recording notices.
+- A sequence of named refactorings, each checked against the
+  recording: introduce parameter object, extract function, replace
+  conditional with polymorphism, and back again.
+- Two steps that looked harmless and changed prices: one the
+  recording caught at once, and one it caught only after a better
+  grid.
+- Why a bug fix is a separate step from a refactoring, and how to
+  review the change it makes to the recording.
+
+<Callout kind="prerequisite">
+
+This page builds on
+[refactoring toward principles](/principles/refactoring-toward-principles/),
+which defines a refactoring and a
+<GlossaryTerm id="characterization-test">characterization test</GlossaryTerm>,
+and pins a small function with a handful of cases worked out by hand.
+This page is about the harder case: code too tangled to work out by
+hand, with inputs it reads from places the caller cannot control. It
+also uses the ideas of [testing strategy](/testing/strategy/) and the
+seams on the page about
+[test doubles and seams](/testing/test-doubles-and-seams/).
+
+</Callout>
+
+## The problem
+
+A courier has priced parcels with the same function for years. The web
+shop, the counter app, and the nightly invoice run all call it, and
+nobody wants to touch it. Next quarter the courier adds a new service,
+and the team would like the function in a shape where that is a small
+change. First, though, they want to change its structure without
+changing a single price.
+
+What the team knows about the rules, from reading the code:
+
+1. **Weight.** A parcel must weigh more than 0 kg and at most 30 kg;
+   otherwise it cannot be sent.
+2. **Carriage.** Each zone has a price for the first kilogram and a
+   price for each started kilogram after it.
+3. **Service.** Express costs 1.5 times as much; overnight costs
+   twice as much, and does not go to zone 4, the islands.
+4. **Handling.** Fragile parcels cost 3.00 more; collection at the
+   weekend costs 2.00 more.
+5. **Fuel and membership.** A fuel surcharge, in percent, is added to
+   the price, and then members get 10% off.
+6. **Minimum.** The charge is at least 5.00, after any discount, and
+   is rounded to the cent.
+
+Here is the function:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="legacy/pricing.cpp" region="legacy" />
+
+<Walkthrough title="One parcel through the legacy quote">
+
+The function is one long run from top to bottom. A local variable,
+`price`, starts at the zone's first-kilogram price, and each rule after
+that changes it in place. There are two ways out early, each with
+`return -1`: a bad weight, and overnight to zone 4. Everything else
+reaches the last line.
+
+Here is one parcel followed line by line: zone 2, 7.5 kg, express,
+fragile, a member, collected on a Saturday, with the global fuel
+surcharge set to 12.5. These are the same numbers as the unit test at
+the end of the page.
+
+| Rule                 | What the code does                        | `price` after |
+| -------------------- | ----------------------------------------- | ------------- |
+| Weight               | 7.5 is neither 0 or less nor over 30      | not set yet   |
+| Zone rate            | zone 2: first kg 6.00, each extra kg 1.10 | 6.00          |
+| Extra kilograms      | `ceil(7.5) - 1` is 7, and 7 × 1.10 = 7.70 | 13.70         |
+| Service              | express: × 1.5                            | 20.55         |
+| Fragile              | + 3.00                                    | 23.55         |
+| Day, from the clock  | Saturday is `tm_wday` 6: + 2.00           | 25.55         |
+| Fuel, from a global  | × (1 + 12.5 / 100), which is × 1.125      | 28.74375      |
+| Member               | × 0.9                                     | 25.869375     |
+| Minimum              | 25.869375 is not below 5.00               | 25.869375     |
+| Rounding to the cent | × 100, round, ÷ 100                       | 25.87         |
+
+The numbers are worked in decimals; the computer's `double` values can
+differ from them in the last few digits, which does not change the cent
+here.
+
+Two rows of that table come from outside the argument list. Run the
+same call on a Monday and the day row adds nothing, so the answer
+changes; set the global to 0 and the fuel row changes it again. A test
+calling `quote(2, 7.5, 1, true, true)` cannot say which answer is
+right without knowing the day and the global, and it cannot choose
+either one. That is the problem the next step solves.
+
+</Walkthrough>
+
+It is not long, but it is hard to test, and hard to change:
+
+- **It has two hidden inputs.** The day comes from the system clock,
+  and the fuel surcharge from a global that the program sets at
+  startup. A test can assign the global, but then every test shares
+  it, and the result depends on which test ran last. The clock can be
+  replaced only by tricks outside the code, such as linking a
+  different `time` function. So a test that passes on a Tuesday may
+  fail on a Saturday.
+- **Its inputs are bare numbers.** `service` is 0, 1, or 2; any other
+  number is quietly treated as standard. "Cannot be sent" is the
+  price -1.
+- **The order of the rules matters, and is written down only in the
+  code.** The minimum charge comes after the discount, so a member's
+  4.05 becomes 5.00, not 4.50.
+- **It accepts things it should not.** A zone that does not exist,
+  such as 0 or 5, is priced as zone 4, by the `else` at the end of the
+  zone rates. Only overnight to zone 4 itself is refused, so overnight
+  to 0 or 5 is priced too. That may be a bug, but some caller may rely
+  on it.
+
+## Why the first step is the dangerous one
+
+The safe way to refactor is to have a test that says what the code
+does, then change the code in small steps and run the test after each
+one. Here there is no test, and no good one can be written yet: a test
+could set the global, as shared state that every other test can
+change, but it could not set the day without replacing the system
+clock from outside the code. A small seam made by hand is cheaper and
+clearer than either trick.
+
+So the first change has to be made without a net. The way to make it
+safe is to keep it as small and mechanical as possible, so that
+reading it is enough to check it:
+
+- **Change only where the inputs come from.** Move the clock and the
+  global out of the body and make them parameters. Do not rename
+  anything, reformat anything, or fix anything on the way.
+- **Keep the old signature.** It works out the day and reads the
+  global, exactly as the body did, and passes them on. No caller
+  changes, and the compiler checks that every call still matches.
+- **Let a reviewer check it by a diff.** Inside the body, only the
+  lines that read the clock and the global should differ.
+
+This is step 1. Nothing else in the function changes:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v1/pricing.hpp" region="seam" />
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v1/pricing.cpp" region="seam-impl" />
+
+The new seven-argument function is the seam: a place where a test can
+supply what the code used to fetch for itself. It is not pretty, with
+seven bare arguments, but it does not need to be. It needs to be
+obviously the same as before, and it needs to make a test possible.
+
+<Callout kind="trade-off" title="A function argument, not an interface">
+
+A clock interface, injected through a constructor, is the usual seam
+for code that reads the time, and the page on
+[test doubles and seams](/testing/test-doubles-and-seams/) uses one.
+Here there is no object to inject it into, only a free function called
+from many places. Turning it into a class with a clock would change
+every caller, which is far too big a first step. A parameter, with the
+old signature kept, changes no caller. When the code later becomes a
+class, the parameter can become an injected clock.
+
+</Callout>
+
+## Recording a golden master
+
+A hand-worked test, as on the
+[refactoring toward principles](/principles/refactoring-toward-principles/)
+page, needs someone to work out each expected price. That works for a
+few cases. This function has six rules that interact, and the
+interesting cases are where they meet: a discount that takes a price
+below the minimum, a weight just over a kilogram, overnight to the
+islands. Working out enough of those by hand is slow, and the person
+doing it can make the same mistake as the code.
+
+A golden master turns the question around. Instead of saying what the
+code should do, it records what the code does now, for many inputs,
+and checks that every later version does exactly the same. It is a
+characterization test at scale:
+
+1. **Choose a grid of inputs.** For each input, a short list of
+   values; the grid is every combination.
+2. **Write each result as one line of text,** with the inputs in it,
+   so a difference names the inputs that changed.
+3. **Record the lines from the code as it is,** read the recording,
+   and keep it with the tests.
+4. **After every step, produce the lines again and compare.**
+
+Here is the grid:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="tests/golden.cpp" region="grid" />
+
+<Walkthrough title="How the loops number the lines">
+
+The seven loops are nested like the wheels of a counter: the innermost
+one, the fuel surcharge, turns fastest, and the outermost one, the
+zone, turns slowest. Each pass through the innermost body prices one
+parcel and adds one line, so the lines always come out in the same
+order, and a line's number says which inputs it holds.
+
+Counting how many lines each loop's step skips:
+
+| Loop          | Values | Lines per step of this loop      |
+| ------------- | ------ | -------------------------------- |
+| zone          | 6      | 8 × 3 × 2 × 2 × 3 × 2 = 576      |
+| weight        | 8      | 3 × 2 × 2 × 3 × 2 = 72           |
+| service       | 3      | 2 × 2 × 3 × 2 = 24               |
+| fragile       | 2      | 2 × 3 × 2 = 12                   |
+| member        | 2      | 3 × 2 = 6                        |
+| day           | 3      | 2                                |
+| fuel          | 2      | 1                                |
+
+A line's number is 1 plus, for each loop, the position of its value in
+that loop's list (counting from 0) times that loop's step. Two lines
+quoted below, worked out this way:
+
+- **Line 649:** zone 1 is position 1 (576), 0.5 kg is position 1 (72),
+  and every other input is the first in its list (0). 576 + 72 + 1 =
+  649: "zone 1, 0.50 kg, standard, Mon, fuel 0.0%".
+- **Line 1486:** zone 2 (2 × 576 = 1,152), 7.5 kg at position 4
+  (4 × 72 = 288), express (24), fragile (12), member (6), Saturday at
+  position 1 of the days (2), and 12.5% at position 1 of the
+  surcharges (1). The sum is 1,485, plus 1, so line 1486.
+
+The same sum puts the first NaN line, for zone 0, at line 505 (the NaN
+is position 7 of the weights: 7 × 72 = 504), which is where the
+failures later on this page begin.
+
+</Walkthrough>
+
+Each list is chosen for a reason:
+
+- **Every value of each choice.** All three services, fragile or not,
+  member or not, both fuel surcharges in use.
+- **Both sides of every edge.** For the weight rule: 0 and 30.01,
+  which are refused, and 30, which is not. For the "each started
+  kilogram" rule: 1, which has no extra kilogram, and 1.01, which has
+  one. For the weekend rule: Monday, and both days of the weekend,
+  since the code checks each separately.
+- **The odd inputs the code accepts.** Zones 0 and 5 do not exist,
+  but the code prices them, so the recording must say how. A NaN
+  weight is in the list for a reason that the next sections show; the
+  first version of this grid did not have it.
+
+The grid has 6 zones × 8 weights × 3 services × 2 × 2 × 3 days × 2
+fuel surcharges = 3,456 lines. The test compares every line, and
+reports the first three that differ, with their line numbers:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="tests/test_golden.cpp" region="golden-check" />
+
+<Walkthrough title="check_against_recording">
+
+1. **Produce and load.** `quote_lines(quote)` runs the version under
+   test over the grid; `read_lines` loads the recorded file, one string
+   per line. If the file cannot be opened, `read_lines` throws
+   `std::runtime_error`, which ends the test, and the test runner
+   reports it as an unexpected exception.
+2. **Same length.** The first `LLD_CHECK_EQ` fails if the two lists
+   have different lengths. Like every check here, a failure is
+   recorded and the test goes on, so the line comparison still runs.
+3. **Line by line.** The loop compares line `i` of each list, and stops
+   at the end of the shorter one, so it never reads past either.
+   Matching lines are skipped with `continue`. Each differing line adds
+   1 to `differing`; `++differing` adds first and then compares, so the
+   first three differences, and only those, are printed with
+   `report_failure`. The line number printed is `i + 1`, because `i`
+   counts from 0 and a text editor counts lines from 1.
+4. **The verdict.** The last check fails unless `differing` is 0, and
+   prints the count. `std::size_t{0}` is a zero of the same type as
+   `differing`, so the two sides of the comparison match.
+
+Every failure message starts with the file and line where the check
+sits, from `__FILE__` and `__LINE__`. That is why, in the outputs below,
+the three differences all say `test_golden.cpp:39` (the
+`report_failure` call) and the count says `test_golden.cpp:44` (the last
+check).
+
+</Walkthrough>
+
+**A recording is checked by reading it, not trusted.** It records the
+code's behaviour, bugs included, but someone still has to look at it,
+or it may record a crash value or a mistake in the test that nobody
+noticed. Here that meant checking a sample of lines by hand against the
+rules, including line 649, a 4.50 parcel raised to the minimum:
+
+```text
+zone 1, 0.50 kg, standard, Mon, fuel 0.0%: 5.00
+```
+
+and line 1486, worked out step by step in the unit tests later on this
+page:
+
+```text
+zone 2, 7.50 kg, express, fragile, member, Sat, fuel 12.5%: 25.87
+```
+
+It also meant looking at the shape of the whole file: 1,008 lines say
+-1.00, the ones for 0 kg, for 30.01 kg, and for overnight to zone 4,
+which is the number those three rules should give.
+
+<Callout kind="trade-off" title="What a golden master costs">
+
+The recording is a 200 KB text file of 3,456 lines that nobody will
+read in full. A change to it is reviewed by its diff, never by
+reading the new file. It depends on how results are printed, so a
+change of format, or of platform, can change every line without any
+change in behaviour; the NaN lines here say `nan`, which is how this
+machine's C library prints one, and another library may print it
+differently. And it pins everything, including behaviour nobody wants,
+so when a change of behaviour is wanted, the recording has to be made
+again, deliberately. For a refactoring of a few weeks, all of that is
+cheap. As a permanent test, it is not: once the rules have their own
+tests, the recording can go.
+
+</Callout>
+
+## How strong is the net?
+
+A recording that passes says only that the code did the same on these
+inputs. To find out what kinds of change it would notice, a scratch
+copy of step 1 was given one deliberate mistake at a time, recorded,
+and compared with the recording:
+
+| Deliberate mistake in step 1                  | Lines that differ, of 3,456 |
+| --------------------------------------------- | --------------------------- |
+| Express costs 1.45 times, not 1.5             | 864                         |
+| Weekend means Sunday only                     | 816                         |
+| Overnight refused from zone 3 up, `zone >= 3` | 288                         |
+| Zone 2 charges 1.15 per extra kg, not 1.10    | 216                         |
+| 30 kg refused, `kg >= 30` for `kg > 30`       | 408                         |
+| `std::round` for `std::ceil` on the weight    | 408                         |
+| The minimum charge is 4.99                    | 9                           |
+| The minimum applied before the discount       | 6                           |
+| `kg >= 1` for `kg > 1` before the extra kg    | 0                           |
+
+Three rows say more than the others:
+
+- **The minimum charge is reached by only 9 lines.** Almost every
+  parcel costs more than 5.00. A recording of 3,456 lines still guards
+  this rule with a handful, all from zone 1 at a kilogram or less, or
+  with a NaN weight, which is priced as one kilogram. That
+  is enough to catch these two mistakes, but it is thin, and the rule
+  deserves its own unit tests as soon as it has a name.
+- **Rounding the weight is told apart from ceiling it by one weight
+  only.** Of the eight weights, only 1.01 gives a different answer:
+  7.5 rounds and ceils to the same 8. A weight such as 7.2 would add a
+  second witness. Each value in the grid should be there to tell
+  something apart.
+- **0 lines is the right answer for the last row.** At exactly 1 kg,
+  the extra charge is `(ceil(1) - 1) × rate`, which is 0, so the two
+  conditions give the same price for every input. That mistake does
+  not change behaviour, and nothing could catch it. Mutation testing
+  calls such a change an equivalent mutant. When a deliberate mistake
+  passes, the first question is whether it changed anything.
+
+This is a small version of mutation testing, which does the same
+automatically, and at scale: it makes many such changes to the code
+and reports the ones that no test notices.
+
+## Step 2: parameter objects and named rules
+
+With a net in place, the real refactoring can start. Step 2 is a group
+of small refactorings, each of which keeps every price. Introduce
+parameter object and extract function are names from the refactoring
+literature; the other two are described by what they do:
+
+- **Introduce parameter object.** The seven arguments become two
+  structs: `Parcel`, what is being sent, and `QuoteTerms`, what the
+  price depends on besides the parcel.
+- **Replace a type code with an enum.** `service` becomes
+  `enum class Service`, and the day becomes a `std::chrono::weekday`,
+  so a caller cannot pass a day as a service.
+- **Replace a special value with an optional.** "Cannot be sent" is
+  `std::nullopt`, not the price -1.
+- **Extract function,** once for each rule, in the order the old body
+  applied them.
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v2/pricing.hpp" region="parameter-objects" />
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v2/pricing.cpp" region="rules" />
+
+<Walkthrough title="The new quote, rule by rule">
+
+`quote(Parcel, QuoteTerms)` does what the old body did, but each rule
+is now a call, and each call's result is handed to the next. Following
+the same parcel as before (zone 2, 7.5 kg, express, fragile, collected
+on a Saturday, a member, fuel 12.5%):
+
+1. `can_carry(7.5)` is true, so the parcel is not refused.
+2. `carriage(2, 7.5)` looks up zone 2's rate, `{6.00, 1.10}`, and
+   returns 6.00 + 7 × 1.10 = 13.70.
+3. `with_service(13.70, Service::express, 2)` returns an optional
+   holding 20.55. For overnight to zone 4 it would hold nothing, and
+   `if (!carried)` would return `std::nullopt` at once.
+4. `*carried` takes the 20.55 out of the optional. `with_handling`
+   adds 3.00 for fragile and 2.00 for Saturday: 25.55.
+5. `with_fuel_and_discount(25.55, 12.5, true)` multiplies by 1.125,
+   then by 0.9: 25.869375.
+6. `to_charge(25.869375)` leaves it, as it is above 5.00, and rounds
+   it to 25.87, which `quote` returns inside an optional.
+
+Each rule now has a name and can be called alone, which is what makes
+the unit tests at the end of the page possible. The rules take plain
+values and return plain values; none of them reads the clock or a
+global, so the same call always gives the same answer.
+
+</Walkthrough>
+
+The old interfaces stay, built on the new one, so no caller has to
+move yet; the golden master calls the seven-argument one for every
+version, which keeps the comparison fair:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v2/pricing.cpp" region="old-interface" />
+
+That conversion keeps every price only for days 0 to 6, which is what
+`tm_wday` gives. `std::chrono::weekday` treats 7 as Sunday, so a
+fragile 1 kg parcel to zone 1, standard, picked up on "day 7"
+with no fuel surcharge, costs 7.50 in step 1, which saw no weekend, and 9.50 in step 2. The grid holds only days 0, 1, and 6,
+so the golden master cannot see this. It is safe because the only
+callers pass `tm_wday`; that is worth a comment on the seam, and it
+is another input nobody should send.
+
+In this example the refactorings are kept together in one version, to
+keep the number of versions small. In real work each is a separate
+change, with the golden master run after each, which takes a few
+hundredths of a second here. When one fails, there is only one small change to
+look at.
+
+<Diagram
+  id="pricing-step-2-before-after"
+  kind="before-after"
+  caption="Step 2: one function with seven bare arguments becomes two parameter objects and six named rules, with the old signatures kept for callers and tests"
+  code={`flowchart TB
+  subgraph Before
+    B1["quote(zone, kg, service, fragile,<br/>member, weekday, fuel)<br/>weight check, zone rates, extra kg,<br/>service, handling, fuel, discount,<br/>minimum, rounding; -1 if refused"]
+  end
+  subgraph After
+    A0["old quote(5 arguments) and<br/>step 1 seam (7 arguments)<br/>convert, call the new one"] -.->|calls| A1["quote(Parcel, QuoteTerms)<br/>optional price"]
+    A1 -.->|calls| A2["can_carry"]
+    A1 -.->|calls| A3["carriage"]
+    A1 -.->|calls| A4["with_service"]
+    A1 -.->|calls| A5["with_handling"]
+    A1 -.->|calls| A6["with_fuel_and_discount"]
+    A1 -.->|calls| A7["to_charge"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: a single box, quote with seven
+arguments (zone, kg, service, fragile, member, weekday, fuel), which
+holds the weight check, the zone rates, the extra kilograms, the
+service, the handling, the fuel, the discount, the minimum, and the
+rounding, and returns -1 if the parcel is refused. After: the old quote
+with five arguments and the step 1 seam with seven convert their
+arguments and have a dashed arrow labelled "calls" to a new quote taking a Parcel and a QuoteTerms, which returns
+an optional price. The new quote has dashed "calls" arrows to six
+functions: can_carry, carriage, with_service, with_handling,
+with_fuel_and_discount, and to_charge. A flow arrow from the Before
+group to the After group shows the step.
+</Diagram>
+
+Two parts of this step changed prices on the first try. Both looked
+like refactorings.
+
+### A tidier condition that was not the same
+
+The old weight check refuses a parcel when `kg <= 0 || kg > 30`. A
+function called `can_carry` should say when a parcel is accepted, so
+the first version of it turned the condition around, flipping each
+comparison. This compiled with both compilers, and its golden master
+passed:
+
+```cpp
+// The first try at step 2's can_carry: the old refusal test,
+// `kg <= 0 || kg > 30`, turned around by flipping each comparison.
+// For every ordinary number it agrees with the old code. For a NaN weight
+// both comparisons are false, so this returns false and refuses the
+// parcel, where the old code let it through and priced it.
+bool can_carry(double kg) { return kg > 0 && kg <= 30; }
+```
+
+At that point the grid had seven weights, and no NaN, so 3,024 lines.
+All of them matched. The question that found the difference came from
+reading the change. De Morgan's law, that `!(a || b)` is `!a && !b`,
+always holds. The step after it does not: writing `kg > 0` for
+`!(kg <= 0)` is right for every number, but not for a NaN, which is
+not a number. With a NaN, `==` and every ordered comparison, such as
+`<=` and `>`, are false, and `!=` is true. So `kg <= 0` and `kg > 0`
+are both false. The old check,
+`NaN <= 0 || NaN > 30`, is false, so the old code does not refuse a NaN
+weight. It goes on, finds `NaN > 1` false too, and charges for one
+kilogram. The new check, `NaN > 0 && NaN <= 30`, is also false, so the
+new code refuses it.
+
+Could a NaN weight reach this function? If any caller parses a weight
+from text with `std::stod`, then yes: `std::stod` accepts the text
+"nan". So a NaN joined the grid, step 1 was recorded again, and the
+golden master was run against the new `can_carry`. The first three
+failures and the count:
+
+```text
+tests/test_golden.cpp:39: check failed: golden_quotes.txt line 505: got "zone 0, nan kg, standard, Mon, fuel 0.0%: -1.00", recorded "zone 0, nan kg, standard, Mon, fuel 0.0%: 12.00"
+tests/test_golden.cpp:39: check failed: golden_quotes.txt line 506: got "zone 0, nan kg, standard, Mon, fuel 12.5%: -1.00", recorded "zone 0, nan kg, standard, Mon, fuel 12.5%: 13.50"
+tests/test_golden.cpp:39: check failed: golden_quotes.txt line 507: got "zone 0, nan kg, standard, Sat, fuel 0.0%: -1.00", recorded "zone 0, nan kg, standard, Sat, fuel 0.0%: 14.00"
+  actual:   408
+  expected: 0
+tests/test_golden.cpp:44: check failed: differing == std::size_t{0}
+```
+
+That is the output for step 2; steps 3 and 4, which had the same
+check, failed the same way. 408 parcels that used to be priced were
+now refused. Refusing a NaN weight is surely right, but it is a change
+of behaviour, and a refactoring is not the place for one. So
+`can_carry` went back to the old condition, negated as a whole, with a
+comment saying why, as the `rules` code above shows, and refusing a NaN
+became part of the behaviour change in step 5.
+
+Two lessons came out of this. The grid is only as good as its values,
+and the values come from thinking about what the code can be given, not
+only about what it is meant to be given. And a passing golden master
+does not replace reading the change: here, reading found the question,
+and the grid then answered it.
+
+### One multiplication instead of two
+
+The fuel surcharge and the discount are both factors, so it is
+tempting to multiply them first and apply them once. A scratch copy of
+step 2 did that. It compiled without warnings with both compilers:
+
+<Callout kind="flawed-example" title="Flawed: merging two factors into one">
+
+Compiled as a scratch copy of step 2, with GCC 11.4 and Clang 14, and
+tested with the example's golden master.
+
+```cpp
+// Flawed as a refactoring: it changes some prices by a cent.
+double with_fuel_and_discount(double price, double fuel_surcharge_percent, bool member) {
+    // 0.9 for a member, 1.0 (no change) for anyone else.
+    const double discount = member ? 0.9 : 1.0;
+    // The inner brackets run first: the two factors are multiplied into
+    // one, and the price is multiplied by that. The old code multiplied the
+    // price by the fuel factor first, and then that result by 0.9. Each
+    // multiplication of doubles rounds its result, so the two orders can
+    // end on different last bits, and a price that falls on half a cent
+    // can then round to a different cent.
+    return price * ((1 + fuel_surcharge_percent / 100) * discount);  // one factor
+}
+```
+
+</Callout>
+
+In arithmetic, `(p × f) × d` and `p × (f × d)` are equal. In `double`
+arithmetic, each multiplication rounds its result to the nearest value
+a `double` can hold, so the two orders can differ in the last bit. The
+first three failures and the count, the same with both compilers:
+
+```text
+tests/test_golden.cpp:39: check failed: golden_quotes.txt line 104: got "zone 0, 0.50 kg, express, member, Mon, fuel 12.5%: 18.22", recorded "zone 0, 0.50 kg, express, member, Mon, fuel 12.5%: 18.23"
+tests/test_golden.cpp:39: check failed: golden_quotes.txt line 176: got "zone 0, 1.00 kg, express, member, Mon, fuel 12.5%: 18.22", recorded "zone 0, 1.00 kg, express, member, Mon, fuel 12.5%: 18.23"
+tests/test_golden.cpp:39: check failed: golden_quotes.txt line 536: got "zone 0, nan kg, express, member, Mon, fuel 12.5%: 18.22", recorded "zone 0, nan kg, express, member, Mon, fuel 12.5%: 18.23"
+  actual:   15
+  expected: 0
+tests/test_golden.cpp:44: check failed: differing == std::size_t{0}
+```
+
+All 15 differing lines were for members with the 12.5% surcharge, and
+each was one cent cheaper. On line 104 the exact price is 18.00 × 1.125
+× 0.9 = 18.225, exactly half a cent. Neither order computes it
+exactly: the old order gives the `double` 18.225000000000001, which
+rounds up to 18.23, and the merged factor gives 18.224999999999998,
+which rounds down to 18.22.
+
+One cent on 15 inputs in 3,456 is exactly the kind of difference that
+reading the code would never find and a few hand-worked tests would
+very likely miss. It matters anyway: an invoice that disagrees with the
+quote by a cent is a support call. The step was not taken. The real
+fix for money in `double` is to compute in whole cents, which
+[property-based and table-driven tests](/testing/property-and-table-tests/)
+does for a shared bill, and changing to cents would change some
+prices, so it would be a behaviour change of its own, planned and
+announced like step 5.
+
+A second scratch change added the two handling surcharges together
+first, then added the sum once. On this grid, no line differed. That
+is evidence that it is safe on these inputs, not proof: addition of
+`double` values is not associative either.
+
+## Step 3: replace a conditional with polymorphism
+
+The `switch` on `Service` in `with_service` is the part that will
+grow, since the new service is coming. A common refactoring replaces a
+`switch` on a type code with a class for each case and a virtual call:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v3/pricing.hpp" region="service-classes" />
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v3/pricing.cpp" region="service-impl" />
+
+The three objects are function-local statics, created on first use and
+destroyed when the program exits, so `service_level` can return a
+reference that stays valid until then. Since C++11, the first use is
+safe even if two threads make it at once. The golden master passed.
+
+Then the team looked at what they had. Three classes, a base with a
+virtual destructor, three statics, and a function that still has a
+`switch`, to turn the enum into an object. And what the three classes
+hold is two numbers and one flag: a factor of 1, 1.5, or 2, and
+whether the service goes to the islands. A class for each case pays
+off when the cases behave differently, each with its own logic. These
+differ only in data.
+
+## Step 4: and back to a table
+
+So step 4 undoes step 3, and replaces the classes with a table:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v4/pricing.cpp" region="service-table" />
+
+The rule is now one row per service, readable at a glance, and adding
+a service whose behaviour is a factor and a flag is adding a row. The
+golden master passed again.
+
+<Diagram
+  id="pricing-steps-3-4-before-after"
+  kind="before-after"
+  caption="Steps 3 and 4: the switch on the service became three classes behind an interface, and then a table of three rows"
+  code={`flowchart TB
+  subgraph Before["Before: step 3"]
+    B0["with_service"] -.->|calls| B1["service_level(Service)<br/>switch: one static object each"]
+    B1 -.->|returns| B2["ServiceLevel<br/>virtual apply(price, zone)"]
+    B3["StandardService"] -->|is a| B2
+    B4["ExpressService"] -->|is a| B2
+    B5["OvernightService<br/>refuses zone 4"] -->|is a| B2
+  end
+  subgraph After["After: step 4"]
+    A0["with_service<br/>looks up the row"] -.->|reads| A1["service_rules table<br/>standard, 1.0, islands yes<br/>express, 1.5, islands yes<br/>overnight, 2.0, islands no"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before, step 3: with_service has a dashed
+"calls" arrow to service_level(Service), a switch that returns one
+static object for each service. A dashed "returns" arrow leads from it
+to the interface ServiceLevel, with a virtual apply(price, zone). Three
+classes have solid "is a" arrows to ServiceLevel: StandardService,
+ExpressService, and OvernightService, which refuses zone 4. After, step
+4: with_service, which looks up the row, has a dashed "reads" arrow to
+the service_rules table, whose three rows are standard with factor 1.0
+going to the islands, express with factor 1.5 going to the islands, and
+overnight with factor 2.0 not going to the islands. A flow arrow from
+the Before group to the After group shows the step.
+</Diagram>
+
+<Callout kind="trade-off" title="Classes or a table for the new service?">
+
+The new service decides which way to go, and that decision belongs to
+the change that adds it, not to this refactoring. If it is another
+factor and flag, it is a row. If it has its own logic, such as a
+same-day service with a cut-off time and a check that a courier is
+free, a table row cannot hold that, and a
+[strategy](/patterns/strategy/) for each service, as in step 3, is the
+better shape. Refactoring is not a one-way street toward more
+abstraction. With a net that runs in milliseconds, trying a shape and
+undoing it is cheap.
+
+</Callout>
+
+## Step 5: the bug fix, on its own
+
+Two things in the recording look wrong. Zones 0 and 5 do not exist and
+are priced at the islands' rates, and a NaN weight is priced as one
+kilogram.
+The team checked with the people who own the price list: neither is
+intended, and no caller should send either. So step 5 refuses both:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v5/pricing.cpp" region="zone-fix" />
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="v5/pricing.cpp" region="nan-fix" />
+
+This is a change of behaviour, and it is kept apart from the
+refactorings on purpose:
+
+- **The golden master fails, as it should.** Run against the old
+  recording, 1,128 lines differ.
+- **The difference is reviewed, line by line in kind, not by eye.**
+  Every differing line now says -1.00, and every one is for zone 0,
+  zone 5, or a NaN weight: 720 for the two zones with a weight in
+  range, and 408 for NaN in any zone. A line outside that set would mean the change did more
+  than intended. Checks like these are a few lines of `grep` over the
+  diff, which is quicker and surer than reading a thousand lines.
+- **Then the new behaviour is recorded,** in its own file,
+  `golden_quotes_v5.txt`, and the test for step 5 compares with it. In
+  real work there is one recording, and it is recorded again in the
+  same change as the fix, so the review sees both together.
+- **The change is announced.** A caller that did send zone 0 now
+  gets "cannot be sent" instead of a price. That belongs in the
+  release notes, and possibly in a check of the logs first, to see
+  whether any caller ever did.
+
+If the fix had been made during step 2, the golden master would have
+failed with 1,128 differences mixed into a refactoring, and nobody
+could tell which were the fix and which were mistakes. Kept apart,
+each change has one reason, and its diff shows exactly that reason.
+
+## Tests for the rules
+
+Each rule now has a name and can be called on its own, so each can
+have unit tests with numbers worked out by hand. These are the tests
+the code should have had all along:
+
+<CodeFromExample example="testing/refactoring/legacy-pricing" file="tests/test_rules.cpp" region="rule-tests" />
+
+They are fewer than 3,456 lines and say much more: each names a rule,
+and a failure says which rule broke. The minimum charge, which the
+golden master guarded with 9 lines, has a test of its own. Once tests
+like these cover every rule, and the last caller has moved to the new
+interface, the golden master has done its job and can be deleted, with
+its 200 KB recording.
+
+The demo quotes three parcels through the new interface:
+
+<ExampleOutput example="testing/refactoring/legacy-pricing" />
+
+The whole sequence, from the function as it was found to the fix:
+
+<Diagram
+  id="pricing-refactoring-sequence"
+  kind="flowchart"
+  caption="The refactoring as a sequence: one change checked by reading, a recording, refactorings checked against it, and a behaviour change with a new recording"
+  code={`flowchart TB
+  L["Legacy quote<br/>reads the clock and a global"] -->|"step 1, checked by reading"| S1["Step 1: seam<br/>day and fuel are parameters"]
+  S1 -->|record| G1[("golden_quotes.txt<br/>3,456 lines")]
+  S1 --> S2["Step 2: parameter objects,<br/>enum, optional, named rules"]
+  S2 --> S3["Step 3: a class per service"]
+  S3 --> S4["Step 4: a table of services"]
+  G1 -.->|"must match exactly"| S2
+  G1 -.->|"must match exactly"| S3
+  G1 -.->|"must match exactly"| S4
+  S4 -->|"behaviour change"| S5["Step 5: refuse zones 0 and 5<br/>and NaN weights"]
+  S5 -->|"review the diff, then record"| G5[("golden_quotes_v5.txt")]
+  S5 --> U["Unit tests for each rule"]`}
+>
+A flowchart. The legacy quote, which reads the clock and a global,
+leads by an arrow labelled "step 1, checked by reading" to step 1, the
+seam, where the day and the fuel surcharge are parameters. From step 1
+an arrow labelled "record" leads to the recording golden_quotes.txt,
+of 3,456 lines. Step 1 leads to step 2, parameter objects, an enum, an
+optional, and named rules; step 2 leads to step 3, a class per
+service; step 3 leads to step 4, a table of services. Dashed arrows
+labelled "must match exactly" lead from the recording to steps 2, 3,
+and 4. Step 4 leads by an arrow labelled "behaviour change" to step 5,
+which refuses zones 0 and 5 and NaN weights. From step 5 an arrow
+labelled "review the diff, then record" leads to the recording
+golden_quotes_v5.txt, and another arrow leads to unit tests for each
+rule.
+</Diagram>
+
+## When a golden master fits, and when it does not
+
+It fits code whose results can be printed, and whose inputs can be
+listed: price and tax rules, parsers, formatters, report generators,
+and functions that turn one data structure into another. It fits best
+when the code is too tangled to work out by hand, and when it is about
+to change shape, not behaviour.
+
+It needs more work, or something else, when:
+
+- **The output is not the same on every run.** Timestamps, generated
+  ids, and the order of a hash map's entries change every time. They
+  have to be fixed by a seam, or scrubbed from the lines, before the
+  recording can be compared.
+- **The inputs cannot be listed.** For a function of a few numbers,
+  a grid of edges works. For a function of a whole document or a long
+  sequence of events, the recording needs a set of real or generated
+  inputs, chosen with a fixed seed as in
+  [property-based and table-driven tests](/testing/property-and-table-tests/),
+  and its strength has to be checked the same way as here.
+- **The code has undefined behaviour.** A recording of a read past
+  the end of an array records an accident; another compiler, or the
+  next build, may give another accident. Such inputs are left out of
+  the grid and fixed in a step of their own.
+- **The point of the change is behaviour.** A golden master says
+  "nothing changed". For a change that is meant to change things, it
+  can only check that nothing else did, as in step 5.
+
+## Common mistakes
+
+- **Fixing things during the first, untested step.** Step 1 is safe
+  only because it is small enough to check by reading. Every rename or
+  fix added to it makes the reading harder, with nothing else to
+  check it.
+- **Recording without reading.** A recording made from a broken
+  build, or with a bug in the test that prints the lines, pins the
+  wrong thing for every step after it.
+- **Choosing grid values that cannot tell rules apart.** 7.5 kg rounds
+  and ceils to the same number, so it cannot tell the two apart. Ask,
+  for each value, what mistake it would catch; then check with a few
+  deliberate mistakes.
+- **Leaving out the inputs nobody should send.** Zones that do not
+  exist and NaN weights are exactly where a "tidier" rewrite of a
+  condition changes behaviour.
+- **Recording again to make a failing test pass.** The point of the
+  failure is the diff. A new recording is made only for a change of
+  behaviour someone decided on, after the diff has been reviewed.
+- **Mixing a bug fix into a refactoring.** The test then fails for
+  two reasons at once, and the diff cannot say which line belongs to
+  which.
+- **Keeping the golden master for ever.** It pins everything,
+  including what nobody cares about, so every later change of
+  behaviour has to record it again. Once each rule has its own tests,
+  it has done its job.
+
+## When the requirements change
+
+The new service arrives: "same day, for zones 1 and 2 only, at three
+times the standard price, if ordered before 11:00". The factor and
+the zones fit the table, with a column for which zones the service
+reaches instead of a flag for the islands. The cut-off time does not:
+it is a rule about when the order is placed, which the function cannot
+see. That needs a new input, the time of the order, in `QuoteTerms`,
+and a new rule. Adding it is a change of behaviour, made with the new
+rule's own unit tests, and the golden master, if it is still kept,
+shows that every existing service's prices are unchanged. Evolving a
+design through a series of such changes is the subject of the next
+page in this section, on incremental design evolution.
+
+## Exercise
+
+<Exercise title="Plan the refactoring steps" level={2}>
+
+A tool-hire shop charges a fee when a tool comes back late. This function,
+compiled with both compilers, has worked for years, and is about to be
+refactored before new rules for weekly hire arrive:
+
+```cpp
+#include <cstring>
+#include <ctime>
+
+// The shop's settings, one global object for the whole program.
+struct Config {
+    bool cap_fees = true;
+};
+Config g_config;  // loaded at startup
+
+// The late fee for a returned item, in cents.
+// item_type: the kind of tool, as C text (a pointer to characters ending in
+// a zero byte), such as "drill". due: when it was due back, as a
+// std::time_t, a count of seconds.
+int late_fee_cents(const char* item_type, std::time_t due) {
+    // std::time(nullptr) is the current time, from the system clock. The
+    // difference is in seconds, and 86400 is the number of seconds in a
+    // day. On the usual platforms std::time_t is a whole number, so the
+    // division drops any part of a day.
+    const int days_late = static_cast<int>((std::time(nullptr) - due) / 86400);
+    if (days_late <= 0) return 0;  // on time or early: no fee
+    int per_day;
+    // std::strcmp compares two C strings and returns 0 when they are equal,
+    // character for character, upper and lower case included.
+    if (std::strcmp(item_type, "drill") == 0) {
+        per_day = 25;
+    } else if (std::strcmp(item_type, "saw") == 0) {
+        per_day = 100;
+    } else {
+        per_day = 50;
+    }
+    int fee = days_late * per_day;
+    // If the setting is on, no fee is more than 1500 cents.
+    if (g_config.cap_fees && fee > 1500) fee = 1500;
+    return fee;
+}
+```
+
+1. What are its hidden inputs? Write the first step, the one made
+   without a net.
+2. Choose the grid for a golden master. Which values of each input,
+   and why each?
+3. Which input should not be in the grid at all, and why?
+4. List the refactoring steps you would take after that, in order,
+   naming each.
+5. While reading, you notice that an item 23 hours and 59 minutes
+   late pays nothing, and that "Drill" with a capital D pays the
+   default rate. Which, if either, do you fix during the refactoring?
+
+<Fragment slot="answer">
+
+1. **The clock and the setting.** `std::time(nullptr)` and
+   `g_config.cap_fees` are read inside the body. Make both parameters,
+   change nothing else, and keep the old signature, which passes the
+   real time and the global. This was compiled with both compilers:
+
+   ```cpp
+   // Step 1: the clock and the setting become parameters; nothing else changes.
+   int late_fee_cents(const char* item_type, std::time_t due, std::time_t now, bool cap_fees) {
+       // `now`, the argument, replaces std::time(nullptr); nothing else
+       // on this line changes.
+       const int days_late = static_cast<int>((now - due) / 86400);
+       if (days_late <= 0) return 0;
+       int per_day;
+       if (std::strcmp(item_type, "drill") == 0) {
+           per_day = 25;
+       } else if (std::strcmp(item_type, "saw") == 0) {
+           per_day = 100;
+       } else {
+           per_day = 50;
+       }
+       int fee = days_late * per_day;
+       if (cap_fees && fee > 1500) fee = 1500;  // the argument, not g_config
+       return fee;
+   }
+
+   // The old signature, for every caller.
+   // It reads the clock and the global, exactly as the old body did, and
+   // passes them on, so every existing call gets the same fee as before.
+   int late_fee_cents(const char* item_type, std::time_t due) {
+       return late_fee_cents(item_type, due, std::time(nullptr), g_config.cap_fees);
+   }
+   ```
+
+   A reviewer checks it by a diff: inside the body, only the two lines
+   that read the clock and the setting differ.
+
+2. **A grid of edges, with `now` fixed.** Pass a fixed `now` and set
+   `due` to `now` minus an offset:
+   - **Item types:** "drill", "saw", and something else, such as "ladder",
+     which gets the default rate. Add "Drill" and "" too, since the
+     comparison is exact and the recording should show what they get.
+   - **Lateness, in seconds:** a day early (-86,400), exactly on time
+     (0), one second short of a day (86,399), exactly a day (86,400),
+     and just over (86,401), for the division and the `<= 0` check;
+     then 59 and 61 days, either side of 60, where a drill reaches
+     the 1,500 cap. A saw reaches it at 15 days and the default rate
+     at 30, so add 15 and 16 days, and 30 and 31. At exactly 1,500,
+     `>` and `>=` give the same fee, so no input tells those two apart.
+   - **The cap:** on and off.
+
+   A scratch grid of the first three types, the first seven offsets,
+   and both settings, 42 lines, was run with both compilers and gave
+   the same lines; for example, a saw 86,399 seconds late pays 0, at
+   86,400 seconds it pays 100, and at 59 days it pays 5,900 without
+   the cap and 1,500 with it.
+
+3. **A null `item_type`.** `std::strcmp` on a null pointer is
+   undefined behaviour, so there is no behaviour to record: the
+   recording might say anything, or the test might crash. Leave it out
+   of the grid, note it, and decide in a behaviour change what a null
+   type should do, or make it impossible by taking a
+   `std::string_view` at the new interface.
+
+4. **One possible order:**
+   - Replace the type code with an enum, `ItemType`, with a function
+     that turns the old strings into it, keeping "anything else" as
+     its own value, `other`, with the default rate.
+   - Introduce a parameter object for the hire: the type and the due
+     time.
+   - Extract function for each rule: `days_late(due, now)`,
+     `rate_per_day(type)`, and `capped(fee, cap_fees)`.
+   - Replace the chain of `if`s on the type with a table of rates,
+     since the types differ only in a number.
+   - Run the golden master after each one.
+
+   A class per item type is the wrong shape for now, for the same
+   reason as in step 3 above: the types differ only in data. The weekly
+   hire rules may change that, and that is a decision for the change that
+   adds them.
+
+5. **Neither, during the refactoring.** Both are what the code does
+   today, and a caller, or a reader of past fee notices, may expect
+   them. Pin both in the recording, finish the refactoring, then ask
+   the people who own the rules. If either is a bug, fix it in its own
+   step, review the diff of the recording, which should show only the
+   lines for those inputs, record again, and announce the change.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- The first change to untested legacy code is made without a net, so
+  it must be small enough to check by reading: make the hidden inputs
+  parameters, keep the old signature, change nothing else.
+- A golden master records what the code does over a grid of inputs,
+  one line per input, and checks every later step against the
+  recording. It is cheap to build and catches differences nobody would
+  see by reading.
+- The grid decides what the net catches. Choose values on both sides
+  of every edge, include the odd inputs the code accepts, and test the
+  grid with a few deliberate mistakes.
+- Refactorings are small, named by what they do, and taken one at a
+  time: introduce parameter object, extract function, replace a type
+  code with an enum, replace conditional with polymorphism, and, when
+  the cases differ only in data, back to a table.
+- "Obviously the same" changes can change results: writing `kg > 0`
+  for `!(kg <= 0)` changes what happens to NaN, and reordering
+  multiplications of `double` values can move a price by a cent.
+- A bug fix is a separate step. The recording's diff is reviewed in
+  kind, the new behaviour is recorded deliberately, and the change is
+  announced.
+- Once each rule has its own unit tests, the golden master has done
+  its job and can be deleted.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,8 @@
+add_library(patterns_visitor_lib STATIC before.cpp classic.cpp variant_form.cpp)
+target_include_directories(patterns_visitor_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_visitor SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_visitor PRIVATE patterns_visitor_lib)
+
+lld_add_test(patterns_visitor_tests SOURCES test_visitor.cpp)
+target_link_libraries(patterns_visitor_tests PRIVATE patterns_visitor_lib)

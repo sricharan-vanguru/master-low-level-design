@@ -1,0 +1,9 @@
+add_library(patterns_compare_billing_lib STATIC
+    billing.cpp template_form.cpp strategy_form.cpp state_form.cpp)
+target_include_directories(patterns_compare_billing_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_compare_billing SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_compare_billing PRIVATE patterns_compare_billing_lib)
+
+lld_add_test(patterns_compare_billing_tests SOURCES test_billing.cpp)
+target_link_libraries(patterns_compare_billing_tests PRIVATE patterns_compare_billing_lib)

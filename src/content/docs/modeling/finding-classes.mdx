@@ -1,0 +1,869 @@
+---
+title: Finding classes, data members, and member functions
+description: A repeatable procedure for turning requirements into C++ classes, sorting each noun into a class, a value, a data member, or nothing, choosing each data member's C++ type, deriving member functions from callers' needs, and placing each rule with the data it reads, shown on a gym's front desk.
+pageId: MOD-11
+section: modeling
+difficulty: intermediate
+prerequisites: [MOD-01, MOD-02, MOD-03, MOD-04, MOD-05, MOD-06, MOD-07]
+concepts:
+  [
+    noun filter,
+    candidate class,
+    data member,
+    member function,
+    derived data,
+    rule placement,
+    tell don't ask,
+    god class,
+    coordinator class,
+  ]
+related: [MOD-12, ORI-03, MOD-07, CS-00]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general object-oriented design practice. Placing a rule in the class that holds the data it reads is often called the information expert principle, and "tell, don't ask" is a widely used phrase; both are described here in our own words, without quoting any source. The page structure (requirement tables, bad/good/great comparisons) follows the site's D-014 presentation style. The example is original (examples/modeling/class-design/gym-check-in), including the two flawed versions, which are compiled and tested.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- A procedure, in seven steps, that takes you from a list of requirements to
+  classes with data members and member functions, and that you can repeat on
+  any problem.
+- How to decide what each noun in a problem statement becomes: a class, a
+  small value type, a data member, an `enum` value, a function, or nothing.
+- How to decide which class remembers each fact, and which C++ type holds it.
+- How to find member functions by starting from what callers need, not from
+  the data.
+- Where each rule belongs, why "tell, don't ask" usually gives the better
+  design, and how to spot a class that is too large or too small.
+
+<Callout kind="prerequisite">
+This page puts together the modeling lessons before it: responsibilities
+(MOD-01), entities and values (MOD-02), identity (MOD-03), relationships and
+ownership (MOD-04, MOD-05), invariants (MOD-06), and shrinking a model
+(MOD-07). It is steps 2 and 3 of the
+[delivery framework](/orientation/design-workflow/), done slowly and in
+detail. The drawings use the
+[entity sketch and class outline](/modeling/class-diagrams/).
+</Callout>
+
+## The problem
+
+A gym wants a program for its front desk:
+
+> Members check in at the front desk. Each member has a membership: either
+> unlimited until a last day, or a pass with a number of visits that also
+> ends on a last day. A member may come in if they are enrolled, are not
+> already inside, the gym is below its capacity, they are not suspended, and
+> their membership allows a visit today. Each visit on a pass uses one visit.
+> Members check out when they leave. Staff can suspend and reinstate a member
+> and renew a membership. The manager wants to see how many people are inside
+> and how many times a member came in during a period.
+
+After the clarification step, the requirements are:
+
+| ID   | Requirement                                                                                            |
+| ---- | ------------------------------------------------------------------------------------------------------ |
+| FR-1 | Enrol a member with an ID, a name, and a membership. An ID can be enrolled only once.                  |
+| FR-2 | Check a member in on a given day, or refuse with a reason the desk can show.                           |
+| FR-3 | Refuse if: not enrolled; already inside; gym full; suspended; membership past its last day; no visits left. |
+| FR-4 | An admitted visit on a pass uses one visit. A refused check-in changes nothing.                        |
+| FR-5 | Check a member out.                                                                                    |
+| FR-6 | Staff can suspend, reinstate, and renew a member.                                                      |
+| FR-7 | Report how many people are inside, and how many visits a member made between two days.                 |
+
+Out of scope: payments, opening hours, guests, and how days are entered.
+
+The rest of the page turns these seven lines into classes. Each step below
+has a question to answer and a table to fill in. The tables are the real
+work. Once they are filled in, the C++ follows from them.
+
+## The procedure at a glance
+
+| Step | Question                                                         | Output                                        |
+| ---- | ---------------------------------------------------------------- | --------------------------------------------- |
+| 1    | Which nouns does the statement use?                              | a noun list                                   |
+| 2    | What does each noun become?                                      | a noun table: class, value, member, or nothing |
+| 3    | What kind is each class, and who owns whom?                      | an entity sketch                              |
+| 4    | What must each class remember to meet the requirements?          | a data-member table                           |
+| 5    | Which C++ type holds each fact?                                  | types in the data-member table                |
+| 6    | What do callers need to ask or tell each class?                  | a member-function table                       |
+| 7    | Which class applies each rule?                                   | a rule table, then the class outline          |
+
+Then check the result in two ways: trace one scenario through the outline,
+and check the size of each class. Steps 2 to 7 are not done once, in order,
+and finished. Step 6 often shows a fact missing from step 4, and step 7 often
+moves a member function to another class. Go back and change the earlier
+table when that happens.
+
+<Diagram
+  id="finding-classes-steps"
+  kind="flowchart"
+  caption="The seven steps, with the final check feeding back into the earlier steps"
+  code={`flowchart LR
+  S1["1. Nouns"] --> S2["2. Noun table"]
+  S2 --> S3["3. Kinds and sketch"]
+  S3 --> S4["4. Data members"]
+  S4 --> S5["5. C++ types"]
+  S5 --> S6["6. Member functions"]
+  S6 --> S7["7. Rule placement"]
+  S7 --> C["Check: trace and size"]
+  C -->|missing fact or misplaced rule| S4`}
+>
+Seven steps in a row, each feeding the next: 1, nouns; 2, noun table; 3,
+kinds and sketch; 4, data members; 5, C++ types; 6, member functions; 7, rule
+placement. Step 7 leads to a final check (a trace and a size check). An arrow
+from the check back to step 4, labelled "missing fact or misplaced
+rule", shows that the check often sends you back.
+</Diagram>
+
+## Step 1: list the nouns
+
+Read the statement and the requirements and write down every noun or noun
+phrase, once each. Do not judge them yet:
+
+> member, front desk, membership, last day, pass, number of visits, gym,
+> capacity, visit, staff, manager, period, ID, name, reason, people inside,
+> day
+
+Seventeen nouns. A beginner's first design often has close to seventeen
+classes. MOD-07 showed why that goes wrong: many nouns are facts about other
+nouns, or people outside the program, or numbers. Step 2 sorts them.
+
+## Step 2: decide what each noun becomes
+
+Ask these questions of every noun, in this order:
+
+1. **Is it someone or something outside the program?** People who use the
+   program (the front desk, staff, the manager) are callers. They become
+   nothing, or at most a parameter. Outside systems become an interface
+   (MOD-04 and the requirements lessons cover those). Stop here.
+2. **Is it the result of an action, or a verb in disguise?** "Check-in",
+   "reason", "report" usually become a member function or its return type.
+   Stop here.
+3. **Does it have rules of its own, or several facts that must change
+   together?** Then it is a class. **Could it be confused with another
+   number or string** of the same type? Then it deserves a small type of its
+   own.
+4. **For a class: does it need to be told apart from others that look the
+   same, over time?** Then it is an entity with an ID (MOD-03). If two with
+   equal contents are interchangeable, it is a value (MOD-02).
+5. **Is it a fact about another noun?** Then it is also a data member of the
+   noun it describes. If question 3 made it a class or a type, that is the
+   data member's type; otherwise the type is a plain `int`, `std::string`,
+   and so on.
+
+A noun can get two answers. A membership is a class (question 3) **and** a
+fact about a member (question 5), so `Member` has a data member
+`membership_` of type `Membership`. A name has no rules, so it is only a data
+member, of type `std::string`.
+
+| Noun                   | Becomes                                               | Why                                                                              |
+| ---------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
+| front desk, staff, manager | nothing: callers                                  | people who use the program; their actions become member functions                 |
+| gym                    | class `Gym`                                           | holds the capacity and who is inside, and applies the building's rules           |
+| member                 | class `Member` (entity)                               | changes over time (suspended, visits used) and must be told apart by ID          |
+| ID                     | value type `MemberId`                                 | identifies a member; a separate type so it cannot be mixed up with a day or a count |
+| name                   | data member of `Member`                               | a fact about a member, with no rules                                             |
+| membership             | class `Membership` (value)                            | has its own rules (last day, visits) and two forms that behave alike             |
+| pass, unlimited        | not classes: two ways to create a `Membership`        | they differ in data (a visit count or none), not in behaviour                    |
+| number of visits       | data member of `Membership`                           | a fact about a membership; absent for unlimited                                  |
+| last day               | data member of `Membership`                           | a fact about a membership                                                        |
+| capacity               | data member of `Gym`                                  | a fact about the building                                                        |
+| people inside          | data member of `Gym` (the set of IDs); the count is a function | the set is a fact; the count is computed from it                       |
+| visit                  | data member of `Member`: the days visited             | only its day is needed; a visit has no rules of its own                          |
+| day, period            | `Day`; a period is two `Day` parameters               | here only an alias, `using Day = int;`, to keep the example small; real code would use `std::chrono::sys_days`, a distinct type |
+| reason                 | `enum class CheckIn`                                  | the result of an action, one of a fixed set                                      |
+
+Seventeen nouns became three classes (`Gym`, `Member`, `Membership`), one small
+value type (`MemberId`), a type alias (`Day`), one `enum`, and a handful of
+data members.
+
+<Callout kind="trade-off" title="Two kinds of membership, but one class">
+"Unlimited" and "pass" sound like two classes, perhaps with a base class
+`Membership` and two derived classes. Ask what differs. Both answer the same
+two questions ("may I come in today?" and "use one visit"), and the only
+difference is whether there is a visit count. A difference in data is a data
+member: `std::optional<int> visits_left_`, empty for unlimited. Inheritance
+pays when the kinds **behave** differently in ways that will grow, such as a
+membership valid only on weekdays, or only at certain branches. If that
+happens, see "When a requirement changes" below. Do not add the hierarchy
+before then.
+</Callout>
+
+## Step 3: kinds and ownership
+
+Each class from step 2 has a kind (MOD-02), and the kind decides a lot about
+its C++:
+
+| Class        | Kind        | What that means here                                                                  |
+| ------------ | ----------- | ------------------------------------------------------------------------------------- |
+| `Member`     | entity      | has a `MemberId` that never changes; other facts change through member functions       |
+| `Membership` | value       | copied freely; "renew" replaces it with a new one rather than editing its fields       |
+| `Gym`        | coordinator | the one object the callers talk to; owns the members and applies rules that span them  |
+| `MemberId`   | value       | compared and ordered, so it can be a map key                                           |
+
+A **coordinator** (sometimes called a controller or a facade) is the class the
+callers use. It owns the other objects or knows where they are, and it applies
+the rules that involve more than one of them. A coordinator should be thin: if
+it starts reading other objects' fields and applying their rules, it is
+turning into the god class described below.
+
+Now sketch who owns whom:
+
+<Diagram
+  id="gym-sketch"
+  kind="flowchart"
+  caption="Entity sketch of the gym: the gym owns its members, each member owns one membership, and the gym knows who is inside by ID"
+  code={`flowchart LR
+  Gym["Gym (coordinator)"] -->|"owns 0..*, by MemberId"| Member["Member (entity)"]
+  Gym -.->|"knows 0..capacity inside, by MemberId"| Member
+  Member -->|owns 1| Membership["Membership (value)"]`}
+>
+Three boxes, each labelled with its kind. A solid arrow goes from Gym (a
+coordinator) to Member (an entity), labelled "owns 0..\*, by MemberId": the
+gym holds every enrolled member, found by ID. A dashed arrow, also from Gym to
+Member, labelled "knows 0..capacity inside, by MemberId": the gym records which
+members are inside by their IDs, without a second copy of them. A solid arrow
+goes from Member to Membership (a value), labelled "owns 1".
+</Diagram>
+
+Three decisions are already visible:
+
+- **The gym owns the members.** A member exists in this program because the
+  gym enrolled them, and nothing else stores them. One owner means one place
+  to look and no question about lifetime.
+- **"Inside" is recorded by ID, not by pointer or by a second copy.** An ID
+  cannot dangle if the map changes. A copy would go out of step.
+- **A member owns its membership by value.** Nobody else needs it, and it is
+  small. "Renew" replaces it.
+
+## Step 4: what must each class remember?
+
+Go through the requirements one at a time and ask, for each: _what must the
+program still know, later, to meet this requirement?_ Then put each fact in
+the class whose rules use it.
+
+| Requirement | Fact the program must remember                      | Which class | Data member      |
+| ----------- | --------------------------------------------------- | ----------- | ---------------- |
+| FR-1        | the enrolled members, findable by ID                | `Gym`       | `members_`       |
+| FR-1        | each member's ID and name                           | `Member`    | `id_`, `name_`   |
+| FR-1, FR-3  | each member's membership                            | `Member`    | `membership_`    |
+| FR-3        | the gym's capacity                                  | `Gym`       | `capacity_`      |
+| FR-3, FR-5  | who is inside now                                   | `Gym`       | `inside_`        |
+| FR-3, FR-6  | whether the member is suspended                     | `Member`    | `suspended_`     |
+| FR-3        | the membership's last day                           | `Membership` | `last_day_`     |
+| FR-3, FR-4  | visits left on a pass, or that it is unlimited      | `Membership` | `visits_left_`  |
+| FR-7        | the days a member came in                           | `Member`    | `visit_days_`    |
+
+Three rules decide which class a fact goes in:
+
+- **Put a fact with the rule that reads it.** "Is the member suspended?" is
+  part of the member's admission rule, so `suspended_` is in `Member`. If it
+  were in `Gym`, as a set of suspended IDs, the member's rule would need the
+  gym to answer it.
+- **Each fact has one home.** "Who is inside" could be a `bool inside_` in
+  every `Member`, or a set in `Gym`. Not both: two copies of one fact go out
+  of step. The set wins here, because the capacity rule needs to count the
+  people inside, and counting a set is one call, while counting flags means
+  visiting every member.
+- **Do not store what you can compute.** FR-7 asks for "how many people are
+  inside". That is `inside_.size()`, so there is no `int people_inside_`
+  member to keep in step. "Visits in a period" is counted from
+  `visit_days_`. Store a computed value only when computing it is too slow,
+  and then make one function responsible for updating it.
+
+Some facts are deliberately **not** remembered. The gym does not record
+refused check-ins, because no requirement asks for them. If the manager later
+wants "how often was the gym full?", that is a new requirement and a new data
+member.
+
+## Step 5: choose a C++ type for each fact
+
+A data member's type is a design decision. It says what values are possible,
+who owns the data, and what can be absent. Ask these questions about each
+fact:
+
+| Question                                            | If yes                                                      |
+| --------------------------------------------------- | ----------------------------------------------------------- |
+| Does it have its own rules?                         | a class (here `Membership`)                                 |
+| Could it be confused with another number or string? | a small type (`struct MemberId { int value; };`)            |
+| Can it be absent, with a meaning?                   | `std::optional<T>`, not a magic value such as `-1`          |
+| Is it one of a fixed set?                           | `enum class`, not `bool` pairs or strings                   |
+| Are there many?                                     | a container: which lookups and order do you need?           |
+| Is it owned here?                                   | a value member or container of values (not a pointer)       |
+| Is it owned elsewhere and needed later?             | an ID (or a reference or pointer, with a lifetime rule; CPP-05) |
+| Must it always hold a valid value?                  | set it in the constructor, or give it a default member initializer |
+
+Applied to the gym:
+
+| Data member     | C++ type                         | Why this type                                                                                                  |
+| --------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `id_`           | `MemberId`                       | cannot be passed where a day or a visit count is expected; `operator<=>` makes it a map key                      |
+| `name_`         | `std::string`                    | owned text, only displayed                                                                                     |
+| `membership_`   | `Membership`                     | owned by value; small; replaced on renewal                                                                     |
+| `suspended_`    | `bool`, initialized to `false`   | two states with no data; a new member is not suspended                                                         |
+| `visit_days_`   | `std::vector<Day>`               | appended in order, read in order; the order is the history                                                     |
+| `last_day_`     | `Day`                            | one value; set by the factory function. `Day` is only an alias for `int`, so `visit_pass(60, 2)` with the arguments swapped compiles; a distinct day type (`std::chrono::sys_days`) would catch it |
+| `visits_left_`  | `std::optional<int>`             | empty means unlimited, which is a meaning, not a number                                                        |
+| `capacity_`     | `int`, checked in the constructor | must be positive; the constructor throws otherwise, so no `Gym` has a bad capacity                            |
+| `members_`      | `std::map<MemberId, Member>`     | owns the members; lookup by ID; adding a member never moves the others, so a pointer from `find` stays valid until that member is removed |
+| `inside_`       | `std::set<MemberId>`             | no duplicates, a fast `contains`, and `size()` is the count                                                    |
+
+<Callout kind="warning" title="Do not make data members const to stop changes">
+It is tempting to write `const MemberId id_;` because an ID never changes. A
+`const` data member (or a reference member) makes the class impossible to
+assign. Copying and moving into a container still work, but anything that
+assigns elements does not compile: `std::vector::erase` or `insert` in the
+middle, `std::sort`, or replacing an element with `=`. Keep the member
+non-`const` and private, and give the class no function that changes it.
+Encapsulation, not `const`, is what keeps it fixed. (A reference member, such
+as `const Catalog& catalog_` in the exercise below, is sometimes the right
+choice for a coordinator that is never copied or assigned. Then the same
+limit is intended.)
+</Callout>
+
+## Step 6: what do callers need?
+
+Find member functions from the outside in. Start with the callers from step 2,
+and list what each needs to ask or tell. Each need becomes a member function
+on the class the caller talks to. Then ask what **that** function needs from
+the classes below it, and repeat.
+
+The callers talk to `Gym`:
+
+| Need (caller)                                  | Requirement | Member function                                         | Command or query |
+| ---------------------------------------------- | ----------- | ------------------------------------------------------- | ---------------- |
+| enrol a member (staff)                         | FR-1        | `bool enrol(Member member)`                             | command          |
+| check a member in and show why not (desk)      | FR-2, FR-3  | `CheckIn check_in(MemberId id, Day today)`              | command          |
+| check a member out (desk)                      | FR-5        | `bool check_out(MemberId id)`                           | command          |
+| suspend, reinstate, renew (staff)              | FR-6        | `bool suspend(MemberId)`, `reinstate`, `renew(MemberId, Membership)` | command |
+| how many are inside (manager)                  | FR-7        | `int people_inside() const`                             | query            |
+| a member's name and visits (desk, manager)     | FR-7        | `const Member* find(MemberId id) const`                 | query            |
+
+`Gym::check_in` needs `Member` to decide whether the member may come in.
+`Member` needs `Membership` to answer for the membership:
+
+| Need (caller)                                         | Member function                               | Command or query |
+| ----------------------------------------------------- | --------------------------------------------- | ---------------- |
+| may this member come in, and if so record it (`Gym`)  | `Admission Member::admit(Day today)`          | command          |
+| suspend, reinstate, renew (`Gym`, for staff)          | `void suspend()`, `reinstate()`, `renew(Membership)` | command   |
+| visits between two days (manager, through `find`)     | `int visits_between(Day first, Day last) const` | query          |
+| may this membership be used today (`Member`)          | `bool Membership::allows_visit(Day today) const` | query         |
+| use one visit (`Member`)                              | `void Membership::use_visit(Day today)`       | command          |
+| create an unlimited membership or a pass (staff code) | `static Membership unlimited_until(Day)`, `visit_pass(int, Day)` | factory |
+| the ID, to file the member under (`Gym::enrol`)        | `MemberId id() const`                         | query            |
+| name and membership, to show them (desk, manager)     | `const std::string& name() const`, `const Membership& membership() const` | query |
+| the last day, to tell "expired" from "no visits left" (`Member::admit`) | `Day Membership::last_day() const` | query |
+| visits left, to show them (manager)                   | `std::optional<int> Membership::visits_left() const` | query     |
+
+The constructors come from FR-1: to enrol a member, someone must create a
+`Member` and a `Membership`.
+
+Notice what is **not** in these tables: `set_suspended(bool)`,
+`set_visits_left(int)`, `set_capacity(int)`, a getter for every data member.
+The getters that are there each have a caller with a reason, written in the
+first column.
+Data members came from requirements in step 4. Member functions come from
+needs. A getter or setter that no caller needs is a way around the class's
+rules. `suspend()` and `reinstate()` say what staff do; `set_suspended(true)`
+only says which field changes.
+
+The details of each signature (why `check_in` returns an `enum` and not a
+`bool`, why `find` returns `const Member*`, when to use `[[nodiscard]]` and
+`noexcept`) are the subject of the next lesson,
+[designing member functions in C++](/modeling/member-functions/).
+
+## Step 7: put each rule where its data is
+
+Now list every rule in the requirements, and give each one to a class. The
+guideline is the one from step 4, from the other direction: **a rule belongs
+to the class that holds the data the rule reads.** A rule that needs data from
+several objects, or is about the whole collection, belongs to the
+coordinator.
+
+| Rule (from FR-3, FR-4)                       | Data it reads                 | Owner        | Where it is applied                        |
+| -------------------------------------------- | ----------------------------- | ------------ | ------------------------------------------ |
+| the ID must be enrolled                      | `members_`                    | `Gym`        | `check_in`, and each staff action          |
+| not already inside                           | `inside_`                     | `Gym`        | `check_in`                                 |
+| below capacity                               | `inside_`, `capacity_`        | `Gym`        | `check_in`                                 |
+| not suspended                                | `suspended_`                  | `Member`     | `admit`                                    |
+| on or before the last day                    | `last_day_`                   | `Membership` | `allows_visit` (and `admit`, to give the reason) |
+| a pass has a visit left                      | `visits_left_`                | `Membership` | `allows_visit`                             |
+| an admitted visit uses one visit             | `visits_left_`                | `Membership` | `use_visit`                                |
+| an admitted visit is recorded                | `visit_days_`                 | `Member`     | `admit`                                    |
+| a refused check-in changes nothing           | everything                    | each class   | every check happens before any change      |
+
+The last rule is not owned by one class. Each class keeps it by checking
+everything before it changes anything. That gives an order inside
+`check_in`: first the gym's own rules, which need nothing from the member,
+then the member's.
+
+## The class outline
+
+The seven tables, put together:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="gym-outline"
+  caption="Class outline of the gym: each data member comes from the step 4 table, each member function from step 6"
+  code={`
+class Gym // coordinator: the building's rules (enrolled, inside, capacity)
+- int capacity_; // > 0, checked by the constructor
+- std::map<MemberId, Member> members_; // owned, by ID
+- std::set<MemberId> inside_; // IDs of members now inside
++ explicit Gym(int capacity);
++ bool enrol(Member member); // false if the ID is taken
++ CheckIn check_in(MemberId id, Day today);
++ bool check_out(MemberId id);
++ bool suspend(MemberId id);
++ bool reinstate(MemberId id);
++ bool renew(MemberId id, Membership membership);
++ int people_inside() const;
++ const Member* find(MemberId id) const; // read-only; nullptr if not enrolled
+
+class Member // entity: identity is id_; owns the member's own rules
+- MemberId id_;
+- std::string name_;
+- Membership membership_;
+- bool suspended_ = false;
+- std::vector<Day> visit_days_; // in the order admitted
++ Member(MemberId id, std::string name, Membership membership);
++ Admission admit(Day today); // checks, then uses a visit and records it
++ void suspend();
++ void reinstate();
++ void renew(Membership membership);
++ int visits_between(Day first, Day last) const;
++ MemberId id() const;
++ const std::string& name() const;
++ const Membership& membership() const;
+
+class Membership // value: what the member has paid for
+- Day last_day_;
+- std::optional<int> visits_left_; // empty: unlimited
++ static Membership unlimited_until(Day last_day);
++ static Membership visit_pass(int visits, Day last_day); // visits > 0
++ bool allows_visit(Day today) const;
++ void use_visit(Day today); // only if allows_visit(today)
++ Day last_day() const;
++ std::optional<int> visits_left() const; // empty: unlimited
+
+enum class CheckIn // the reason the desk shows
+admitted
+unknown_member
+already_inside
+gym_full
+membership_expired
+no_visits_left
+suspended
+`}
+/>
+
+`Membership`'s constructor is private, so the only ways to make one are the
+two named factory functions. Each one creates a valid membership: a pass
+cannot be created with zero visits. `Member` also has `is_suspended()` and
+`visit_days()` for display and tests. They are left out of the outline,
+along with `Admission` (the member's four possible answers to `admit`),
+because they do not change the design.
+
+## The code
+
+`Membership` owns the two rules about a membership:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="membership.hpp" region="membership" />
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="membership.cpp" region="membership-impl" />
+
+`use_visit` checks its precondition and throws if it is broken. A caller
+that uses a visit without asking first has a bug, and an exception reports
+the bug instead of letting a pass go to −1 visits.
+
+`Member` applies the member's rules and records the visit:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="member.cpp" region="admit" />
+
+`admit` asks for the last day itself, before calling `allows_visit`, only to
+give the desk the right reason. `allows_visit` alone would say "no" without
+saying whether the membership expired or ran out of visits. That is a small
+piece of "ask, then decide" inside the final design: the expiry rule is now
+read in two places. A cleaner version would have `Membership` return the
+reason itself (an `enum` instead of a `bool`). The example keeps the `bool`
+because it is simpler to read, and the cost is one comparison.
+
+`Gym` applies its own rules, then tells the member to admit itself:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="gym.cpp" region="check-in" />
+
+`check_in` does not know how a membership works or what makes a member
+suspended. If a membership rule changes, `Gym` does not, unless the change
+needs a new reason to show the desk (see "When a requirement changes").
+
+## Bad, good, great: who applies the rules?
+
+The design above was not the first one most people would write. Here are the
+two usual earlier versions. Both compile, and both give the same answers as
+the final design in the scenarios the tests check. The problems are in what it costs to
+change them.
+
+<Callout kind="bad-solution" title="One class with parallel maps">
+**Approach:** one `Gym` class keeps every fact about every member in its own
+map, keyed by an `int`, and `check_in` applies every rule:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="ask_style.hpp" region="ask-style" />
+
+**Problems:**
+
+- One member's facts are spread across five maps, which must all agree.
+  `enrol` writes four and leaves `operator[]` to create the fifth on the
+  first visit. Add a sixth map and forget to update `enrol`, and
+  `operator[]` quietly inserts a default (a last day of 0, or 0 visits) the
+  first time it is read.
+- `suspend(99)` for an ID that was never enrolled inserts `99` into
+  `suspended_` and reports nothing.
+- `-1` means "unlimited". Every reader must remember it, and
+  `visits_left_[id] > 0` is the only thing that keeps it from being
+  decremented.
+- Results are strings, so the desk compares text, and a typo is a silent
+  bug.
+- Every rule about members, memberships, and the building is in one
+  function. Any new rule edits `check_in`.
+</Callout>
+
+<Callout kind="good-solution" title="A Member class with getters and setters">
+**Approach:** group each member's facts in a `Member` object with getters
+and setters, keyed by `MemberId`. `Gym` still reads the facts and applies the
+rules:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="getter_style.hpp" region="getter-style" />
+
+**Why it is better:** one member's facts are in one object, so they cannot go
+out of step. `MemberId` cannot be mixed up with a day, `std::optional`
+replaces `-1`, and results are an `enum`.
+
+**What is still wrong:** `Member` has no rules. Anyone can call
+`set_visits_left(5)` or `set_suspended(false)`, so the rules in `check_in`
+are suggestions. Another function that admits members (a "staff let them in"
+button, say) must repeat the same checks in the same order. The design asks
+`Member` for data and then decides for it.
+</Callout>
+
+<Callout kind="great-solution" title="Tell the member to admit itself">
+**Approach:** each class applies the rules about its own data. `Gym` checks
+the building's rules, then calls `member->admit(today)`. `Member` checks
+suspension and calls `Membership` for the membership's rules.
+
+**Why it is best here:** each rule is in one place, next to its data.
+`Member` has no setters, so the only way to use a visit is through `admit`,
+which checks first. (The only other way to change the visits is `renew`,
+which replaces the whole membership on purpose, for FR-6.) A new membership
+rule changes `Membership`, plus the outcome `enum`s if it needs a new reason. Each
+class can be tested alone: `Membership` and `Member` have tests that never
+create a `Gym`.
+</Callout>
+
+This idea has a name: <GlossaryTerm id="tell-dont-ask">tell, don't ask</GlossaryTerm>.
+Instead of asking an object for its data and deciding for it, tell it what you
+want and let it decide. It is a guideline, not a law. Queries are fine when the
+caller needs the answer for itself: the desk asks for a member's name to print
+it, and nothing is decided with it. The warning sign is a caller that asks for
+data **and then changes the same object** based on the answer, as
+`getter_style::Gym::check_in` does with `set_visits_left`.
+
+## Check 1: trace one scenario
+
+Trace a check-in through the outline, one call at a time. Each step must be a
+member function in the outline, called on an object the caller can reach. In
+the program's run below, Ana is already inside when Ben arrives on day 5, and
+Ben has a two-visit pass that ends on day 60:
+
+1. The desk calls `gym.check_in({2}, 5)`.
+2. `Gym` looks up `{2}` in `members_` → Ben's `Member`.
+3. `Gym` checks `inside_.contains({2})` → false.
+4. `Gym` checks `people_inside()` (1) against `capacity_` (2) → room.
+5. `Gym` calls `ben.admit(5)`.
+6. `Member` checks `suspended_` → false.
+7. `Member` checks 5 against `membership_.last_day()` (60) → not expired.
+8. `Member` calls `membership_.allows_visit(5)` → true (2 left).
+9. `Member` calls `membership_.use_visit(5)` → 1 left.
+10. `Member` appends 5 to `visit_days_` → returns `Admission::admitted`.
+11. `Gym` inserts `{2}` into `inside_` → returns `CheckIn::admitted`.
+
+Every step has a receiver that holds the data it uses, and nothing changes
+before step 9, when every check has passed. If a step had needed data that
+its receiver does not have (for example, `Member` needing to know how many
+people are inside), the rule would be in the wrong class.
+
+The whole program, which runs a day of check-ins:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/class-design/gym-check-in" />
+
+Ana's second arrival on day 5 is refused because Ana is already inside. Cy
+is refused while the gym is full, then admitted after Ana leaves. On day 12,
+Cy's membership has expired, Ben uses the second and last visit on the pass
+and is refused after checking out and coming back, and Ana has been
+suspended. ID 9 was never enrolled. Everyone who came in has checked out by
+the end, so nobody is inside, and Ben's history shows the two visits.
+
+The tests check each class alone and then through the gym:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="test_gym_check_in.cpp" region="tests" />
+
+`the_gym_checks_its_own_rules_before_asking_the_member` checks the order from
+step 7: when the gym is full, Ana is refused, and Ana's pass still has three
+visits. If `check_in` asked the member first, `admit` would use a visit that
+the gym then refuses.
+
+## Check 2: is each class the right size?
+
+There are two ways to get the size wrong, and both are common.
+
+**Too large: a god class.** A
+<GlossaryTerm id="god-class">god class</GlossaryTerm> holds most of the data
+and applies most of the rules, while the other classes (if any) are bags of
+fields. `ask_style::Gym` is one. Signs:
+
+- several containers keyed by the same ID (parallel maps);
+- data members that are used by only some member functions, in groups;
+- a name such as `Manager`, `System`, or `Engine` that does not say what it
+  is responsible for;
+- every new requirement edits it.
+
+The fix is the procedure above: each group of facts that is used together
+becomes a class, and its rules move with it.
+
+**Too small: micro-classes.** The opposite mistake splits a design into
+classes that each hold one field or do one step:
+
+- `Capacity`, `SuspensionStatus`, and `VisitCounter`, each wrapping one value
+  with a getter;
+- `CheckInValidator`, `CheckInProcessor`, and `CheckInRecorder`, which
+  together do what `Gym::check_in` does, with data passed between them.
+
+Each class is easy to read, but a reader must open six files to follow one
+check-in, and the rules are no longer next to the data. Ask of each class:
+_does it protect a rule or an invariant, or hide a decision that may change?_
+`Membership` does both. `MemberId` holds one `int`, but it earns its place: it
+stops a member ID being passed as a day. `SuspensionStatus` would do neither.
+
+| Sign                                     | Too large                    | Too small                                  |
+| ---------------------------------------- | ---------------------------- | ------------------------------------------ |
+| number of data members                   | many, in unrelated groups    | one, with a getter and a setter            |
+| where the rules are                      | all in this class            | in some other class that reads this one    |
+| name                                     | `Manager`, `System`          | `Validator`, `Helper`, `Info`, `Data`      |
+| what a new requirement changes           | always this class            | many small classes at once                 |
+
+## When not to
+
+- **Do not run all seven tables for a small program.** A command-line tool
+  with one class and no rules is done after step 4. The procedure pays when
+  there are rules to place.
+- **Do not turn a plain record into a class with rules it does not have.**
+  A row in a report (a name and a count) is a `struct` with public members.
+  There is nothing to protect, so getters add nothing.
+- **Do not split a class only to make it shorter.** Split it when a group of
+  its data members and the rules that use them can stand alone.
+- **Do not insist on "tell, don't ask" for display.** A view that prints a
+  member asks for the name; that is what queries are for.
+
+## Trade-offs
+
+Putting rules with their data spreads one use case across several classes:
+to understand a check-in, you read `Gym`, `Member`, and `Membership`. The
+god class keeps it in one function. For three rules that may be the better
+trade, and that is why the flawed versions are not wrong today. The
+distributed design pays back when rules change or grow, because each change
+lands in one small class with its own tests. A trace (Check 1) is the way to
+see the whole use case again when you need it.
+
+## Common mistakes
+
+- **One class per noun.** Seventeen nouns are not seventeen classes. Most are
+  facts, callers, or results.
+- **A getter and a setter for every data member.** Members come from
+  requirements; functions come from callers' needs.
+- **Storing the same fact twice**, such as a `bool inside_` on each member
+  as well as a count in the gym.
+- **Storing a computed value** (`people_inside_`) when it can be computed.
+- **Magic values** (`-1` for "unlimited") instead of `std::optional` or an
+  `enum`.
+- **Inheritance for a difference in data.** Two kinds of membership that
+  behave the same are one class with an optional member.
+- **Checking after changing.** A refused request that has already used a
+  visit breaks FR-4.
+
+## When a requirement changes
+
+The gym adds **weekday memberships**: valid only Monday to Friday, until a
+last day. What changes?
+
+- **`Membership`** gains the rule. It needs a data member that records which
+  days are allowed, for example `bool weekdays_only_ = false;`, a factory
+  function `weekdays_until(Day last_day)`, and a check in `allows_visit`.
+  With `Day` as a plain `int`, it also needs a way to find the day of the
+  week, which is a good reason to move to `std::chrono::sys_days` now.
+- **`Member::admit`** needs a new reason, so `Admission` and `CheckIn` gain
+  `not_valid_today`, `to_string` gains a line, and `admit` checks for it.
+- **`Gym`** does not change, apart from `from_admission` mapping the new
+  value.
+
+In `ask_style::Gym`, the same change adds a sixth parallel map and another
+line in the middle of `check_in`. That is the cost the great solution avoids.
+
+If the gym later adds memberships that are valid only at certain branches,
+only at certain hours, and for certain classes, `allows_visit` grows a set of
+unrelated rules, and a membership's behaviour now differs by kind. That is
+the point where a small interface for "the membership's rule", with one class
+per kind, starts to earn its place. The principles and patterns sections
+return to this.
+
+<Exercise title="Run the procedure on library reservations" level={2}>
+
+A library wants reservations:
+
+> A member can reserve a title when no copy of it is on the shelf. When a
+> copy of the title is returned, it is held for the member whose reservation
+> is oldest, for three days. A member may have at most five reservations at a
+> time. A member can cancel a reservation. Staff can see the queue for a
+> title. The catalog (which titles exist and which copies are on the shelf)
+> already exists as a class, `Catalog`.
+
+1. Fill in the noun table (step 2).
+2. Fill in the data-member table with C++ types (steps 4 and 5).
+3. List the member functions the callers need (step 6), and say which class
+   applies each rule (step 7).
+4. Write a class outline.
+5. Name one question you would ask the library before writing code.
+
+<Fragment slot="answer">
+
+This is one reasonable answer; others are possible.
+
+**1. Noun table.**
+
+| Noun                    | Becomes                                                       |
+| ----------------------- | ------------------------------------------------------------- |
+| member, staff           | callers; a member is identified by `MemberId`                 |
+| title                   | an ID, `TitleId`: the catalog owns titles                     |
+| copy                    | an ID, `CopyId`                                               |
+| shelf                   | nothing new: `Catalog` already knows what is on the shelf     |
+| reservation             | nothing more than a `MemberId` in a title's queue: the queue's order already says which is oldest |
+| queue (for a title)     | class `ReservationQueue`: it has rules (oldest first, one per member) |
+| hold                    | value `struct Hold { MemberId member; CopyId copy; Day until; }` |
+| three days, five        | constants, `static constexpr int`                             |
+| the library's reservations | coordinator class `ReservationDesk`                        |
+
+**2. Data members.**
+
+| Fact                                              | Class              | C++ type                                                          |
+| ------------------------------------------------- | ------------------ | ----------------------------------------------------------------- |
+| waiting members, oldest reservation first         | `ReservationQueue` | `std::deque<MemberId> waiting_` (add at the back, take from the front) |
+| the copy held for a member, if any                | `ReservationQueue` | `std::optional<Hold> hold_` (assumes one held copy per title at a time; see question 5) |
+| one queue per title                               | `ReservationDesk`  | `std::map<TitleId, ReservationQueue> queues_`                     |
+| which copies are on the shelf                     | `Catalog` (exists) | `const Catalog& catalog_` in `ReservationDesk`: not owned; must outlive the desk |
+
+A member whose copy is being held still has the reservation: `contains`,
+`cancel`, and the count of a member's reservations all include the hold.
+
+"How many reservations does a member have?" is not stored. It is counted
+across the queues (the queues for which `contains(member)` is true) when a
+member reserves. That is slower, but there is no
+second copy to keep in step. If it is too slow, a `std::map<MemberId, int>`
+updated only in `reserve` and `cancel` is the fix.
+
+**3. Member functions and rules.**
+
+| Need (caller)                         | Member function                                                   | Rule applied, and where                                       |
+| ------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------- |
+| reserve (member)                      | `ReserveResult ReservationDesk::reserve(MemberId, TitleId)`       | no copy on the shelf (desk asks `Catalog`); at most five (desk, across queues); not twice for one title (`ReservationQueue::contains`) |
+| cancel (member)                       | `bool ReservationDesk::cancel(MemberId, TitleId)`                 | removes from the queue (`ReservationQueue::cancel`)            |
+| a copy came back (the return desk)    | `std::optional<Hold> ReservationDesk::copy_returned(TitleId, CopyId, Day)` | oldest first, held three days (`ReservationQueue::offer`) |
+| see the queue (staff)                 | `std::vector<MemberId> ReservationDesk::queue_for(TitleId) const` | none                                                          |
+
+The five-reservation limit is a rule about one member across many queues, so
+no single queue can apply it: it belongs to the coordinator. "Oldest first"
+and "three days" are about one queue, so `ReservationQueue` applies them.
+
+**4. Class outline.**
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="reservations-outline"
+  caption="One answer: a coordinator for the rules across titles, and a queue per title for the rules within one"
+  code={`
+class ReservationDesk // coordinator: rules across titles and the catalog
+- const Catalog& catalog_; // not owned; must outlive the desk
+- std::map<TitleId, ReservationQueue> queues_;
+- static constexpr int max_reservations = 5;
++ ReserveResult reserve(MemberId member, TitleId title);
++ bool cancel(MemberId member, TitleId title);
++ std::optional<Hold> copy_returned(TitleId title, CopyId copy, Day today);
++ std::vector<MemberId> queue_for(TitleId title) const;
+
+class ReservationQueue // the waiting list for one title: oldest first
+- std::deque<MemberId> waiting_;
+- std::optional<Hold> hold_;
+- static constexpr int hold_days = 3;
++ bool contains(MemberId member) const; // waiting or holding
++ void add(MemberId member); // only if !contains(member)
++ bool cancel(MemberId member); // waiting or holding
++ std::optional<Hold> offer(CopyId copy, Day today); // oldest becomes the hold
++ std::vector<MemberId> members_in_order() const;
+
+struct Hold // value
+- MemberId member;
+- CopyId copy;
+- Day until; // today + hold_days
+
+enum class ReserveResult // why a reservation was refused, or that it worked
+reserved
+copy_on_shelf
+limit_reached
+already_reserved
+`}
+/>
+
+**5. A question to ask.** What happens when a hold runs out? Does the copy go
+to the next member in the queue, or back on the shelf? The statement does not
+say, and the answer changes `ReservationQueue` (it would need an
+`expire_hold(Day today)` command). Also worth asking: can two copies of one
+title be held at once for two members? The outline above assumes not.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Run the procedure: list the nouns; sort each into a class, a value, a data
+  member, an `enum`, a function, or nothing; give each class a kind and an
+  owner; list what each class must remember, with C++ types; list what
+  callers need; place each rule with its data; then trace a scenario and
+  check each class's size.
+- Data members come from requirements: _what must the program still know
+  later?_ Each fact has one home, and computed values are not stored.
+- A data member's type is a decision: a small type for an ID,
+  `std::optional` for "may be absent", an `enum class` for a fixed set, a
+  value for ownership, an ID for things owned elsewhere.
+- Member functions come from callers' needs, from the outside in. A getter or
+  setter that nobody needs is a way around the rules.
+- Put a rule in the class that holds the data it reads; rules about the
+  whole collection go to the coordinator. Tell an object what to do rather
+  than asking for its data and deciding for it.
+- A god class and a swarm of micro-classes are both wrong sizes. A class
+  earns its place by protecting a rule or hiding a decision.
+
+## Related pages
+
+<RelatedPages />

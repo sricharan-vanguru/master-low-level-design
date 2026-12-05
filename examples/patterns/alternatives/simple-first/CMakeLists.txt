@@ -1,0 +1,9 @@
+add_library(patterns_alternatives_simple_lib STATIC
+    product.cpp sorting.cpp stock.cpp search.cpp order_status.cpp delivery.cpp checkout.cpp)
+target_include_directories(patterns_alternatives_simple_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_alternatives_simple SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_alternatives_simple PRIVATE patterns_alternatives_simple_lib)
+
+lld_add_test(patterns_alternatives_simple_tests SOURCES test_simple_first.cpp)
+target_link_libraries(patterns_alternatives_simple_tests PRIVATE patterns_alternatives_simple_lib)

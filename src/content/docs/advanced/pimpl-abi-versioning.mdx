@@ -1,0 +1,887 @@
+---
+title: PImpl, ABI, versioning, and compatibility
+description: How to change a C++ shared library without breaking the programs already built against it. Explains source and binary compatibility, shows what a compiled program knows about a class and how changing a class's fields breaks it, uses PImpl to keep a class's layout inside the library, ships two releases of a small widgets library under one SONAME with hidden symbols, runs old and new programs against both, and classifies common changes as safe or breaking.
+pageId: ADV-14
+section: advanced
+difficulty: advanced
+prerequisites: [CPP-09, CPP-15]
+concepts:
+  [
+    application binary interface,
+    source compatibility,
+    binary compatibility,
+    PImpl,
+    shared library,
+    SONAME,
+    symbol visibility,
+    name mangling,
+    inline namespace,
+    deprecation,
+  ]
+related: [PAT-31, PAT-07, ARC-08, ADV-13, ADV-12, CPP-09, CPP-15]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules, the Itanium C++ ABI that GCC and Clang use on Linux, ELF shared-library conventions, and common practice, in our own words; no text is reproduced. ABI, PImpl, SONAME, symbol visibility, and semantic versioning are common terms. The widgets library, the requirements, and the exercise are invented for teaching. The example (examples/advanced/abi/pimpl-widget) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer and ThreadSanitizer. The outputs shown are the example's recorded expected outputs, which the build compares with the programs' real output. The symbol lists and the readelf lines were printed by nm and readelf from the GCC debug build. The load-time failure of the GCC build, the version-check message of the Clang builds, which use lazy binding, the scratch lazy-binding run, the broken layout, the changed return type, the mangled names, the string_view conversion error, and the deprecation error were observed in scratch programs built on this machine with both compilers, as each section says; numbers that depend on memory contents will differ elsewhere. Tools that were not run here, such as abidiff, are only named. An independent review led to corrections, including the inline done() exercise answer (rechecked in a scratch build), the visibility of standard-library symbols, and lazy versus immediate binding.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The difference between **source compatibility**, where old code
+  still compiles, and **binary compatibility**, where old programs
+  still run, and why a library shipped as a shared library needs both.
+- What a compiled program has copied out of a header: sizes, offsets,
+  inline code, and function names. This is its
+  <GlossaryTerm id="abi">ABI</GlossaryTerm>, and changing any part of
+  it can break programs that were not rebuilt.
+- How <GlossaryTerm id="pimpl">PImpl</GlossaryTerm> moves a class's
+  fields into the library, so that they can change.
+- How a Linux shared library is versioned: the **SONAME**, the file
+  version, exported and hidden symbols.
+- Which common changes are safe, which break old programs, and which
+  break them **silently**, and how a library announces and retires
+  old features.
+
+<Callout kind="prerequisite">
+  [The Rule of Zero and the Rule of Five](/cpp/rule-of-zero-and-five/)
+  explains the special member functions this page declares and
+  defines. [Build basics](/cpp/build-basics/) covers translation units,
+  the linker, and libraries. The PImpl idiom itself, and how it differs
+  from Bridge, is introduced in [C++ idioms alongside
+  patterns](/patterns/cpp-idioms/); this page is about why it matters
+  for libraries.
+</Callout>
+
+## The problem: a library other programs are built against
+
+A team maintains `widgets`, a small library that draws text progress
+bars such as `[#####.....] 50%`. It is installed as a **shared
+library**: one file, `libwidgets.so.1`, that several programs load
+when they start. Those programs belong to other teams. Some are
+rebuilt every week; some were built once, two years ago, and nobody
+plans to rebuild them.
+
+Version 1.1 needs one new feature, a label in front of the bar
+(`upload [####........] 33%`), and the label has to be stored
+somewhere inside each progress bar. The question is what the team may
+change without breaking the programs that were built against 1.0.
+
+A program that is **rebuilt** sees the new header and is compiled
+again, so source compatibility is enough for it. A program that is
+**not rebuilt** keeps what its compiler copied from the 1.0 header,
+and now runs with the 1.1 library. If the two disagree, nothing warns
+anyone: the program loads and runs with wrong assumptions.
+
+## Three kinds of compatibility
+
+| Kind                       | The promise                                                                                | Broken when                                                                                 |
+| -------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| **Source compatibility**   | Code written for 1.0 still compiles against the 1.1 header, and means the same             | A function is removed or renamed, a parameter changes to a type existing calls cannot convert to, an overload becomes ambiguous   |
+| **Binary compatibility**   | A program compiled against 1.0 still runs, unchanged, with the 1.1 library                 | Anything the program copied from the 1.0 header no longer matches the 1.1 library           |
+| **Behavioural compatibility** | Old programs see the same results, apart from documented fixes                         | The output, an error, or a default changes in a way programs depend on                      |
+
+The three are independent. A change can keep old programs running and
+still stop old code from compiling, or the reverse. The rest of this
+page is mostly about binary compatibility, because it is the one that
+fails without a compiler message.
+
+## Requirements
+
+| #   | Requirement                                                                 | Design consequence                                                       |
+| --- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| R1  | A program built against 1.0 runs unchanged, with the same output, with 1.1  | No change to anything a compiled program depends on: sizes, offsets, names |
+| R2  | Code written for 1.0 still compiles against 1.1                             | Only additions in the public header                                      |
+| R3  | 1.1 adds a label, which changes what each progress bar stores               | The stored fields are not in the public header (PImpl)                   |
+| R4  | A program can tell which library it runs with; one that needs 1.1 fails clearly with 1.0 | A version query in the library, compared with constants in the header |
+| R5  | Only the intended interface can be called from outside                      | Symbols hidden by default; the public class exported on purpose          |
+
+## Step 1: what a compiled program knows about a class
+
+When a program is compiled, the compiler reads the library's header
+and copies some of what it finds into the program. After that the
+header is gone; only the copies remain. For a class, the program
+contains:
+
+- **Its size.** A `ProgressBar` declared as a local variable takes
+  `sizeof(ProgressBar)` bytes of the program's stack, and `new
+  ProgressBar` asks for that many bytes. The number is compiled in.
+- **The offset of every field it touches.** An inline member function,
+  or any code that reads a public field, is compiled into the program
+  as "read the 4 bytes at offset 4 of this object".
+- **The bodies of inline functions and templates** from the header,
+  compiled into the program as they were then.
+- **The order of virtual functions.** A virtual call is compiled as
+  "call slot 3 of the object's virtual table".
+- **Constants and default arguments.** `header_minor` and the default
+  value of a parameter are copied into each call site.
+- **The name of every library function it calls.** Calls to functions
+  defined in the library are left as names, which the system's dynamic
+  loader looks up in the library, either when the program starts or
+  at the first call (Step 5 shows both). A C++ name
+  includes its namespace, its class, and its parameter types, encoded
+  into one string; this is **name mangling**.
+
+That list is the class's part of the library's **application binary
+interface** (ABI): the agreement, below the level of source code, that
+a compiled program and the library must share. The rules for how
+classes are laid out and names are mangled come from the platform's
+C++ ABI, the Itanium C++ ABI for GCC and Clang on Linux. Everything
+in the list is the library's to keep, from the day a program is built
+against it.
+
+<Callout kind="flawed-example" title="A field added to a class whose fields are in its header">
+
+Version 1.0 of a `Meter` class keeps its fields in the header, and one
+member function is inline:
+
+```cpp
+// meter.hpp, version 1.0
+// Every program that includes this header copies two facts into its own
+// machine code: a Meter is 8 bytes (two 4-byte ints, on GCC and Clang
+// for x86-64), and done_ is the int at bytes 4 to 7. Neither is checked
+// again when the library changes.
+class Meter {
+public:
+    explicit Meter(int total);             // defined in the library
+    void advance(int steps);               // defined in the library
+    int done() const { return done_; }     // inline: compiled into the program
+private:
+    int total_;    // bytes 0 to 3
+    int done_ = 0; // bytes 4 to 7: where the program's copy of done() reads
+};
+```
+
+Version 1.1 adds a label, with the same functions and the same library
+file name:
+
+```cpp
+// meter.hpp, version 1.1
+// The function names and parameters are the same, so an old program still
+// finds every function it calls. What changed is the layout, which the old
+// program does not look up: it was copied in when the program was built.
+class Meter {
+public:
+    explicit Meter(int total);  // the 1.1 constructor fills in a 40-byte object
+    void advance(int steps);
+    int done() const { return done_; }  // old programs still run the 1.0 copy
+private:
+    // With this site's standard library, a std::string takes 32 bytes, so
+    // the class grows from 8 to 40 bytes and the ints move to bytes 32 and 36.
+    std::string label_ = "progress";      // new, and first
+    int total_;
+    int done_ = 0;
+};
+```
+
+Both fragments were compiled in a scratch program, not in the example,
+as a shared library in each version, with a program built against 1.0
+that creates a `Meter` on its stack. With this site's standard library,
+`sizeof(Meter)` is 8 in version 1.0 and 40 in version 1.1. The
+program reserved 8 bytes; the 1.1 constructor, inside the library,
+wrote 40. Run with the 1.1 library, the GCC 11.4 build stopped with
+"stack smashing detected" (Ubuntu's GCC turns on a stack protector by
+default) and the Clang 14 build crashed with a segmentation fault.
+With AddressSanitizer, both reported a stack-buffer-overflow, a write
+of 8 bytes past the object. With the 1.0 library, the same program
+worked.
+
+Nothing in the build failed: the new library has every function the
+old program needs, under the same names. A smaller change, such as
+reordering `total_` and `done_`, would not crash at all; the inline
+`done()` would quietly read the wrong field.
+
+</Callout>
+
+The fix is not to be careful about which fields to add. It is to
+take the fields out of what programs can see.
+
+## Step 2: PImpl keeps the layout in the library
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="v1/widgets/progress_bar.hpp" region="header-v1" />
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="v1/progress_bar.cpp" region="impl-v1" />
+
+<Walkthrough title="advance and render, with real values">
+
+`advance` never lets `done` pass `total`. It first works out `left`,
+the steps still missing, and adds whichever is smaller, `steps` or
+`left`. With a total of 3 and `done` at 1, `advance(50)` finds `left`
+is 2 and adds 2, so `done` stops at 3.
+
+`render(width)` makes two integer divisions, each of which rounds down:
+
+- `filled = done * width / total`, the number of `#` cells;
+- `percent = done * 100 / total`.
+
+The rest of the width is filled with `.`. Here is the old client from
+Step 5, with a total of 8 and a width of 20, after each `advance(2)`:
+
+| `done` | `filled` = `done * 20 / 8` | `.` cells | `percent` | Text                       |
+| ------ | -------------------------- | --------- | --------- | -------------------------- |
+| 2      | 40 / 8 = 5                 | 15        | 25        | `[#####...............] 25%` |
+| 4      | 80 / 8 = 10                | 10        | 50        | `[##########..........] 50%` |
+| 6      | 120 / 8 = 15               | 5         | 75        | `[###############.....] 75%` |
+| 8      | 160 / 8 = 20               | 0         | 100       | `[####################] 100%` |
+
+Rounding down shows up when the division is not exact: 1 of 3 at a
+width of 10 gives 10 / 3 = 3 cells and 100 / 3 = 33 percent, so
+`[###.......] 33%`, which one of the tests checks. Because `done` is at
+most `total`, `filled` is at most `width`, so `width - filled` can
+never go below zero.
+
+</Walkthrough>
+
+Each choice in the header is about what programs must not copy:
+
+- **The only field is one pointer.** `ProgressBar::Impl` is declared
+  but not defined in the header, so a program cannot know its size or
+  layout, and cannot depend on them. `sizeof(ProgressBar)` is the size
+  of one `std::unique_ptr`, whatever `Impl` holds.
+- **No inline member functions.** Even `done()` and `total()`, one line
+  each, are defined in the library. An inline body that reads
+  `impl_->done` would not even compile while `Impl` is incomplete;
+  making it compile means defining `Impl` in the header, and then its
+  layout is part of every program again.
+- **All five special members are declared in the header and defined in
+  the library**, where `Impl` is complete. That is required for
+  `std::unique_ptr<Impl>` to delete an `Impl`, as [C++
+  idioms](/patterns/cpp-idioms/) explains, and it also matters here:
+  the code that copies, moves, and destroys an `Impl` stays in the
+  library, where it changes with `Impl`.
+- **Copies are deep.** Copying a `ProgressBar` copies its `Impl`, so
+  copies are independent. Copy assignment makes the new `Impl` before
+  it replaces the old one, which gives the strong guarantee: if
+  `make_unique` throws, `*this` is unchanged.
+- **Moves are `noexcept` and only move the pointer.** A moved-from
+  `ProgressBar` holds no `Impl`; it may be assigned to or destroyed,
+  and nothing else.
+- **The constructor rejects a total of zero or less**, and `render`
+  rejects a width of zero or less; `advance` stops at the total.
+  `render` computes in `long long`, because `done * width` may not fit
+  in an `int`.
+
+Two caveats are easy to miss. **`const` does not reach `Impl`**:
+inside `render() const`, `impl_` is a `const std::unique_ptr<Impl>`,
+but `impl_->` still gives a non-const `Impl`, so a const function
+could change the bar's state without a compiler error. A private
+`impl()` accessor with const and non-const overloads closes the gap;
+`std::experimental::propagate_const`, from a technical specification
+rather than the standard, does the same. **Exceptions and type
+information cross the boundary too**: an exception class thrown out of
+the library, and any polymorphic class whose type is checked or
+caught in programs, must be exported like `ProgressBar`, or a `catch`
+in the program may not recognise it. (This is the GCC visibility
+guidance; the example throws only standard exceptions and does not
+test it.)
+
+PImpl's costs, which [C++ idioms](/patterns/cpp-idioms/) lists, are
+real: a heap allocation per object, an indirection on every call, and
+no inlining across the library boundary. For a library that must stay
+binary compatible, they buy the right to change the class. A second
+benefit is a **compile firewall**: changing `Impl` recompiles only
+`progress_bar.cpp`, not every file that includes the header.
+
+<Diagram
+  id="adv-abi-pimpl-components"
+  kind="component"
+  caption="Programs depend on the exported functions of libwidgets.so.1 by name. Impl is inside the library, so it can change between releases."
+  code={`flowchart LR
+  subgraph Old["old_client, built with the 1.0 header"]
+    OC["main<br/>copied: one-pointer size,<br/>header_minor = 0"]
+  end
+  subgraph New["new_client, built with the 1.1 header"]
+    NC["main<br/>copied: one-pointer size,<br/>header_minor = 1"]
+  end
+  subgraph Lib["libwidgets.so.1: file 1.0.0 or 1.1.0"]
+    API["exported: ProgressBar functions,<br/>library_version, and in 1.1 set_label"]
+    IMPL["hidden: ProgressBar::Impl<br/>1.0 total, done<br/>1.1 label, total, done"]
+  end
+  OC -->|"calls by mangled name"| API
+  NC -->|"calls by mangled name, including set_label"| API
+  API --> IMPL`}
+>
+  Three groups. The old client, built with the 1.0 header, has copied
+  the size of one pointer and header_minor 0. The new client, built
+  with the 1.1 header, has copied the size of one pointer and
+  header_minor 1. The library, libwidgets.so.1, is either the 1.0.0 or
+  the 1.1.0 file. Inside it, an exported part holds the ProgressBar
+  functions and library_version, plus set_label in 1.1; a hidden part
+  holds ProgressBar::Impl, with fields total and done in 1.0, and
+  label, total, and done in 1.1. Both clients call the exported part by
+  mangled name, the new client including set_label. The exported part
+  uses Impl.
+</Diagram>
+
+## Step 3: release 1.1
+
+The 1.1 header adds one function and changes one constant:
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="v2/widgets/progress_bar.hpp" region="header-v2" />
+
+The library changes `Impl` and `render`:
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="v2/progress_bar.cpp" region="impl-v2" />
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="v2/progress_bar.cpp" region="render-v2" />
+
+Checked against Step 1's list, one item at a time:
+
+- **Size and offsets:** unchanged. `ProgressBar` is still one pointer.
+  The new `label` field is first in `Impl`, which in a header would
+  have moved every other field, and here moves nothing a program can
+  see.
+- **Inline code:** there is none to go stale.
+- **Virtual functions:** there are none.
+- **Names:** every function of 1.0 still exists with the same
+  parameters, so the same mangled names. `set_label` is a new name,
+  which old programs do not ask for.
+- **Behaviour:** without a label, `render` produces exactly the 1.0
+  text, so old programs see the same output (R1), and the old code
+  still compiles, because nothing was removed (R2).
+- **The version:** `header_minor` becomes 1, so programs built with
+  this header know they need 1.1.
+
+<Callout kind="trade-off" title="A new function, not a new parameter">
+  The label could have been a second constructor parameter with a
+  default, `ProgressBar(int total, std::string label = "")`. Code would
+  still compile, so it is source compatible. It is not binary
+  compatible: the constructor's mangled name includes its parameter
+  types, so the old `ProgressBar(int)` would no longer exist, and every
+  old program would fail with an undefined symbol, at load or at its
+  first use of the constructor (Step 5 explains the difference). A default argument is copied into
+  each call site, so it is part of the program, not the library. Keep
+  the old function and add a new one, or add a new overload next to
+  the old.
+</Callout>
+
+## Step 4: the shared library, its name, and what it exports
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="CMakeLists.txt" lang="cmake" />
+
+The build file makes both releases, so that the tests can run old and
+new programs against each. Three settings carry the design; the
+fourth, `SKIP_BUILD_RPATH`, only stops the test programs from
+recording where the build put the library, so that each test can
+choose a release.
+
+**The SONAME.** Both releases are built with `SOVERSION 1`, so both
+files carry the name `libwidgets.so.1`. When a program is linked, the
+linker records that name, not the file name. On the GCC debug build,
+`readelf -d` printed, for the 1.1 library and for the new client:
+
+```text
+(SONAME)   Library soname: [libwidgets.so.1]
+(NEEDED)   Shared library: [libwidgets.so.1]
+```
+
+The real files are `libwidgets.so.1.0.0` and `libwidgets.so.1.1.0`,
+with `libwidgets.so.1` as a link to whichever is installed. Replacing
+1.0.0 with 1.1.0 changes what every program loads, without relinking
+any of them. That is the promise the SONAME makes: **while the number
+in it stays the same, the library stays binary compatible**. A change
+that breaks compatibility must change it, to `libwidgets.so.2`. Then
+old programs keep loading `libwidgets.so.1`, both can be installed
+side by side, and a program built against 2.0 cannot load 1.x by
+mistake.
+
+**Hidden by default.** `CXX_VISIBILITY_PRESET hidden` compiles the
+library with `-fvisibility=hidden`: nothing it defines is visible to
+programs unless it is marked, apart from instantiations of
+standard-library templates, which libstdc++ declares visible. The
+public class is marked with `WIDGETS_API`:
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="export/widgets/export.hpp" region="export" />
+
+Without that setting, every non-`static` function in every file of the
+library would be exported, and each one would become something a
+program could call, and so something that could never change. Hidden
+symbols also give the loader fewer names to process, and let the
+compiler call them directly inside the library.
+
+**Inline functions hidden too.** `VISIBILITY_INLINES_HIDDEN` adds
+`-fvisibility-inlines-hidden`: inline member functions that the
+library's own code uses are not exported, even from an exported class.
+That is safe only because the header has no inline members a program
+could need from the library, and it is a reminder that an inline
+function is never part of what the library promises. `nm
+-D --defined-only -C` printed these exported names from 1.1, and the
+same list without `set_label` from 1.0:
+
+```text
+widgets::library_version()
+widgets::ProgressBar::ProgressBar(int)
+widgets::ProgressBar::ProgressBar(widgets::ProgressBar const&)
+widgets::ProgressBar::ProgressBar(widgets::ProgressBar&&)
+widgets::ProgressBar::~ProgressBar()
+widgets::ProgressBar::operator=(widgets::ProgressBar const&)
+widgets::ProgressBar::operator=(widgets::ProgressBar&&)
+widgets::ProgressBar::advance(int)
+widgets::ProgressBar::done() const
+widgets::ProgressBar::total() const
+widgets::ProgressBar::render[abi:cxx11](int) const
+widgets::ProgressBar::set_label(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >)
+```
+
+The list is sorted and shortened. Each constructor and the destructor
+appear twice in the real output, because the Itanium ABI gives them
+two entry points. The real output also lists weak `std::` symbols,
+such as members of `std::basic_string` that the library instantiated:
+a few with GCC, about twenty with Clang. They come from the standard
+library's visibility, not from `WIDGETS_API`. A linker version script
+(see the symbol-versioning callout below) gives an exact export list
+where that matters. Two details in it come from the standard library:
+
+- **`std::__cxx11::basic_string`** is `std::string`. GCC 5 changed the
+  layout of `std::string`, and libstdc++ put the new one in a
+  namespace called `__cxx11`, so that its mangled name differs from
+  the old one. For functions whose signatures mention `std::string`, a program
+  built for the old string and a library built for the new one cannot
+  be linked by mistake; they fail with an undefined symbol instead of
+  corrupting each other's strings. The tag does not protect a user
+  type that merely contains a `std::string` and is passed by
+  reference: its mangled name does not change, so that mismatch is
+  silent.
+- **`[abi:cxx11]`** on `render` is the same mark, for a function whose
+  **return type** is the new `std::string`; return types are not part
+  of an ordinary function's mangled name, so the compiler adds a tag.
+
+Every type in a function's signature is part of the ABI, standard
+types included. A C++ class interface across a shared library assumes
+that programs and library use the same compiler family and standard
+library. Where that cannot be assumed, the boundary is a plain C
+interface, as [Plugin
+architecture](/architecture/plugins/#loading-plugins-at-run-time)
+describes for plugins.
+
+## Step 5: old and new programs, each library
+
+The version check, in both headers:
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="v1/widgets/progress_bar.hpp" region="version" />
+
+`header_major` and `header_minor` are copied into a program when it
+is compiled; `library_version()` runs in the library that is loaded.
+Comparing the two tells a program what it was built for and what it
+got (R4).
+
+`Version` is the one type in the header whose fields programs see, so
+its layout is frozen: it can never gain a `patch` field in 1.x. That
+is acceptable only because it is a tiny value type that will not need
+to change, as the small-value-types row of the table in "When to care about the ABI" below
+describes. Anything
+likely to grow belongs behind a pointer.
+
+A program written for 1.0:
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="old_client.cpp" region="old-client" />
+
+<Walkthrough title="Every Impl the old program creates">
+
+The program itself only ever holds pointers; each `Impl` is made and
+deleted by code inside the library.
+
+1. `ProgressBar bar(8)` reserves one pointer on the stack, which is all
+   the program knows about a `ProgressBar`. The library's constructor
+   checks that 8 is positive, allocates an `Impl` with `total` 8 and
+   `done` 0, and stores its address in `bar.impl_`.
+2. The loop calls `advance(2)` four times, so `done` goes 2, 4, 6, 8,
+   and prints a line after each.
+3. `ProgressBar copy = bar` is a copy constructor, not an assignment.
+   The library allocates a second `Impl`, a copy of the first: 8 of 8.
+   There are now two, one for each bar.
+4. `bar = widgets::ProgressBar(5)` first builds a temporary with a third
+   `Impl`, 0 of 5. Move assignment then gives `bar` that `Impl` and
+   deletes the old one, 8 of 8, that `bar` had. The temporary is left
+   with a null `impl_`, and at the end of the line its destructor runs
+   and has nothing to delete.
+5. `bar.advance(1)` makes it 1 of 5, so `render(10)` gives 10 / 5 = 2
+   cells and 20 percent: `[##........] 20%`. `copy` still says 8 of 8.
+6. At the end of `main`, the local variables are destroyed in the
+   reverse order of their creation: `copy` first, then `bar`. Each
+   destructor deletes the `Impl` it owns, so all three are gone.
+
+Every step above runs library code, through exported functions, so the
+same program works when 1.1 is loaded, where each `Impl` also holds an
+empty label.
+
+</Walkthrough>
+
+Built against 1.0, it was run twice, without rebuilding: once with the
+1.0 library,
+
+<ExampleOutput example="advanced/abi/pimpl-widget" file="expected_old_client_with_1_0.txt" />
+
+and once with the 1.1 library:
+
+<ExampleOutput example="advanced/abi/pimpl-widget" file="expected_old_client_with_1_1.txt" />
+
+The two outputs differ only in the version line. That is R1, tested:
+each run is a CTest test that compares the real output with these
+files, and the build chooses the library with `LD_LIBRARY_PATH`.
+
+A program written for 1.1, which uses the label:
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="new_client.cpp" region="new-client" />
+
+<ExampleOutput example="advanced/abi/pimpl-widget" file="expected_new_client_with_1_1.txt" />
+
+Run with the 1.0 library, what happens depends on how the program
+was linked. The GCC build **never reached its version check**. The
+system's loader stopped it before `main`:
+
+```text
+adv_widgets_new_client: symbol lookup error: adv_widgets_new_client:
+undefined symbol: _ZN7widgets11ProgressBar9set_labelENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+```
+
+The exit status was 127. Ubuntu's GCC links programs with
+**immediate binding** by default (`readelf -d` shows `FLAGS
+BIND_NOW`), so the loader resolves every function a program uses
+before it starts, and a missing one stops it. This site's Clang 14
+does not: its builds use **lazy binding**, where a function is looked
+up on its first call. The Clang builds of the same program, including
+the sanitizer builds, got as far as their own message, "needs widgets
+1.1 or later, found 1.0", and exit status 1, before anything called
+`set_label`. A scratch GCC build linked with `-Wl,-z,lazy` did the
+same, and setting `LD_BIND_NOW=1` brought back the loader's error. The
+test accepts either outcome, since both are a clear failure.
+
+With immediate binding, the missing symbol protects the program
+before the version check can. With lazy binding, the check is what
+stops it: without the check, the program would have run until its
+first call to `set_label`, and the loader would have ended it there,
+in the middle of its work. The check is also the only protection when
+a newer release fixed a bug the program depends on, with no new
+function to miss.
+
+## What breaks binary compatibility
+
+The rules below are for GCC and Clang on Linux; other platforms have
+their own ABI with similar rules. The rows marked "observed" were seen
+on this site's machine, in the example or a scratch program; the rest
+follow from the Itanium C++ ABI and were not separately tested.
+
+| Change in a public header or exported function                         | Programs not rebuilt                                                                                   | Programs rebuilt                                      |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| Add a new class or free function                                       | Safe                                                                                                   | Safe, unless a name now clashes                       |
+| Add a non-virtual member function                                      | Safe (observed: `set_label`)                                                                           | Safe, unless a new overload changes which one a call picks |
+| Add, remove, or reorder fields of a class whose fields are in the header | **Breaks**: sizes and offsets differ (observed: a crash)                                             | Safe, unless code used a removed public field         |
+| Add or change fields of a PImpl `Impl`                                 | Safe (observed: `label`)                                                                               | Safe                                                  |
+| Remove or rename an exported function                                  | **Breaks**: undefined symbol, at load or at the first call                                            | **Breaks**: does not compile                          |
+| Change a parameter's type, or add a parameter with a default           | **Breaks**: the mangled name changes, so the old one is undefined                                     | Usually safe                                          |
+| Change only a function's return type                                   | **Breaks silently**: same mangled name, wrong value (observed)                                         | Usually safe                                          |
+| Add, remove, or reorder virtual functions                              | **Breaks**: virtual-table slots move; adding one at the end still breaks classes that programs derive from | Safe                                              |
+| Change an inline function, a template, or a constant in the header     | Old programs keep the old code; mixing both in one program breaks the one definition rule              | Safe                                                  |
+| Change a default argument's value                                      | Old programs keep the old default                                                                      | Takes the new default                                 |
+| Change the values of an `enum` that crosses the boundary               | **Breaks silently**: old numbers now mean different things                                              | Safe, unless numbers were stored                      |
+| Build the library with another compiler or standard library ABI        | May break: standard types such as `std::string` may differ                                               | Rebuild everything with one toolchain                 |
+
+The silent rows are the dangerous ones. In a scratch library whose 1.1
+changed only `int percent_done()` to `double percent_done()`, both
+releases exported the same name, `_Z12percent_donev`, and an old
+program loaded 1.1 without complaint. It printed 0 with the GCC build
+and a large meaningless number with the Clang build, where 1.0 had
+given 50, and exited normally:
+
+```cpp
+// The 1.0 library: int percent_done() { return 50; }
+// The 1.1 library: double percent_done() { return 0.5; }
+// The mangled name, _Z12percent_donev, encodes the name and the (empty)
+// parameter list, but not the return type, so the loader finds the 1.1
+// function under the old name. On x86-64, an int and a double are also
+// returned in different registers, so the old program reads whatever
+// happens to be left in the int register, not the 0.5.
+int percent_done();  // what the old program was compiled with
+int main() { std::cout << percent_done() << '\n'; }
+```
+
+This fragment was compiled in a scratch program, not in the example.
+
+## Versioning the library
+
+**Version numbers mean promises.** A common scheme, often called
+semantic versioning, gives each part of `major.minor.patch` one
+meaning, and the SONAME follows the major number:
+
+- **Patch** (1.1.0 to 1.1.1): fixes, with no change to the interface.
+- **Minor** (1.0 to 1.1): additions only; old programs still run and
+  old code still compiles. Same SONAME.
+- **Major** (1.x to 2.0): anything that breaks either promise. New
+  SONAME, `libwidgets.so.2`, so old programs keep the old library.
+
+**Inline namespaces make a break loud.** If 2.0 must change
+`ProgressBar` in a way that breaks the ABI, its header can put the
+class in an inline namespace:
+
+```cpp
+namespace widgets {
+// "inline" makes v2's members usable as widgets::ProgressBar, but every
+// mangled name still includes v2, so 1.x names and 2.0 names never match.
+inline namespace v2 {
+class WIDGETS_API ProgressBar { /* the 2.0 class */ };
+}  // namespace v2
+}  // namespace widgets
+```
+
+Source code still says `widgets::ProgressBar`: an inline namespace's
+members are found as if they were in the enclosing namespace. But the
+mangled names change. In a scratch program, the constructor was
+exported as `_ZN7widgets2v211ProgressBarC1Ei`, with `v2` in it, by
+both compilers. A program built for 1.x cannot pick up 2.0's functions
+by accident; it fails with an undefined symbol, like the new client
+above, instead of running with the wrong layout. This is the technique
+libstdc++ used for `std::__cxx11::basic_string`. The fragment above is
+illustrative; a reduced form of it, without the export macro, was the
+one compiled.
+
+**Deprecation gives users time.** A function that will be removed in
+the next major version is first marked:
+
+```cpp
+struct ProgressBar {
+    // Still declared and still working; a call to it compiles with a
+    // warning that includes the text in quotes.
+    [[deprecated("use set_label")]] void set_title(std::string title);
+    void set_label(std::string label);  // the replacement
+};
+```
+
+This fragment was compiled in a scratch program, not in the example.
+Code that calls `set_title` gets a warning that names the replacement;
+programs already built are unaffected, because the function is still
+there. One trap: in a scratch build with this site's flags, which
+include `-Werror`, both GCC 11.4 and Clang 14 turned the warning into
+an error; both messages said that `set_title` is deprecated and
+included the "use set_label" text. For users who
+build with warnings as errors, a deprecation is a source break. Say so
+in the release notes, and keep the deprecated function, exported and
+working, until the next major version.
+
+<Callout kind="advanced" title="Symbol versioning">
+  GNU systems can also attach a version to each exported symbol, with
+  a linker version script, so that one library file can provide an old
+  and a new form of the same function. The C library uses this to keep
+  very old programs running. It is powerful and rarely needed by
+  application libraries; this page does not use it.
+</Callout>
+
+## Testing compatibility
+
+The example's tests check the promises, not only the behaviour:
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="tests/test_progress_bar.cpp" region="abi-checks" />
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="tests/test_progress_bar.cpp" region="behaviour-tests" />
+
+<CodeFromExample example="advanced/abi/pimpl-widget" file="tests/test_progress_bar.cpp" region="value-tests" />
+
+- **The `static_assert`s** fail the build if someone adds a field to
+  `ProgressBar` itself instead of `Impl`, or makes a move throw. They
+  are guards on the header, not a proof of compatibility.
+- **`header_and_library_versions_match`** catches a build that
+  compiles the header of one release against the library of another.
+- **The behaviour and value tests** check rendering, rounding, the
+  limits, the label, deep copies, and moved-from objects.
+- **The four client runs** are the compatibility tests: the old
+  program with both releases, the new one with 1.1, and the new one
+  with 1.0, which must fail clearly. They are the only tests that run
+  a program built against a different release than the one it loads.
+- **What is not tested here:** a full comparison of two library
+  builds. Tools such as libabigail's `abidiff` read the debugging
+  information of two builds and report changed types and removed
+  symbols; they were not run for this page.
+
+All of them run with GCC and Clang and under AddressSanitizer,
+UndefinedBehaviorSanitizer, and ThreadSanitizer.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-abi-progress-bar-outline"
+  caption="ProgressBar in widgets 1.1: one pointer in the header, every function in the library"
+  code={`class widgets::ProgressBar // exported with WIDGETS_API; sizeof is one pointer
++ explicit ProgressBar(int total); // throws std::invalid_argument if total <= 0
++ ~ProgressBar(); // defined in the library, where Impl is complete
++ ProgressBar(const ProgressBar& other); // deep copy
++ ProgressBar& operator=(const ProgressBar& other); // strong guarantee
++ ProgressBar(ProgressBar&& other) noexcept; // leaves other with no Impl
++ ProgressBar& operator=(ProgressBar&& other) noexcept;
++ void advance(int steps); // stops at total
++ int done() const;
++ int total() const;
++ std::string render(int width) const;
++ void set_label(std::string label); // added in 1.1
+- std::unique_ptr<Impl> impl_; // Impl is defined only in the library
+class widgets::Version // returned by library_version()
++ int major;
++ int minor;`}
+/>
+
+## When to care about the ABI
+
+| You are writing                                                     | ABI stability                                         | Why                                                                     |
+| ------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------- |
+| A shared library that programs you do not rebuild depend on         | Needed: PImpl, hidden symbols, a SONAME, versions     | Old programs run against new releases                                   |
+| A plugin interface loaded at run time                               | Needed, often as a C interface                        | Plugins are built separately, sometimes by other compilers              |
+| A library linked statically, or built with the program from source  | Not needed; source compatibility still matters        | Everything is compiled together; PImpl may still help build times      |
+| A header-only or template library                                   | Not possible in the same way                          | All code is compiled into each program; every change needs a rebuild    |
+| Small value types, such as a `Point` or `Money`                     | Usually not worth PImpl                               | An allocation per value costs more than the stability is worth; freeze the layout instead |
+
+ABI stability is a promise with a price: the library gives up inline
+functions, public fields, and freedom to change signatures, and pays
+an allocation per object. Make the promise only for an interface that
+other people build against, and say in the documentation what it
+covers. Inside one program that is always rebuilt as a whole, ordinary
+classes are simpler and faster.
+
+## Common mistakes
+
+- **Inline accessors in a PImpl class.** One inline `done()` in the
+  header puts `Impl`'s layout back into every program.
+- **A destructor that is not declared in the header.** The compiler
+  then generates it inline in each program, where `Impl` is incomplete,
+  and `std::unique_ptr<Impl>` refuses to compile. Declaring it in the
+  header and defining it in the library, even as `= default`, fixes the
+  error and keeps the destruction code in the library.
+- **Default visibility.** Every helper becomes a symbol someone can
+  call, and so part of the ABI.
+- **Adding a parameter with a default** to an exported function,
+  thinking it is harmless. It changes the mangled name.
+- **Changing the order or values of an `enum`** that crosses the
+  boundary.
+- **Adding a virtual function to an interface that users implement.**
+  Their compiled classes have the old virtual table. Add a new
+  interface instead, as [Plugin
+  architecture](/architecture/plugins/#versioning-the-interface) does
+  for an optional capability.
+- **Keeping the SONAME across a break.** The SONAME is the only thing
+  the system checks; if it does not change, old programs load the
+  incompatible library.
+- **Trusting a version check to catch everything.** It catches only
+  what the program thinks to compare. The tests that run old programs
+  against new libraries are what show a release is compatible.
+
+## When the requirements change
+
+- **"Remove `done()`; nobody should use it."** That breaks both source
+  and binary compatibility: deprecate it in a 1.x release, remove it
+  in 2.0, and change the SONAME to `libwidgets.so.2`.
+- **"Let users customise how the bar is drawn."** A virtual function in
+  `ProgressBar` would put a virtual table in its ABI. Prefer a
+  separate, small interface for the new hook, or a function object
+  passed in, so that `ProgressBar`'s layout and functions stay as
+  they are.
+- **"Ship it for Windows too."** Define `WIDGETS_API` as
+  `__declspec(dllexport)` when building the library and
+  `__declspec(dllimport)` when using it, switched on a macro that only
+  the library's own build defines (CMake defines `<target>_EXPORTS` while it builds a shared
+  library). Windows has no SONAME; the DLL's file name
+  often carries the major version instead. The MSVC ABI also differs
+  from the Itanium ABI, and an exported class with a `std::unique_ptr`
+  member draws warning C4251, which PImpl libraries usually silence
+  with care. None of this was tested here.
+- **"Make it header-only."** Then there is no binary interface to keep:
+  every program compiles its own copy, and every change needs every
+  program rebuilt. PImpl would only add cost.
+- **"Programs built with other compilers must use it."** A C++ class
+  interface is not enough; offer a C interface with opaque handles,
+  as plugin interfaces often do.
+
+## Exercise
+
+<Exercise title="Safe or breaking?" level={2}>
+
+`libwidgets.so.1` is at version 1.1, as on this page. For each
+proposed change, say whether programs built against 1.1, **not
+rebuilt**, still run correctly with the new library; whether code
+written for 1.1 still **compiles**; and what version number the
+release needs.
+
+1. Add a field `int width_hint` to `ProgressBar::Impl`.
+2. Add `void reset();` to `ProgressBar`, defined in the library.
+3. Change `void advance(int steps)` to `void advance(long steps)`.
+4. Make `int done() const` inline in the header:
+   `int done() const { return impl_->done; }`.
+5. Change `std::string render(int width) const` to return
+   `std::string_view`, pointing into a buffer inside `Impl`.
+6. Change `render`'s output from `50%` to `50 %` for every bar.
+7. Mark `total()` with `[[deprecated("use limit")]]` and add
+   `int limit() const`.
+
+<Fragment slot="answer">
+
+1. **Safe for both**, version 1.2 or 1.1.1. No program can see `Impl`.
+2. **Safe for both**, version 1.2: a new symbol that old programs do
+   not ask for.
+3. **Breaks old programs**: `advance(int)` is a different mangled name
+   from `advance(long)`, so old programs fail with an undefined
+   symbol. Code still
+   compiles, since an `int` converts to `long`. A major version, 2.0,
+   with a new SONAME, or keep `advance(int)` and add the `long`
+   overload in 1.2; then check that no call becomes ambiguous.
+4. **Does not compile as written**, because `Impl` is incomplete in
+   the header (GCC: "invalid use of incomplete type"; Clang: "member
+   access into incomplete type"). Making it compile means defining
+   `Impl` in the header, which puts its layout back into every
+   program. Worse, the library then stops exporting `done()`: in a
+   scratch build, the old 1.0 client failed at load with "undefined
+   symbol: _ZNK7widgets11ProgressBar4doneEv". Both kinds of
+   compatibility break, so this needs 2.0; better, do not do it.
+5. **Breaks both.** The mangled name of an ordinary function does not
+   include its return type, so most return-type changes, such as `int`
+   to `long`, are silent. This one happens to be loud: the
+   `[abi:cxx11]` tag that `std::string` adds disappears, so `render`'s
+   mangled name changes and old programs fail with an undefined
+   symbol. (In a scratch
+   file, GCC 11.4 mangled the two forms as `...6renderB5cxx11Ei` and
+   `...6renderEi`.) Code such as `std::string text = bar.render(10);`
+   no longer compiles, because the conversion from `std::string_view`
+   to `std::string` is explicit, and code that keeps the view past the
+   next call has a lifetime bug. Version 2.0, new SONAME.
+6. **Binary compatible, but not behaviourally compatible.** Old
+   programs run, but any that parse the text break. Call it a change
+   in the release notes and decide with the users; many libraries
+   treat it as a major change.
+7. **Safe for old programs**, version 1.2. Code still compiles, with a
+   warning, unless it is built with `-Werror`, where the warning is an
+   error. Keep `total()` until 2.0.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A shared library has two interfaces: the **source** interface in its
+  headers, and the **binary** interface that compiled programs copied
+  from them: sizes, offsets, inline code, virtual-table order,
+  constants, and mangled names.
+- Binary breaks usually show up only when an old program runs, and
+  some are **silent**: a changed field layout or return type gives
+  wrong results or memory corruption, not an error.
+- **PImpl** moves a class's fields into the library; with no inline
+  functions in the header, the library can change them freely.
+- **Hidden visibility** keeps everything else out of the ABI. The
+  **SONAME** carries the compatibility promise: same SONAME,
+  compatible; a break needs a new one.
+- Grow by **adding** functions, not by changing them; mark what will go
+  with `[[deprecated]]`, and remove it only in a new major version.
+- **Test** compatibility by running programs built against the old
+  release with the new library.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,2 @@
+lld_add_example(modeling_identity SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+lld_add_test(modeling_identity_tests SOURCES test_identity.cpp)

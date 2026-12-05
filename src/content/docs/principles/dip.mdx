@@ -1,0 +1,685 @@
+---
+title: The Dependency Inversion Principle
+description: Why business rules should own the interfaces they need, and why storage, networks, and devices should depend on those rules rather than the other way round. Shown with an order service and a key-value database in C++, where each module is its own library so the build enforces the direction. Covers the difference between dependency inversion and dependency injection, and where an interface should live.
+pageId: PRN-12
+section: principles
+difficulty: intermediate
+prerequisites: [PRN-07]
+concepts:
+  [
+    dependency inversion principle,
+    high-level policy,
+    low-level detail,
+    interface ownership,
+    adapter,
+    module boundary,
+    dependency inversion versus dependency injection,
+  ]
+related: [PRN-07, PRN-11, PRN-04, ARC-04, ARC-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The dependency inversion principle is widely taught; its two parts are paraphrased here, not quoted. The order-repository example is original (examples/principles/dip/order-repository); the key-value database is simulated in memory. The flawed version is compiled, run, and compared with the new design by a test. The claim that the orders module cannot include the database client's header was checked by hand with g++, not by a build test. The kv::Table outline and the exercise answer are design outlines, not compiled code.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the **Dependency Inversion Principle** (DIP) says, and what is
+  being "inverted".
+- How to sort code into **high-level policy** (the rules the business
+  cares about) and **low-level detail** (databases, files, networks,
+  devices).
+- Why the interface between them must be **owned by the policy** and
+  written in its terms, and where that interface should live.
+- How C++ modules (here, separate libraries) make the dependency
+  direction something the build checks, not just a drawing.
+- The difference between **dependency inversion** and **dependency
+  injection**, and why you can have either without the other.
+
+<Callout kind="prerequisite">
+
+This page builds on [dependency direction and dependency
+injection](/principles/dependency-injection/), which showed how a class
+gets its collaborators through its constructor. Here the question is one
+level up: which **module** owns the interface, and which way the
+dependencies between modules point. It also uses the idea of a role
+interface from [the interface segregation principle](/principles/isp/).
+
+</Callout>
+
+## The problem
+
+A small online shop has an order service with three rules:
+
+1. **FR-1** An order has a customer and at least one line; each line has
+   a SKU (stock-keeping unit, the product code), a quantity of at least
+   1, and a price of at least 1 cent.
+2. **FR-2** An order can be shipped unless it was cancelled.
+3. **FR-3** An order can be cancelled unless it has shipped.
+
+The first version was written against the company's key-value database
+client: a library that stores strings under string keys. It works. Then
+three requests arrive in the same month:
+
+- The company is moving to a different database next year.
+- Testing the rules needs a running database server, so the tests are
+  slow and nobody runs them.
+- A warehouse tool wants to reuse the order rules, but not the database
+  client, which it is not allowed to link.
+
+None of these requests changes a rule. Each one, with the first version,
+means editing the rules.
+
+<Callout kind="warning" title="About the database in this example">
+
+The example's `kv::Store` keeps its rows in a `std::map` so that the code
+runs anywhere. Read it as a stand-in for a real client library that
+talks to a database server over the network. The design problem is the
+same; only the "slow and needs a server" part is simulated.
+
+</Callout>
+
+## The principle
+
+The <GlossaryTerm id="dependency-inversion">Dependency Inversion
+Principle</GlossaryTerm> has two parts. In our words:
+
+1. **The code that holds the policy should not depend on the code that
+   holds the details. Both should depend on an abstraction between
+   them.**
+2. **That abstraction should be shaped by the policy, not by the details.
+   The details are written to fit it.**
+
+It is the "D" in <GlossaryTerm id="solid">SOLID</GlossaryTerm>.
+
+**High-level** does not mean "important" or "near `main`". It means
+**closer to the purpose of the program**: the rules that would stay the
+same if you changed the database, the user interface, or the hardware.
+**Low-level** means the mechanism: how bytes reach a disk or a socket.
+
+What is **inverted** is the direction of one arrow. In the first version
+the rules depend on the database client, because that is the order in
+which you think about calling things ("the service calls the store").
+After inversion, the rules declare the interface they need, and the
+adapter, the code that knows the database, depends on the rules'
+interface. Control still flows from
+the rules to the database at run time; only the **source-code
+dependency** turns round.
+
+## Step 1: sort what the code knows into policy and detail
+
+Go through the first version and list each thing it knows. Then ask of
+each one: "would this change if we changed the database?"
+
+| The code knows that...                                        | Changes with the database? | Kind   |
+| ------------------------------------------------------------- | :------------------------: | ------ |
+| an order needs a customer and at least one line              |             no             | policy |
+| a shipped order cannot be cancelled                           |             no             | policy |
+| each new order gets an id no other order has                  |             no             | policy |
+| the last used id is stored under the key `counter/order`      |          **yes**           | detail |
+| an order is stored under `order/<id>`                         |          **yes**           | detail |
+| a row's first line is the customer and its second the status  |          **yes**           | detail |
+| `kv::Store` has `put` and `get`                               |          **yes**           | detail |
+
+The policy rows say what the rules need from storage, in their own words:
+"give me a fresh id", "save this order", "find the order with this id".
+That list is the interface. The detail rows are how one database does
+it, and belong in one place that is not the rules.
+
+## Bad, good, great: where does the interface live?
+
+<Callout kind="bad-solution" title="The rules call the database client directly">
+
+<CodeFromExample example="principles/dip/order-repository" file="before/before.hpp" region="before" title="before/before.hpp" />
+
+<CodeFromExample example="principles/dip/order-repository" file="before/before.cpp" region="before-impl" title="before/before.cpp" />
+
+The store **is** injected through the constructor, so this is dependency
+injection, and it is still the wrong direction:
+
+- the rule "a shipped order cannot be cancelled" is checked by comparing
+  text in the second line of a database row. Nothing stops a customer
+  name from containing a newline, so `place("A\nshipped", ...)` stores a
+  row whose second line is `shipped`, and cancelling that order is
+  refused. (The first version is deliberately naive: a row with no
+  newline at all would be overwritten whole.)
+- the key names and the row format are mixed into the rules, and so is
+  the check of each line (it happens inside the loop that writes the
+  row);
+- the first version's code includes `kv_store.hpp` and links the
+  database client,
+  so the warehouse tool cannot reuse the rules without it, and a test of
+  the rules needs a database;
+- moving to another database means rewriting `OrderService`.
+
+</Callout>
+
+<Callout kind="good-solution" title="Better: an interface, but the database's interface">
+
+Ask the database library's team for an abstract class, so the rules can
+be tested with a fake:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="dip-kv-table-outline"
+  caption="An interface that lives in the database module and speaks its language"
+  code={`interface kv::Table // in kv_store.hpp, owned by the database module
++ virtual void put(std::string key, std::string value) = 0;
++ virtual std::optional<std::string> get(std::string_view key) const = 0;
+class OrderService final // in orders; depends on kv::Table
+- kv::Table& table_; // not owned
++ int place(std::string customer, std::vector<OrderLine> lines);
++ void cancel(int id); // still edits the status line of a row`}
+/>
+
+Now a test can pass a fake `kv::Table`, which is real progress. But:
+
+- the interface is in the **database** module, so the orders module
+  still includes and links it;
+- it speaks in keys and strings, so the rules still build keys and
+  parse rows (a <GlossaryTerm id="leaky-abstraction">leaky
+  abstraction</GlossaryTerm>);
+- a different database has a different shape (tables and columns, or
+  documents), so "moving to another database" still means rewriting the
+  rules.
+
+This is an abstraction, but it is not **inverted**: it is owned by the
+detail and shaped by it.
+
+</Callout>
+
+<Callout kind="great-solution" title="The rules own an interface written in their own terms">
+
+The orders module declares `OrderRepository` with exactly the three
+operations from Step 1: `next_id`, `save`, `find`. It speaks in `Order`
+and ids. A separate **adapter** module, `kv_orders`, implements it with
+`kv::Store` and holds every detail row from the table. The adapter is the
+only code that knows both sides.
+
+The orders module now depends on nothing. The database client depends on
+nothing. The adapter depends on both, and `main` wires them together.
+
+</Callout>
+
+<Diagram
+  id="dip-modules-before-after"
+  kind="before-after"
+  caption="Before, the orders module depends on the database client; after, the orders module owns OrderRepository, and the adapter depends on both the orders module and the database client"
+  code={`flowchart TB
+  subgraph Before
+    BO["before<br/>OrderService<br/>rules + keys + row format"] -.->|depends on| BK["kv_store<br/>kv::Store"]
+  end
+  subgraph After
+    subgraph orders
+      AS["OrderService<br/>rules"] -.->|uses| AR["OrderRepository<br/>interface"]
+    end
+    AA["kv_orders<br/>KvOrderRepository<br/>keys + row format"] ==>|implements| AR
+    AA -.->|depends on| AK["kv_store<br/>kv::Store"]
+    AM["main<br/>wires the modules"] -.->|depends on| AA
+    AM -.->|depends on| AS
+    AM -.->|depends on| AK
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: the before module, holding an
+OrderService with rules, keys, and row format together, has a dashed
+"depends on" arrow to the kv_store module and its kv::Store. After: an
+orders module contains OrderService, the rules, with a dashed "uses"
+arrow to OrderRepository, an interface in the same module. The kv_orders
+module, holding KvOrderRepository with the keys and row format, has a
+thick "implements" arrow to OrderRepository and a dashed "depends on"
+arrow to the kv_store module. main, which wires the modules, has dashed
+"depends on" arrows to kv_orders, to OrderService, and to kv_store. No
+arrow leaves
+the orders module. A flow arrow from the Before group to the After group
+shows the redesign.
+</Diagram>
+
+Look at the arrows that cross the border of the orders module in the
+"after" half. They all point **in**. That is the whole principle in one
+picture.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="dip-order-repository-outline"
+  caption="After: the orders module's interface and service, and the adapter in its own module"
+  code={`struct Order // orders module
+- int id;
+- std::string customer;
+- std::vector<OrderLine> lines;
+- OrderStatus status;
+interface OrderRepository // orders module; owned by the rules
++ virtual int next_id() = 0;
++ virtual void save(const Order& order) = 0; // replaces an order with the same id
++ virtual std::optional<Order> find(int id) const = 0;
+class OrderService final // orders module
+- OrderRepository& repository_; // not owned; must outlive the service
++ explicit OrderService(OrderRepository& repository);
++ int place(std::string customer, std::vector<OrderLine> lines); // throws std::invalid_argument
++ void cancel(int id); // throws std::logic_error if shipped
++ void ship(int id); // throws std::logic_error if cancelled
++ Order get(int id) const; // throws std::out_of_range
+class KvOrderRepository final // kv_orders module; implements OrderRepository
+- kv::Store& store_; // not owned; must outlive the repository
++ explicit KvOrderRepository(kv::Store& store);
++ int next_id() override; // keeps the last id under counter/order
++ void save(const Order& order) override; // throws std::invalid_argument for unstorable text
++ std::optional<Order> find(int id) const override; // throws std::runtime_error for a corrupt row`}
+/>
+
+The outline leaves out `OrderLine` (a SKU, a quantity, and a unit price
+in cents), the `OrderStatus` enumeration (placed, shipped, cancelled), the
+free functions `total_cents` and `status_name`, the virtual destructor, and the protected copy operations that
+every interface on this site has.
+
+## The new design
+
+### The orders module: rules and the interface they own
+
+<CodeFromExample example="principles/dip/order-repository" file="orders/order.hpp" region="order" title="orders/order.hpp" />
+
+<CodeFromExample example="principles/dip/order-repository" file="orders/order_repository.hpp" region="repository" title="orders/order_repository.hpp" />
+
+The comment above `OrderRepository` is the important design decision.
+It is **owned by the orders module and written in its terms**. Nothing in
+it mentions keys, rows, strings, or a database. If a function you are
+about to add to it needs a word from the database's vocabulary, stop: the
+detail is leaking in.
+
+`find` returns `std::optional<Order>`: "no such order" is an ordinary
+answer, not an error, and the caller decides what it means. The service
+turns it into `std::out_of_range`, because for the service an unknown id
+is a caller's mistake.
+
+<CodeFromExample example="principles/dip/order-repository" file="orders/order_service.hpp" region="service" title="orders/order_service.hpp" />
+
+<CodeFromExample example="principles/dip/order-repository" file="orders/order_service.cpp" region="service-impl" title="orders/order_service.cpp" />
+
+Compare `cancel` with the first version. The rule now reads as the
+requirement does: get the order, refuse if it has shipped, change the
+status, save. The checks in `place` run **before** `next_id`, so an
+order the rules refuse does not use up an id (the second test checks
+this). An order the **adapter** refuses, such as a customer name with a
+newline, is refused in `save`, after `next_id`, so its id is wasted; see
+the limits below.
+
+### The adapter module: the only code that knows both sides
+
+<CodeFromExample example="principles/dip/order-repository" file="kv_orders/kv_order_repository.hpp" region="adapter" title="kv_orders/kv_order_repository.hpp" />
+
+<CodeFromExample example="principles/dip/order-repository" file="kv_orders/kv_order_repository.cpp" region="adapter-impl" title="kv_orders/kv_order_repository.cpp" />
+
+<Walkthrough title="KvOrderRepository: save and find">
+
+`save` and `find` are mirror images: one writes an `Order` as text, the
+other reads the text back into an `Order`.
+
+**`save`**, for order 1 in the example run (Kim, shipped, two lines):
+
+1. Refuse a customer name with a newline in it: it would break the
+   "one field per line" layout.
+2. Write the customer and the status name, each followed by `\n`.
+3. For each order line, refuse a SKU that is empty or contains
+   whitespace, then write `sku quantity unit_price_cents` and `\n`.
+4. Store the text under the key `order/1`.
+
+The row stored for order 1 is the text below. (The program's output
+prints it on one line, with ` / ` in place of each newline.)
+
+```text
+Kim
+shipped
+pen-blue 3 120
+notebook-a5 1 450
+```
+
+**`find(1)`** reads it back:
+
+| Step | Reads | Result |
+| --- | --- | --- |
+| `store_.get("order/1")` | the whole row | found, so carry on (not found would return `std::nullopt`) |
+| first `std::getline` | `Kim` | `order.customer` = `"Kim"` |
+| second `std::getline` | `shipped` | `parse_status` gives `OrderStatus::shipped` |
+| loop, first pass | `pen-blue 3 120` | an `OrderLine` with SKU `pen-blue`, quantity 3, price 120 |
+| loop, second pass | `notebook-a5 1 450` | an `OrderLine` with SKU `notebook-a5`, quantity 1, price 450 |
+| loop, third `std::getline` | nothing left | the loop ends; the order is returned |
+
+There are two different kinds of "no". A missing row is an ordinary
+answer: `find` returns an empty optional, and the service decides that an
+unknown id is an error. A row that is there but does not fit the format
+(fewer than two lines, a status word that is not a status, or a line that
+does not start with a word and two numbers) is damage, so `find` throws
+`std::runtime_error`. None of this, keys, text, or the two kinds of "no",
+is visible to `OrderService`.
+
+</Walkthrough>
+
+Every "detail" row of Step 1 is here, and only here: the keys, the row
+format, and the calls to `kv::Store`. The adapter also enforces what the
+format cannot hold (a newline in a customer name, an empty SKU or one
+with whitespace)
+and refuses a row it cannot read. Those are **storage** rules, so they
+are not in `OrderService`.
+
+The name "adapter" is used because the class adapts one interface (the
+database client's) to another (the one the rules asked for). The
+[Adapter pattern](/patterns/adapter/) page covers the idea in general.
+
+### The modules are libraries, so the build checks the direction
+
+<CodeFromExample example="principles/dip/order-repository" file="CMakeLists.txt" lang="cmake" />
+
+Each folder is its own static library with its own include directory.
+The orders library links nothing, so a file in `orders/` that writes
+`#include "kv_store.hpp"` fails to compile: the header is not on its
+include path. (We checked this by hand with g++; no build test enforces
+it. A relative path such as `#include "../kv_store/kv_store.hpp"` would
+get round it, so code review or a tool still has to catch that.) The
+dependency diagram above is therefore not only a drawing; it is
+what the build allows.
+
+The two test executables show the payoff. `principles_dip_orders_tests`
+links **only** the orders library: the rules are tested with no database
+client and no adapter in the program at all.
+
+### main: the composition root
+
+<CodeFromExample example="principles/dip/order-repository" file="main.cpp" region="wiring" />
+
+`main` is the only code that knows every module; it is the
+<GlossaryTerm id="composition-root">composition root</GlossaryTerm>. It
+creates the objects in dependency order, so they are destroyed in reverse:
+the service first, then the adapter, then the store. Each one refers to
+the next without owning it, and each outlives the objects that refer to
+it.
+
+### Why each choice
+
+| Choice                                                    | Why                                                                                          | What it costs                                                                                   |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `OrderRepository` lives in the orders module              | The rules own what they need; they compile and link alone                                    | The orders team decides the interface; the storage side must adapt                              |
+| It speaks in `Order` and ids                              | Any database can implement it; the rules never parse a row                                   | Each adapter converts between orders and its own format                                         |
+| Three operations, from Step 1                             | Only what the rules use (see [ISP](/principles/isp/))                                        | A new query (say, orders by customer) means adding a function and implementing it in each adapter |
+| `find` returns `std::optional`                            | "Not found" is a normal result; the service decides it is an error                           | Callers must check                                                                              |
+| An adapter in its own module                              | The only code that depends on both sides; it can be replaced without touching the rules     | One more library and one more class                                                             |
+| Non-owning references, objects owned by `main`            | Lifetimes are plain: created in order, destroyed in reverse                                  | The service and adapter cannot be assigned (they hold references), and must not outlive what they refer to |
+| One library per module                                    | The build rejects an ordinary include in the wrong direction                               | More CMake; a small program may not need it                                                     |
+
+## Dependency inversion is not dependency injection
+
+The two names sound alike and are often confused. They answer different
+questions:
+
+|                        | <GlossaryTerm id="dependency-inversion">Dependency inversion</GlossaryTerm> | <GlossaryTerm id="dependency-injection">Dependency injection</GlossaryTerm> |
+| ---------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Question it answers    | Which module owns the interface, and which way do source dependencies point? | How does an object get the collaborators it uses?                           |
+| When it is decided     | When you design modules and write `#include` and link lines                  | When the program runs (or when `main` is written)                           |
+| What you see in C++    | Where the interface's header is, and the `target_link_libraries` lines       | A constructor parameter such as `OrderRepository&`                          |
+
+You can have either one without the other:
+
+- **Injection without inversion.** The first version: `kv::Store&` is
+  injected through the constructor, but it is the concrete database
+  client, owned by the database module.
+- **Inversion without injection.** The orders module owns
+  `OrderRepository`, but the program picks the implementation at **link
+  time**: the orders library declares a function
+  `OrderRepository& order_repository();`, and whichever adapter library
+  is linked into the program defines it. The direction is right, but the
+  service cannot be given a fake in a test without building a separate
+  test program, and the program can have only one implementation.
+- **Both.** The new design: the rules own the interface, and `main`
+  injects the adapter.
+
+Usually you want both. Inversion makes the right interface exist in the
+right place; injection gets an implementation to the object that needs
+it.
+
+## Where should an interface live?
+
+This is the practical question DIP answers. The rule of thumb: **put the
+interface next to the code that uses it, not the code that implements
+it.**
+
+| Situation                                                              | Where the interface goes                                                                           |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| One high-level module needs a detail (orders needs storage)            | In that module (`orders/order_repository.hpp`)                                                     |
+| Several high-level modules need **different** things from one detail   | One role interface in each module (see [ISP](/principles/isp/)); one adapter can implement several |
+| Several modules need **the same** thing (a logger, a clock)            | A small, separate module with only the interface, which they all depend on                         |
+| A standard abstraction already says it (`std::ostream&`, a callback)   | Use it; do not wrap a standard interface in your own for its own sake                              |
+| You are writing a library for others to plug into                     | In the library: it is the high-level side, and its users write the adapters                        |
+
+## Check
+
+<ExampleOutput example="principles/dip/order-repository" />
+
+The old and new versions give the same results for the same morning: two
+orders, one shipped and then refused a cancel, one cancelled. The stored
+rows show what the adapter wrote; the orders module never sees these
+strings.
+
+The rules' tests use a fake repository that speaks the orders module's
+language:
+
+<CodeFromExample example="principles/dip/order-repository" file="test_order_service.cpp" region="fake" />
+
+<CodeFromExample example="principles/dip/order-repository" file="test_order_service.cpp" region="tests" />
+
+The <GlossaryTerm id="test-double">test double</GlossaryTerm> is
+a `std::map`, an id counter, and the three overrides. It also counts
+saves, so the second test can check that a refused order writes
+nothing.
+
+The adapter has its own tests against the database client, including
+one that runs the old and new designs side by side and checks that they
+store exactly the same rows:
+
+<CodeFromExample example="principles/dip/order-repository" file="test_kv_order_repository.cpp" region="adapter-tests" />
+
+`ids_continue_after_a_restart` creates a second adapter on the same store,
+as a program that restarts against the same database would. The id
+counter lives in the database, not in the adapter object, so ids do not
+repeat.
+
+### Limits of the example
+
+- The database is a `std::map`. A real client can fail (a timeout, a
+  lost connection); the adapter would turn those failures into an error
+  the rules understand, and the interface's comments would say what
+  `save` throws.
+- `next_id` and `save` are separate calls, so a crash between them wastes
+  an id, and two programs sharing a database could race on the counter.
+  An order that the adapter refuses in `save` also wastes the id that
+  `next_id` gave it.
+  A real database would generate ids itself or offer a transaction; the
+  Repository and Unit of Work page covers this.
+- Cancelling reads the order, changes it, and saves it. Two people
+  cancelling and shipping at the same moment could overwrite each
+  other's change. The example has one user at a time.
+- `main` uses a function template, `run_morning`, to run the same steps
+  on both versions. That is a convenience for the comparison, not part
+  of the design.
+
+## C++ notes
+
+- **Headers are the dependency.** In C++, "module A depends on module B"
+  shows up as A's files including B's headers and A's library linking
+  B's. Reading the `#include` lines of a high-level file is the quickest
+  DIP check there is.
+- **Do not let detail types into the interface.** An interface that
+  returns a database result set, or takes a `kv::Store&`, makes every
+  user include the detail's header. Return your own types (`Order`,
+  `std::optional<Order>`).
+- **Templates can invert dependencies too.** A template
+  `OrderService<Repository>` with a concept for the three operations
+  gives the same direction with no virtual calls. The cost is that the
+  rules move into a header and every user recompiles when they change.
+  For storage, whose calls are far slower than a virtual call, the
+  virtual interface is the simpler choice.
+
+## When not to invert
+
+- **A small program or script.** A 200-line tool that reads one file and
+  prints a summary does not need a repository interface and an adapter
+  module. Write it directly; extract an interface when a second
+  implementation or a test needs it.
+- **Stable, standard dependencies.** Depending on `std::string`,
+  `std::vector`, or `std::map` is not a DIP problem. They will not
+  change under you. Invert dependencies on things that are **volatile**
+  (likely to change) or **slow and external** (databases, networks,
+  devices, time).
+- **Inside a module.** Classes in the same module that change together
+  can depend on each other directly. DIP matters most at the borders
+  between modules.
+
+## Trade-offs
+
+| You gain                                                                          | You pay                                                                                 |
+| --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Rules that compile, link, and test with nothing else                              | An interface, an adapter, and a module boundary to maintain                             |
+| Changing the database means writing a new adapter, not editing the rules          | The adapter converts between the rules' types and the database's, which is extra code   |
+| The direction is visible in includes and link lines, and the build can check it   | Someone has to design the interface well; a poor one is copied into every adapter       |
+| Other programs (the warehouse tool) can reuse the rules                           | A reader must look in two places to see how an order is stored                          |
+
+## Common mistakes
+
+- **Putting the interface in the detail's module.** The "better" design
+  above. It is testable, but it is not inverted.
+- **An interface that mirrors the database.** `put(key, value)`,
+  `execute(sql)`, or functions that return rows make the rules speak the
+  database's language. Write the interface from the rules' side.
+- **Business rules in the adapter.** "Do not save a cancelled order that
+  has shipped" in `KvOrderRepository::save` would be lost when the
+  adapter is replaced. Adapters translate; rules stay in the rules.
+- **An interface for every class.** DIP is for borders where the detail
+  is volatile or external. An interface in front of a value type or a
+  helper in the same module only adds a layer.
+- **Calling it "inversion" because there is a constructor parameter.**
+  That is injection; check where the interface lives.
+
+## When a requirement changes
+
+**The company moves to a relational database.** Write a new adapter
+module, `sql_orders`, with a `SqlOrderRepository` that implements
+`OrderRepository`, and change the three lines in `main`. `OrderService`
+and its tests do not change. Write the same behaviour tests for both
+adapters (a round trip, an unknown id, ids that continue after a
+restart), so you can see they behave the same. (The side-by-side test in
+this example compares the old and new designs, not two adapters.)
+
+**The shop needs a page listing a customer's orders.** The rules now need
+a new operation, so the interface grows in the rules' terms:
+`virtual std::vector<Order> find_by_customer(std::string_view customer)
+const = 0;`. Each adapter implements it in its own way (the key-value
+adapter might keep an index under `customer/<name>`).
+
+**Reads are slow, and the shop wants a cache.** Write a
+`CachingOrderRepository` that implements `OrderRepository`, holds another
+`OrderRepository&`, and keeps recent orders in memory. Neither the rules
+nor the key-value adapter change; `main` puts the cache between them.
+This is the Decorator pattern, covered later.
+
+## Exercise
+
+<Exercise title="Decide where an interface should live" level={2}>
+
+A program sends a weekly sales report. It has three modules:
+
+- **reports**: builds a `Report` (a title and rows of figures) from the
+  week's sales. This is the policy.
+- **smtp**: a third-party client for sending email: `smtp::Client` with
+  `connect(host, port)`, `send(from, to, mime_message)`, and `quit()`.
+- **app**: `main`.
+
+Today `reports::Weekly::send()` builds the report, formats it as a MIME
+email, and calls `smtp::Client` directly.
+
+The team now wants to test the report without an email server, and may
+later post reports to a chat channel instead of email.
+
+1. Which module should own the interface the report sender uses?
+2. Sketch the interface. What must it **not** mention?
+3. Where does the class that uses `smtp::Client` go, and what does it
+   depend on?
+4. A second module, **alerts**, also needs to send messages to people.
+   Where does its interface go?
+
+<Fragment slot="answer">
+
+**1.** The **reports** module. It is the high-level side, and the
+interface describes what the report needs ("deliver this report"), not
+what the email library offers.
+
+**2.** For example:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="dip-exercise-answer"
+  caption="One possible answer: the reports module owns a delivery interface in its own terms"
+  code={`interface ReportDelivery // in reports; owned by the report rules
++ virtual void deliver(const Report& report) = 0; // throws if delivery fails
+class EmailReportDelivery final // in a new module, reports_email; implements ReportDelivery
+- smtp::Client& client_; // not owned
+- std::string recipients_;
++ void deliver(const Report& report) override; // formats MIME and sends`}
+/>
+
+It must not mention hosts, ports, MIME, or `smtp::` types. Who receives
+the report is chosen when the adapter is built (in `main`), so it is not
+a parameter either, unless the rules decide who receives it.
+
+**3.** In a new adapter module (here `reports_email`) that depends on
+both **reports** and **smtp**. Formatting the MIME message is an email
+detail, so it moves there too. A chat adapter would be another module,
+`reports_chat`. The test uses a fake `ReportDelivery` that stores the
+report it was given.
+
+`reports::Weekly` changes too: it takes a `ReportDelivery&` in its
+constructor instead of using `smtp::Client`. Connecting to and leaving
+the mail server (`connect` and `quit`) is the adapter's business, or
+`main`'s if it owns the client; the report rules never see it.
+
+**4.** It depends on what alerts needs. If it needs something different
+(say, "notify the on-call person with a short message"), it gets its own
+role interface in the **alerts** module, and one adapter class can
+implement both interfaces. If both modules really need the same thing,
+put that one interface in a small shared module that both depend on. Do
+not put it in **reports** just because it was there first: then alerts
+would depend on reports for no reason.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- DIP: high-level policy and low-level detail both depend on an
+  abstraction, and the abstraction is **owned by the policy** and written
+  in its terms.
+- What is inverted is the source-code dependency. Control still flows
+  from the rules to the database.
+- Sort what the code knows into policy and detail; the policy's needs
+  become the interface, and the detail moves into an adapter.
+- In C++, dependency is visible in `#include` and link lines. Separate
+  libraries let the build reject a dependency in the wrong direction.
+- Inversion decides where interfaces live; injection gets
+  implementations to objects. You usually want both, and having one does
+  not give you the other.
+- Put an interface next to the code that uses it. Invert at module
+  borders with volatile or external details, not everywhere.
+
+## Related pages
+
+<RelatedPages />

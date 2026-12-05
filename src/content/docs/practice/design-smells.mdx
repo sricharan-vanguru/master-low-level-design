@@ -1,0 +1,634 @@
+---
+title: Identify the design smell
+description: Eight short, compiled C++ snippets from different small programs, each with one main design smell to find. For each, name the smell, say what change it makes painful, and propose a refactoring, then compare with a hidden answer that shows the reworked, tested code and says when the smell is acceptable.
+pageId: PRC-06
+section: practice
+difficulty: intermediate
+prerequisites: [TST-07]
+sidebar:
+  label: Identify the design smell
+concepts:
+  [
+    design smell,
+    refactoring,
+    feature envy,
+    flag argument,
+    god class,
+    message chain,
+    primitive obsession,
+    shotgun surgery,
+    speculative generality,
+    temporal coupling,
+  ]
+related: [TST-07, TST-05, ADV-03, PRN-05, PRN-06, PRN-13, MOD-11, CPP-06]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The eight snippets, their reworked versions, and the answers are original to this site and use the smell names and the three questions of TST-07, whose names mostly come from the catalogue in Martin Fowler's book Refactoring (flag argument and temporal coupling are not in its original smell catalogue). The flawed snippets (examples/practice/smells/flawed) are compiled with GCC and Clang with the project warning flags and never run. The reworked versions (examples/practice/smells/fixed) are compiled and tested; the clinic split (examples/practice/smells/clinic-split) is declarations only and compiled. The behaviour of the flawed late fee, CSV writer, and export claimed on the page was produced on this machine by a scratch program with GCC 11 and AddressSanitizer and UndefinedBehaviorSanitizer, which is not part of the examples.
+---
+
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- How to name the main design smell in short C++ code you have not seen
+  before, using the names from
+  [Anti-patterns, design smells, and design debt](/testing/anti-patterns-and-debt/).
+- How to justify the name with a concrete change or mistake that the code
+  makes likely, instead of with a rule.
+- How to propose a refactoring that removes the smell and to check what
+  the refactoring itself costs.
+- When the smell is acceptable and the code is better left alone.
+
+## How to use this page
+
+There are eight snippets below. Each one comes from a different small
+program, and each has one **main** smell. Some have a second one too; the
+answers say so. The snippets were compiled with GCC and Clang with this
+site's warning flags, so none of the problems is a compile error. They
+are all about how hard the code is to change, or how easy it is to
+misuse.
+
+For each snippet:
+
+1. Read the code and the short story above it. Then stop, and write
+   three things on paper or in a text file before you open the answer:
+   - **Which smell?** Name it. If you think there are two, name the one
+     that does the most harm first.
+   - **What harm?** Describe one concrete change or one mistake that
+     this code makes likely. "It breaks the single responsibility
+     principle" is not an answer; "adding a third format means editing
+     five places" is.
+   - **What refactoring?** Say what you would move, rename, or replace,
+     and what the code would look like after it.
+2. Open "Show the explained answer" and compare. The answer names the
+   main smell, explains why it hurts in this code, shows the reworked
+   version, and ends with **other fair answers**, and with when the
+   smell would be acceptable.
+3. If you missed a smell, reread its section of the lesson, linked in
+   the answer.
+
+These are the three questions from the lesson's
+[three questions for every smell](/testing/anti-patterns-and-debt/#three-questions-for-every-smell):
+what change does it make harder, how often does that change happen, and
+what does the fix cost. A smell is evidence, not a verdict. An answer
+that says "this is a smell, but here it costs nothing, so leave it" can
+be the right one, if the reason is real.
+
+Naming a smell is a judgement, not a fact. Where two names fit, both are
+accepted, as long as you can point to the lines that show it and the
+change it makes harder. This page checks nothing and records nothing:
+your answers stay on your paper.
+
+The flawed code is labelled as flawed, and its comments say what each
+line does, not what is wrong with it. The reworked code is compiled and,
+except for one sketch, tested.
+
+## Snippet 1: a library's late fee
+
+A library charges a fee for each day a book is late, up to a cap. The
+desk and the self-service kiosk were written by different people.
+
+<Exercise title="Find the smell in the late fee" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="late_fee.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: primitive obsession.** Two days, a daily fee, and a cap are
+all bare `int` and `double` values. What each number means, and in which
+unit, lives only in the parameter names and a comment.
+
+**Why it hurts here.** The kiosk passes both pairs the wrong way round,
+and the compiler cannot notice, because an `int` is an `int`. A scratch
+program run on this machine shows the result. With the book due on day
+10 and returned on day 13, the desk charges 0.75 and the kiosk charges 0.
+With the book returned early, on day 10 when it was due on day 13, the
+kiosk charges 0.25. The kiosk bills early returns and lets late ones go
+free, and a test of `late_fee` alone would still pass. Money as a `double`
+is a second problem: 0.10 a day for 3 days comes out as
+0.30000000000000004, not 0.30, so the totals in a report can be off by
+fractions of a penny that someone then has to explain.
+
+**The refactoring.** Give each value a type that says what it is, as in
+the lesson's [smell 1](/testing/anti-patterns-and-debt/#smell-1-primitive-obsession):
+
+<CodeFromExample example="practice/smells/fixed" file="late_fee.hpp" region="fixed" />
+
+- Money is a whole number of pence in its own type, so it is exact.
+  Because `Pence` is built with braces, `Pence{0.25}` is a narrowing
+  conversion and does not compile.
+- The due day moved into a `Loan`. The two days are no longer two
+  arguments of the same type, so the kiosk's swap is a compile error:
+  the first argument must be a `Loan`. The tests check both of these
+  at compile time.
+- The daily fee and the cap always travel together, so they became one
+  `FeeRule`, written with designated initialisers that name each
+  amount. That also removes a small **data clump**.
+
+The tests check the fee on time, after three days, at the cap, and past
+the cap. The page on
+[strong types](/advanced/strong-types/#money-only-the-operations-that-mean-something)
+goes further, with money types that allow only the operations that make
+sense.
+
+**Other fair answers.** "Long parameter list" is fair: four parameters,
+two pairs of the same type, is exactly the shape that gets swapped.
+"Data clump" for the fee and the cap is fair too. The fix is the same.
+
+**When it would be acceptable.** A one-off script that works out this
+month's fees once, run by the person who wrote it, does not need four
+new types. Inside one small function, a local `int days_late` is fine:
+the smell is about values that cross function boundaries, where the
+next caller cannot see what each number means.
+
+</Fragment>
+
+</Exercise>
+
+## Snippet 2: a school report card
+
+A school prints a report card with one line for each student. The
+printer was written first; the class-list screen and a parents' email
+are planned next.
+
+<Exercise title="Find the smell in the report-card printer" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="report_card.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: feature envy.** `line_for` belongs to the printer, but it
+reads the student's name, marks, and resit flag, and nothing of the
+printer's own. It works out the
+average and the pass rule, which are facts about the student's results,
+not about printing.
+
+**Why it hurts here.** The class-list screen and the parents' email both
+need the average and pass or fail. There is nowhere to get them except
+inside a printing function, so each one will copy the loop, the rounding,
+and the resit cap. When the school changes the rule, for example to round
+to the nearest mark, or to cap a resit at 50, someone has to find every
+copy, and the one they miss shows a parent a different result from the
+report card. The lesson's
+[smell 2](/testing/anti-patterns-and-debt/#smell-2-feature-envy) shows
+exactly that drift between two copies of an order total.
+
+**The refactoring.** Move the calculation to where the data is:
+
+<CodeFromExample example="practice/smells/fixed" file="report_card.hpp" region="fixed" />
+
+- `Student` became a class that owns its marks and answers `average()`
+  and `passed()`. It also checks, once, that each mark is from 0 to 100,
+  which the plain struct never did.
+- The printer is left with what is really its own: the school's name and
+  the layout of a line.
+- The tests check the rounding down, the resit cap, a student with no
+  marks, the printed lines, and that a mark of 101 is refused.
+
+This is the step
+[put each rule where its data is](/modeling/finding-classes/#step-7-put-each-rule-where-its-data-is)
+from the modeling lessons, applied after the fact.
+
+**Other fair answers.** Seen from the other side, `Student` is a plain
+**data class**: data with no behaviour, so its rules have nowhere to
+live. That is the same problem, and the same fix.
+
+**When it would be acceptable.** If `Student` is a record read from a
+file or a database and many programs share its layout, you may not be
+able to give it functions. Then a free function `average(const Student&)`
+next to the struct, in the same header, is a good middle way: one home
+for the rule, outside the printer. And if the printer really is the only
+place that will ever need an average, the envy costs little today; the
+planned screen and email are what make it worth fixing now.
+
+</Fragment>
+
+</Exercise>
+
+## Snippet 3: a password rule
+
+A small web app checks passwords in four places. The product owner asks
+for the minimum length to go from 8 characters to 12.
+
+<Exercise title="Find the smell in the password checks" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="passwords.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: shotgun surgery.** One business rule, "a password has at
+least 8 characters", is spread over four files. One change to the rule
+means small edits in all of them.
+
+**Why it hurts here.** The change to 12 needs four edits, and nothing
+tells you that there are four. Each is written differently, which makes
+them hard to search for: `size() < 8`, `length() >= 8`, `size() > 7`, and
+the number 8 inside a sentence. A search for `8` finds three of them and
+misses the import, which says `> 7`. Miss the import, and an administrator can still load
+accounts with 8-character passwords after the rule says 12. The rule has
+already drifted once: the help text promises "at least one digit", and
+no code checks for a digit.
+
+**The refactoring.** Gather the rule into one place that both checks a
+password and describes the rule, as in the lesson's
+[smell 3](/testing/anti-patterns-and-debt/#smell-3-shotgun-surgery):
+
+<CodeFromExample example="practice/smells/fixed" file="passwords.hpp" region="fixed" />
+
+- `PasswordPolicy` is the one home for the rule. Going to 12 is one edit,
+  to `min_length`.
+- The help text is built from the same fields, so it cannot promise a
+  rule the code does not check. The digit rule is now real, which is a
+  change in behaviour, not only a refactoring: the old signup accepted
+  `abcdefgh`, and the new one refuses it. A real team would agree that
+  change with the product owner first.
+- The three call sites still exist, but they ask the policy instead of
+  knowing the rule. The tests check each message, the help text, and a
+  policy with different settings.
+
+The principle behind it is
+[DRY: one home for each piece of knowledge](/principles/dry-kiss-yagni/#dry-one-home-for-each-piece-of-knowledge).
+
+**Other fair answers.** "Duplicated knowledge" (DRY) is the same problem
+seen from the code, rather than from the change. "Magic number" for the
+bare 8 is also fair.
+
+**When it would be acceptable.** Only if the four rules are genuinely
+different knowledge that happens to share a number today. If the import
+had its own rule, for example because imported accounts must reset their
+password at first login, then forcing it through the same policy would be
+[the wrong abstraction](/principles/dry-kiss-yagni/#the-wrong-abstraction-when-similar-code-is-not-the-same-knowledge).
+Ask the product owner whether the four places must always agree. Here
+they must.
+
+</Fragment>
+
+</Exercise>
+
+## Snippet 4: exporting a shop's sales
+
+A shop exports its sales as a readable list for the end of the day and
+as comma-separated values for the accountant. Look at the two callers
+first.
+
+<Exercise title="Find the smell in the sales export" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="sales_export.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: flag arguments.** Three `bool` parameters choose what the
+function does. At the call site, `export_sales(out, sales, false, true, true)`
+says nothing about which choice is which.
+
+**Why it hurts here.** To check the end-of-day caller, a reader has to
+open the function and count parameters. Swapping two of the `bool`
+arguments still compiles, and gives a report in the wrong order or
+without a total, which nobody may notice for weeks. Each new choice, such
+as "only today's sales", adds a fourth `bool` and changes every call.
+
+**The refactoring.** Give each choice a name. Here the options became one
+struct with a default for each, and the two-way choices that are not
+yes-or-no became enums:
+
+<CodeFromExample example="practice/smells/fixed" file="sales_export.hpp" region="fixed" />
+
+- A call such as
+  `export_sales(out, sales, {.with_total = true, .order = SaleOrder::newest_first})`
+  reads as what it asks for. Designated initialisers must follow the
+  order of the fields, and a field left out takes its default.
+- A new option is a new field with a default, so the existing calls do
+  not change.
+- The output is the same as before for both callers: the tests check
+  the end-of-day list (newest first, with a total) and the accountant's
+  feed (oldest first, no total) against the exact text that the flawed
+  version printed in a scratch run.
+
+The lesson's
+[smell 4](/testing/anti-patterns-and-debt/#smell-4-flag-arguments) uses
+enums for every flag, and the page on
+[strong types](/advanced/strong-types/#booleans-and-other-unnamed-choices)
+explains the choice between the two. Both are good answers.
+
+**Other fair answers.** Splitting the function by format, into
+`write_sales_text` and `write_sales_csv`, is a good alternative: the
+two formats share only the loop. "Long parameter list" is fair as a
+second smell.
+
+**When it would be acceptable.** A single `bool` whose meaning is clear
+from the function name, such as `set_visible(true)`, is not a smell.
+A private helper with one caller next to it, where the reader sees the
+call and the definition together, costs little too.
+
+</Fragment>
+
+</Exercise>
+
+## Snippet 5: can this driver take the trip?
+
+A ride-hailing dispatcher checks whether a driver may take a trip:
+not suspended, insured for paying passengers on the day, and with
+enough seats.
+
+<Exercise title="Find the smell in the trip check" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="trip_check.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: message chains.** `driver.vehicle().insurance().expires()`
+walks from the driver to their vehicle to its insurance. The dispatcher
+has to know how all three classes are connected, not only what it wants
+to know.
+
+**Why it hurts here.** Suppose the insurance moves from the vehicle to
+the driver, because a new law insures the person, not the car, or a
+driver may now have two vehicles. Every chain like this one, in the
+dispatcher and in any code that copied it, breaks and must be rewritten, though none of them cares where the insurance is kept. The
+rule for "insured on the day" is also out in the dispatcher: is the last
+day included? Another caller may decide differently.
+
+**The refactoring.** Ask, do not reach. Each class answers a question
+about its own data:
+
+<CodeFromExample example="practice/smells/fixed" file="trip_check.hpp" region="fixed" />
+
+- `Insurance` decides whether it covers a trip on a day, including the
+  rule that it is valid on its last day.
+- `Vehicle` decides whether it can carry the passengers, and asks its
+  own insurance.
+- `Driver` adds the suspension rule and asks its own vehicle. The
+  dispatcher asks the driver one question.
+- The getters that only served the chain are gone. The tests check a
+  valid trip on the last day of cover, and each reason for a refusal:
+  expired, too few seats, suspended, and cover that excludes passengers.
+
+This is the [Law of Demeter](/principles/law-of-demeter/) and the
+lesson's [smell 5](/testing/anti-patterns-and-debt/#smell-5-message-chains).
+
+**Other fair answers.** "Feature envy" is fair: `may_take` in the
+dispatcher uses only the driver's data. Moving it into `Driver` fixes
+both.
+
+**When it would be acceptable.** A chain through plain data is not this
+smell. Reading `settings.network.port` from a configuration struct, or a
+fluent builder whose every call returns the same builder, does not
+expose a design that might change. The test is how much the caller has
+to know, not how many dots there are; see
+[when the law does not apply](/principles/law-of-demeter/#when-the-law-does-not-apply).
+Pushing every question down also has a cost: a `Driver` with forty
+forwarding functions is worse than one chain.
+
+</Fragment>
+
+</Exercise>
+
+## Snippet 6: writing a CSV file
+
+A small helper writes comma-separated values to a stream. Read the
+caller at the bottom as if you were reviewing it.
+
+<Exercise title="Find the smell in the CSV writer" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="csv_writer.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: temporal coupling.** The calls must come in one order,
+`open`, then `set_columns`, then `write_header`, then the rows, and
+nothing in the class says so or checks it.
+
+**Why it hurts here.** The caller calls `write_header` before
+`set_columns`, which compiles and runs. A scratch run on this machine
+printed an empty line, then the two rows, and no header at all. The
+second row has one cell instead of two, and that goes through too. A
+caller who forgets `open` is worse: `write_line` then writes through a
+null pointer, which is undefined behaviour, typically a crash. The order
+can only be learned by reading the class, and each new caller is a new
+chance to get it wrong.
+
+**The refactoring.** Make the wrong order impossible to write: everything
+the object needs comes into the constructor, as in the lesson's
+[smell 6](/testing/anti-patterns-and-debt/#smell-6-temporal-coupling):
+
+<CodeFromExample example="practice/smells/fixed" file="csv_writer.hpp" region="fixed" />
+
+- A `CsvWriter` cannot exist without a stream and its columns, so there
+  is no "not open yet" state, and the pointer is never null.
+- The constructor writes the header, so it is always first and written
+  exactly once.
+- A row of the wrong width throws `std::invalid_argument` and writes
+  nothing. The tests check the output, that the short row is refused,
+  and that a writer with no columns is refused.
+- The writer still keeps a pointer to a stream it does not own, so the
+  stream must outlive it. That rule is now the only one left for a
+  caller to know, and the header comment says it.
+
+This is the same idea as
+[RAII](/cpp/raii/): a valid object from the moment it exists.
+
+**Other fair answers.** "Invalid intermediate state" or "two-phase
+initialisation" describe the same problem.
+
+**When it would be acceptable.** Some frameworks need a default
+constructor and a later `init`, for example a type read back from a file
+field by field. Then keep the order, but check it: each function refuses
+to run, or throws, when called in the wrong state. A builder whose calls
+may come in any order, with one final `build()` that checks everything,
+is not this smell.
+
+</Fragment>
+
+</Exercise>
+
+## Snippet 7: a clinic's front desk
+
+A small clinic's front-desk program grew around one class. These are
+its declarations; the definitions are hundreds of lines long.
+
+<Exercise title="Find the smell in the clinic system" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="clinic.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: a god class.** `ClinicSystem` holds patients, appointments,
+money, and sent messages, and has functions for all of them. Group the
+member functions by the data they use and four separate jobs appear:
+the patient register (`patients_`, `next_patient_id_`), the diary
+(`appointments_`, `next_appointment_id_`), billing (`owed_cents_`,
+`fee_per_visit_cents_`), and reminders (`sent_messages_`,
+`reminder_hours_before_`).
+
+**Why it hurts here.** Every change touches the same class: a new
+billing rule, a new reminder channel, a change to how appointments are
+booked. Two people working on billing and on reminders edit the same
+file and the same header, and every file that includes the header is
+rebuilt. To test that a reminder is sent, a test has to build the whole
+system, patients and money included. The lesson's section on
+[the god class](/testing/anti-patterns-and-debt/#the-god-class)
+describes the same shape in a delivery app.
+
+**The refactoring.** Split the class along the data each group of
+functions uses, and keep one short function for the steps that cross
+the parts. This version is a sketch, declarations only: it is compiled
+but not run.
+
+<CodeFromExample example="practice/smells/clinic-split" file="clinic.hpp" region="fixed" />
+
+- Each part has its own data and can be tested on its own: a `Billing`
+  test needs no patients' phone numbers.
+- `book_visit` is the one place that knows a booking touches the diary
+  and the bill. It borrows the parts it is given and keeps no reference
+  to them.
+- The ids got small types of their own on the way, so a patient id can
+  no longer be passed where a doctor id goes. That fixes the second
+  smell below.
+
+The modeling page shows
+[how to check that each class is the right size](/modeling/finding-classes/#check-2-is-each-class-the-right-size)
+while designing, and
+[cohesion and coupling](/principles/cohesion-and-coupling/) explains why
+functions that use the same data belong together.
+
+**Other fair answers.** **Primitive obsession** is a fair second
+answer: every id, day, and time is a bare `int`, so `book(doctor, patient, ...)`
+with the two ids swapped compiles. "Divergent change", one class changed
+for many unrelated reasons, is the name for the symptom.
+
+**When it would be acceptable.** Early in a small program, one class
+with a few functions is often the right start, because you do not yet
+know where the seams are. The smell is in the growth: once changes to
+different features keep colliding in one class, split it. Do the split
+in small steps with tests, as in
+[safe refactoring of legacy code](/testing/refactoring/), not in one
+rewrite.
+
+</Fragment>
+
+</Exercise>
+
+## Snippet 8: showing a temperature
+
+A small wall display in a meeting room shows the room's temperature in
+Celsius. Nobody has asked for any other format.
+
+<Exercise title="Find the smell in the temperature display" level={3}>
+
+<CodeFromExample example="practice/smells/flawed" file="reading_format.hpp" region="flawed" />
+
+Which smell or smells do you see, what harm do they do here, and what
+refactoring would you make?
+
+<Fragment slot="answer">
+
+**Main smell: speculative generality.** An interface with one
+implementation, a template with two parameters that nobody sets, a unit
+type with one value, an enum with one value, and a factory with one
+choice, all to print a number with one digit after the point.
+
+**Why it hurts here.** A reader has to go through five types and a
+`switch` to find the line that does the work. A real change, such as
+"show one digit, but no digit for whole numbers", lands in a template
+whose other options must keep working, though nobody uses them. A heap
+allocation and a virtual call happen on every update, which is small,
+but buys nothing. The `nullptr` return after the `switch` is a trap for
+the day someone adds a second enum value and forgets the factory.
+
+**The refactoring.** Replace it with what is needed today:
+
+<CodeFromExample example="practice/smells/fixed" file="reading_format.hpp" region="fixed" />
+
+The tests check that 21.0 shows as `21.0 C` and that -3.46 shows as
+`-3.5 C`. If a second format is ever asked for, the function is easy to
+change, and that is the moment to decide what shape the choice should
+take. The page on
+[the cost of abstraction](/principles/cost-of-abstraction/) works
+through a larger example, and
+[YAGNI](/principles/dry-kiss-yagni/#yagni-do-not-build-what-nobody-asked-for)
+is the rule behind it.
+
+**Other fair answers.** "Pattern soup", a factory with one product, from
+[when patterns hurt](/patterns/when-patterns-hurt/), is fair. So is
+"lazy class" for the `Celsius` type and the factory.
+
+**When it would be acceptable.** The interface earns its place if
+something real needs a second implementation: a test double, because
+tests need to control the display, or a Fahrenheit version that is
+scheduled, not imagined. Even then, keep only that interface, not the
+template options; see
+[when building the abstraction up front is right](/principles/cost-of-abstraction/#when-building-the-abstraction-up-front-is-right).
+A library used by many teams with many units is also a different
+problem from this one display.
+
+</Fragment>
+
+</Exercise>
+
+## Self-check
+
+After the eight snippets, check your answers against these questions,
+not only against the names:
+
+- Did each answer point to the lines that show the smell, and to one
+  concrete change or mistake it makes likely?
+- Did your refactoring keep the behaviour the same where the old code
+  was right? Snippet 3 is the one where the fix also changes behaviour,
+  on purpose, and the answer says so.
+- Did you check what your refactoring costs? A fix for one smell,
+  overdone, is often another: pushing every question down a message chain
+  gives forwarding functions, and an interface "for later" is snippet 8.
+- Did you say when you would leave the code alone? A smell in code that
+  nobody changes costs nothing today; the lesson's section on
+  [when not to pay](/testing/anti-patterns-and-debt/#when-not-to-pay)
+  covers this.
+
+If two of your names differ from the answers but you can show the lines
+and the harm, your answer is fair. If you named a smell but could not
+say what change it makes harder, reread
+[the three questions](/testing/anti-patterns-and-debt/#three-questions-for-every-smell).
+
+## Summary
+
+- A smell is evidence that a change will be harder than it should be,
+  not a rule broken. Name it, then show the change it makes painful.
+- The eight smells here were primitive obsession, feature envy, shotgun
+  surgery, flag arguments, message chains, temporal coupling, a god
+  class, and speculative generality.
+- Each fix moved knowledge to one place: into a type, into the class
+  that owns the data, into one policy, into named options, into the
+  constructor, or out of code that nobody needed.
+- Many snippets have a second fair answer. What matters is that the
+  refactoring removes the harm you named, and costs less than it saves.
+- Some smells are acceptable: in a one-off script, in stable code that
+  nobody changes, or where the "duplicated" rules are really different.
+
+## Related pages
+
+<RelatedPages />

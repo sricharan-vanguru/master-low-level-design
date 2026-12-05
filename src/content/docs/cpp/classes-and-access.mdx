@@ -1,0 +1,450 @@
+---
+title: Classes, objects, and access control
+description: How a C++ class puts data and the rules that protect it behind a public interface, what public, private, and protected mean, when a plain struct is the better choice, and why getters and setters for every field are not encapsulation.
+pageId: CPP-01
+section: cpp
+difficulty: beginner
+prerequisites: [ORI-05]
+concepts:
+  [class, object, member function, public, private, protected, struct, invariant, encapsulation]
+related: [CPP-02, MOD-06, PRN-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 language rules for classes and member access and general design practice. Examples are original (examples/cpp/classes/book, examples/flawed/classes/public-book). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a class and an object are, and how member functions work on an object's
+  data.
+- How `public` and `private` let a class keep its own rules true.
+- What `protected` means, and why it rarely suits data.
+- When a plain `struct` with public members is the right choice.
+- Why adding a getter and a setter for every field does not protect anything.
+
+## Classes and objects
+
+A **class** describes a kind of thing: the data each one holds and the
+operations it supports. An **object** is one particular thing of that kind, with
+its own copy of the data. `Book` is a class; "the library's copy of _Design
+Patterns_" is an object of that class.
+
+The data inside a class are its **data members** (often called fields). The
+functions declared inside a class are its **member functions**. A member
+function is called on a particular object, `book.lend_copy()`, and works on that
+object's data.
+
+Why does this matter for design? Because a class decides **which operations
+exist**. If the only way to change a book's loan count is `lend_copy()`, then
+`lend_copy()` is the only place that can break the rule about loans, and the only
+place you need to check.
+
+## The problem: a rule nobody enforces
+
+A library lends copies of books. One rule matters: **copies on loan can never
+exceed the copies the library owns**, and neither number can be negative. Here
+is the first design most people write:
+
+<CodeFromExample example="flawed/classes/public-book" file="public_book.cpp" region="public-book" />
+
+`struct Book` has three public data members, and a free function lends a copy.
+It compiles and looks reasonable. But every piece of code that touches a `Book`
+can change any field to any value, so the rule holds only if **every caller
+remembers it**. This caller forgot to check for a free copy:
+
+<CodeFromExample example="flawed/classes/public-book" file="public_book.cpp" region="misuse" />
+
+After these lines the book has three copies on loan out of a total of `-1`. The
+program does not crash; it is just wrong, and the error is discovered later,
+somewhere else, when a report shows impossible numbers. In a large program, the
+code that broke the rule and the code that notices might be in different files
+written by different people.
+
+The fault is not one careless line. The design gives the rule no owner: any code
+can change the fields, so any code can be the one that breaks the rule.
+
+## The improved design: the class keeps its own rule
+
+The fix is to make the rule the class's job. A rule that must always hold for an
+object is called an <GlossaryTerm id="invariant">invariant</GlossaryTerm>. The
+improved `Book` keeps its data **private** and offers a small **public**
+interface whose operations keep the invariant true:
+
+<CodeFromExample example="cpp/classes/book" file="book.hpp" region="book" />
+
+Read it from the top:
+
+- **The invariant is written down** in a comment, so a reader knows what the
+  class promises. It adds two rules to the loan rule from the problem: a book
+  has a title and at least one copy.
+- **The constructor** creates a `Book` and checks the starting values. If they
+  break the invariant, it throws an exception, so a `Book` that breaks the rule
+  can never exist. (Constructors are covered fully in the next lesson.)
+- **The accessors** (`isbn`, `title`, `copies_total`, `copies_available`) let
+  callers read the state but not change it. The `const` after the parameter list
+  promises that calling them does not modify the object; `[[nodiscard]]` asks
+  the compiler to warn if the result is ignored.
+- **The operations** `lend_copy` and `return_copy` are the only ways to change
+  the loan count. Each one checks the rule first and reports whether it did
+  anything.
+- **The data members** are private, so code outside the class cannot name them.
+  The compiler rejects `book.copies_on_loan_ = 7;` with an error.
+
+The class stores `copies_on_loan_`, not `copies_available_`, and computes
+availability when asked. Storing both would create a second rule (the two must
+add up to the total) that every operation must maintain. Storing less is often
+the simplest way to keep an invariant.
+
+The member function bodies are in `book.cpp`:
+
+<CodeFromExample example="cpp/classes/book" file="book.cpp" region="book-impl" />
+
+Each operation either succeeds or changes nothing. A caller who tries to lend a
+copy that does not exist gets `false`, and the book is still valid. Here is the
+class in use:
+
+<CodeFromExample example="cpp/classes/book" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/classes/book" />
+
+<Walkthrough title="the Book example in use">
+
+Follow the private counter `copies_on_loan_` through each call. Callers never
+see it directly; they only see what the public functions return.
+
+| Call                      | Returns | `copies_on_loan_` after | `copies_available()` after |
+| ------------------------- | ------- | ----------------------- | -------------------------- |
+| `Book book(..., 2)`       | (none)  | 0                       | 2                          |
+| `book.lend_copy()`        | `true`  | 1                       | 1                          |
+| `book.lend_copy()`        | `true`  | 2                       | 0                          |
+| `book.lend_copy()`        | `false` | 2 (unchanged)           | 0                          |
+| `book.return_copy()`      | `true`  | 1                       | 1                          |
+
+The third `lend_copy` finds `copies_on_loan_ == copies_total_` (2 equals 2), so
+it returns `false` before the `++` line is reached. That early `return` is what
+keeps the count from ever reaching 3.
+
+The last block tries to build `untitled` with an empty title. The constructor
+first moves the details and stores the count in the new object, then its body checks
+the title, finds it empty, and throws `std::invalid_argument`. The exception
+leaves the constructor before it finishes, so `untitled` never becomes a usable
+object, and control jumps to the `catch` block, which prints the message passed
+to the `throw`: `a book needs a title`.
+
+</Walkthrough>
+
+The third `lend` returns `false` instead of creating an impossible state, and the
+book with an empty title is never created at all.
+
+Here is the class's shape as a class outline, the drawing this site uses for
+classes. Each box lists the data members, then the member functions, as C++
+declarations:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="book-outline"
+  caption="Class outline of Book: the data members are private, the member functions are the public interface"
+  code={`
+class Book // keeps 0 <= copies_on_loan_ <= copies_total_
+- BookDetails details_; // private
+- int copies_total_; // private; > 0, checked by the constructor
+- int copies_on_loan_ = 0; // private
++ Book(BookDetails details, int copies); // throws if the title is empty or copies < 1
++ const std::string& isbn() const noexcept;
++ const std::string& title() const noexcept;
++ int copies_total() const noexcept;
++ int copies_available() const noexcept;
++ bool lend_copy(); // false if none is available
++ bool return_copy(); // false if none is on loan
+
+struct BookDetails // a plain record: public data, no rules
+- std::string isbn; // public
+- std::string title; // public
+`}
+/>
+
+In an outline, `-` marks a data member and `+` a member function; access is
+in the notes. (UML class diagrams use `-` and `+` for private and public, which
+the Modeling section explains.) Here the two coincide: every data member of
+`Book` is private, and everything a caller can use is a public member function.
+A reader can learn how to use `Book` from the `+` lines alone, and you can
+change the `-` lines without changing any caller. `BookDetails` is a `struct`
+with public data, because it has no rules to protect.
+
+## Access control: public, private, and protected
+
+<GlossaryTerm id="access-control">Access control</GlossaryTerm> is the set of
+language rules that decides which code may use each member by name. C++ has
+three access levels, written as labels inside the class:
+
+- **`public`**: any code may use the member. This is the class's interface.
+- **`private`**: only the class's own member functions (and code the class
+  explicitly declares a `friend`) may use it.
+- **`protected`**: like private, but classes derived from this class (through
+  inheritance, covered in a later lesson) may also use it on their own objects.
+
+A label applies to every member after it, until the next label.
+
+Three details are easy to miss.
+
+**Access is per class, not per object.** A member function of `Book` may read
+the private members of _another_ `Book`, not only its own. Access protects a
+class's rules from code that does not know them; all code inside the class is
+trusted to know them.
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+class Book {
+public:
+    // True if `other` has the same ISBN as this book. `other` is a const
+    // reference: another Book, read without copying it and without changing it.
+    // details_ means this book's own member; other.details_ is the other book's.
+    // Allowed: the private members of `other` belong to the same class.
+    bool same_isbn(const Book& other) const { return details_.isbn == other.details_.isbn; }
+private:
+    BookDetails details_;
+    // ...
+};
+```
+
+**Access is checked when code is compiled, not when it runs.** Private members
+are stored in every object like any other member. Access control stops code
+from _naming_ them, but it cannot stop code that deliberately goes around the
+language rules, for example by treating the object's memory as raw bytes, which
+usually has undefined behaviour. It is a design tool that turns accidental
+misuse into a compile error, not a security feature.
+
+**Access controls who may use a name, not whether a name is visible.** Private
+members still appear in the header file, and anyone reading it can see them.
+Changing a private member still requires recompiling the code that includes the
+header. Hiding the data entirely, for example to keep a stable binary interface,
+needs other techniques covered in the advanced lessons.
+
+<Callout kind="warning" title="Protected data is public to every derived class">
+A `protected` data member can be changed by any class that derives from yours,
+including classes written years later by people who never read your invariant.
+Each of them can break it. Prefer private data with protected or public member
+functions that keep the rule. Protected _functions_ are sometimes useful; the
+inheritance lessons show when.
+</Callout>
+
+## struct or class?
+
+In C++, `struct` and `class` are almost the same thing. The only difference is
+the default access: members of a `struct` are public until you write a label,
+and members of a `class` are private. (The same default applies to base classes
+in inheritance, covered in a later lesson.) Either can have member functions,
+constructors, and private members.
+
+Because the language does not distinguish them, programmers use the keyword to
+signal intent. This site follows a common convention:
+
+- Use **`struct`** for plain data whose members can each take any value
+  independently: a bundle of values with no rule linking them.
+- Use **`class`** when the type has an invariant to protect, so its data is
+  private.
+
+`BookDetails` is a `struct`, because any ISBN can go with any title, and it has
+no rule to keep:
+
+<CodeFromExample example="cpp/classes/book" file="book.hpp" region="book-details" />
+
+`Book` is a `class`, because its numbers must stay consistent. `Book` keeps its
+`BookDetails` in a private member, so callers can read the title but not change
+it. Note the difference from the flawed version: there, `Book` was a struct even
+though it had a rule. The keyword was a hint that the design had missed the rule.
+
+<Callout kind="trade-off">
+A public-data struct is the right tool when there is truly no rule. Wrapping a
+plain bundle of values in a class with a getter and a setter for each field adds
+code, makes the type harder to build and compare, and protects nothing. The
+question to ask is "is there a combination of values that must never exist?" If
+yes, use a class. If no, a struct is clearer.
+</Callout>
+
+## Getters and setters are not encapsulation
+
+Here is a common half-fix for the flawed `Book`:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// The fields are private now, but each one has a getter (read it) and a
+// setter (overwrite it). The setter does no checking, so the class still
+// does not own the rule "0 <= copies_on_loan_ <= copies_total_".
+class Book {
+public:
+    int copies_on_loan() const { return copies_on_loan_; }
+    // The hole: set_copies_on_loan(-5) or set_copies_on_loan(99) is accepted.
+    // A caller who wants to lend must read, add 1, check, and set, by hand.
+    void set_copies_on_loan(int n) { copies_on_loan_ = n; }  // any value at all
+    // ... the same pair for every other field ...
+private:
+    int copies_total_ = 0;
+    int copies_on_loan_ = 0;
+};
+```
+
+The data is private, but the setter accepts any value, so the rule is exactly as
+unprotected as before. Callers still compute "one more loan" themselves and must
+still remember to check the total. The only change is longer code.
+
+<GlossaryTerm id="encapsulation">Encapsulation</GlossaryTerm> means more than
+private data. It means the class offers **operations that match what callers
+actually want to do** (lend a copy, return a copy) and keeps the rule inside
+those operations. A useful test: if the class's public functions read like
+`set_x`, `set_y`, `set_z`, it is probably a struct with extra steps, and the rules
+live somewhere else.
+
+A setter that checks a rule (for example, `rename(std::string title)` that
+rejects an empty title) is fine. The problem is setters that let any value
+through.
+
+## Testing the invariant
+
+Because only `Book`'s own functions can change its state, testing those
+functions tests the invariant. The tests try the edges: a fresh book, lending
+past the last copy, returning a copy that was never lent, and invalid
+construction. (The same file also tests `lend_copy` followed by `return_copy`,
+and the exercise answer below.)
+
+<CodeFromExample example="cpp/classes/book" file="test_book.cpp" region="tests" />
+
+With the flawed struct, no equivalent test is possible: the rule can be broken by
+any code anywhere, so testing `lend_copy` alone proves nothing about the program.
+
+## When to use a class with private state, and when not
+
+Use a class with private data and a small public interface when:
+
+- some combinations of values must never exist (an invariant);
+- you expect the internal representation might change, and want callers
+  unaffected (for example, replacing two counters with a list of individual
+  copies);
+- the type has operations with meaning in the problem (lend, return, reserve).
+
+Prefer a plain struct with public members when:
+
+- the members are independent and any combination is valid (coordinates, a
+  configuration record, the `BookDetails` above);
+- the type's job is to carry data between parts of the program, such as a
+  function's result or a message.
+
+Prefer a free function, not a member function, when an operation needs only the
+public interface. For example, `print_status(const Book&)` in `main.cpp` uses
+only accessors, so it does not need to be a member. Keeping the member list short
+keeps the set of functions that can break the invariant short. The design
+principles section returns to this.
+
+## Common mistakes
+
+- **Public data with a rule.** If a rule links fields, public data means every
+  caller is responsible for the rule, and one of them will forget.
+- **A setter for every field.** Private data with unchecked setters is public
+  data with longer names.
+- **Checking the rule only at the call site.** `if (book.copies_available() > 0)
+  book.set_copies_on_loan(...)` repeated in ten places is ten chances to get it wrong.
+  Put the check inside the operation.
+- **Protected data members.** They give every derived class the power to break
+  the invariant.
+- **Storing values that can be computed.** Each stored duplicate (such as both
+  "on loan" and "available") adds a rule that every operation must keep.
+- **Returning a non-const reference to private data.** A function such as
+  `int& copies_on_loan()` lets callers write through the reference, which
+  reopens the hole that `private` closed.
+
+## When a requirement changes
+
+New requirement: _"Copies can be sent for repair. A copy under repair cannot be
+lent, and is not counted as available."_
+
+With the improved design, the change lands in one class. `Book` gains a private
+counter `copies_in_repair_`, its invariant becomes "on loan plus in repair never
+exceeds the total", two new operations `send_for_repair` and `return_from_repair`
+check that rule, and `copies_available()` subtracts both counters. Callers of
+`lend_copy` and `copies_available` do not change at all: they already asked the
+class, instead of doing the arithmetic themselves. New tests cover the new
+operations and check that a copy in repair cannot be lent.
+
+With the flawed struct, every function that lends or counts copies would need to
+change, and you would need to find them all first.
+
+<Exercise title="Protect the loan limit" level={2}>
+
+A member may hold a limited number of loans. Someone wrote this:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// A struct, so both fields are public: any code can set either one to any int.
+struct LoanAllowance {
+    int limit = 0;  // most loans the member may hold
+    int held = 0;   // loans the member holds now
+};
+```
+
+1. State the invariant this type should keep.
+2. Redesign it as a class that keeps the invariant. Decide which operations
+   callers need, and how a refused operation is reported.
+3. Explain which design choices made the invariant impossible to break from
+   outside.
+
+<Fragment slot="answer">
+
+1. **Invariant:** `0 <= held <= limit`. The limit itself must not be negative.
+
+2. One reasonable design, compiled and tested with the `Book` example:
+
+<CodeFromExample example="cpp/classes/book" file="loan_allowance.hpp" region="loan-allowance" />
+
+3. The choices that protect the invariant:
+
+- `limit_` and `held_` are **private**, so no code outside the class can set them.
+- The **constructor** rejects a negative limit, and `held_` always starts at 0,
+  so every object starts valid.
+- `held_` changes only through `record_loan` and `record_return`, which check
+  the rule first and return `false` without changing anything when refused.
+- There is **no setter**. If the limit must change later (for example, when a
+  member upgrades), add an operation such as `change_limit(int)` that rejects a
+  limit below `held_`, rather than `set_limit`.
+
+Reporting refusal with `bool` is the simplest choice and fits here, because the
+only reason for refusal is obvious from the operation. When a caller needs to know
+_why_ something was refused, a richer result type is better; the error-handling
+lessons cover the options. Throwing an exception for an ordinary "limit reached"
+answer would be a poor fit, because it is an expected outcome, not an error.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A class groups data with the operations on it; an object is one instance with
+  its own data.
+- Private data plus public operations make a class the single owner of its
+  rules. A rule that must always hold is an invariant.
+- `public` is the interface, `private` is the class's alone, and `protected`
+  extends access to derived classes; avoid protected data.
+- Access is checked at compile time and per class, not per object.
+- Use a `struct` for plain data with no rule, and a `class` when there is an
+  invariant.
+- Getters and setters for every field are not encapsulation; offer operations
+  that match what callers want to do.
+
+## Related pages
+
+<RelatedPages />

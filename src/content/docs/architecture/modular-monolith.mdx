@@ -1,0 +1,775 @@
+---
+title: Modular monolith
+description: The course-enrollment program rebuilt as one program made of feature modules, students, enrollment, notifications, and the console, each a C++ library with a public include directory and a private source directory. Covers choosing modules by capability and data ownership, hiding a module's types with PImpl, making CMake and CTest enforce the boundaries, the three ways modules talk (calls, in-process events, shared data), breaking dependency cycles, and when a modular monolith fits.
+pageId: ARC-03
+section: architecture
+difficulty: intermediate
+prerequisites: [ARC-02]
+concepts:
+  [
+    modular monolith,
+    feature module,
+    public interface,
+    module boundary,
+    data ownership,
+    in-process events,
+    dependency cycle,
+    PImpl,
+  ]
+related: [ARC-02, ARC-04, ARC-07, ARC-08, ARC-15, PAT-31]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software architecture practice in our own words. The term modular monolith is in wide use and is not attributed to one source. The example is original (examples/architecture/enrollment/modules), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output, and a separate test checks that it is identical to version 0's. The boundary claims are checked by CTest on every run - the include check passes on the module sources and fails on a fixture with a relative include, and a file that includes enrollment's private header, compiled with only enrollment's public include directory, fails with "No such file or directory" (GCC) or "file not found" (Clang). The exercise answer's catalog module is described, not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **modular monolith** is: one program, one build, one
+  deployment, made of **feature modules** with explicit public
+  interfaces.
+- How to **choose modules** by capability and by who owns which data.
+- How a C++ module keeps its types private: a public `include/`
+  directory, a private `src/` directory, and **PImpl** where a class
+  would otherwise expose its internals.
+- How **CMake and CTest enforce** the boundaries, and what they cannot
+  enforce.
+- The three ways modules talk: **calls**, **in-process events**, and
+  **shared data**, and when each fits.
+- How to break a **dependency cycle** between modules, and when a
+  modular monolith is the wrong choice.
+
+<Callout kind="prerequisite">
+  Read [Layered architecture](/architecture/layered/) first. This page
+  starts from its version of the course-enrollment program and its
+  per-layer libraries.
+</Callout>
+
+## Layers split by technique, modules by feature
+
+The layered version splits the program by **kind of code**: user
+interface, use cases, rules, storage. That makes each kind easy to
+find, but most changes are about a **feature**. Suppose the office asks
+for "students can see their own timetable". In the layered version that
+change touches all four layers: a new console command, a new use case,
+perhaps a new domain query, and a new store lookup.
+
+A **modular monolith** splits the program by **business capability**
+instead. Each module owns one capability, its data, and its rules, and
+offers a small public interface to the rest. It is still a
+**monolith**: one program, built together, deployed together, running
+in one process. The word describes how it is deployed, not how messy it
+is.
+
+|                        | Layered                          | Modular monolith                           | Separate services                            |
+| ---------------------- | -------------------------------- | ------------------------------------------ | -------------------------------------------- |
+| Splits code by         | Kind of code                     | Business capability                        | Business capability                          |
+| A feature change hits  | Usually every layer              | Usually one module                         | Usually one service                          |
+| Deployed as            | One program                      | One program                                | One program per service                      |
+| Calls between parts    | Function calls                   | Function calls through public interfaces   | Network calls, which can fail or be slow     |
+| Keeping data consistent | One store                        | One process; each module owns its data     | Per service; across services needs a protocol |
+
+"Usually one module" still leaves room for the user interface. In the
+modular version the timetable change touches enrollment, which owns the
+data and the new query, and the console, which adds the command. The
+rules and the data change in one place.
+
+Layers and modules are not rivals. A module with real rules can be
+layered inside, as the enrollment module is below. The difference is
+which split comes **first**.
+
+## Choosing the modules
+
+Good module boundaries follow three questions:
+
+1. **What capability does the office talk about as one thing?**
+   "Registering students", "enrolling in courses", and "telling
+   students" are separate conversations, often with different people.
+2. **Who owns which data?** A piece of data should have one module that
+   creates and changes it. Others refer to it by id and ask the owner.
+3. **What changes together?** Code that always changes together belongs
+   in one module; code that changes for different reasons, at different
+   times, belongs in different ones.
+
+For the enrollment program that gives four modules:
+
+| Module            | Capability                                   | Owns                                      | Changes when                                    |
+| ----------------- | -------------------------------------------- | ----------------------------------------- | ----------------------------------------------- |
+| **students**      | Registering students                         | Student ids and names                     | The student records office changes what it keeps |
+| **enrollment**    | Seats and waitlists                          | Courses, their seats, and their waitlists | The registrar's enrollment rules change         |
+| **notifications** | Telling students what happened               | Message wording and delivery              | The wording or the channel changes              |
+| **console**       | The registrar's user interface               | Nothing                                   | The commands or replies change                  |
+
+Two choices here are worth explaining.
+
+- **Course titles stay in enrollment.** Today a course is only a code,
+  a title, and seats, and the same people change all three. If a
+  catalog with descriptions and prerequisites appears, maintained by
+  other people, it becomes its own module. The exercise at the end
+  does that split.
+- **There is no `common` module.** A module that everything depends on,
+  holding "shared" types, becomes the place where every change lands.
+  The modules here share only ids, which are plain `std::string`
+  values.
+
+## What a module looks like in C++
+
+Each module is a directory with two parts:
+
+```text
+modules/
+  students/
+    include/students/directory.hpp       public interface
+    src/directory.cpp                    private
+  enrollment/
+    include/enrollment/enrollment.hpp    public interface
+    include/enrollment/events.hpp        public interface
+    src/course.hpp                       private: the rules
+    src/course.cpp                       private
+    src/enrollment.cpp                   private
+  notifications/
+    include/notifications/mailer.hpp     public interface
+    src/mailer.cpp                       private
+  console/
+    include/console/console.hpp          public interface
+    src/console.cpp                      private
+  main.cpp                               composition root
+```
+
+The extra directory level in `include/students/directory.hpp` means
+other modules write `#include "students/directory.hpp"`. The include
+says which module it comes from, and two modules can each have a
+`types.hpp` without clashing. Each module also has its own namespace.
+
+The students module's public interface is one class:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="students/include/students/directory.hpp"
+  region="directory"
+/>
+
+Nothing in it needs hiding: the map of names is the module's data, and
+showing its type in a header costs little: other modules recompile if
+the representation changes, but they cannot reach the map, and there
+is no type with rules to hide.
+
+### Hiding a module's types with PImpl
+
+The enrollment module has a type it does want to hide: `Course`, which
+keeps the seat and waitlist rules. Other modules should ask
+`Enrollment` to enroll a student, not change a `Course` themselves.
+
+C++ makes this harder than it sounds. A class's private members are
+still written in its header, and a member's type must be complete
+there. If `Enrollment` held a `std::map<CourseCode, Course>`, its header
+would have to include `course.hpp`, and every module that includes
+`enrollment.hpp` would see `Course`. `private:` stops other code from
+**using** a member; it does not stop other code from **depending on**
+its type.
+
+The fix is the **PImpl** idiom ("pointer to implementation"): the
+header declares a `State` type without defining it and holds a
+`std::unique_ptr<State>`. Only `enrollment.cpp` defines `State`, so only
+it includes `course.hpp`:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="enrollment/include/enrollment/enrollment.hpp"
+  region="enrollment"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="enrollment/src/enrollment.cpp"
+  region="state"
+/>
+
+Three details make it work:
+
+- The destructor is **declared** in the header and **defined** in
+  `enrollment.cpp`, after `State` is complete. `std::unique_ptr` needs
+  the complete type where it deletes the object; with the destructor
+  left to the compiler in the header, the build fails.
+- Declaring the destructor or the copy operations stops the compiler
+  from declaring move operations, and copies would be deleted anyway,
+  because `std::unique_ptr` cannot be copied. So `Enrollment` can be
+  neither copied nor moved, and the deleted copy operations say so in
+  the header. That suits an object that others borrow by reference,
+  and it keeps "`state_` is never null" true: a moved-from PImpl object
+  would hold a null pointer. If you need moves, declare them in the
+  header and define them as `= default` in the `.cpp` file.
+- `const` functions such as `report` can still change `*state_`,
+  because a `const` `unique_ptr` points to a non-`const` object. The
+  code must keep that promise itself; `report` only reads.
+
+The cost is one heap allocation per `Enrollment` and one pointer
+indirection per call. For one object per program that is nothing. For
+a type with millions of small instances it would matter, and those are
+rarely the types at a module boundary. The [C++ idioms
+page](/patterns/cpp-idioms/) covers PImpl in general.
+
+PImpl is not the only choice. If other modules **should** see a type,
+put it in `include/` and treat it as part of the interface, with the
+same care as any public function. The events below are public on
+purpose.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-modules-outline"
+  caption="The classes of the modular version, one block per module; Course and Enrollment::State are private to the enrollment module; members are summarized"
+  code={`class students::Directory // students: public
+- std::map<std::string, std::string> names_; // id -> name
++ bool add(const std::string& id, const std::string& name);
++ bool contains(const std::string& id) const;
++ std::optional<std::string> name_of(const std::string& id) const;
+class enrollment::Enrollment // enrollment: public
+- const students::Directory* students_; // non-owning, never null
+- std::unique_ptr<State> state_; // owned, never null
++ EnrollResult enroll(const std::string& student, const std::string& course);
++ DropResult drop(const std::string& student, const std::string& course);
++ std::optional<CourseReport> report(const std::string& course) const;
++ void subscribe(Listener listener);
++ void publish(const Event& event) const; // private:
+class enrollment::Enrollment::State // enrollment: private, in enrollment.cpp
+- std::map<CourseCode, Course> courses;
+- std::vector<Listener> listeners;
+class enrollment::Course // enrollment: private, in src/course.hpp
+- std::vector<StudentId> seated_; // size() <= capacity_
+- std::deque<StudentId> waitlist_; // first in line first
++ EnrollOutcome enroll(const StudentId& student);
++ DropOutcome drop(const StudentId& student);
+class notifications::Mailer // notifications: public
+- std::ostream* out_; // non-owning, never null
++ void on(const enrollment::Event& event);
+class console::Console // console: public
+- students::Directory* students_; // non-owning, never null
+- enrollment::Enrollment* enrollment_; // non-owning, never null
++ std::string run(std::string_view line);`}
+/>
+
+## Making the build enforce the boundaries
+
+Each module is a static library. Its `include/` directory is a
+`PUBLIC` include directory, so modules that link it can see it; its
+`src/` directory is `PRIVATE`, so only the module's own files can:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="CMakeLists.txt"
+  lang="cmake"
+/>
+
+This gives the dependencies in the diagram below, and the build
+refuses anything else:
+
+<Diagram
+  id="arc-modules-deps"
+  kind="component"
+  caption="Module dependencies: arrows point from the module that depends to the one it uses; enrollment does not depend on notifications, and no module depends on the console"
+  code={`flowchart TB
+  Main["main<br/>composition root"]
+  Con["console<br/>commands and replies"]
+  Stu["students<br/>ids and names"]
+  Enr["enrollment<br/>seats and waitlists"]
+  Not["notifications<br/>messages"]
+  Con -->|registers students| Stu
+  Con -->|enrolls, drops, reports| Enr
+  Enr -->|asks: registered? name?| Stu
+  Not -->|listens to events of| Enr
+  Main -.->|creates and connects| Con
+  Main -.->|creates and connects| Not`}
+>
+A component diagram of four modules and main. The console depends on
+students, to register students, and on enrollment, to enroll, drop,
+and report. Enrollment depends on students, to ask whether a student
+is registered and what their name is. Notifications depends on
+enrollment, because it listens to enrollment's events. Enrollment does
+not depend on notifications, and no module depends on the console.
+Outside the modules, main creates the objects and connects them; it
+depends on every module, which the dashed arrows show for the console
+and notifications.
+</Diagram>
+
+What this enforces:
+
+- **A module's `src/` is invisible to every other module.** No other
+  target has `enrollment/src` as an include directory, so
+  `#include "course.hpp"` fails outside the enrollment module.
+- **A module sees only the modules it links.** The students module
+  links nothing, so it cannot include an enrollment header. The
+  console links students and enrollment, but not notifications.
+- **Forward declarations keep dependencies from spreading.**
+  `enrollment.hpp` only declares `students::Directory`, so enrollment
+  links students `PRIVATE` and its users do not get the students
+  headers by accident. The console links students itself, because it
+  uses it.
+
+Three CTest tests go further than the include directories. The first
+runs a short CMake script that rejects includes that would bypass them: a
+path with `..`, or an absolute path:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="checks/check_includes.cmake"
+  lang="cmake"
+/>
+
+A check that never fails proves nothing, so a second test runs the
+script on a fixture file that contains
+`#include "../../enrollment/src/course.hpp"` and passes only if the
+script reports exactly that one bad include.
+
+The third builds a file that includes `course.hpp` with exactly
+the include directories that a module linking enrollment would get,
+and passes only if the compiler reports the header missing. That turns
+"`src/` is private" from a claim on this page into a test that fails if
+someone moves `src/` into the public include directories.
+
+What the build still does not enforce:
+
+- **New dependencies.** Anyone can add a line to `CMakeLists.txt`
+  that makes students link enrollment. Review the build files like
+  code; many teams give them a named owner.
+- **Coupling through behaviour.** A module can rely on another's
+  events arriving in a particular order, or on a reply's exact text,
+  without any include showing it.
+- **Shared state outside the interfaces**, such as a global variable or
+  one file that two modules both read.
+- **Which parts of a linked module are used.** Notifications needs only
+  `events.hpp`, but linking enrollment makes `enrollment.hpp` visible
+  too, so the mailer could call `Enrollment::enroll`. Putting the
+  events in their own header-only (`INTERFACE`) library would narrow
+  that.
+
+## How modules talk to each other
+
+There are three ways for one module to use another's work. The example
+uses the first two on purpose and avoids the third.
+
+### Calls through the public interface
+
+Enrollment must refuse unknown students (E2, E8), but the students
+module owns that data. So enrollment **asks**: `contains` before
+enrolling, and `name_of` when building a report. Enrollment never sees
+how students are stored:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="enrollment/src/enrollment.cpp"
+  region="enroll"
+/>
+
+A call is the simplest choice when the caller **needs an answer now**.
+Its cost is a compile-time dependency: enrollment cannot be built
+without the students module's header.
+
+### In-process events
+
+When a student gets a seat, enrollment does not need anything back. It
+only needs **someone** to be told. So instead of calling the
+notifications module, enrollment **announces** what happened, as an
+event, to whoever subscribed:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="enrollment/include/enrollment/events.hpp"
+  region="events"
+/>
+
+The notifications module subscribes, and the message wording lives
+there:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="notifications/src/mailer.cpp"
+  region="messages"
+/>
+
+`main` connects the two. It creates the mailer before the enrollment
+object, so the mailer outlives the listener that refers to it:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="main.cpp"
+  region="main"
+/>
+
+<Walkthrough title="One enroll command, module by module">
+
+Follow the line `enroll S3 CS101` from the script, at the point where
+`S1` and `S2` already hold both seats of `CS101`.
+
+1. **`main`** prints `> enroll S3 CS101` and calls `terminal.run(line)`.
+   `main` owns all four module objects (`directory`, `mailer`,
+   `registrar`, `terminal`) as local variables. Each module only
+   borrows the others.
+2. **The console module** splits the line, checks there are three words,
+   and calls `registrar.enroll("S3", "CS101")`. It uses the enrollment
+   module's public header only; it cannot include `course.hpp`.
+3. **The enrollment module asks the students module.**
+   `students_->contains("S3")` is a plain function call across a module
+   boundary. The answer is yes, so it goes on. It never sees how the
+   directory stores names.
+4. **The enrollment module uses its private `Course`.** `courses.find`
+   locates `CS101` inside `State`, and `target.enroll("S3")` finds no
+   free seat, appends `S3` to the waitlist in place, and returns
+   `waitlisted` with position 1.
+5. **The enrollment module announces.** `publish` calls each listener in
+   turn, here only the lambda `main` subscribed, with the event
+   `Waitlisted{"S3", "CS101", "Software Design", 1}`. The lambda calls
+   `mailer.on(event)`. Enrollment has no idea a mailer exists; it only
+   holds a `std::function`.
+6. **The notifications module** sees which kind of event it got, picks
+   the matching `message_for`, and prints
+   `notify S3: you are number 1 on the waitlist for CS101 Software Design`.
+   Control then returns to `publish`, and from there to `enroll`.
+7. **Back in the enrollment module**, `enroll` returns
+   `{waitlisted, 1}` to the console, which words the reply
+   `ok: S3 waitlisted for CS101 (position 1)`, and `main` prints it.
+   That is why the notification line comes out before the reply.
+
+The calls point from the console to enrollment, and from enrollment to
+students. The event travels from enrollment to notifications, but the
+dependency points the other way: only `main`'s lambda knows both.
+
+**Lifetimes.** The objects are created in the order `directory`,
+`mailer`, `registrar`, `terminal`, and destroyed in reverse. So
+`terminal` goes first, then `registrar` together with the lambda that
+refers to `mailer`, and only then `mailer` and `directory`. Nothing is
+ever used after the object it borrows has gone.
+
+</Walkthrough>
+
+The dependency now points **from notifications to enrollment**.
+Enrollment, which holds the rules, does not depend on how or whether
+anyone is told. A second listener, such as an audit log, needs no
+change to enrollment. This is the [Observer pattern](/patterns/observer/)
+used between modules.
+
+<Diagram
+  id="arc-modules-drop-sequence"
+  kind="sequence"
+  caption="One drop command in the modular version: enrollment changes the course, then announces the promotion to its listeners before it replies"
+  code={`sequenceDiagram
+  participant C as console
+  participant E as enrollment
+  participant R as Course, private
+  participant N as notifications
+  C->>E: drop S1 from CS101
+  E->>R: drop S1
+  R-->>E: left a seat, S3 promoted
+  E->>N: event Promoted, S3, CS101
+  Note over N: writes the message for S3
+  N-->>E: returns
+  E-->>C: left a seat, S3 promoted
+  Note over C: formats the reply text`}
+>
+A sequence diagram for one drop command. The console asks enrollment
+to drop S1 from CS101. Enrollment asks its private Course to drop S1,
+and the Course answers that S1 left a seat and S3 was promoted.
+Enrollment then publishes a Promoted event for S3 and CS101. The
+notifications module receives it, writes the message for S3, and
+returns. Only then does enrollment return "left a seat, S3 promoted"
+to the console, which formats the reply text.
+</Diagram>
+
+These events are **synchronous**: `publish` calls each listener before
+`drop` returns. That keeps the example's output in the same order as
+version 0's, and it has consequences worth knowing:
+
+- **A slow listener slows enrollment.** Sending real email inside
+  `publish` would make every enrollment wait for the mail server.
+- **A listener that throws** stops `publish`, and the exception leaves
+  `drop` **after** the course has changed. The seat change stands; the
+  later listeners are not called; the console never formats a reply.
+  Here the exception leaves `Console::run`, `main` does not catch it,
+  and the program ends. The example's listeners do not throw, apart
+  from running out of memory.
+- **A listener must not call back** into the enrollment object that is
+  publishing. Subscribing from inside a listener could make the
+  listener vector reallocate while `publish` is walking it.
+- **An empty listener** would throw `std::bad_function_call` from
+  inside `publish`, long after the mistake. `subscribe` refuses one with
+  `std::invalid_argument`, so the error appears at the line that caused it.
+
+Delivering events later, from a queue, removes the first two problems
+and adds others: the message can be lost or sent twice, and the
+student may see the reply before the message. The event-driven
+components page covers that trade.
+
+### Shared data: avoid it
+
+The third way is for two modules to read and write the **same data**:
+the enrollment code reading the students map directly, or two modules
+sharing a database table. It is tempting, because it needs no
+interface. It also means that neither module can change how that data
+is kept without breaking the other, and that no single module checks
+the rules about it.
+
+The example avoids it. Enrollment stores only student **ids**, and asks
+the students module for anything else. Each module's data is reachable
+only through that module's functions.
+
+| Way                 | Use when                                                  | Cost                                                         |
+| ------------------- | --------------------------------------------------------- | ------------------------------------------------------------ |
+| Call                | The caller needs an answer to continue                    | The caller depends on the callee                             |
+| Event               | The publisher needs nothing back; any number may react    | Harder to follow; delivery order and failures need thought   |
+| Shared data         | Almost never between modules                              | Neither module can change the data alone; rules have no owner |
+
+## Layers inside a module
+
+The enrollment module is layered on the inside, in miniature:
+`Course` holds the rules and knows nothing else, and `Enrollment` runs
+the use cases, keeps the courses, and publishes events. The students
+module is one class, because it has no rules beyond "ids are unique".
+
+That is the usual shape: split by capability first, then layer the
+modules that have enough rules to be worth it. A module with no rules
+does not need four layers.
+
+## Same behaviour, different structure
+
+The modular program runs the same script as version 0:
+
+<ExampleOutput example="architecture/enrollment/modules" />
+
+The text is identical, which a test checks. The structure is
+different: the message wording is now in one module, the student
+records in another, and the rules for seats in a third.
+
+## Testing modules
+
+Each module is tested through its public interface. The enrollment
+tests use the real students module, because it is small and fast, and
+a listener that records events instead of the notifications module,
+which is not even linked:
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="tests/test_enrollment.cpp"
+  region="enrollment-tests"
+/>
+
+The notifications tests go further. They build events by hand and
+check the messages. No course or student exists, and nothing from the
+enrollment module runs: the event types are the whole contract between
+the two modules.
+
+<CodeFromExample
+  example="architecture/enrollment/modules"
+  file="tests/test_notifications.cpp"
+  region="notification-tests"
+/>
+
+The tests never reach `Course`, because they cannot: it is private.
+The layered version's domain tests tested `Course` directly. Here the
+rules are tested through `Enrollment`, the way the rest of the program
+uses them. Both are reasonable; testing through the module's interface
+lets the module change its insides without changing its tests.
+
+## Dependency cycles, and how to break them
+
+Module dependencies must form no cycles. If enrollment uses students
+and students uses enrollment, neither can be built, tested, or
+understood without the other, and they are one module with two names.
+The include directories do not stop a cycle on their own: linking two
+static libraries to each other is allowed. CMake reports a cycle only
+when a shared library is part of it, so check the graph yourself, for
+example with `cmake --graphviz=deps.dot`.
+
+Suppose a new rule arrives: **a student who holds a seat cannot be
+removed from the register.** The students module would need to ask
+enrollment "does this student hold any seats?", while enrollment
+already asks students "is this student registered?". There are three
+ways out:
+
+1. **Move the use case.** The "remove a student" use case lives in a
+   module that may use both, such as the console or a new
+   `registration` module, which asks enrollment first and then tells
+   students to remove the student. The rule is now one level up.
+2. **Invert the dependency.** The students module declares an interface
+   it owns, such as `RemovalCheck` with `bool can_remove(id)`, and
+   enrollment implements it. Students then depends only on its own
+   interface. The [Dependency Inversion Principle](/principles/dip/)
+   and the [hexagonal architecture page](/architecture/hexagonal/) do this systematically.
+3. **Use an event the other way.** Students announces "student S1 is
+   leaving"; enrollment listens and drops their seats. That fits
+   "removing a student also drops their courses", which is a different
+   rule from "refuse to remove". Choose by what the office asked for,
+   not by which is easiest to code.
+
+## When a modular monolith fits, and when it does not
+
+A modular monolith fits when:
+
+- One team, or a few that talk to each other, maintains the program.
+- Changes that span modules must **stay consistent**. "A student who
+  holds a seat cannot be removed" touches students and enrollment. In
+  one process that can be one function call, or one database
+  transaction even when each module has its own tables.
+- The capabilities are real and separate, each with its own data and
+  its own reasons to change.
+- The boundaries may still be wrong. Moving code between two modules
+  in one program is a refactor; moving it between two services is a
+  migration.
+
+It does not fit when:
+
+- The program is small. Version 0 needs no modules, and four libraries
+  for a program this size is ceremony.
+- A part must be **deployed, scaled, or allowed to fail** separately:
+  say, the notifications sender must keep running while enrollment is
+  being upgraded. Then that part becomes a separate program. A module
+  that already owns its data and talks only through events or a small
+  interface is the easiest one to move out, but its calls become
+  network calls, which can fail, time out, or arrive twice.
+- The program is really one capability. Splitting it by feature would
+  produce modules that call each other on every request.
+
+For most low-level design problems, a modular monolith, or a single
+module with layers inside, is the right starting point.
+
+## Common mistakes
+
+- **Modules by kind of code.** Modules called `models`, `utils`, and
+  `managers` are layers with other names; every feature still touches
+  all of them.
+- **A growing `common` module.** It starts with one shared type and
+  ends up as the dependency of everything, so every change to it
+  rebuilds and risks everything.
+- **Leaking private types.** A public header that includes
+  `course.hpp`, or returns `Course&`, makes the rules part of the
+  interface, and other modules start changing courses directly.
+- **Reaching into another module's data.** Reading the students map
+  directly, or sharing one table, instead of asking.
+- **Chatty interfaces.** If one request calls another module ten times,
+  the boundary is probably in the wrong place, or the interface is
+  missing the one function the caller needs.
+- **Events for questions.** If the publisher waits for a listener's
+  answer, it is a call in disguise, and harder to follow than a call.
+- **Cycles fixed with a shared module.** Moving the types both modules
+  need into a third module hides the cycle; the two modules still
+  change together.
+
+## When the requirements change
+
+- **Notifications also go by SMS**: only the notifications module
+  changes. Enrollment's events already say what happened.
+- **Notifications must not slow enrollment**: the listener puts the
+  event on a queue and another thread or program sends it. The
+  event-driven components page covers the delivery guarantees that
+  then matter.
+- **Data must survive a restart**: each module gets its own tables
+  behind its own interface, possibly in one shared database, and no
+  module reads another's tables. One database still allows a single
+  transaction across modules, which separate services lose. The
+  Repository and Unit of Work page covers saving a course and its
+  waitlist together.
+- **Departments add their own enrollment rules**: the enrollment module
+  needs an extension point, and the departments' code becomes plug-ins
+  that depend on enrollment, not the other way round. The plug-in
+  architecture page covers this.
+- **Tests must replace a module**: today the enrollment tests must use
+  the real students module, because enrollment names its concrete
+  class. An interface owned by enrollment, implemented by students,
+  removes that, as the [hexagonal architecture page](/architecture/hexagonal/) shows.
+
+<Exercise title="Split a module boundary" level={3}>
+
+The curriculum committee wants a **course catalog**: each course gets
+a description, a number of credits, and a list of prerequisites. The
+committee edits the catalog every term; the registrar's office still
+decides how many seats each course has and runs the waitlists.
+
+Today the enrollment module owns course codes, titles, and seats.
+Split out a `catalog` module.
+
+1. Which data and functions move to `catalog`, and which stay in
+   `enrollment`? Where does capacity go?
+2. Which way does the dependency point? How does enrollment still put
+   the course title in its events?
+3. What happens to the console's `course CS101 2 Software Design`
+   command?
+4. A new rule: "a student may enroll in CS201 only after passing
+   CS101". Which module checks it, and what does it need from which
+   module?
+5. What tests show that the new boundary holds?
+
+<Fragment slot="answer">
+
+1. **Catalog** owns what the committee edits: code, title,
+   description, credits, and prerequisites, with a public class such as
+   `catalog::Catalog` offering `add` and
+   `find(code) -> std::optional<CourseInfo>`. **Enrollment** keeps what
+   the registrar's office decides: capacity, the seated students, and
+   the waitlist, keyed by course code. Capacity stays in enrollment,
+   because the office sets it and the seat rules use it; the committee
+   never changes it.
+2. **Enrollment depends on catalog**, never the reverse: enrollment
+   asks whether a code exists before opening seats, and asks for the
+   title. Enrollment should look the title up when it publishes, so
+   the events still carry everything a listener needs. If events
+   carried only the code, the notifications module would have to ask
+   the catalog too, and gain a dependency.
+3. It splits in two, because two owners now do two different things:
+   `course CS101 Software Design ...` adds a catalog entry, and a new
+   command such as `offer CS101 2` opens seats, which enrollment
+   refuses for a code the catalog does not know. The script and the
+   expected output change; that is a new requirement, recorded as one,
+   not a refactor.
+4. **Enrollment checks it**, because it decides who gets a seat. It
+   needs the prerequisites from the catalog and the student's passed
+   courses from whoever owns grades, which is a new module (say,
+   `records`), not students or catalog. Putting the check in the
+   catalog would make the catalog depend on student data.
+5. Catalog tests that link only the catalog module. Enrollment tests
+   with the real catalog, or a fake one if enrollment owns an
+   interface for it. The include check over the new module's
+   directory. A build test, like the one on this page, that includes a
+   catalog private header with only catalog's public include directory
+   and expects it to fail.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A **modular monolith** is one program, built and deployed together,
+  made of **feature modules**. Each owns one capability and its data,
+  and offers a small public interface.
+- Choose modules by **capability**, by **who owns which data**, and by
+  **what changes together**. Avoid a shared `common` module.
+- In C++, a module is a library with a public `include/<module>/`
+  directory and a private `src/`. **PImpl** keeps a module's types out
+  of its public header, at the cost of one allocation and an
+  indirection.
+- CMake include directories, a check that rejects `..` and absolute
+  includes, and a test that **proves** a private header is unreachable
+  enforce the boundaries. New dependencies and behavioural coupling
+  still need review.
+- Modules talk by **calls** when they need an answer, by **events**
+  when they do not, and almost never by **shared data**. Synchronous
+  events keep order but make the publisher wait for, and be affected
+  by, every listener.
+- Module dependencies must have **no cycles**; break one by moving the
+  use case, inverting a dependency, or using an event in the other
+  direction, chosen by the requirement.
+- Enrollment still names the students module's concrete class. The
+  [hexagonal architecture page](/architecture/hexagonal/) replaces such names with interfaces the
+  core owns.
+
+## Related pages
+
+<RelatedPages />

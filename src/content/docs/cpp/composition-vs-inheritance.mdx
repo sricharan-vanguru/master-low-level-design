@@ -1,0 +1,527 @@
+---
+title: Composition versus inheritance
+description: How to choose between "is a" and "has a", why inheriting only to reuse code makes designs fragile, and how to delegate to members instead, shown by refactoring a report hierarchy into a report composed of a formatter and a filter.
+pageId: CPP-11
+section: cpp
+difficulty: intermediate
+prerequisites: [CPP-10]
+concepts:
+  [
+    composition,
+    inheritance,
+    is-a,
+    has-a,
+    delegation,
+    fragile base class,
+    class explosion,
+    substitutability,
+  ]
+related: [PRN-04, PAT-29]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for derivation and member objects and the long-standing design guideline to prefer composition to implementation inheritance. Examples are original (examples/cpp/composition/report-formatter). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to tell an "is a" relationship from a "has a" relationship.
+- Why inheriting from a class only to reuse its code is a warning sign.
+- How to build a class from members and delegate work to them.
+- When inheritance is still the right tool.
+
+## Two ways to reuse a class
+
+The previous lesson used inheritance for one purpose: several classes implement
+one interface, so code can use any of them through a `Notifier&`. Inheritance is
+also tempting for a second purpose: **reusing code**. If class `B` needs what
+class `A` already does, deriving `B` from `A` gives it all of `A`'s members for
+free.
+
+**Composition** is the other way to reuse a class: `B` _has_ an `A` as a member
+and calls it when it needs it. The two read differently:
+
+- **Inheritance says "is a".** A `SmsNotifier` _is a_ `Notifier`: anywhere a
+  `Notifier` is expected, a `SmsNotifier` works, and keeps the `Notifier`'s
+  contract.
+- **Composition says "has a".** A `Library` _has a_ `Catalog`. A `Library` is not
+  a kind of catalog, and nothing that expects a `Catalog` should be handed a
+  `Library`.
+
+Code reuse alone does not make something "is a". This lesson follows a design that
+inherited for reuse, finds where it hurts, and rebuilds it with composition.
+
+## The problem: a hierarchy built for reuse
+
+A library prints reports of its loans. The first report listed overdue loans as
+CSV. Then someone needed the same list as an HTML table, and the natural move was
+to put the shared loop in a base class and let subclasses fill in the format:
+
+<CodeFromExample example="cpp/composition/report-formatter" file="loan.hpp" />
+
+<CodeFromExample example="cpp/composition/report-formatter" file="before.hpp" region="before" />
+
+<Walkthrough title="CsvAllLoansReport::render">
+
+`render` is written once, in `OverdueReport`, but each step it calls is
+virtual, so the version that runs depends on the real object. For a
+`CsvAllLoansReport`, the four steps come from three different classes:
+
+| Step render calls | Version that runs                | Why                                         |
+| ----------------- | -------------------------------- | ------------------------------------------- |
+| `begin()`         | `CsvOverdueReport::begin`        | the parent overrides it                     |
+| `include(loan)`   | `CsvAllLoansReport::include`     | the class itself overrides it: always `true` |
+| `row(loan)`       | `CsvOverdueReport::row`          | the parent overrides it                     |
+| `end()`           | `OverdueReport::end`             | nobody overrides it: the default `""`       |
+
+With the loans `{"Middlemarch", 3}`, `{"Emma", 0}`, `{"Ivanhoe", 12}`, it
+returns the header line `title,days_overdue` and then all three rows,
+including `Emma,0`, which is not overdue at all.
+
+To know what one report prints, a reader has to look at three classes and know
+the order in which `render` calls the steps. That hidden knowledge is what the
+next section calls the fragile base class.
+
+</Walkthrough>
+
+`OverdueReport::render` is the reused part. It calls protected virtual functions
+(`begin`, `row`, `end`, `include`) that subclasses override. This shape has a
+name, the Template Method pattern, and it is sometimes the right one. Here it
+mixes two unrelated choices in one hierarchy:
+
+- **The format** (CSV or HTML), and
+- **the selection** (overdue loans, or all loans).
+
+Each subclass fixes both. So when a request for "all loans as CSV" arrived, the
+only way to reuse the CSV format was to derive from `CsvOverdueReport` and
+override `include`. Now look at what that design costs.
+
+<Diagram
+  id="report-hierarchy-before"
+  kind="flowchart"
+  caption="Before, as an entity sketch: one class per combination of format and selection"
+  code={`flowchart BT
+  CsvOverdueReport ==>|is a| OverdueReport["OverdueReport (abstract)"]
+  HtmlOverdueReport ==>|is a| OverdueReport
+  CsvAllLoansReport ==>|is a| CsvOverdueReport
+  OverdueReport -->|"owns 0..*"| Loan`}
+>
+Five boxes. Thick "is a" arrows go from `CsvOverdueReport` and from
+`HtmlOverdueReport` up to `OverdueReport`, an abstract base class, and from
+`CsvAllLoansReport` up to `CsvOverdueReport`, a second level. A solid arrow
+labelled "owns 0..\*" goes from `OverdueReport` to `Loan`: the base class holds
+the loans. Format and selection are both fixed by which class you pick.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="report-hierarchy-outline"
+  caption="Before, as a class outline: the base class owns the loans and the algorithm; each subclass overrides some protected steps"
+  code={`
+class OverdueReport // abstract base: render() calls the virtual steps in order
+- std::vector<Loan> loans_;
++ explicit OverdueReport(std::vector<Loan> loans);
++ std::string render() const;
++ virtual bool include(const Loan& loan) const; // protected; default: overdue only
++ virtual std::string begin() const; // protected; default: ""
++ virtual std::string row(const Loan& loan) const = 0; // protected
++ virtual std::string end() const; // protected; default: ""
+
+class CsvOverdueReport // is an OverdueReport
++ std::string begin() const override;
++ std::string row(const Loan& loan) const override;
+
+class HtmlOverdueReport // is an OverdueReport
++ std::string begin() const override;
++ std::string row(const Loan& loan) const override;
++ std::string end() const override;
+
+class CsvAllLoansReport // is a CsvOverdueReport
++ bool include(const Loan& loan) const override; // always true
+`}
+/>
+
+### What goes wrong
+
+- **Class explosion.** Two formats and two selections need four concrete
+  classes, one per combination; three
+  formats and three selections need nine. Every new combination is a new class,
+  and "all loans as HTML" does not exist until someone writes it.
+- **The names lie.** `CsvAllLoansReport` _is an_ `OverdueReport` and a
+  `CsvOverdueReport`, according to the type system, yet it does not report overdue
+  loans. Code that accepts an `OverdueReport&` and assumes every row is overdue is
+  wrong for it. The hierarchy no longer describes substitutable types.
+- **Fragile base class.** Each subclass is tightly
+  <GlossaryTerm id="coupling">coupled</GlossaryTerm> to the base: it depends on
+  _how_ `render` uses the protected steps: their order, how often each is called, and that `row` is only
+  called for included loans. None of that is in a function signature. If
+  `OverdueReport::render` is later changed, for example to call `row` for a total
+  line, every subclass is affected, including ones in other teams' code that the
+  base class's author has never seen.
+- **Each choice is a type.** Choosing a format and a selection means choosing a
+  class, when the code is written, so a user's choice of format must be turned
+  into a choice of class with a `switch` somewhere.
+- **Testing a format means testing a whole report.** There is no way to test the
+  CSV row format without also building a report and its loop.
+
+## The fix: a report that has a formatter and a filter
+
+Separate the two choices, give each its own type, and let the report **have**
+one of each:
+
+<CodeFromExample example="cpp/composition/report-formatter" file="after.hpp" region="formatter" />
+
+`Formatter` is an interface in the sense of the previous lesson: pure virtual
+functions, a public virtual destructor, and protected copy operations so it cannot
+be sliced. It knows how to write a report, and nothing about which loans belong in
+it.
+
+The selection does not need a class hierarchy at all. A filter is "a function from
+a loan to `bool`", which `std::function<bool(const Loan&)>` expresses directly. It
+can hold a plain function such as `is_overdue`, or a lambda.
+
+<CodeFromExample example="cpp/composition/report-formatter" file="after.hpp" region="report" />
+
+<CodeFromExample example="cpp/composition/report-formatter" file="after.cpp" region="report-impl" />
+
+<Walkthrough title="Report::render">
+
+Take the report `overdue_csv` from `main` below: a `CsvFormatter` and the
+filter `is_overdue`, rendering the loans Middlemarch (3 days), Emma (0), and
+Ivanhoe (12).
+
+| Step                    | Call                       | Result                    | `out` ends with           |
+| ----------------------- | -------------------------- | ------------------------- | ------------------------- |
+| before the loop         | `formatter_->begin()`      | `"title,days_overdue\n"` | the header line           |
+| loan 1, Middlemarch     | `filter_(loan)`, then `row` | `true`, `"Middlemarch,3\n"` | `Middlemarch,3`        |
+| loan 2, Emma            | `filter_(loan)`            | `false`: `row` not called | still `Middlemarch,3`     |
+| loan 3, Ivanhoe         | `filter_(loan)`, then `row` | `true`, `"Ivanhoe,12\n"` | `Ivanhoe,12`             |
+| after the loop          | `formatter_->end()`        | `""` for CSV              | unchanged                 |
+
+The loop is the same as in `OverdueReport::render`. The difference is where
+each answer comes from: "include this loan?" goes to the filter member, and
+"how is it written?" goes to the formatter member. `Report` never needs to
+know which formatter or which filter it was given, and swapping either one is
+a constructor argument, not a new class.
+
+</Walkthrough>
+
+`Report` is built from its parts:
+
+- **It owns its formatter** through `std::unique_ptr<const Formatter>`, because
+  formatters are polymorphic and the report is their only owner. `const`, because
+  the report only reads from it.
+- **It owns its filter by value.** `std::function` is a copyable value type.
+  It can hold only callables that can themselves be copied, so a lambda that
+  captures a `std::unique_ptr` will not compile into one (C++23 adds
+  `std::move_only_function` for that). `Report` as a whole is still move-only,
+  because of its `std::unique_ptr` member.
+- **It delegates.** `render` keeps the one thing that is really shared, the loop
+  over the loans, and **forwards** each decision to a member: "is this loan
+  included?" to the filter, "how is it written?" to the formatter. This is
+  **delegation**: the member does the work, through its public interface, and the
+  report does not need to know which formatter or filter it has.
+- **Its invariant** is that both parts are present, and the constructor enforces
+  it, so `render` never checks for null. `Report` declares no special members
+  (the Rule of Zero), so it can be moved; a moved-from `Report` has lost its parts
+  and, like the handles in earlier lessons, may only be destroyed or assigned to.
+  The header says so.
+
+Notice what the formatter does _not_ see: the loop, the filter, or any protected
+state of the report. It has a three-function public contract and nothing else, so
+`Report::render` can change freely as long as it keeps calling `begin`, `row`, and
+`end` in that order, which is what `Formatter`'s header comment promises.
+
+<CodeFromExample example="cpp/composition/report-formatter" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/composition/report-formatter" />
+
+Two formatters and any number of filters combine freely. "All loans as HTML"
+needed no new class, and a one-off filter is a lambda at the point of use.
+
+<Diagram
+  id="report-composition-after"
+  kind="flowchart"
+  caption="After, as an entity sketch: a Report owns one formatter and one filter, and delegates to both"
+  code={`flowchart LR
+  Report -->|"owns 1, unique_ptr; delegates to"| Formatter["Formatter (interface)"]
+  Report -->|"owns 1, by value; delegates to"| LoanFilter["LoanFilter (std::function)"]
+  Report -.->|"uses, during render"| Loan
+  CsvFormatter ==>|implements| Formatter
+  HtmlFormatter ==>|implements| Formatter`}
+>
+Six boxes. Solid arrows go from `Report` to `Formatter`, an interface, labelled
+"owns 1, unique_ptr; delegates to", and to `LoanFilter`, a `std::function`,
+labelled "owns 1, by value; delegates to". A dashed arrow labelled "uses, during
+render" goes from `Report` to `Loan`: the loans are a parameter of `render`, not
+stored. Thick "implements" arrows go from `CsvFormatter` and `HtmlFormatter` to
+`Formatter`. There is one level of inheritance, between the interface and its
+implementations; the report itself inherits from nothing.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="report-composition-outline"
+  caption="After, as a class outline: the report has no virtual functions; the variation is in the parts it owns"
+  code={`
+class Report // composes a format and a selection
+- std::unique_ptr<const Formatter> formatter_; // owned; never null except after a move
+- LoanFilter filter_; // std::function<bool(const Loan&)>, owned by value
++ Report(std::unique_ptr<const Formatter> formatter, LoanFilter filter); // throws if formatter is null or filter is empty
++ std::string render(const std::vector<Loan>& loans) const;
+
+interface Formatter // implemented by the final classes CsvFormatter and HtmlFormatter
++ virtual std::string begin() const = 0;
++ virtual std::string row(const Loan& loan) const = 0;
++ virtual std::string end() const = 0;
+`}
+/>
+
+## Proving the refactoring changed nothing
+
+Restructuring a design should not change what it does. The tests render the same
+loans through the old hierarchy and the new composition and require identical
+output, then check what only the new design can do:
+
+<CodeFromExample example="cpp/composition/report-formatter" file="test_reports.cpp" region="tests" />
+
+Keeping the old classes alive in a test like this is a useful technique while
+migrating callers: it pins the behaviour down until the last caller has moved,
+after which the old classes and the comparison test can be deleted.
+
+## Composition is not "no inheritance"
+
+The after design still uses inheritance, between `Formatter` and its
+implementations. That is the use the previous lesson recommended: an interface
+with several interchangeable implementations, where every implementation really
+_is a_ `Formatter` and keeps its contract. What disappeared is inheritance used
+to reuse a base class's _implementation_.
+
+A useful test before writing `class B : public A` is the **substitution question**:
+would every piece of code that works with an `A&` still be correct if given a `B`?
+
+- `CsvFormatter` for `Formatter`: yes. Any code that writes a report through a
+  `Formatter&` works with it.
+- `CsvAllLoansReport` for `OverdueReport`: no. Code that expects overdue loans is
+  wrong for it.
+- A `Stack` derived from `std::vector<int>`, to reuse its storage: no. A
+  `std::vector<int>&` allows `insert` in the middle, which breaks the stack's
+  only rule. (The standard containers are also not designed as base classes: they
+  have no virtual destructor.)
+
+If the answer is no, the relationship is "has a" or "is implemented using", and
+the class should hold the other as a member. The principles section returns to
+this question as the Liskov Substitution Principle.
+
+<Callout kind="trade-off" title="What composition costs">
+- **Forwarding code.** If the outer class must offer many of a member's
+  functions, each one is written out, for example `std::size_t size() const {
+  return items_.size(); }`. That is usually a good thing: it is the outer class's
+  public interface, stated on purpose, rather than everything the base happened to
+  have.
+- **More small types.** The after design has a report, an interface, two
+  formatters, and a filter type, where the before design had a base and
+  subclasses. Each is simpler, but there are more names to learn.
+- **An indirection.** Each row is a virtual call and a `std::function` call. Next
+  to building strings this does not matter; in a tight numerical loop it might, and
+  a template parameter (a later lesson) can remove it.
+</Callout>
+
+## When inheritance is the right tool
+
+Use public inheritance when:
+
+- **There is an interface with several implementations**, chosen at run time, as
+  with `Formatter` or the previous lesson's `Notifier`;
+- **every derived class passes the substitution question**, and
+- **the hierarchy is shallow:** usually an interface and one level of
+  implementations.
+
+Inheriting an implementation, as Template Method does, is reasonable when the base
+class is designed for it: its documentation says exactly which steps are called,
+in what order, and what each override may assume, and there is only one dimension
+of variation. When a second independent choice appears, as the selection did here,
+move to composition.
+
+Use composition when:
+
+- **you want to reuse a class's behaviour** but your class is not a kind of it;
+- **there are several independent choices** (format, selection, destination),
+  which would multiply into classes;
+- **the choice should be made or changed at run time**, from configuration or user
+  input;
+- **you want to test the parts separately.** Each formatter can be tested with no
+  report and no loans list.
+
+## Common mistakes
+
+- **Inheriting to get access to a few helper functions.** Make them free functions
+  or put them in a member.
+- **Deriving from a standard container** to reuse its storage. Hold it as a member
+  and expose only the operations your class's rules allow.
+- **One hierarchy for two independent choices.** Each extra choice multiplies the
+  number of classes. Split the choices into separate members.
+- **Deep hierarchies**, where a class overrides a function of its grandparent and
+  depends on what its parent does in between.
+- **Replacing every hierarchy with composition.** An interface with real
+  implementations is inheritance used well. The goal is to stop inheriting
+  _implementation_ for reuse, not to stop using virtual functions.
+
+## When a requirement changes
+
+New requirement: _"Reports must also be sent by email, not only returned as a
+string."_
+
+In the before design, the destination would be a third choice baked into each
+class: `EmailedCsvOverdueReport`, and so on, doubling the class count. In the
+composed design, it is a separate concern, and it does not even belong inside
+`Report`: `render` returns a string, and the code that asked for the report passes
+that string to whatever sends it, for example a `Notifier` from the previous lesson.
+`Report` keeps one job: turning loans into text. If a sender must be chosen per
+report, a `ReportJob` can hold a `Report` and a `Notifier&`, one more composition,
+with no change to `Report`, `Formatter`, or any existing formatter.
+
+<Exercise title="Redesign a fragile hierarchy" level={3}>
+
+A reading-list feature needs a list that holds at most a fixed number of titles,
+dropping the oldest when full. It was written like this:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// A list of recent titles that keeps at most `limit` of them.
+// It inherits from std::deque, a container that can add and remove at both
+// ends quickly.
+class RecentTitles : public std::deque<std::string> {
+public:
+    explicit RecentTitles(std::size_t limit) : limit_(limit) {}
+
+    // Adds a title at the back; if that makes one too many, drops the
+    // oldest from the front. push_back, size, and pop_front are the
+    // inherited std::deque functions.
+    void add(std::string title) {
+        push_back(std::move(title));
+        if (size() > limit_) pop_front();
+    }
+
+private:
+    std::size_t limit_;
+};
+
+class LoggedRecentTitles : public RecentTitles {
+public:
+    using RecentTitles::RecentTitles;  // reuse RecentTitles' constructor
+
+    // Logs the title to std::clog (the standard log stream), then calls the
+    // base class's add by name to do the real work.
+    void add(std::string title) {
+        std::clog << "added " << title << '\n';
+        RecentTitles::add(std::move(title));
+    }
+};
+```
+
+1. Name at least three ways code that uses these classes can break the rule "at
+   most `limit` titles" or skip the logging.
+2. Redesign `RecentTitles` with composition, keeping `add`, `size`, and read
+   access to the titles.
+3. How would you add logging without `LoggedRecentTitles`?
+
+<Fragment slot="answer">
+
+1. Ways to break it:
+   - **The whole `std::deque` interface is public.** `titles.push_back(...)`,
+     `insert`, `resize`, or `emplace_front` add titles without checking the limit.
+     The class's rule holds only if every caller remembers to use `add`.
+   - **`add` is not virtual.** Through a `RecentTitles&`, a `LoggedRecentTitles`
+     runs the base `add`, and nothing is logged. Making it virtual would not help
+     with the first problem, and `std::deque<std::string>&` reaches the deque's own
+     functions anyway.
+   - **Conversion to the base.** A `RecentTitles` can be passed to any function
+     taking `std::deque<std::string>&`, which may change it freely, and copied into
+     a `std::deque<std::string>` value, slicing off the limit.
+   - **Deleting through the base.** `std::deque` has no virtual destructor, so
+     owning a `RecentTitles` through a `std::unique_ptr<std::deque<std::string>>`
+     has undefined behaviour.
+
+2. Hold the deque as a private member and expose only what the rule allows:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Invariant: titles_.size() <= limit_, and limit_ > 0.
+class RecentTitles {
+public:
+    // A limit of 0 could never hold a title, so it is refused at once.
+    explicit RecentTitles(std::size_t limit) : limit_(limit) {
+        if (limit_ == 0) throw std::invalid_argument("limit must be positive");
+    }
+
+    // The only function that changes titles_, so the limit is checked in
+    // exactly one place: add at the back, then drop the oldest if too many.
+    void add(std::string title) {
+        titles_.push_back(std::move(title));
+        if (titles_.size() > limit_) titles_.pop_front();
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return titles_.size(); }
+    // Read-only access: a const reference lets callers look at the titles
+    // without copying them, but not change them.
+    [[nodiscard]] const std::deque<std::string>& titles() const noexcept { return titles_; }
+
+private:
+    std::size_t limit_;
+    std::deque<std::string> titles_;  // has-a: a member, not a base class
+};
+```
+
+`add` is now the only way to change the titles, so the invariant is enforced
+in one place. Callers read through a `const` reference, which cannot modify
+them. (Returning the deque also exposes that the storage is a deque; returning
+a `std::vector<std::string>` copy, or offering `begin()`/`end()`, would hide
+that, at some cost.) The class follows the Rule of Zero, and is copyable and
+movable with its rule intact.
+
+3. Logging is a second, independent concern, so it should not be a subclass.
+   Options, from simplest:
+   - Log at the call site that calls `add`, if there is only one.
+   - Give `RecentTitles` an optional observer, such as a
+     `std::function<void(const std::string&)> on_added` member called by `add`.
+     Logging is then one lambda, and other reactions (updating a display) need no
+     new class.
+   - If several kinds of list must be logged the same way, define a small
+     interface for "something you can add a title to", and a logging wrapper that
+     implements it and forwards to another one: the Decorator pattern, covered in
+     the patterns section.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Inheritance says "is a" and is right when every derived class can stand in for
+  the base; composition says "has a" and is the default for reuse.
+- Inheriting only to reuse code couples a class to its base's implementation,
+  makes independent choices multiply into classes, and lets names stop matching
+  behaviour.
+- Composition builds a class from members and delegates work to them through their
+  public interfaces, so the parts can be chosen at run time and tested alone.
+- Interfaces with several implementations are still inheritance used well. Keep
+  hierarchies shallow, and ask the substitution question before deriving.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,1 @@
+add_executable(flawed_public_setters public_setters.cpp)

@@ -1,0 +1,832 @@
+---
+title: 'Anti-patterns, design smells, and design debt'
+description: How to recognise the common signs that a design is making change harder, decide whether each one matters, and fix it safely. Six smells from one food delivery app, each with flawed and fixed C++ and a test that the fix changed nothing it should not, then how to record, weigh, and pay down design debt.
+pageId: TST-07
+section: testing
+difficulty: intermediate
+prerequisites: [TST-05, PAT-34]
+concepts:
+  [
+    design smell,
+    anti-pattern,
+    primitive obsession,
+    feature envy,
+    shotgun surgery,
+    flag argument,
+    message chain,
+    temporal coupling,
+    god class,
+    design debt,
+  ]
+related: [PRC-06, TST-05, TST-06, PAT-34, PRN-13, PRN-14, ADV-03]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from common software design practice in our own words; no text is reproduced. Most of the smell names are those of the catalogue in Martin Fowler's book Refactoring, whose chapter on smells was written with Kent Beck; flag argument and temporal coupling are not in its original smell catalogue, though both names are in wide use. The debt metaphor is widely attributed to Ward Cunningham, and the split of debt into deliberate and accidental, prudent and reckless, is widely associated with Martin Fowler; all are described from general knowledge. The delivery app, its prices, and the exercise are invented for teaching. The example (examples/testing/smells/catalog) is original and is compiled and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer. The compiler responses to swapped arguments, to a courier made without a vehicle, and to a new payment method were produced on this machine with both compilers, by scratch files that are not part of the example. The exercise's snippets and the god class declaration were compiled with both compilers. The page and example were checked by an independent review, which reproduced the compiler responses and counts, and found that the two order totals disagree for most member orders, not a few, that the problem statement's payment bug could not come from the flawed code, that brace initialisation let a swap through the fixed fee, and several overstated claims; the story, the claims, and the example's types were corrected, and each correction was checked with both compilers.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- What a <GlossaryTerm id="design-smell">design smell</GlossaryTerm> is,
+  how it differs from an anti-pattern, and why a smell is a question to
+  ask, not a rule to obey.
+- Six smells that appear in almost every growing C++ program, each
+  shown in flawed and fixed code: primitive obsession, feature envy,
+  shotgun surgery, flag arguments, message chains, and temporal
+  coupling. For each, why it hurts, what the fix is, what the fix
+  costs, and when the code is fine as it is.
+- How to check that removing a smell changed nothing it should not.
+- Where this site covers the other well-known smells: the god class,
+  speculative generality, pattern overuse, and ownership tangles.
+- What <GlossaryTerm id="design-debt">design debt</GlossaryTerm> is,
+  how to record it, how to decide which debt to pay first, and when
+  not to pay it at all.
+
+<Callout kind="prerequisite" title="Before you start">
+
+This page uses two ideas from earlier pages. From
+[Safe refactoring of legacy code](/testing/refactoring/): a refactoring
+changes structure and keeps behaviour, and it needs a test that shows
+the behaviour was kept. From
+[When patterns hurt](/patterns/when-patterns-hurt/): structure has a
+cost, and adding it where nothing needs it makes a design worse, not
+better. Removing a smell is a refactoring, and over-removing one is
+the mistake that page describes.
+
+</Callout>
+
+## The problem
+
+A food delivery app has grown for three years. Nobody designed it
+badly on purpose, and every part of it works. But the team has
+noticed that some changes cost far more than they should:
+
+- Adding vouchers as a payment method took a week and shipped with a
+  bug: for a month, the refund screen offered refunds on voucher
+  payments, which cannot be refunded.
+- The receipt and the checkout page show different totals for most
+  orders from members, one cent apart.
+- A new screen crashed on its first day because it used a courier
+  before giving the courier a vehicle.
+- A call in the notification code reads
+  `notification_text(customer, false, true)`, and two reviewers
+  disagreed about what it sent.
+
+Each of these has a cause in the design, and each cause has a name.
+Naming it is useful for two reasons. A name lets a reviewer say
+"feature envy" instead of a paragraph, and each name comes with the
+known ways to fix it and the known ways the fix goes wrong.
+
+## Smells and anti-patterns
+
+A **design smell** is a visible feature of code that often goes with a
+design problem. "One change needs edits in four files" is a smell. So
+is "this function reads five fields of another object and none of its
+own". A smell is evidence, not a verdict: sometimes the four files are
+four genuinely different concerns, and sometimes the function rightly
+belongs where it is. The word fits for that reason. A smell tells
+you to look, not what you will find.
+
+An **anti-pattern** is stronger: a solution that keeps being chosen
+because it looks right at first, that reliably turns out worse, and
+that has a known better alternative. A
+<GlossaryTerm id="god-class">god class</GlossaryTerm>, a singleton
+used as a global variable, and copy-paste as a way to reuse code are
+anti-patterns. Most anti-patterns show up first as smells.
+
+Most of the names on this page are those of the catalogue in Martin
+Fowler's book _Refactoring_, whose chapter on smells was written with
+Kent Beck; flag argument and temporal coupling are not in its
+original smell catalogue, though both names are in wide use. The examples are this site's own.
+
+### Three questions for every smell
+
+Before fixing anything, ask:
+
+1. **What change does this make harder, or what mistake does it make
+   easier?** If you cannot name one, there is no problem to fix.
+2. **How often does that change, or that mistake, happen?** A smell in
+   code that nobody has touched for two years costs nothing today.
+3. **What does the fix cost, and what does it make harder?** Every fix
+   below adds or moves structure. Some of that structure has its own
+   cost, and the fix for one smell, overdone, is another smell.
+
+The rest of the page applies these questions to each smell.
+
+## The example
+
+All six smells come from the delivery app, one header each, with a
+`flawed` and a `fixed` namespace side by side. Each fix is a
+<GlossaryTerm id="refactoring">refactoring</GlossaryTerm>, so the test
+for each pair runs both versions on the same inputs and requires them
+to agree, wherever the flawed version was right. Where the flawed
+version was wrong, the test says so. The code is compiled with GCC
+and Clang and tested with and without the sanitizers.
+
+## Smell 1: primitive obsession
+
+**What it looks like.** Values with meaning, such as money, distances,
+durations, and identifiers, are passed as bare `int` and `double`,
+and what each number means lives in a comment or in a parameter name:
+
+<CodeFromExample example="testing/smells/catalog" file="primitive_obsession.hpp" region="flawed" />
+
+**Why it hurts.** Nothing stops a caller from passing the arguments in
+the wrong order. Swapping the distance and the basket total, both
+`double`, compiles without a word from either compiler, even with
+`-Wall -Wextra -Wpedantic -Wconversion`. When the arguments are variables,
+swapping the distance and the minutes is reported only with
+`-Wconversion`, because a `double` becomes an `int`, and this site's
+examples, like many projects, do not turn that warning on. (Clang
+warns without it for a literal such as `2.5`, which would lose its
+fraction, but not for `3.0`.) The fee is in dollars as a `double`, so
+every caller that adds fees together rounds in its own way. And the
+unit of each number, kilometres or metres, dollars or cents, is
+something each reader has to remember.
+
+**The fix.** Give each kind of value its own small type:
+
+<CodeFromExample example="testing/smells/catalog" file="primitive_obsession.hpp" region="fixed" />
+
+Now a swapped call does not compile. Passing the minutes where the
+distance goes gives, from GCC, "could not convert ... from
+'std::chrono::minutes' ... to 'primitive_obsession::fixed::Metres'",
+and from Clang, "no viable conversion from 'std::chrono::minutes' ...
+to 'primitive_obsession::fixed::Metres'". The constructors are
+`explicit` for a reason. Without them, `Cents` and `Metres` are both
+structures with one integer, so a caller who writes bare braces,
+`delivery_fee({2'500}, ..., {1'000})`, gets either type from either
+value, and a swap compiles again; both compilers accepted that call
+before the constructors were added. With them, a caller has to write
+the type's name.
+Money is a whole number of cents, so nothing is rounded. Time uses
+`std::chrono::minutes`, which the standard library already provides;
+there is no need to write a type for it. The page on
+[strong types and API contracts](/advanced/strong-types/) covers how
+far to take this, including types that check their own range.
+
+The test runs both versions over distances, times, priorities, and
+baskets on and around every edge in the rules, and requires the same
+fee in cents. All 168 combinations agree.
+
+**What the fix costs.** Each type is a few lines, and callers have to
+write `Metres{2'500}` instead of `2.5`. For values that cross many
+function boundaries, that cost is paid back the first time a swap is
+caught. For a value used inside one function, a type adds reading and
+catches nothing.
+
+**A related smell: data clumps.** When the same three or four values
+travel together into every function, such as distance, time to
+pick-up, and priority, they are a missing type. A parameter object,
+like `Stay` on the page on
+[incremental design evolution](/testing/design-evolution/), gives
+them a name and one place to add the next one.
+
+## Smell 2: feature envy
+
+**What it looks like.** A function that is more interested in another
+object's data than in its own. Here, two functions work out an order's
+total by reaching into the order's items:
+
+<CodeFromExample example="testing/smells/catalog" file="feature_envy.hpp" region="flawed" />
+
+**Why it hurts.** The rule for an order's total has no home, so each
+function that needs it writes its own copy, and copies drift. The
+receipt takes the discount off with `total - total / 10`, which rounds
+the discount down. The checkout page, written later, works out
+`total * 9 / 10`, which rounds the price down. They agree only when
+the total is a whole multiple of ten cents; for every other member's
+order, the checkout page is one cent lower. The test shows one:
+
+<CodeFromExample example="testing/smells/catalog" file="tests/test_pairs.cpp" region="drift" />
+
+An order of 10.05 for a member is 9.05 on the receipt and 9.04 on the
+checkout page. That is the one-cent bug from the problem statement,
+and it is exactly the kind that comes from two copies of a rule: each
+copy looks right, and each passes a test with a round total such as
+10.00.
+
+**The fix.** Move the rule to the data it reads. The total becomes a
+member of `Order`, and both functions ask for it:
+
+<CodeFromExample example="testing/smells/catalog" file="feature_envy.hpp" region="fixed" />
+
+The fix had to choose one rounding, and it kept the receipt's,
+because receipts are what customers were given. That choice is a
+behaviour change for the checkout page, and it is made on purpose and
+tested: the fixed version gives 9.05 in both places. A second test
+runs the fixed total against the old receipt over several baskets,
+with and without the discount, and requires them to agree.
+
+**When it is fine.** Some functions read another object's data because
+they apply rules that belong somewhere else. Tax rules, for example,
+belong to the tax module and change with the law, not with the order;
+moving them into `Order` would make the order change for reasons that
+have nothing to do with it. Ask which object's _rules_ the function
+applies, not just whose data it reads. The page on
+[the single responsibility principle](/principles/srp/) gives the
+test: who asks for this code to change?
+
+## Smell 3: shotgun surgery
+
+**What it looks like.** One change, such as adding a payment method,
+needs small edits in many places. Here, what each payment method means
+is spread over four functions, which in the real app were in four
+files:
+
+<CodeFromExample example="testing/smells/catalog" file="shotgun_surgery.hpp" region="flawed" />
+
+**Why it hurts.** The person adding a method has to know all four
+places, and nothing tells them. The compiler helps only where there
+is a `switch`. A scratch copy of the flawed code was given a fourth
+method, `wallet_app`, and compiled with this site's flags. Both
+compilers reported the two `switch` statements, in `label` and
+`surcharge_cents`, through `-Wswitch`, which `-Wall` turns on. The
+other two functions compiled without a word: `refundable` says a
+wallet payment can be refunded, because it is not a voucher, and
+`courier_collects_money` says the courier collects nothing, because it
+is not cash. Each might be right, by accident. That is how the
+voucher bug in the problem statement shipped: when vouchers were
+added, `refundable` did not exist yet, the refund screen allowed a
+refund for every payment, and nothing pointed at it. The fix added
+the fourth function, in a fourth file.
+
+**The fix.** Gather everything the program knows about a payment
+method into one place:
+
+<CodeFromExample example="testing/smells/catalog" file="shotgun_surgery.hpp" region="fixed" />
+
+The code that asked the four questions can now read the answers from
+`rules_for`, and the test requires the fixed rules to match the four old functions for
+every method. Adding `wallet_app` to the fixed version is one `case`.
+Both compilers report the missing `case` through `-Wswitch`; and if the
+new `case` returns only three of the four answers, both report the
+missing member through `-Wmissing-field-initializers`, which `-Wextra`
+turns on. Both checks were made on scratch copies.
+
+A `default:` label in the `switch` would turn the first check off,
+which is a good reason not to write one in a `switch` over an `enum`
+that is meant to grow. GCC and Clang also have `-Wswitch-enum`, which
+warns about a missing value even when there is a `default:`.
+
+The second check has a limit. The compiler insists on four answers,
+not on their order: a new `case` that returns `{"Wallet app", 0,
+false, true}`, with the two `bool` values swapped, compiles silently
+with both compilers. That is the flag argument smell again, inside the
+fix. C++20 designated initializers, `{.label = "Wallet app",
+.surcharge_cents = 0, .refundable = true, .courier_collects_money =
+false}`, name each answer, so a swap is visible in review. Neither
+compiler accepts them in the wrong order with this site's flags, but
+for a member left out, GCC 11 warns and Clang 14 says nothing, so the
+check above is weaker with them. Either way, each new method needs a
+test of its four answers.
+
+**The opposite smell: divergent change.** Shotgun surgery is one
+change touching many places. Divergent change is one place touched by
+many unrelated changes: a class edited for prices on Monday, for
+screen layout on Tuesday, and for the database on Wednesday. The two
+pull in opposite directions, and fixing one too hard creates the
+other. Gather what changes together; separate what changes for
+different reasons. If, later, payment methods differ in behaviour and
+not just in a few values, the table becomes a set of objects behind
+an interface, which is the
+[Strategy pattern](/patterns/strategy/). Until then, a table is
+simpler.
+
+## Smell 4: flag arguments
+
+**What it looks like.** A function takes a `bool` that selects what it
+does, and the call site says `true` or `false`:
+
+<CodeFromExample example="testing/smells/catalog" file="flag_argument.hpp" region="flawed" />
+
+**Why it hurts.** `notification_text(customer, false, true)` cannot be
+read without opening the function. Two `bool` parameters can be
+swapped, and the call still compiles. And a function with two flags
+has four behaviours, each of which needs a test.
+
+**The fix.** Name the choice with an `enum class`, or, if the branches
+share little, write two functions:
+
+<CodeFromExample example="testing/smells/catalog" file="flag_argument.hpp" region="fixed" />
+
+The call now says what it means, and passing the two values in the
+wrong order is a compile error with both compilers, which was checked
+on a scratch file. The test requires the same text from both
+versions for all four combinations.
+
+**When it is fine.** A `bool` that is genuinely a value, set from data,
+is not a flag argument: `set_visible(checkbox.checked())` is clear,
+and an enum would add nothing. The smell is a literal `true` or
+`false` at a call site that a reader cannot decode.
+
+## Smell 5: message chains
+
+**What it looks like.** Code that reaches through one object to get
+another, and through that to a third:
+
+<CodeFromExample example="testing/smells/catalog" file="message_chain.hpp" region="flawed" />
+
+**Why it hurts.** Checkout now depends on how a customer's money is
+stored, three levels down. If the app adds a second wallet, or a
+credit limit on the account, every chain like this one has to change,
+and they are spread across the code. The page on the
+[Law of Demeter](/principles/law-of-demeter/) explains the rule
+behind this: talk to the objects you were given, not to objects that
+they hold.
+
+**The fix.** Ask the question you have, and let each object answer it
+from what it holds:
+
+<CodeFromExample example="testing/smells/catalog" file="message_chain.hpp" region="fixed" />
+
+Now a credit limit is a change to `Account::can_pay` alone. The test
+requires the same answer from both versions for a balance below, at,
+and above the total.
+
+**The overcorrection: a middle man.** The fix adds two forwarding
+functions. That is fine when each level adds meaning: an account that
+later checks a credit limit is more than a wrapper. But a class whose
+methods all just forward to another object is a smell of its own,
+called a middle man, and it costs a layer of reading for nothing. If
+`Account` ends up with twenty methods that each call the wallet, the
+account is the wrong abstraction, and the callers should be given
+the wallet.
+
+**When it is fine.** A chain through plain data, such as
+`config.delivery.fees.base` in a settings structure, has no behaviour
+to hide, so there is nothing to ask. A chain that returns the same
+kind of thing each time, such as a builder or a ranges pipeline, is a
+fluent interface, not a message chain.
+
+## Smell 6: temporal coupling
+
+**What it looks like.** An object that must have its methods called in
+a particular order, where the order is enforced by a comment:
+
+<CodeFromExample example="testing/smells/catalog" file="temporal_coupling.hpp" region="flawed" />
+
+**Why it hurts.** Between construction and `set_vehicle`, the courier
+is in a state with no meaning: `vehicle_` holds a value that nobody
+chose. Every method has to check for that state, and every caller has
+to remember the order. The new screen in the problem statement forgot.
+The test shows what happens:
+
+<CodeFromExample example="testing/smells/catalog" file="tests/test_pairs.cpp" region="temporal" />
+
+**The fix.** Make the meaningless state impossible to build. The
+constructor takes everything a courier needs to be valid:
+
+<CodeFromExample example="testing/smells/catalog" file="temporal_coupling.hpp" region="fixed" />
+
+Now `fixed::Courier courier("Sam");` does not compile, with either
+compiler, which was checked on a scratch file; a courier always has a
+vehicle, so `can_take` has nothing to check. Changing vehicle is
+still possible, but it replaces one valid value with another. This is
+the <GlossaryTerm id="invariant">invariant</GlossaryTerm> idea from the
+page on [constructors and lifetime](/cpp/constructors-and-lifetime/):
+the constructor establishes it, and every method keeps it.
+
+**When the order is real.** Some steps genuinely come in order: open a
+file, write it, close it. C++ handles the most common case with
+[RAII](/cpp/raii/): the constructor opens, the destructor closes, and
+there is no state in between to misuse. For longer sequences, each
+step can return a different type, so that the next step is only
+available once the previous one is done. A comment that says "call
+this first" is the weakest of the three.
+
+## The god class
+
+A god class is a class that knows and does too much: orders, couriers,
+payments, and notifications, all in one `DeliveryApp`, with a test
+that has to build everything to check anything. Its declaration
+usually gives it away. This one was compiled with both compilers,
+together with declarations of the types it names:
+
+```cpp
+// FLAWED (shown as a smell; do not copy). Declarations only: one class for
+// orders, couriers, payments, and notifications. Each group of member
+// functions below touches a different part of the private data.
+class DeliveryApp {
+public:
+    // Takes the gateway and the email client by reference: the app uses
+    // objects that someone else owns, and they must outlive the app.
+    DeliveryApp(PaymentGateway& gateway, EmailClient& email);
+    OrderId place_order(CustomerId customer, std::vector<Item> items);
+    void assign_courier(OrderId order);
+    bool take_payment(OrderId order, Payment method);
+    void notify(OrderId order, Progress progress);
+    std::int64_t weekly_pay_cents(CourierId courier) const;
+    // ... and forty more
+
+private:
+    // Each std::map looks up one value by its key: an order by its id,
+    // a courier by theirs.
+    std::map<OrderId, Order> orders_;
+    std::map<CourierId, Courier> couriers_;
+    PaymentGateway& gateway_;  // used, not owned
+    EmailClient& email_;       // used, not owned
+    int overtime_after_hours_ = 40;
+};
+```
+
+Each member function uses a different part of the data:
+`place_order` uses `orders_`, `assign_courier` and `weekly_pay_cents`
+use `couriers_`, `take_payment` uses `gateway_`, and `notify` uses
+`email_`. Every change touches the class, so every change conflicts with every other. The page on
+[finding classes](/modeling/finding-classes/#check-2-is-each-class-the-right-size)
+shows how to spot one while designing, and the fix is usually to
+split it along the data that each group of methods uses: methods that
+read the same few members belong together, as the page on
+[cohesion and coupling](/principles/cohesion-and-coupling/) explains.
+Here the split gives an order book, a dispatcher, a payment
+service, and a notifier, each with its own data and its own tests,
+and a short function that runs a checkout by calling them in turn.
+A god class is not one smell but where several end up: methods move
+to where the data is, so a class that holds too much data attracts
+too many methods, and divergent change is the sign that it has.
+
+## Smells covered elsewhere
+
+| Smell                                                           | What to look for                                                                                         | Where it is covered                                                                                                                       |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Speculative generality                                          | An interface with one implementation and no test double; options that nobody sets                        | [The cost of abstraction](/principles/cost-of-abstraction/)                                                                                |
+| Pattern soup                                                    | Factories, managers, and strategies with one choice each                                                 | [When patterns hurt](/patterns/when-patterns-hurt/)                                                                                       |
+| Global and shared state                                         | Singletons and statics that any code can change                                                          | [What shared and global state cost](/patterns/when-patterns-hurt/#what-shared-and-global-state-cost)                                       |
+| The wrong abstraction                                           | A shared function full of flags for each caller's special case                                           | [DRY, KISS, and YAGNI](/principles/dry-kiss-yagni/#the-wrong-abstraction-when-similar-code-is-not-the-same-knowledge)                                                                                       |
+| Unclear ownership                                               | `std::shared_ptr` everywhere, owning raw pointers, cycles                                                | [Ownership graphs](/advanced/ownership-graphs/) and [smart pointers](/cpp/smart-pointers/)                                                 |
+| Hidden inputs                                                   | A function that reads the clock or a global, so it is hard to test                                      | [Safe refactoring of legacy code](/testing/refactoring/)                                                                                  |
+
+## Removing a smell safely
+
+Every fix on this page is a refactoring, so the rules from
+[Safe refactoring of legacy code](/testing/refactoring/) apply:
+
+- **Get a test first.** The tests in this example compare the old
+  and new versions on the same inputs. In real code the old version
+  is the commit before the change, and the test is written before the
+  change, against the old code.
+- **One smell at a time.** Each fix above is a separate step with its
+  own check. Fixing primitive obsession and feature envy in one change
+  makes a failing test impossible to explain.
+- **Decide behaviour changes on purpose.** The feature envy fix changed
+  the checkout page's price for some orders, by one cent. That was the
+  point, but it is a change of behaviour, not a refactoring, so it is
+  named, tested, and told to the people who own the page.
+- **Let the compiler help.** Four of the six fixes turn a silent
+  mistake into something the compiler reports: three into errors, and
+  the shotgun surgery fix into warnings, which this site's builds treat
+  as errors. That is the strongest kind of check,
+  because it runs on every build, including code written later by
+  someone who never read this page.
+
+## Design debt
+
+**The metaphor.** The idea of design debt, often called technical
+debt, is widely attributed to Ward Cunningham. A design shortcut is
+like a loan: you get something now, usually time, and you pay for it
+later. The **principal** is what it would cost to fix the design. The
+**interest** is the extra effort that every change pays while the
+design stays as it is: the four files to edit for each payment method,
+the second rounding to check, the order of calls to remember.
+
+The metaphor is useful because it separates two questions that people
+mix up. "Is this code bad?" is a matter of taste. "How much does this
+code cost us each month?" can be estimated, and it decides what to
+fix.
+
+**Kinds of debt.** A common way to sort debt, widely associated with
+Martin Fowler, asks two questions. Was it taken on deliberately, or
+did you only notice later? And was the decision prudent, or reckless?
+
+- **Deliberate and prudent:** "we ship with the old signature
+  deprecated, and remove it when the last caller has moved." The
+  deprecated `parking_fee` on the page on
+  [incremental design evolution](/testing/design-evolution/) is this
+  kind: known, written down, with a plan.
+- **Accidental and prudent:** "now that we have built it, we see what
+  the design should have been." This is normal and healthy: some
+  designs can only be learned by building them. The shotgun surgery
+  above is this kind: with only card and cash, a few small functions
+  were enough, and vouchers showed that each method's rules belonged
+  together.
+- **Reckless,** deliberate or not: copy-paste because there was no
+  time, a skipped test, a global added to get a demo working. It is
+  the expensive kind, because nobody weighed what it would cost, and
+  it is often not recorded either.
+
+**Not every mess is debt.** Code that works and never changes charges
+no interest. A tangled module that nobody has edited in two years may
+be ugly, but fixing it costs effort now, adds risk, and saves nothing.
+
+### A debt register
+
+Debt that nobody writes down is not managed, only forgotten. A short
+list, kept next to the code or in the issue tracker, is enough. For
+the delivery app it might look like this:
+
+| Debt                                       | Interest: what it costs each time                                          | How often                                | Plan                                                                   |
+| ------------------------------------------ | -------------------------------------------------------------------------- | ---------------------------------------- | ---------------------------------------------------------------------- |
+| Payment rules spread over four files       | Four edits per new method, two of which the compiler cannot find           | A new method about every quarter         | Gather into one table before the wallet app is added                   |
+| Order total worked out in two places       | A rounding difference has already shipped; every price change is two edits | Every pricing change                     | Move the total into `Order`; done, with a test                         |
+| Courier needs `set_vehicle` before use     | Each new screen must know the order; one crashed                           | Rare: a new screen a year                | Fix the next time dispatch code is changed                             |
+| Old notification code with two flags       | Each review of it is slow; four behaviours to test                         | It changes about once a year             | Leave it; fix if a third flag is ever needed                           |
+
+The last row is a decision not to pay, which is a legitimate entry.
+The register makes it a decision instead of an accident.
+
+### Deciding what to pay first
+
+Interest is paid per change, so the debt that matters is in code that
+changes often. A rough priority is _the cost per change_ times _how
+often the code changes_. The version control history shows the
+second number: the files that change most often, and the files that
+always change together, are where debt charges the most. A file that
+has been edited forty times this year, in many of the same commits as
+three others, is a stronger candidate than one with a worse smell and
+no edits.
+
+### Paying it down
+
+- **On the way to a feature.** The cheapest moment to fix a design is
+  when the next change has to pass through it anyway: refactor first,
+  so the feature becomes easy, then add the feature. That is the
+  preparing refactoring from
+  [incremental design evolution](/testing/design-evolution/), and it
+  ties each repayment to a change someone asked for.
+- **In small steps, always tested.** A smell fixed in a separate,
+  reviewable change, with a test that shows nothing else changed, is
+  low risk. A month-long clean-up branch that touches everything is
+  high risk and hard to review.
+- **Not without a net.** Code without tests is the worst place to pay
+  debt in big pieces. Put a net under it first: a
+  <GlossaryTerm id="characterization-test">characterization test</GlossaryTerm>
+  or a golden master, as on the page on
+  [safe refactoring of legacy code](/testing/refactoring/).
+
+### When not to pay
+
+- The code is about to be deleted or replaced.
+- The code rarely changes, so the interest is close to zero.
+- The fix is riskier than the interest, for example in code with no
+  tests that is about to ship.
+- The "fix" is a pattern or an abstraction for a future that has not
+  arrived. That is not paying debt; it is borrowing in a different
+  currency.
+
+<Callout kind="warning" title="Metrics point, they do not decide">
+
+Function length, class size, the number of includes, and complexity
+scores can point at places worth reading. They cannot say whether a
+design is right. A long function that reads top to bottom may be
+clearer than five short ones, and a team told to reduce a number will
+reduce the number, often by moving the problem somewhere the number
+does not look. Use a metric to choose where to look, then use the
+three questions.
+
+</Callout>
+
+## Common mistakes
+
+- **Treating every smell as a bug.** A smell is a reason to look, and
+  the three questions decide. Refactoring code that nobody changes
+  costs effort and risk and saves nothing.
+- **Fixing a smell without a test.** Every fix above changed structure
+  in ways that could break behaviour. Without a comparison, a one-cent
+  rounding change looks like any other diff.
+- **Overcorrecting.** Message chains fixed with forwarding methods on
+  every class become a middle man; shotgun surgery fixed by gathering
+  everything into one class becomes a god class; primitive obsession
+  fixed with a type for every local variable becomes noise.
+- **Smuggling in a behaviour change.** The feature envy fix changed a
+  price. That is fine if it is said, tested, and agreed; it is a bug
+  if it is hidden in a refactoring.
+- **Fixing debt in one big rewrite.** A rewrite loses the rules nobody
+  wrote down, and it ships nothing until it is finished. Small
+  repayments on the way to features are safer and visible.
+- **Keeping debt in people's heads.** "We all know about that" stops
+  being true when people leave. Write it down, with the interest and
+  the plan.
+
+## When the requirements change
+
+The app adds a fourth payment method, a wallet app. In the wallet app,
+money moves before the order is accepted, so it can be refunded, and
+the courier collects nothing.
+
+- **In the flawed version,** the developer has to find four functions
+  in four files. The compiler names two of them; the other two compile
+  unchanged and give answers that, this time, happen to be right. If
+  the wallet app could not be refunded, `refundable` would still say
+  it could, and no test or warning would say otherwise until a
+  customer asked for a refund.
+- **In the fixed version,** the change is one `case` in `rules_for`,
+  with four answers. The compiler insists that there are four, though
+  not on their order. The comparison with the old functions still covers the three old
+  methods, and the new method's four answers get a test of their own,
+  worked out by hand.
+
+The second version is cheaper for this change. It would be more
+expensive if payment methods were never added, because there would be
+a table to read instead of four short functions. That is the third
+question again: what the fix costs depends on the changes you actually
+make.
+
+## Exercise
+
+<Exercise title="Name the smell" level={2}>
+
+Each snippet below is from the same delivery app. Every snippet was
+compiled with GCC 11.4 and Clang 14, with this site's warning flags,
+as a file of its own with the declarations it needs. For each one,
+name the smell, or say that there is none; say what change or mistake
+it makes likely; and say what you would do.
+
+**1.** In the checkout code:
+
+```cpp
+void send_receipt(const Order& order, bool include_tax, bool as_pdf, bool copy_restaurant);
+
+void checkout(const Order& order) {
+    send_receipt(order, true, false, true);
+}
+```
+
+**2.** In the payroll module:
+
+```cpp
+class Payroll {
+public:
+    std::int64_t weekly_pay_cents(const Courier& courier) const {
+        // Basic pay: every hour at the courier's rate.
+        std::int64_t pay = courier.hourly_rate_cents() * courier.hours_this_week();
+        // Hours beyond the limit are already paid once above; adding half
+        // the rate again makes each of them time and a half.
+        if (courier.hours_this_week() > overtime_after_hours_) {
+            const int extra = courier.hours_this_week() - overtime_after_hours_;
+            pay += courier.hourly_rate_cents() * extra / 2;  // time and a half
+        }
+        return pay + courier.tips_cents();
+    }
+
+private:
+    int overtime_after_hours_ = 40;
+};
+```
+
+**3.** In the dispatch code:
+
+```cpp
+class RouteBuilder {
+public:
+    void start_at(Location depot);
+    void add_stop(Location stop);
+    Route build() const;  // throws std::logic_error if start_at was not called
+};
+```
+
+**4.** No code this time. Adding a "grocery" kind of store meant
+editing a `switch` in `search.cpp`, `opening_hours.cpp`,
+`delivery_fee.cpp`, and `tax.cpp`, and a lookup table of icons in the
+app. The icon was missed and found by a customer.
+
+**5.** In the order service:
+
+```cpp
+void refund(int order_id, int customer_id, int amount_cents);
+
+void cancel(const Customer& customer, const Order& order) {
+    refund(customer.id, order.id, 1'250);  // compiles; the ids are swapped
+}
+```
+
+**6.** Made by the order service for the screen that lists past
+orders:
+
+```cpp
+struct OrderSummary {
+    std::string restaurant;
+    int item_count;
+    std::int64_t total_cents;
+};
+```
+
+<Fragment slot="answer">
+
+1. **Flag arguments.** Three `bool` parameters give eight behaviours,
+   and `true, false, true` cannot be read at the call site; any two
+   can be swapped without a compile error. Replace them with enums
+   that say what each choice is. If there are several options and most
+   callers keep the defaults, a small options structure, set by name
+   with designated initializers, reads well too:
+   `send_receipt(order, {.include_tax = true, .copy_restaurant = true})`.
+
+2. **It looks like feature envy, but probably is not.** The function
+   calls the courier six times, for three of its values, and uses one
+   value of its own. But the rule it
+   applies, overtime after 40 hours at time and a half, is a payroll
+   rule: it changes with contracts and the law, not with couriers.
+   Moving it into `Courier` would make the courier change for payroll
+   reasons. Leave it where it is. If the courier's hours and rate are
+   read in many places, a small `Timesheet` value that payroll
+   receives is a better step than moving the rule. This is why the
+   question is whose rules a function applies, not whose data it
+   reads.
+
+3. **Temporal coupling.** A builder that has not been given a depot is
+   in a state with no meaning, and `build` has to check for it. Make
+   the depot a constructor argument, so the state cannot be built.
+   This answer was compiled with both compilers:
+
+   ```cpp
+   class RouteBuilder {
+   public:
+       // stops_{depot} starts the list with one stop, the depot, so a
+       // builder can never exist without one.
+       explicit RouteBuilder(Location depot) : stops_{depot} {}
+       void add_stop(Location stop) { stops_.push_back(stop); }
+       Route build() const { return Route{stops_}; }
+
+   private:
+       std::vector<Location> stops_;  // never empty: the depot is first
+   };
+   ```
+
+   `build` no longer throws, because there is nothing left to check.
+
+4. **Shotgun surgery.** What a kind of store means is spread over five
+   places, and the one that was missed was the one the compiler cannot
+   see: a table, not a `switch`. Gather the values that are about the kind of store, such as its
+   icon, its search category, and its delivery fee, into one place, as
+   `rules_for` does for payment methods; leave rules that change for
+   other reasons, such as tax, in their own modules. The icon table can
+   also be checked by the compiler: a `switch` without `default:`, or a
+   `std::array` with one entry per value and a `static_assert` on its
+   size. If
+   kinds of store come to differ in behaviour, not just in values, the
+   Strategy pattern is the next step; not before.
+
+5. **Primitive obsession.** Two identifiers of the same type can be
+   swapped silently, and the comment admits that they were. Give each
+   identifier and the money their own types. With
+   `struct OrderId { int value; };`, a matching `CustomerId`, and a
+   `Cents`, the swapped call is a compile error. That was checked with
+   both compilers: GCC reports that it "could not convert
+   'customer.Customer::id' from 'const CustomerId' to 'OrderId'", and
+   Clang reports "no matching function for call to 'refund'".
+
+6. **No smell.** A plain structure with public members is the right
+   tool for data that only travels: it has no
+   <GlossaryTerm id="invariant">invariant</GlossaryTerm> to protect and
+   no rules that live elsewhere and get copied. It would be a smell if
+   screens started working out totals from it, or if code elsewhere
+   kept checking that `item_count` was not negative. If the app has a
+   `Cents` type, using it for `total_cents` would be a small
+   improvement, not a fix. One real problem: `item_count` and
+   `total_cents` have no initial values, so `OrderSummary summary;`
+   leaves them indeterminate, and reading them is undefined behaviour.
+   Give them `= 0`.
+
+</Fragment>
+
+</Exercise>
+
+More smells to identify, with longer code, are planned for the
+practice section, in Identify the design smell.
+
+## Summary
+
+- A design smell is a visible sign that a design may be making change
+  harder. It is a reason to look, not proof. Ask what change it makes
+  harder, how often that change happens, and what the fix costs.
+- Primitive obsession lets callers swap values the compiler cannot
+  tell apart; small types make the swap a compile error.
+- Feature envy leaves a rule without a home, so it gets copied, and
+  copies drift: here, by one cent.
+- Shotgun surgery spreads one concept over many places, and the
+  compiler finds only some of them; gather it into one place.
+- Flag arguments make call sites unreadable; name the choice.
+- Message chains tie callers to the structure of objects they should
+  not know; ask the question instead, but do not turn every class into
+  a forwarder.
+- Temporal coupling leaves objects in states with no meaning; make
+  such states impossible to build.
+- Every fix is a refactoring, so it needs a test, and any change of
+  behaviour it brings must be on purpose.
+- Design debt is a shortcut, or a design that no longer fits, that
+  makes each later change cost more: fixing it is the principal, and
+  the extra cost of each change is the interest. Write it down,
+  weigh it by how often the code changes, pay it on the way to
+  features in small tested steps, and decide openly when not to pay.
+
+## Related pages
+
+<RelatedPages />

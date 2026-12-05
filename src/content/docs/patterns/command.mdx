@@ -1,0 +1,862 @@
+---
+title: Command
+description: When an operation must be kept after it runs, to undo it, list it, group it, or run it later, make each operation an object that knows how to do and undo itself. Shown with a C++ text editor whose undo history stores edits instead of copies of the text, with all-or-nothing groups and a std::function alternative.
+pageId: PAT-14
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, CPP-07]
+concepts:
+  [
+    command pattern,
+    receiver and invoker,
+    undo history,
+    storing what undo needs,
+    all-or-nothing command groups,
+    std::function commands,
+  ]
+related: [PAT-18, CS-13, PAT-20, PAT-21, CPP-07, CPP-12, MOD-09]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Command is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The text-editor-undo example is original (examples/patterns/command/text-editor-undo); the snapshot editor, the command editor, and the std::function form are compiled, run, and tested, and the memory comparison in the output is counted by the program, not estimated. The redo code in the exercise answer was compiled separately against the example's command classes with g++ and clang++ (with AddressSanitizer and UBSan) and checked with assertions; it is not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Command solves, shown before the pattern is named: an
+  operation that must be **kept** after it runs, so it can be undone,
+  listed, or grouped.
+- How to decide which data belongs to the **text**, which to **one
+  edit**, and which to the **history**.
+- The parts of the pattern: the **command interface**, the **concrete
+  commands**, the **receiver** they act on, and the **invoker** that
+  runs and keeps them.
+- The rule that makes undo correct: a command stores **exactly what its
+  undo needs**, including what it only learns while it runs.
+- How a group of commands becomes one step, all or nothing.
+- A lighter C++ form with `std::function`, and what it costs.
+
+<Callout kind="prerequisite">
+
+This page assumes you know `std::unique_ptr` and moving ownership into
+a function, from [smart pointers](/cpp/smart-pointers/), and virtual
+functions from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/). The
+patterns overview, [how to study design patterns](/patterns/), explains
+how pattern pages are laid out.
+
+</Callout>
+
+## The problem
+
+A notes app needs a small text editor. The first version only inserts
+and erases text, but users expect undo.
+
+**Requirements:**
+
+1. **FR-1** The user can **insert** text at a position and **erase** a
+   number of characters at a position. An edit that does not fit the
+   text (a position past the end, or an erase longer than the text that
+   remains) is refused, and the text does not
+   change.
+2. **FR-2** The user can **undo** the most recent edit, again and again,
+   back to the starting text.
+3. **FR-3** The app shows the **history** in words, oldest first, such
+   as `insert "Hello" at 0` or `erase " world" at 5`.
+4. **FR-4** The history keeps only the **100** most recent steps. Older
+   steps can no longer be undone.
+5. **FR-5** **Replace all** is **one** step: one undo puts back every
+   replaced word.
+
+**Non-functional requirement:**
+
+- **NFR-1** The memory the history uses grows with the size of the
+  **edits**, not with the size of the document. A 20,000-character note
+  with 100 small edits must not hold 100 copies of the note.
+
+**Where Command shows up in requirements.** Listen for "**undo**",
+"**redo**", "**history**", "**log** every action", "**replay**",
+"**queue** it", "run it **later**", "**retry**", "do these as **one
+step**", or "the button, the menu item, and the shortcut all do the
+same thing". Each one asks for an operation that exists as a thing you
+can keep, pass along, or run again, not only as a function call that
+happens and is gone. Command comes up **often** in applications with a
+user interface or a job queue. In code, the signal is a history stored
+as something other than the operations themselves (copies of the whole
+state, or a list of strings that is parsed again), or one `switch` on an
+"action kind" repeated in the places that do, undo, and print an action.
+
+## The straightforward solution
+
+The simplest correct undo saves a copy of the whole text before every
+edit, and undo puts the last copy back:
+
+<CodeFromExample example="patterns/command/text-editor-undo" file="before.hpp" region="before" />
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="before.cpp"
+  region="before-impl"
+/>
+
+The editor uses a `TextBuffer`, a small class that holds the text and
+knows nothing about undo. It is shown in the implementation below.
+
+This version is **correct**, and the test agrees:
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="test_editor.cpp"
+  region="before-tests"
+/>
+
+The trouble is in the requirements it does not meet.
+
+- **NFR-1 fails.** Every step stores the whole text. The program below
+  makes 100 one-character edits to a 20,000-character note, and the
+  snapshot history ends up holding **2,004,950** characters, about a
+  hundred copies of the note, to remember a hundred characters.
+- **FR-3 cannot be met.** A snapshot says what the text **was**, not
+  what **happened**. To print `erase " world" at 5`, the editor would
+  have to compare two copies and guess.
+- **Every new kind of edit** (replace, indent, change case) becomes a
+  new member function on `Editor` that must remember to copy the text and
+  call `remember`. Forget it once, and that edit cannot be undone.
+
+<Callout kind="trade-off" title="When snapshots are the right design">
+
+Snapshots are simple and hard to get wrong, because undo never has to
+reverse anything. They are the right choice when the state is **small**
+(a form with a few fields, a game board), or when an operation is
+**hard to reverse** but cheap to copy around (an image filter on a small
+image). Keeping copies of an object's state to restore later is the [Memento](/patterns/memento/) pattern. Reach for commands when the state is large and the
+edits are small, or when you need to know **what** each step did.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+For each piece of data, ask: **what is it about, and how long must it
+live?**
+
+| Data                                              | It is about  | It must live               | So it belongs to         |
+| ------------------------------------------------- | ------------ | -------------------------- | ------------------------ |
+| the text                                          | the document | as long as the editor      | **the buffer**           |
+| where to insert, and what                         | one insert   | until that step is dropped | **that insert**          |
+| where to erase, how many, **and what was erased** | one erase    | until that step is dropped | **that erase**           |
+| the steps that can be undone, newest last         | the session  | as long as the editor      | **the editor (history)** |
+| the limit of 100                                  | the session  | as long as the editor      | the editor               |
+
+The third row is the key. To undo an erase, you must put back the text
+it removed, and nobody knows that text until the erase actually runs.
+So the erase itself must record it.
+
+Then, for each function, ask: **whose data does it need?**
+
+| Function                               | It needs                               | So it belongs to                      |
+| -------------------------------------- | -------------------------------------- | ------------------------------------- |
+| insert or erase characters             | the text                               | the buffer                            |
+| make one edit, reverse it, describe it | that edit's data, and the text         | **each kind of edit**                 |
+| run an edit, keep it, undo the newest  | the history                            | the editor                            |
+| drop the oldest step past the limit    | the history and the limit              | the editor                            |
+| find every match for replace all       | the text, at the moment of the request | a free function that builds the edits |
+| decide which edit the user asked for   | the key, menu item, or button          | the caller (the app's UI code)        |
+
+Each **kind of edit** has the same three jobs (do, undo, describe) and
+its own data. That is a family of classes with one interface. The
+editor needs to call those three jobs without knowing which kind of
+edit it holds.
+
+## The pattern
+
+<Callout kind="good-solution" title="Command, in one sentence">
+
+Turn each request into an object that holds everything needed to carry
+it out, and, when needed, to reverse it, so the code that runs requests
+can keep, list, group, queue, or undo them without knowing what they
+do.
+
+</Callout>
+
+That is the <GlossaryTerm id="command-pattern">Command pattern</GlossaryTerm>.
+
+| Role                  | What it does                                                 | In this example                            |
+| --------------------- | ------------------------------------------------------------ | ------------------------------------------ |
+| **Command interface** | The operations every request supports                        | `EditCommand`: `apply`, `undo`, `describe` |
+| **Concrete commands** | One class per kind of request; each holds its own data       | `InsertText`, `EraseText`, `EditGroup`     |
+| **Receiver**          | The object the commands act on; it does the real work        | `TextBuffer`                               |
+| **Invoker**           | Runs commands and keeps them; never looks inside one         | `Editor`                                   |
+| **Client**            | Decides which command to create, and hands it to the invoker | `main` here; the UI code in a real app     |
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="command-editor-outline"
+  caption="The editor owns the buffer and the history; each command holds only what it needs to do and undo one edit"
+  code={`class Editor final // the invoker
+- TextBuffer buffer_; // the receiver
+- std::deque<std::unique_ptr<EditCommand>> done_; // newest at the back
+- std::size_t limit_; // 100 by default
++ void run(std::unique_ptr<EditCommand> edit); // apply, then keep
++ bool undo(); // false if nothing is left
++ std::vector<std::string> history() const; // oldest first
+interface EditCommand
++ virtual void apply(TextBuffer& buffer) = 0;
++ virtual void undo(TextBuffer& buffer) = 0;
++ virtual std::string describe() const = 0;
+class InsertText final // an EditCommand
+- std::size_t pos_;
+- std::string text_; // what to insert; also what to erase on undo
+class EraseText final // an EditCommand
+- std::size_t pos_;
+- std::size_t count_;
+- std::string erased_; // filled in by apply
+class EditGroup final // an EditCommand
+- std::string description_;
+- std::vector<std::unique_ptr<EditCommand>> edits_; // applied in order
+class TextBuffer final // the receiver
+- std::string text_;
++ void insert(std::size_t pos, std::string_view text);
++ std::string erase(std::size_t pos, std::size_t count); // returns the erased text`}
+/>
+
+<Diagram
+  id="command-editor-entities"
+  kind="flowchart"
+  caption="The editor owns the buffer and its history of commands; three classes implement the command interface, and every command acts on the buffer it is given"
+  code={`flowchart TB
+  CL["Client<br/>UI code or main"] -->|creates| IN
+  CL -.->|"run(command)"| ED["Editor<br/>invoker"]
+  ED -->|owns| TB["TextBuffer<br/>receiver: the text"]
+  ED -->|"owns, newest last"| EC["EditCommand<br/>interface"]
+  IN["InsertText<br/>pos, text"] ==>|implements| EC
+  ER["EraseText<br/>pos, count, erased"] ==>|implements| EC
+  EG["EditGroup<br/>description"] ==>|implements| EC
+  EG -->|"owns, in order"| EC
+  EC -.->|"apply and undo act on"| TB`}
+>
+  A solid arrow means "owns" or "creates", a dashed arrow means "uses", and a thick arrow means
+  "implements". The Client (UI code or main) creates an InsertText (it creates the other commands
+  the same way; the diagram shows one) and uses the Editor (the invoker) by calling run with it. The
+  Editor owns the TextBuffer (the receiver, which holds the text) and owns its EditCommand history,
+  newest last. InsertText (pos, text), EraseText (pos, count, erased), and EditGroup (description)
+  each implement EditCommand. EditGroup also owns other EditCommands, in order. EditCommand has a
+  dashed arrow to TextBuffer: apply and undo act on it.
+</Diagram>
+
+Notice what the editor does **not** know. It has no `insert` or `erase`
+of its own and no `switch` on the kind of edit. A new kind of edit is a
+new class; the editor, the history, and the limit do not change.
+
+## The C++ implementation
+
+### The receiver
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="text_buffer.hpp"
+  region="buffer"
+/>
+
+Two details make undo possible later. Each function either succeeds or
+changes nothing, so a refused edit leaves no half-made change behind.
+And `erase` **returns** the characters it removed, so the code that
+calls it can keep them.
+
+### The command interface
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="edit_command.hpp"
+  region="command"
+/>
+
+Three decisions are in this interface:
+
+- **The buffer is a parameter**, not a member. A command does not store
+  a pointer to the text it edits, so it cannot dangle or point at the
+  wrong one, and each command can be tested on a plain `TextBuffer`
+  with no editor at all.
+- **`undo` has a precondition**: it is called only after `apply`
+  succeeded, on the text exactly as `apply` left it. An insert at 5 can
+  be undone by erasing at 5 only if nothing moved the text in between.
+  The editor guarantees this by undoing the newest step first.
+- **The copy operations are `protected`.** `EditCommand` is abstract,
+  so nobody can make a copy of one by value anyway. What `protected`
+  blocks is assignment through base references: with two
+  `EditCommand&`, `a = b` would copy only the base part and leave the
+  rest of `a` as it was (a form of slicing). The concrete commands can
+  still use the copy operations, so `InsertText` and `EraseText` stay
+  copyable.
+
+### The concrete commands
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="commands.hpp"
+  region="commands"
+/>
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="commands.cpp"
+  region="commands-impl"
+/>
+
+Each command stores what its undo needs, and nothing more:
+
+- `InsertText` knows its text from the start, so undo erases that many
+  characters at the same position.
+- `EraseText` knows only a position and a count when it is created. The
+  characters it removes are known only **during** `apply`, so `apply`
+  records them in `erased_`, and `undo` inserts them back. `erased_` is
+  assigned only after `buffer.erase` succeeds, so a refused erase
+  leaves the command as it was. This is the
+  heart of a correct undo: if `undo` tried to find the erased text some
+  other way, it would have nothing to find.
+
+`describe` reads `erased_` too, which is why the history can say
+`erase " world" at 5`. Before `apply` runs, the same command describes
+itself as `erase "" at 5`. That is fine here, because only the editor's
+history calls `describe`, and it holds only commands that ran.
+
+### The invoker
+
+<CodeFromExample example="patterns/command/text-editor-undo" file="editor.hpp" region="editor" />
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="editor.cpp"
+  region="editor-impl"
+/>
+
+`run` **applies first and keeps second**. If `apply` throws, the
+command is destroyed when `run` exits and the history is unchanged, so
+FR-1's "refused, and nothing changes" holds for the history too. The
+history is a `std::deque`, because steps leave from both ends: undo
+takes the newest from the back, and the limit drops the oldest from the
+front.
+
+<Diagram
+  id="command-run-and-undo"
+  kind="flowchart"
+  caption="What happens to a command: it is applied, kept if it succeeded, and later undone or dropped"
+  code={`flowchart TB
+  A["client creates a command"] --> B["editor.run(command)"]
+  B --> C{"apply succeeds?"}
+  C -->|no| D["error to the caller<br/>command destroyed, history unchanged"]
+  C -->|yes| E["kept at the back of the history"]
+  E --> F{"more than the limit?"}
+  F -->|yes| G["oldest dropped from the front<br/>can no longer be undone"]
+  F -->|"no, later"| H["editor.undo()"]
+  H --> I["newest command's undo runs"]
+  I --> J["removed from the back and destroyed"]`}
+>
+  A solid arrow is the flow. The client creates a command and calls editor.run with it. If apply
+  does not succeed, the error goes to the caller, the command is destroyed, and the history is
+  unchanged. If it succeeds, the command is kept at the back of the history. If the history then
+  holds more than the limit, the oldest command is dropped from the front and can no longer be
+  undone. If it does not, the command stays until, later, editor.undo runs the newest command's
+  undo, and that command is removed from the back and destroyed.
+</Diagram>
+
+### A group as one step
+
+FR-5 asks for "replace all" to undo in one step. A group is itself a
+command, holding other commands:
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="commands.cpp"
+  region="group-impl"
+/>
+
+<Walkthrough title="EditGroup::apply and replace_all">
+
+**Building the group.** The test `replace_all_is_one_step_in_the_history`
+calls `replace_all("a cat, a cat, a dog", "cat", "lion")`.
+
+1. The search loop finds "cat" at 2, then searches again from 2 + 3 = 5
+   and finds it at 9, then searches from 12 and finds nothing. So
+   `found` is `[2, 9]`.
+2. The second loop walks `found` backwards, adding two edits per match.
+   The group holds, in order: erase 3 at 9, insert "lion" at 9, erase 3
+   at 2, insert "lion" at 2.
+3. The label is `replace "cat" with "lion" (2)`. Nothing has changed in
+   the text yet: `replace_all` only builds the group.
+
+**Applying the group.** `editor.run` calls the group's `apply`, which
+applies the four edits in order:
+
+| `applied` | Edit               | Text afterwards         |
+| --------- | ------------------ | ----------------------- |
+| 0         | erase 3 at 9       | `a cat, a , a dog`      |
+| 1         | insert "lion" at 9 | `a cat, a lion, a dog`  |
+| 2         | erase 3 at 2       | `a , a lion, a dog`     |
+| 3         | insert "lion" at 2 | `a lion, a lion, a dog` |
+
+The first two edits change only the text from position 9 onwards, so the
+"cat" at 2 is still where `replace_all` found it.
+
+**When an edit fails.** In the test `a_group_is_all_or_nothing`, the
+buffer is `abc` and the group is "insert d at 3", then "erase 1 at 9".
+
+1. `applied` is 0: the insert works, the text is `abcd`, and `++applied`
+   makes it 1.
+2. `applied` is 1: the erase throws `std::out_of_range`, because 9 is
+   past the end. The `++applied` is skipped, so `applied` stays 1: one
+   edit succeeded.
+3. The `catch` block runs. `--applied` makes it 0, and `edits_[0]->undo`
+   erases the `d`. The text is `abc` again, `applied` is 0, and the loop
+   stops.
+4. `throw;` sends the same `std::out_of_range` on to the caller, which
+   learns that the group failed and why.
+
+**Undoing the group** runs the four undos from last to first: erase
+"lion" at 2 and put "cat" back, then the same at 9. Each undo finds the
+text exactly as its own `apply` left it.
+
+</Walkthrough>
+
+- **All or nothing.** If the third edit in a group fails, the first two
+  are undone, newest first, and the error is passed on. The group never
+  leaves the text half replaced. (This relies on each edit's `undo`
+  not throwing. Apart from running out of memory, that holds here:
+  undoing an edit that just succeeded always fits the text.)
+- **Undo in reverse order**, for the same reason the editor undoes the
+  newest step first: each `undo` expects the text as its own `apply`
+  left it.
+- **`replace_all` works from the last match back.** In
+  `"a cat, a cat, a dog"`, replacing the "cat" at 9 with "lion" makes
+  the text one character longer from 9 onwards, but it does not move
+  the "cat" at 2, so the earlier position it found stays correct.
+  Working front to back, the first replacement would shift the second
+  match to 10, and the edit recorded for 9 would cut the wrong
+  characters. The test `replace_all_is_one_step_in_the_history` uses
+  exactly this text. (The usage below replaces "team" with "crew", which
+  have the same length, so it would work in either order.)
+- **No matches is still a step.** `replace_all` with nothing to replace
+  returns an empty group, which would appear in the history as
+  `replace "x" with "y" (0)` and undo nothing. A real editor would not
+  run it; this example leaves that choice to the caller.
+- **It is built for one text.** `replace_all` reads the text to find the
+  positions, so the group it returns must be run on that same text,
+  right away. The usage below does exactly that.
+
+A command that holds other commands of the same interface is the shape
+of the Composite pattern. The editor neither knows nor cares: a group
+is one entry in the history, with one `undo`.
+
+## Ownership and lifetime
+
+| Object                    | Owner                                                    | Lives                                                                |
+| ------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------- |
+| `TextBuffer`              | the `Editor`, by value                                   | as long as the editor                                                |
+| A command, before it runs | the client, through `std::unique_ptr`                    | until it is moved into `run`                                         |
+| A command that ran        | the editor's `done_`                                     | until it is undone, or dropped past the limit                        |
+| A command that failed     | `run`'s parameter                                        | destroyed by the end of the `run(...)` call, before any `catch` runs |
+| The edits inside a group  | the `EditGroup`, through `std::unique_ptr`               | as long as the group                                                 |
+| The buffer, in a command  | nobody: it is a `TextBuffer&` **parameter** for one call | only during `apply` or `undo`                                        |
+
+The last row is why no command can dangle: no command stores a pointer
+or reference to anything it does not own. `run` takes the
+`std::unique_ptr` **by value**, so the signature itself says "the
+editor takes this command"; after the call, the client's pointer is
+null.
+
+<Callout kind="advanced" title="One gap in run's guarantee">
+
+`run` applies the command, then calls `push_back`. If `push_back` ever
+threw `std::bad_alloc`, the edit would be made but not kept, so it
+could not be undone. For a notes app that is acceptable: running out of
+memory there is a bigger problem than one lost undo step. If it is not,
+keep the command first and apply it second, removing it again if
+`apply` throws. Then either both happen or neither does.
+
+</Callout>
+
+## One edit and its undo, step by step
+
+<Diagram
+  id="command-erase-sequence"
+  kind="sequence"
+  caption="EraseText records the characters it removes while it runs, and its undo inserts them back"
+  code={`sequenceDiagram
+  participant C as client
+  participant E as Editor
+  participant X as EraseText(5, 6)
+  participant B as TextBuffer
+  C->>E: run(command)
+  E->>X: apply(buffer_)
+  X->>B: erase(5, 6)
+  B-->>X: " world"
+  X->>X: erased_ = " world"
+  E->>E: done_.push_back(command)
+  C->>E: undo()
+  E->>X: undo(buffer_)
+  X->>B: insert(5, " world")
+  E->>E: done_.pop_back(): command destroyed`}
+>
+  The client calls run on the Editor, passing an EraseText for position 5 and count 6. The Editor
+  calls apply on the command, passing its buffer. The command calls erase(5, 6) on the TextBuffer,
+  which returns " world". The command stores " world" in erased_. The Editor then pushes the command
+  onto the back of done_. Later, the client calls undo on the Editor. The Editor calls undo on the
+  command, passing its buffer, and the command calls insert(5, " world") on the TextBuffer. The
+  Editor then pops the command off done_, which destroys it.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/command/text-editor-undo" file="main.cpp" region="usage" />
+
+<Walkthrough title="The usage, step by step">
+
+The history column shows what `done_` holds after each line, oldest
+first.
+
+| Step                                  | Text afterwards                    | History                                  |
+| ------------------------------------- | ---------------------------------- | ---------------------------------------- |
+| insert "Helo world" at 0              | `Helo world`                       | 1 edit                                   |
+| insert "l" at 3                       | `Hello world`                      | 2 edits                                  |
+| erase 6 at 5                          | `Hello`                            | 3 edits                                  |
+| insert ", team. Thanks, team" at 5    | `Hello, team. Thanks, team`        | 4 edits                                  |
+| erase 1 at 40: refused                | unchanged (25 characters)          | still 4: the command was destroyed       |
+| replace "team" with "crew" (at 21, 7) | `Hello, crew. Thanks, crew`        | 5 entries: the group is one              |
+| undo                                  | `Hello, team. Thanks, team`        | 4: the group is undone and destroyed     |
+| undo                                  | `Hello`                            | 3                                        |
+| undo, undo, undo (`undone` becomes 3) | `Hello world`, `Helo world`, empty | 0                                        |
+| one more undo                         | empty                              | 0: `undo` returns `false`, the loop ends |
+
+Every undo works on the newest command, and each one finds the text as
+its own `apply` left it. That is why undoing the erase can put
+`" world"` back at 5: the text is `Hello` again by then.
+
+</Walkthrough>
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="main.cpp"
+  region="function-usage"
+/>
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="main.cpp"
+  region="snapshot-cost"
+/>
+
+<ExampleOutput example="patterns/command/text-editor-undo" />
+
+Read the output against the requirements:
+
+- The erase at position 40 is refused (FR-1), and it does not appear in
+  the history.
+- The history lists five steps in words (FR-3). Replace all is **one**
+  of them, and the first undo puts both words back at once (FR-5).
+- The second undo removes `, team. Thanks, team`, and three more undos
+  return to the empty starting text (FR-2). A sixth undo reports that
+  nothing is left.
+- The snapshot editor and the command editor end with the same text,
+  but the snapshot history holds 2,004,950 characters: each of the 100
+  copies is the whole note at that moment (20,000 characters, then
+  20,001, and so on). The command history holds the 100 inserted
+  characters, plus a position and a string object for each command
+  (NFR-1).
+
+The tests check each rule on its own. The first one tests commands with
+no editor at all, which the "buffer as a parameter" decision made
+possible:
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="test_editor.cpp"
+  region="tests"
+/>
+
+## The lighter form: `std::function`
+
+A command class with one or two short functions can feel heavy. C++ can
+hold "something to call later" in `std::function`, so a command can be
+a plain struct of two functions and a label:
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="function_form.hpp"
+  region="function-form"
+/>
+
+<CodeFromExample
+  example="patterns/command/text-editor-undo"
+  file="function_form.cpp"
+  region="function-form-impl"
+/>
+
+The insert is short and clear: each lambda captures what it needs by
+value. The erase shows the catch. `apply` learns the erased text and
+`undo` needs it, but they are two separate lambdas, each with its own
+copies of what it captured. In the class, `erased_` was one data member
+both functions could see. Here, the shared data must be put somewhere
+both lambdas point to, a `std::shared_ptr<std::string>`, and the
+description cannot include the erased text, because it is built before
+anything is erased (`erase 6 at 5` instead of `erase " world" at 5`).
+One more catch: copying an `Edit` copies its lambdas, and both copies
+then share the same erased text, which is surprising if both are ever
+run.
+
+| Question                                | Command classes                               | `std::function` struct                                                                            |
+| --------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Data shared by do and undo              | a data member                                 | a `shared_ptr` both lambdas capture                                                               |
+| Adding an operation (redo, merge, save) | a new virtual function                        | a new `std::function` member in every edit                                                        |
+| Testing one edit alone                  | create it and call it                         | the same                                                                                          |
+| Names in a debugger or a stack trace    | `EraseText::apply`                            | a lambda with a compiler-generated name                                                           |
+| Move-only captured data                 | fine                                          | not allowed before C++23: `std::function` must be copyable (C++23 adds `std::move_only_function`) |
+| Fits best                               | edits with state, or more than two operations | short, stateless actions, such as button callbacks                                                |
+
+For a command that only needs to **run** (a menu item, a queued job
+that is never undone), a single `std::function<void()>` is often all
+the pattern you need. Undo, with its shared state, is where classes
+start to win.
+
+## Other uses of the same idea
+
+Undo is the most visible use, but the same move, an operation as an
+object, appears in other forms:
+
+- **Queues and background work.** A job queue holds commands; a worker
+  thread takes one and runs it. The owner of the queue never knows what
+  the jobs do. The lifetime rule becomes strict: a queued command must
+  own, or share, everything it touches, because the code that created
+  it may be gone by the time it runs.
+- **Logs and replay.** If each command can be written down (a
+  `describe` that can be read back), the log of commands is enough to
+  rebuild the state by running them again.
+- **One action, many triggers.** A toolbar button, a menu item, and a
+  keyboard shortcut can all hold the same command, so the action is
+  written once.
+- **Macros and transactions.** A group, as above, turns several
+  commands into one, with all-or-nothing behaviour.
+
+## Command, Strategy, or a plain function call?
+
+| Question                    | Command                                    | Strategy                           | A plain call       |
+| --------------------------- | ------------------------------------------ | ---------------------------------- | ------------------ |
+| What is the object?         | one request, with its own data             | one way of doing a job             | there is no object |
+| How long does it live?      | from request until undone, dropped, or run | as long as the object that uses it | the call           |
+| How many times does it run? | once (and once more to undo, or redo)      | every time the job is done         | once               |
+| Who chooses it?             | the client, per request                    | configuration, usually once        | the caller         |
+
+If an operation does not need to be **kept** for any reason, it does
+not need to be a command. Call the function.
+
+## When to use it
+
+Use Command when the requirements ask you to **keep** operations:
+
+- undo and redo, especially when the state is large and edits are small;
+- a history or log that says **what** happened;
+- several operations that must act as one step;
+- operations that are created in one place and run in another, later,
+  or on another thread;
+- the same action reachable from several parts of a user interface.
+
+Do not use it when:
+
+- the operation runs once and nothing remembers it (a plain call is
+  clearer);
+- the state is small and cheap to copy (snapshots are simpler and cannot
+  get undo wrong);
+- the operation **cannot** be reversed, such as sending an email or
+  charging a card. "Undo" there is a new, compensating operation (a
+  correction email, a refund) with its own rules, not a reversal. The
+  command structure can still help with logging and retrying, but do
+  not pretend `undo` exists.
+
+## Costs
+
+- **A class per kind of operation**, and an allocation per command run.
+- **Undo is only as correct as what each command recorded.** A command
+  that forgets to store something its undo needs fails silently, often
+  much later. Each command needs a test that applies, undoes, and
+  compares, as `each_command_undoes_exactly_what_it_did` does.
+- **Order matters.** Undo is correct only in reverse order, on the text
+  as the command left it. Anything that changes the text outside the
+  history (a paste that bypasses `run`, a second editor on the same
+  buffer) breaks every command still in it.
+- **Memory is proportional to the edits, but not zero.** Each command is
+  a heap object; a history of a million single-character edits is a
+  million objects. Real editors merge consecutive typing into one step.
+
+## Common misuse
+
+- **Commands that reach into the invoker.** A command that calls back
+  into the editor to change its history couples both ways. A command
+  acts on its receiver; the invoker manages commands.
+- **Commands that store raw pointers to things they do not own.** In a
+  queue, the pointed-to object may be destroyed before the command runs.
+  Pass the receiver as a parameter, as here, or own or share it.
+- **Undo that recomputes instead of recording.** An `EraseText::undo`
+  that tried to work out the erased text from the current text would
+  have nothing to work from. Record during `apply`.
+- **A command class for every member function in the program.** Only
+  operations that must be kept, queued, or undone need to be commands.
+  Wrapping everything adds a class per call and no benefit.
+- **A `switch` on a command "type" field.** If the invoker checks what
+  kind of command it holds, the interface is missing a function.
+
+## When the requirements change
+
+| New requirement                                        | What changes                                                                                                                                                  |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Redo**                                               | only `Editor`: a second list for undone steps (the exercise below)                                                                                            |
+| **Typing a word is one undo step, not one per letter** | `Editor` merges a new `InsertText` into the newest one when it continues it; `InsertText` needs a way to extend itself                                        |
+| **The limit counts characters, not steps**             | only `Editor`: it sums what each command holds and drops from the front                                                                                       |
+| **Save the history and restore it after a restart**    | each command gains a way to write itself out and be read back; a function maps a saved line to a new command                                                  |
+| **Two people edit the same text at once**              | beyond this design: positions recorded by one person's commands move when the other person edits. Collaborative editors use techniques built for that problem |
+
+## Exercise
+
+<Exercise title="Add redo" level={2}>
+
+Users want **redo**: after one or more undos, redo applies the undone
+steps again, the most recently undone step first. As in most editors, running a **new**
+edit after an undo makes the undone steps impossible to redo.
+
+1. What new data member does `Editor` need, and what type should it be?
+2. Write `undo()` and `redo()`. What happens to ownership of a command
+   as it moves between them?
+3. Why must `run` clear the redo steps? Describe a short sequence of
+   edits that would corrupt the text if it did not.
+4. Does any command class change? In particular, is it safe to call
+   `EraseText::apply` a second time on the same object?
+
+<Fragment slot="answer">
+
+**1.** A second container, for commands that were undone:
+`std::vector<std::unique_ptr<EditCommand>> undone_`, newest undo at the
+back. A `std::vector` is enough because it only grows and shrinks at
+the back, and it never holds more steps than the history did, so the
+limit already bounds it.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="command-exercise-answer"
+  caption="One possible answer: the editor gains a second list and one function; no command class changes"
+  code={`class Editor final // the invoker
+- TextBuffer buffer_;
+- std::deque<std::unique_ptr<EditCommand>> done_; // newest at the back
+- std::vector<std::unique_ptr<EditCommand>> undone_; // newest undo at the back
+- std::size_t limit_;
++ void run(std::unique_ptr<EditCommand> edit); // apply, keep, and clear undone_
++ bool undo(); // undo the newest; move it to undone_
++ bool redo(); // apply the newest undone again; move it back to done_`}
+/>
+
+**2.** The command object moves between the two lists; it is never
+copied or created again:
+
+```cpp
+// Undo the newest step, then move its command to undone_ instead of
+// destroying it, so redo can apply it again later.
+bool Editor::undo() {
+    if (done_.empty()) {
+        return false;
+    }
+    done_.back()->undo(buffer_);
+    // std::move hands the command's ownership to undone_: the
+    // std::unique_ptr left at the back of done_ becomes null.
+    undone_.push_back(std::move(done_.back()));
+    done_.pop_back();  // removes that null pointer; the command lives on
+    return true;
+}
+
+// The mirror image: apply the newest undone step again, and move its
+// command back to done_.
+bool Editor::redo() {
+    if (undone_.empty()) {
+        return false;
+    }
+    undone_.back()->apply(buffer_);  // the text is as it was when it was undone
+    done_.push_back(std::move(undone_.back()));
+    undone_.pop_back();
+    return true;
+}
+```
+
+`run` gains one line at the end, `undone_.clear();`, which destroys the
+steps that can no longer be redone.
+
+Both functions change the text before `push_back`, so they share the
+gap the callout describes for `run`: if `push_back` threw
+`std::bad_alloc`, the change would be made but the command would stay
+in the old list, and a second call would make the change twice. The
+same fix applies: move the command into the other list first, and move
+it back if the change throws.
+
+**3.** Redo replays a command on the text as it was right after that
+command was undone. A new edit changes that text. For example, start
+with `Hello world`, erase `" world"` at 5, and undo it. Now insert
+`"!"` at 0, giving `!Hello world`. A redo of the erase would remove 6
+characters at 5, giving `!Helld` (wrong), because every position after
+the insert moved by one. Clearing the redo steps in `run` rules this
+out.
+
+**4.** No command class changes. Calling `EraseText::apply` again is
+safe: it erases the same range from the same text and overwrites
+`erased_` with the same characters. `EditGroup` works too, because it
+applies its edits in order again. This is where the `undo` precondition
+pays off: redo is just `apply` called on the text the command expects.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Memento:** saves a copy of an object's state so it can be restored.
+  The snapshot editor on this page is the idea in its plainest form; see
+  [Memento](/patterns/memento/).
+  Command and Memento are often combined: a command that cannot easily
+  be reversed keeps a memento of what it changed.
+- **Composite:** `EditGroup` is a command made of commands, which is the
+  Composite shape.
+- **Strategy:** also an object behind an interface, but it is a way of
+  doing a job, kept and reused; a command is one request. See
+  [Strategy](/patterns/strategy/).
+- **State:** a state machine often receives commands as its events. See
+  [State](/patterns/state/).
+
+## Summary
+
+- Command turns a request into an **object** holding what it needs to
+  run and, when needed, to be reversed. The invoker runs, keeps, lists,
+  and undoes commands without knowing what they do.
+- Sort the data first: the text belongs to the **receiver**, each
+  edit's details to **that edit**, and the list of steps to the
+  **invoker**.
+- A command must **record what its undo needs**, including what it
+  learns only while it runs, as `EraseText` records the erased text.
+- Undo is correct only in **reverse order**, on the state the command
+  left. A group of commands is one step, applied all or nothing and
+  undone in reverse.
+- In C++, pass the receiver as a parameter and hold commands through
+  `std::unique_ptr`, so nothing dangles. `std::function` is a lighter
+  form for actions that only run; for undo with shared data, classes
+  are usually clearer.
+- Snapshots are a fine design when the state is small. Command earns its
+  place when the state is large, the edits are small, or the history
+  must say what happened.
+
+## Related pages
+
+<RelatedPages />

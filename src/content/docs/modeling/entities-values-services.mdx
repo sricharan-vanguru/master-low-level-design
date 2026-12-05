@@ -1,0 +1,382 @@
+---
+title: Entities, value objects, and services
+description: How to classify a domain concept as an entity (something with a lasting identity), a value object (something defined only by its values), or a domain service (an operation that belongs to no single object), how to write immutable value types in C++, and how to avoid "manager" classes that do everything.
+pageId: MOD-02
+section: modeling
+difficulty: beginner
+prerequisites: [MOD-01, CPP-03]
+concepts:
+  [entity, value object, domain service, identity, immutability, validated value, manager class]
+related: [MOD-03, ARC-09]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The entity, value object, and service categories are widely used in object-oriented and domain-driven design; they are described here from general knowledge, without quoting any source. Examples are original (examples/modeling/kinds/money-and-member). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to tell an **entity** from a **value object**, with one question.
+- How to write a value object in C++: immutable, compared by value, valid from
+  the moment it exists.
+- When an operation belongs in a **domain service** rather than on an entity.
+- Why a "manager" class that does everything is a warning sign.
+
+## Three kinds of domain concept
+
+The previous lesson placed responsibilities on objects. To decide how each
+object should behave, it also helps to know what _kind_ of thing each concept
+is, because the kind decides how it is compared, copied, changed, and stored. Most concepts in a
+business domain fall into one of three kinds:
+
+- An <GlossaryTerm id="entity">entity</GlossaryTerm> has an **identity** that
+  lasts while everything else about it changes. Ada is the same member after a
+  change of name, e-mail address, and balance.
+- A <GlossaryTerm id="value-object">value object</GlossaryTerm> is defined
+  **only by its values**. $10 is $10; there is no "which $10". If any part
+  changes, it is a different value.
+- A **domain service** is an **operation** of the domain that does not belong to
+  any one entity or value, such as "charge the late fee for a return".
+
+The question that separates the first two: **if two of these have exactly the
+same attributes, are they the same thing?** Two $10 amounts: yes, a value. Two
+members both named "Sam Lee", living at the same address: no, they are two
+people, so a member is an entity.
+
+## Value objects
+
+### Money
+
+<CodeFromExample example="modeling/kinds/money-and-member" file="money.hpp" region="money" />
+
+`Money` shows the properties of a good value object:
+
+- **Compared by value.** The defaulted `operator<=>` compares the amounts, and
+  also gives `==`. Two `Money` objects with the same amount are equal, and
+  either can be used in place of the other.
+- **Immutable.** There is no setter. `price - Money::cents(50)` returns a **new**
+  value; `price` is unchanged. A value that cannot change can be copied, shared,
+  and passed between threads without anyone worrying about who else holds it.
+- **Behaviour with the data.** Adding, subtracting, and formatting money live
+  with the amount, not scattered across the code as arithmetic on raw integers.
+- **A name for the unit.** `Money::cents(150)` cannot be confused with a count
+  of days, as a plain `int` could. The constructor is private, so every `Money`
+  is created by a function whose name says what the number means.
+
+Immutable does not mean a `Money` variable can never change. `balance_ =
+balance_ + amount` assigns a new value to the variable, just as with an `int`.
+What never happens is a `Money` object changing **in place** while other code
+looks at it.
+
+### A validated value: EmailAddress
+
+<CodeFromExample
+  example="modeling/kinds/money-and-member"
+  file="email_address.hpp"
+  region="email"
+/>
+
+A value object can have a rule. `EmailAddress` can only be created by `parse`,
+which returns an empty `std::optional` for text that breaks the rule. So every
+`EmailAddress` in the program is already checked. (One exception: an
+`EmailAddress` that has been moved from, with `std::move`, may hold empty text.
+Do not use an object after moving from it.) A function that takes an
+`EmailAddress` never has to ask "is this valid?", which it would have to ask of
+every `std::string`. This "parse, then trust the type" idea returns in the
+invariants and API contracts lessons.
+
+## Entities
+
+<CodeFromExample example="modeling/kinds/money-and-member" file="member.hpp" region="member" />
+
+<CodeFromExample example="modeling/kinds/money-and-member" file="kinds.cpp" region="member-impl" />
+
+`Member` is an entity:
+
+- **It has an identity**, its ID, set once in the constructor with no way to
+  change it.
+- **It changes over time**: `rename`, `change_email`, `charge`, `pay`. Those
+  changes are the point of an entity. A member's history is a sequence of
+  changes to one object.
+- **It is made of values.** Its name, e-mail address, and balance are values;
+  changing one means replacing it with a new value.
+- **It protects an invariant.** The balance is never negative: `charge`
+  rejects negative amounts, and `pay` refuses to take more than is owed.
+
+An entity is usually long-lived and stored: in a container, a database, or a
+file. Because it changes, the program must make sure there is one current
+version of it, and that code holding an old copy does not mistake that copy for
+the member. The next lesson is about exactly that.
+
+## Domain services
+
+<CodeFromExample example="modeling/kinds/money-and-member" file="late_fees.hpp" region="service" />
+
+<CodeFromExample example="modeling/kinds/money-and-member" file="kinds.cpp" region="service-impl" />
+
+<Walkthrough title="LateFeeService::fee_for">
+
+`fee_for` is two lines, but each one clamps a number, and clamping is easy
+to misread.
+
+1. **Take off the grace days.** `days_late - schedule_.grace_days` is the
+   number of days that cost money. For a return that is on time, early, or
+   within the grace days, that number is 0 or negative, and
+   `std::max(0, ...)` turns it into 0. So the fee is never negative.
+2. **Multiply, then cap.** `per_day.times(charged_days)` is the full fee.
+   `std::min` compares it with `cap` and keeps the smaller one, so the fee
+   never goes above the cap.
+
+With the default schedule (25 cents a day, 2 days' grace, a cap of 1 000
+cents), the three returns in the program below work out like this:
+
+| `days_late` | `days_late - 2` | `charged_days` | `25 × charged_days` | fee (after the cap) |
+| ----------- | --------------- | -------------- | ------------------- | ------------------- |
+| 1           | −1              | 0              | 0                   | $0.00               |
+| 6           | 4               | 4              | 100                 | $1.00               |
+| 90          | 88              | 88             | 2 200               | $10.00              |
+
+`charge_late_return` then passes each fee to `member.charge`, so Ada owes
+0 + 100 + 1 000 = 1 100 cents. After paying 500 cents, Ada owes $6.00.
+
+</Walkthrough>
+
+Where should "charge the late fee for a return" live? On `Member`? The rule
+(25 cents a day after two days' grace, at most $10) is not a fact about a
+member. It is library policy, changes on a different schedule, and might
+differ between branches. Putting it on `Member` would make every member carry
+the fee rules. On `Money`? Money knows nothing about days or grace periods.
+
+So it is a **domain service**: `LateFeeService`, an operation named in the
+language of the domain, with no state of its own except its configuration. It
+reads the schedule, computes the fee, and asks the member to record the
+charge. The member still decides whether the charge is allowed. The service does
+not reach in and change `balance_`.
+
+`FeeSchedule` is itself a value: three numbers that are interchangeable with any
+other schedule holding the same numbers.
+
+<CodeFromExample example="modeling/kinds/money-and-member" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/kinds/money-and-member" />
+
+## The three kinds at a glance
+
+<Diagram
+  id="kinds-class-diagram"
+  kind="flowchart"
+  caption="Entity sketch: an entity made of value objects, and a domain service that works on it"
+  code={`flowchart LR
+  Member["Member (entity)"] -->|owns 1, balance| Money["Money (value)"]
+  Member -->|owns 1, email| EmailAddress["EmailAddress (value)"]
+  LateFeeService["LateFeeService (service)"] -->|owns 1, schedule| FeeSchedule["FeeSchedule (value)"]
+  FeeSchedule -->|owns 2, per_day and cap| Money
+  LateFeeService -.->|charges, during a call| Member`}
+>
+  Five boxes, each labelled with its kind. Solid arrows go from Member (an entity) to Money (a
+  value), labelled "owns 1, balance", and to EmailAddress (a value), labelled "owns 1, email": a
+  member holds its balance and its e-mail address inside itself. A solid arrow goes from
+  LateFeeService (a service) to FeeSchedule (a value), labelled "owns 1, schedule", and a solid
+  arrow goes from FeeSchedule to Money, labelled "owns 2, per_day and cap". A dashed arrow goes from
+  LateFeeService to Member, labelled "charges, during a call": the service receives a member as a
+  parameter and does not store it.
+</Diagram>
+
+The class outline shows how each kind looks in C++. The notes name the kind:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="kinds-outline"
+  caption="Class outline: the entity has an ID and operations that change it; the values have none; the service holds only its rules"
+  code={`
+class Member // entity: identity is id_, which never changes
+- std::string id_;
+- std::string name_;
+- EmailAddress email_;
+- Money balance_; // zero at the start
++ Member(std::string id, std::string name, EmailAddress email);
++ void rename(std::string name);
++ void change_email(EmailAddress email);
++ void charge(Money amount);
++ bool pay(Money amount); // false if more than the balance
+
+class Money // value: equal when the amounts are equal; never changes
+- std::int64*t cents*;
++ static constexpr Money cents(std::int64_t amount);
++ constexpr std::int64_t in_cents() const;
++ constexpr Money operator+(Money other) const; // a new Money
++ friend constexpr auto operator<=>(Money, Money) = default; // non-member: a friend, listed with the class
++ std::string text() const;
+
+class EmailAddress // value: only parse() can create one, so every one is valid
+- std::string text_;
++ static std::optional<EmailAddress> parse(std::string_view text);
++ const std::string& text() const;
+
+struct FeeSchedule // value: the late-fee rules
+- Money per_day;
+- Money cap;
+- int grace_days = 2; // no fee for returns up to this many days late
+
+class LateFeeService // service: no identity, no changing state
+- FeeSchedule schedule_;
++ Money fee_for(int days_late) const;
++ Money charge_late_return(Member& member, int days_late) const;
+`}
+/>
+
+Look at what each kind's members say. The entity has an ID and functions
+that change it (`rename`, `charge`). The values have no functions that change
+them: `operator+` returns a new `Money`. The service's only data member is its
+fixed rules, and the `Member&` parameter of `charge_late_return` is the dashed
+arrow in the sketch: the service works on a member without keeping it.
+
+## Testing each kind
+
+<CodeFromExample example="modeling/kinds/money-and-member" file="test_kinds.cpp" region="tests" />
+
+Each kind has its own natural tests. Values: equality, arithmetic, and that an
+operation leaves the original unchanged. Many value checks can be
+`static_assert`s, because `Money` is `constexpr`. Validated values: each rule,
+including the edges (`@b`, `a@`). Entities: identity survives change, and the
+invariant holds after every operation, including the refused ones. Services:
+the rules, at their boundaries (the last day of grace, the first charged day,
+the cap).
+
+## Avoiding "manager" classes
+
+A common shape in growing code is a `MemberManager` (or `LibraryService`,
+`MemberHelper`, `MemberUtils`) that holds all members and has functions such as
+`add_member`, `rename_member`, `charge_member`, `compute_fee`,
+`validate_email`, `send_reminder`, `export_members_csv`. The `Member` class
+underneath becomes a struct of public fields.
+
+That is not a domain service. It is every responsibility in one place:
+
+- The rules about a member (the balance never goes negative) live outside
+  `Member`, so any code can break them.
+- E-mail validation is a function anyone can forget to call, instead of a type
+  that cannot hold bad text.
+- Fee rules, reminders, and CSV export change for different reasons, but every
+  change touches the same class.
+
+A real domain service is **narrow** and **named after one operation of the
+domain**: `LateFeeService`, `TransferService`, `RenewalPolicy`. If the best name
+you can find for a class is "manager" or "helper", ask what it does, and whether
+each part belongs on an entity, on a value, or in its own small service.
+
+<Callout kind="trade-off" title="Value objects cost a little ceremony">
+  A `Money` class is more code than an `int`, and every arithmetic operation must be written. It
+  pays off when the value has rules (non-negative, two decimal places, a currency), appears in many
+  places, or is easy to confuse with other numbers. For a count used in one function, a plain `int`
+  is fine.
+</Callout>
+
+## Common mistakes
+
+- **Giving a value object an ID**, or storing it as a long-lived object that
+  others refer to. If two copies with equal values are interchangeable, just
+  copy the value.
+- **Making a value object mutable**, such as `money.add(5)` changing it in
+  place. Code that holds the "same" value is then surprised when it changes.
+- **Using raw `int` or `std::string` for domain values** with rules (money,
+  e-mail addresses, ISBNs). The rule is then checked everywhere, or nowhere.
+- **Entities as bags of public fields** with the rules in a manager.
+- **Putting a policy on an entity** because the entity is involved, such as fee
+  rules on `Member`. Ask where the rule comes from and how often it changes.
+
+## When a requirement changes
+
+New requirement: _"The library opens a branch in another country, with its own
+currency."_
+
+The change lands in one place. `Money` gains a currency, and adding two amounts
+in different currencies becomes an error. Every function that already takes
+`Money` keeps its signature; only the places that create a `Money` must say
+which currency. If amounts had been plain `int` cents everywhere,
+every one of those places would need finding and changing, and the compiler
+would not help find them.
+
+The fee rules for the new branch are a different `FeeSchedule` value given to a
+`LateFeeService`, with no change to `Member` at all, because the rules were
+never on `Member`.
+
+<Exercise title="Classify ten library concepts" level={2}>
+
+Classify each as an **entity**, a **value object**, or a **domain service**, and
+give the deciding reason.
+
+1. A book copy on the shelf (barcode C-1001).
+2. An ISBN.
+3. A date range, such as "1 March to 21 March".
+4. A loan.
+5. "Renew a loan, if the rules allow it."
+6. A postal address.
+7. A library branch.
+8. A member's reading-history list.
+9. "Find the nearest branch with a free copy of a title."
+10. A late-fee schedule.
+
+<Fragment slot="answer">
+
+1. **Entity.** Two copies of the same edition are physically different objects,
+   lent to different people; the barcode is the identity. Its state (on the
+   shelf, lent, damaged) changes.
+2. **Value object.** Two equal ISBNs are the same ISBN. It has a rule (format and
+   check digit), so it is a good validated value.
+3. **Value object.** It is defined by its two dates; "changing" it means a new
+   range. It is a good home for behaviour such as "does it contain this day?".
+4. **Entity.** A loan is opened, renewed, and closed; it has a history and must be
+   found again later ("which loan is this fine for?"). Two loans of the same copy
+   to the same member in different months are different loans.
+5. **Domain service** (or an operation on `Loan`). If the rule needs only the
+   loan's own data (its renewal count), it can be a member function of `Loan`. If
+   it needs other things too (holds by other members, the member's standing), a
+   service such as `RenewalPolicy` that asks those objects fits better.
+6. **Value object.** Equal parts make the same address. (In a postal company's
+   own system, where addresses are tracked and corrected over time, an address
+   might be an entity: the classification depends on the domain.)
+7. **Entity.** A branch has a lasting identity while its opening hours, address,
+   and staff change.
+8. **Part of an entity** rather than a concept of its own: a collection of values
+   (loan records or titles) owned by the member's entity, or derived from loans.
+   It needs no identity apart from the member's.
+9. **Domain service.** It involves branches, copies, and locations, and belongs
+   to none of them.
+10. **Value object.** It is a set of numbers; equal numbers make the same schedule.
+    The service that applies it is separate.
+
+The pattern: ask "same attributes, same thing?" first. If yes, it is a value. If
+no, ask whether it is a thing that changes over time (an entity) or an operation
+(a service). Several answers depend on the domain, which is the real lesson.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- An entity has a lasting identity and changes over time; a value object is
+  defined only by its values; a domain service is an operation that belongs to
+  no single object.
+- Decide with one question: if two have the same attributes, are they the same
+  thing?
+- Write value objects as small immutable types compared by value, with rules
+  checked when they are created.
+- Keep each entity's rules inside it; keep services narrow and named after one
+  domain operation; be suspicious of "manager" classes.
+
+## Related pages
+
+<RelatedPages />

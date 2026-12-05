@@ -1,0 +1,342 @@
+---
+title: Testing basics
+description: How to write small assertion-based tests with this site's test harness, structure each test as arrange, act, assert, choose boundary values and failure paths to test, and run tests with CTest, using a set of library loan rules.
+pageId: CPP-16
+section: cpp
+difficulty: beginner
+prerequisites: [CPP-15]
+concepts:
+  [
+    unit test,
+    assertion,
+    test harness,
+    arrange act assert,
+    boundary value,
+    failure path,
+    CTest,
+    test label,
+  ]
+related: [TST-01, TST-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from this site's own test harness (examples/support/lld_test.hpp) and CMake 3.22's CTest behaviour. The failing-test output was produced on this site's build machine by changing one expected value in a temporary copy of the tests; the path in it is shortened. Examples are original (examples/cpp/testing/loan-rules). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a small, automated test is, and how this site's test harness works.
+- How to structure a test as **arrange, act, assert**.
+- Which inputs are worth testing: **boundaries** and **failure paths**.
+- How to run tests with CTest, choose which ones run, and read a failure.
+
+## Why tests belong in a design course
+
+A design makes promises: "the fee never exceeds $10", "a loan on hold cannot be
+renewed". A test is one of those promises written as code that checks itself.
+Tests matter to design in three ways:
+
+- They **pin down behaviour**, so a later change that breaks a promise fails at
+  once, instead of in front of a member.
+- They **show how the code is meant to be used**, as examples that cannot go out
+  of date, because they run on every build.
+- They **push the design toward small, clear parts**. Code that is hard to test
+  usually has too many responsibilities or hidden dependencies. Later lessons
+  return to this.
+
+This page covers the simplest kind: a **unit test**, which calls one function or
+class directly and checks the result, with no files, network, or user involved.
+
+## The code under test: loan rules
+
+<CodeFromExample example="cpp/testing/loan-rules" file="loan_rules.hpp" region="rules" />
+
+<CodeFromExample example="cpp/testing/loan-rules" file="loan_rules.cpp" region="rules-impl" />
+
+<Walkthrough title="late_fee_cents">
+
+The obvious version is one line: `std::min(days_late * fee, cap)`. The real
+version adds one check, so that the multiplication can never overflow.
+
+1. **On time.** `days_late <= 0` means the item came back on or before the
+   due date, so the fee is 0.
+2. **The overflow guard.** `fee_cap_cents / fee_per_day_cents` is the
+   largest number of days whose fee still fits under the cap: with the
+   defaults, `1000 / 25` is 40. More days than that, and the answer is
+   simply the cap. Because this returns before multiplying, a huge
+   `days_late` such as `INT_MAX` is never multiplied by 25.
+3. **The ordinary case.** Only `days_late` from 1 to 40 (with the defaults)
+   gets here, so `days_late * 25` is at most 1000 and fits easily in an
+   `int`.
+
+With the default policy (25 cents a day, cap 1000):
+
+| `days_late` | Step that answers | Calculation                  | Fee  |
+| ----------- | ----------------- | ---------------------------- | ---- |
+| -1          | 1                 | on time                      | 0    |
+| 3           | 3                 | 3 × 25                       | 75   |
+| 39          | 3                 | 39 × 25                      | 975  |
+| 40          | 3                 | 40 is not more than 40: 40 × 25 | 1000 |
+| 41          | 2                 | 41 is more than 40           | 1000 |
+| `INT_MAX`   | 2                 | more than 40, no multiplying | 1000 |
+
+With the test's strict policy (50 cents a day, cap 120), `120 / 50` is 2,
+because integer division drops the fraction. Day 2 costs 100; day 3 is
+more than 2, so it costs the cap, 120.
+
+`can_renew` and `days_allowed` are one line each. `can_renew` refuses a
+negative count with an exception, because that is a caller's bug, and
+otherwise needs both "no hold" and "a renewal left".
+
+</Walkthrough>
+
+The rules are plain functions on values: a `LoanPolicy` goes in, a number or a
+`bool` comes out. Nothing is read from a clock or a database. That is a design
+choice, and it is what makes the rules easy to test: a test can pass in any
+policy and any number of days.
+
+## The site's test harness
+
+Every test on this site uses a small header, `lld_test.hpp`, written for this
+site so that the examples need nothing beyond a compiler and CMake. It provides
+four macros:
+
+- `LLD_TEST(name) { … }` defines a test, and registers it to be run.
+- `LLD_CHECK(condition)` records a failure if the condition is false.
+- `LLD_CHECK_EQ(actual, expected)` records a failure if the two are not equal,
+  and prints both. Both must be printable with `<<`.
+- `LLD_CHECK_THROWS(expression, ExceptionType)` records a failure unless the
+  expression throws that exception type.
+
+A failed check does not stop the test: the remaining checks still run, so one
+run reports every failure. The test program's `main`, in the harness, runs every
+registered test, catches any exception a test lets escape (and counts it as a
+failure), prints a summary, and exits with status 1 if anything failed, or 0 if
+nothing did.
+
+Real projects usually use a test framework such as GoogleTest or Catch2, which
+add many features: fixtures, parameterised tests, richer messages. The ideas on
+this page are the same with any of them.
+
+## Arrange, act, assert
+
+<CodeFromExample example="cpp/testing/loan-rules" file="test_loan_rules.cpp" region="aaa" />
+
+Most good unit tests have three parts, in this order:
+
+1. **Arrange:** set up the inputs and any objects the behaviour needs.
+2. **Act:** do the one thing being tested.
+3. **Assert:** check the observable result.
+
+Keeping the parts separate makes a test easy to read: you can see what was
+given, what was done, and what was expected. If a test seems to need several
+"act" steps, it is usually testing several behaviours, and should be split into
+several tests. Short tests often fit the three parts on a few lines without
+comments, as the next tests do.
+
+The test's **name** says what behaviour it checks, in words:
+`late_fee_grows_by_the_day`. When it fails, the name is the first clue.
+
+## Boundary values
+
+Testing `late_fee_cents(policy, 3)` checks one ordinary value. Bugs are rarely
+in the middle of a range. They hide at the edges: `<` written instead of `<=`,
+a limit off by one. So test the **boundaries**: each limit, and the values just
+inside and just outside it.
+
+<CodeFromExample example="cpp/testing/loan-rules" file="test_loan_rules.cpp" region="boundaries" />
+
+For the late fee, the edges are:
+
+- **On time:** 0 days late (the due date itself), and a negative value (returned
+  early).
+- **The first late day:** 1.
+- **The cap:** 39 days is the last below $10, 40 reaches it exactly, and 41 is
+  past it. With 25 cents a day, the cap of 1000 cents is reached at exactly 40
+  days, which is where an off-by-one mistake would show.
+- **An extreme value:** `INT_MAX` days. Multiplying it by 25 would overflow an
+  `int`, so the implementation compares with the cap first. The build-basics
+  lesson showed what happens without that guard: UndefinedBehaviorSanitizer
+  reported the overflow in a similar function. This test runs in the site's
+  sanitizer build too, so a regression would be reported there.
+
+For renewals, the limit is two: 1 renewal so far is the last that may renew,
+and 2 is the first that may not.
+
+## Failure paths
+
+A **failure path** is any way the code says "no": a refused request, a rejected
+input, an exception. These paths run rarely in normal use, so they are easy to
+leave untested, and their bugs are found late.
+
+<CodeFromExample example="cpp/testing/loan-rules" file="test_loan_rules.cpp" region="failure-paths" />
+
+- `a_hold_blocks_renewal` checks a refusal: the rule says "no" for a business
+  reason.
+- `negative_renewals_are_rejected` checks a documented error: the header
+  promises `std::invalid_argument` for a negative count, so the test holds the
+  code to that promise.
+- `rules_follow_a_custom_policy` checks that the rules use the policy they are
+  given rather than the default numbers, including a cap (120 cents) that is
+  not a multiple of the daily fee (50 cents).
+
+A useful habit: for each sentence in a function's header comment, ask "which
+test would fail if this sentence stopped being true?"
+
+## Running tests with CTest
+
+The example's `CMakeLists.txt` registers the test program with CTest, CMake's
+test runner. It also gives the test a **label**, a tag for choosing groups of
+tests:
+
+```cmake
+lld_add_test(testing_loan_rules_tests SOURCES test_loan_rules.cpp LABELS loan-rules)
+```
+
+`lld_add_test` is the site's helper. It builds the program, links the harness,
+and calls `add_test`. In the build directory:
+
+```sh
+ctest                       # run every test
+ctest -R loan_rules         # only tests whose name matches a regular expression
+ctest -L loan-rules         # only tests with this label
+ctest --output-on-failure   # show a failing test's own output
+```
+
+By default, CTest shows only "Passed" or "Failed" for each test. To see why a
+test failed, add `--output-on-failure`. Here is a real run of
+`ctest --output-on-failure`, on this machine, of a temporary copy of the tests
+in which one expected value was deliberately changed from 1000 to 975:
+
+```text
+1/1 Test #1: testing_loan_rules_tests .........***Failed    0.00 sec
+  actual:   1000
+  expected: 975
+…/test_loan_rules.cpp:42: check failed: late_fee_cents(policy, 40) == 975
+7 test(s), 1 failure(s)
+
+0% tests passed, 1 tests failed out of 1
+```
+
+The four lines after `***Failed` are the test program's own output: the
+actual and expected values, then the file, line, and expression that failed, and
+the harness's summary. Plain `ctest` shows only the `***Failed` line and CTest's
+summary. The
+site's CMake test presets, as in `ctest --preset gcc-debug`, turn this on
+automatically.
+
+Read a failure in this order: **which check** (file and line), **what was
+expected**, **what happened**. Then decide which one is wrong. Here the test was
+wrong; the next time it may be the code.
+
+<Callout kind="warning" title="See every new test fail once">
+Before trusting a new test, make it fail once, as above: change the code or the
+expected value and check that the test notices. A test that cannot fail (for
+example, one that compares a value with itself, or whose check never runs)
+gives false confidence. That is cheap to check when the test is new, and hard
+to find later.
+</Callout>
+
+## What to test, and what not to
+
+- **Test behaviour, not implementation.** Check what a function returns or what
+  an object reports, not which private helper it called. Then the
+  implementation can be improved without rewriting the tests.
+- **One behaviour per test.** A test named after one rule, with one reason to
+  fail, is easy to diagnose.
+- **Tests must be repeatable.** A unit test should give the same result every
+  time, on every machine: no real clock, no random numbers without a fixed
+  seed, no dependence on the order tests run in.
+- **Do not test the standard library or the compiler.** Trust that `std::min`
+  works; test that your cap logic uses it correctly.
+
+## Common mistakes
+
+- **Only testing the "happy path".** The boundaries and refusals are where the
+  bugs are.
+- **Several unrelated behaviours in one test.** When it fails, the name does not
+  say which.
+- **Copying the implementation's arithmetic into the test.** If the test
+  computes `days * policy.fee_per_day_cents`, it repeats any mistake in the
+  code. Write the expected number (`75`) directly.
+- **Tests that depend on each other.** Each test should arrange everything it
+  needs.
+- **Never seeing a new test fail.** It may not be testing anything.
+
+## When a requirement changes
+
+New requirement: _"Children's accounts have no late fees."_
+
+A good way to handle a rule change is to start with a test that expresses the
+new promise. Here the change may not need new code at all: the header promises
+that the fee never exceeds `fee_cap_cents`, so a children's `LoanPolicy` with
+`fee_cap_cents = 0` charges nothing. The test is one line,
+`LLD_CHECK_EQ(late_fee_cents(children, 10), 0)`, and it pins that reasoning
+down, so a later change to the fee code cannot silently break it. The existing
+tests answer another question for free: does the change break anything else?
+
+If "no fees" is an important rule, an explicit field such as
+`bool charges_fees` states it more clearly than a cap of 0, at the cost of one
+more thing for the code to check.
+
+There is a catch: `fee_per_day_cents` must stay greater than 0, because the
+implementation divides by it. The header says so, but nothing checks it, and no
+test covers it. A children's policy that set the daily fee to 0 instead of the
+cap would break that precondition, with undefined behaviour as the result. A
+requirement change is a good moment to re-read the preconditions, and to decide
+whether one this easy to break should be checked.
+
+<Exercise title="Write the missing boundary tests" level={2}>
+
+`days_allowed(policy, renewals)` returns how many days a member may keep an item
+after `renewals` renewals, counted from the day it was first borrowed:
+`policy.loan_days * (renewals + 1)`. It has no tests yet.
+
+1. Which inputs would you test, and why each one?
+2. Write the test with the site's harness.
+
+<Fragment slot="answer">
+
+1. The inputs worth testing, with the default 21-day policy:
+   - **0 renewals** (never renewed): the smallest valid count, 21 days. A mistake
+     such as `loan_days * renewals` would give 0.
+   - **1 renewal:** 42, the ordinary case, which shows the days add up.
+   - **2 renewals**, the renewal limit: 63, the largest count that can occur.
+   - **The smallest loan period**, a one-day policy: 1 day. It checks that the
+     result follows the policy, not a built-in 21.
+
+   `days_allowed` does not check that `renewals` is within the limit; that is
+   `can_renew`'s job. Deciding whether that is right is a design question worth
+   raising, and the answer belongs in the header comment.
+
+2. These tests are part of the example and pass in every build:
+
+<CodeFromExample example="cpp/testing/loan-rules" file="test_loan_rules.cpp" region="exercise-answer" />
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A unit test calls code directly and checks the result automatically, on every
+  build.
+- Structure each test as arrange, act, assert, and name it after the behaviour
+  it checks.
+- Test the boundaries (each limit, and just inside and outside it) and the
+  failure paths (refusals and documented errors), not only ordinary values.
+- Register tests with CTest; choose them with `-R` (name) or `-L` (label), and
+  read failures with `--output-on-failure`.
+- See each new test fail once, so you know it can.
+
+## Related pages
+
+<RelatedPages />

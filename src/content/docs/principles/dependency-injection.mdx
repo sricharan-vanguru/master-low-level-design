@@ -1,0 +1,654 @@
+---
+title: Dependency direction and dependency injection
+description: How to make a class's rules testable and its hardware replaceable by pointing dependencies toward the rules and passing collaborators in through the constructor. Explained with a bedside alarm clock in C++, including when to inject by reference and when by unique_ptr, the composition root, test doubles, and why C++ does not need a DI container.
+pageId: PRN-07
+section: principles
+difficulty: intermediate
+prerequisites: [PRN-04]
+concepts:
+  [
+    dependency direction,
+    dependency injection,
+    constructor injection,
+    composition root,
+    test double,
+    fake clock,
+  ]
+related: [PRN-04, PRN-02, PRN-12, ARC-13, TST-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Dependency injection, the dependency inversion principle, composition roots, and test doubles are widely used ideas, explained here without quoting any source. The example is original (examples/principles/di/alarm-clock); its flawed version is compiled but not run, because its behaviour depends on the real time. The requirement-change sketches and the exercise answer were compiled with g++ (and the exercise tests run) and syntax-checked with clang++, but are not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What **dependency direction** means, and why the code that holds the
+  rules should not depend on the code that talks to hardware, files, or
+  the clock.
+- What **dependency injection** is: passing a class the objects it works
+  with, instead of letting it create or find them.
+- How to choose between injecting **by reference** (not owned) and **by
+  `std::unique_ptr`** (owned), and how to stop a reference from dangling.
+- What a **composition root** is, and why C++ programs rarely need a DI
+  framework.
+- How to test time-based rules with a **fake clock**, without waiting.
+
+<Callout kind="prerequisite">
+
+This page uses small interfaces from
+[composition and programming to interfaces](/principles/composition-and-interfaces/).
+Here the question is not "how do I vary behaviour?" but "which way should
+the `#include` arrows point, and who creates what?"
+
+</Callout>
+
+## The problem
+
+A bedside alarm clock runs a small C++ program. The requirements:
+
+1. **FR-1** Ring at the wake time (for example 07:00), Monday to Friday.
+   Never at the weekend.
+2. **FR-2** **Snooze** silences it for 9 minutes, then it rings again. At
+   most 3 snoozes; after that, snooze does nothing and it keeps ringing.
+3. **FR-3** **Stop** silences it until the next day.
+4. **NFR-1** The rules must be checked by automatic tests on a build
+   machine, which has no speaker and cannot wait until 07:00 on a Monday.
+5. **NFR-2** The next model adds a vibration pad. The alarm rules should
+   not change for that.
+
+## Two ideas
+
+| Idea                                                                                   | Question it answers                         | In one sentence                                                                                                  |
+| -------------------------------------------------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| **Dependency direction**                                                               | Which code should know about which?         | Details (hardware, clock, files) should depend on the rules, through interfaces the rules define; not the other way round. |
+| <GlossaryTerm id="dependency-injection">**Dependency injection**</GlossaryTerm>         | Where does a class get its collaborators?   | It is **given** them, usually in its constructor, by the code that creates it.                                   |
+
+The two work together. The first decides which interfaces exist and where
+they live; the second decides how a real or fake implementation reaches
+the class at run time. The first idea is often called the
+<GlossaryTerm id="dependency-inversion">dependency inversion principle</GlossaryTerm>,
+the "D" in SOLID; the SOLID part of this section returns to it.
+
+## Step 1: list what the class depends on
+
+Before designing, write down everything the alarm rules need from outside
+themselves, and ask of each one: is it **policy** (a rule the product owner
+decides) or **detail** (how the device happens to do it)?
+
+| Dependency                       | Policy or detail? | Changes when…                            | Can a test control it?                 |
+| -------------------------------- | ----------------- | ---------------------------------------- | -------------------------------------- |
+| "ring at 07:00 on weekdays"      | policy            | the product owner changes the rules      | yes, it is our code                    |
+| "snooze 9 minutes, 3 times"      | policy            | the product owner changes the rules      | yes, it is our code                    |
+| the current time                 | detail            | never in the code; but it moves by itself | **no**, not if read from the system    |
+| the speaker driver               | detail            | the hardware changes (vibration pad)     | **no**, not on a build machine         |
+
+The two "no" rows are the problem. The rules are the part that matters
+most, and the part tests most need to check, yet they are welded to two
+details a test cannot control.
+
+## Bad, good, great: where do the time and the bell come from?
+
+<Callout kind="bad-solution" title="The alarm clock reads the real time and builds its own buzzer">
+
+<CodeFromExample example="principles/di/alarm-clock" file="before.hpp" region="before" />
+
+<CodeFromExample example="principles/di/alarm-clock" file="before.cpp" region="before-impl" />
+
+The rules are right, but nothing can check them except a person standing
+next to the device on a Monday morning:
+
+- `tick` calls `system_clock::now()` itself. To test "not at the
+  weekend", a test would have to run on a Saturday.
+- `buzzer_` is a member that `AlarmClock` creates. A test cannot see
+  whether it rang, and the vibration pad (NFR-2) means editing
+  `AlarmClock`.
+- The **dependency points the wrong way**: the rules (`AlarmClock`) depend
+  on two details (`system_clock` and `Buzzer`). Every change to a detail
+  is a change to the file that holds the rules.
+
+The example compiles this version but does not run it: what it prints
+depends on when you run it, which is exactly the problem.
+
+</Callout>
+
+<Callout kind="good-solution" title="Better: pass the time in as a parameter">
+
+Change the signature to `void tick(std::chrono::sys_seconds now)`, and
+`bool snooze(std::chrono::sys_seconds now)`. The main loop reads the
+clock and passes the time down.
+
+This is a real improvement, and for a single pure function it is often
+the best answer: no interface, no object, and a test simply passes
+"Saturday 07:00". But here it is only half a fix:
+
+- The buzzer is still built inside, so tests still cannot see whether it
+  rang, and NFR-2 still means editing `AlarmClock`.
+- Every caller of `tick`, `snooze`, and any later function must now fetch
+  the time and pass it, even callers that have no other reason to know
+  about clocks.
+
+</Callout>
+
+<Callout kind="great-solution" title="Two small interfaces owned by the rules, passed in through the constructor">
+
+- The alarm clock **defines** what it needs, in its own header: a `Clock`
+  that can say what time it is, and a `Bell` that can ring and go quiet.
+  These are named from the alarm clock's point of view, not the
+  hardware's.
+- The real `SystemClock` and `TerminalBell` (standing in for the speaker
+  driver) **implement** those interfaces in a separate file. They depend
+  on the alarm clock's header; the alarm clock does not know they exist.
+- The alarm clock **receives** a clock and a bell in its constructor. It
+  never creates or looks them up.
+- `main` decides which real objects to create and who owns them: it is
+  the <GlossaryTerm id="composition-root">composition root</GlossaryTerm>.
+  Tests pass a fake clock and a recording bell instead.
+
+</Callout>
+
+## Dependency direction, before and after
+
+<Diagram
+  id="alarm-dependencies-before-after"
+  kind="before-after"
+  caption="Before, the alarm rules depend on the system clock and the buzzer; after, the devices and the fakes depend on the alarm rules' interfaces"
+  code={`flowchart TB
+  subgraph Before
+    BA["AlarmClock<br/>rules"] -.->|calls| BSC["std::chrono::system_clock"]
+    BA -->|owns 1| BZ["Buzzer<br/>speaker driver"]
+  end
+  subgraph After
+    AR["alarm_clock.hpp<br/>AlarmClock, Clock, Bell"]
+    DV["devices.hpp<br/>SystemClock, TerminalBell"] ==>|implements| AR
+    FK["fakes.hpp<br/>FakeClock, RecordingBell"] ==>|implements| AR
+    DV -.->|calls| ASC["std::chrono::system_clock"]
+    MN["main()<br/>composition root"] -.->|uses| DV
+    MN -.->|uses| AR
+    MN -.->|uses in the simulation| FK
+    TS["tests"] -.->|uses| FK
+    TS -.->|uses| AR
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: AlarmClock, which holds the rules, has
+a dashed arrow labelled "calls" to std::chrono::system_clock, and a solid
+arrow labelled "owns 1" to Buzzer, the speaker driver. After: the alarm
+clock header contains AlarmClock and the two interfaces Clock and Bell. The
+devices header (SystemClock and TerminalBell) and the fakes header
+(FakeClock and RecordingBell) each have a thick arrow labelled "implements"
+to the alarm clock header. Only the devices header has a dashed arrow to
+std::chrono::system_clock. The main function, the composition root, has
+dashed "uses" arrows to the devices and to the alarm clock header, and a
+dashed arrow labelled "uses in the simulation" to the fakes. The
+tests have dashed "uses" arrows to the fakes and to the alarm clock header.
+No arrow leaves the alarm clock header. A flow arrow from the Before group
+to the After group shows the refactoring.
+</Diagram>
+
+Look at where the arrows point after the change. Every arrow that touches
+the alarm rules points **at** them; none leaves `alarm_clock.hpp`, except
+to the standard library. The rules are the most **stable** part
+(they change only when the product owner asks) and the most **valuable**
+part (they are what the tests check), so everything else depends on them.
+That is what "point dependencies toward stable policy" means.
+
+(The example's `main` is a simulation, so it uses the fake clock to make
+its output repeatable; a real device's `main` would create a
+`SystemClock` instead, as the comment in the wiring snippet says.
+`SystemClock` is compiled in the example but not run or tested, because
+its answer changes every second.)
+
+## The new design
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="alarm-after-outline"
+  caption="After: AlarmClock holds the rules and receives a Clock (not owned) and a Bell (owned); real and fake implementations live in other files"
+  code={`interface Clock // what the rules need: the current time
++ virtual ~Clock() = default;
++ virtual std::chrono::sys_seconds now() const = 0;
+interface Bell // what the rules need: a way to wake someone
++ virtual ~Bell() = default;
++ virtual void ring() = 0;
++ virtual void silence() = 0;
+class AlarmClock // the rules: when to ring, snooze, stop
+- const Clock& clock_; // not owned; shared with the rest of the program
+- std::unique_ptr<Bell> bell_; // owned; never null
+- std::chrono::minutes wake_at_;
+- std::optional<std::chrono::sys_days> rang_on_;
+- std::optional<std::chrono::sys_seconds> snoozed_until_;
+- int snoozes_ = 0;
+- bool ringing_ = false;
++ AlarmClock(const Clock& clock, std::unique_ptr<Bell> bell, std::chrono::minutes wake_at);
++ AlarmClock(const Clock&& clock, ...) = delete; // no temporary clocks
++ void tick();
++ bool snooze();
++ void stop();
++ bool ringing() const;
+class SystemClock // final; the real time
++ std::chrono::sys_seconds now() const override;
+class TerminalBell // final; stands in for the speaker
+- std::ostream& out_; // not owned
++ void ring() override;
++ void silence() override;
+class FakeClock // final; test double, moves only when told
+- std::chrono::sys_seconds now_;
++ std::chrono::sys_seconds now() const override;
++ void advance(std::chrono::seconds by);
+class RecordingBell // final; test double, writes to a caller-owned log
+- std::vector<std::string>& log_; // not owned
++ void ring() override;
++ void silence() override;`}
+/>
+
+The interfaces, in the alarm clock's own header:
+
+<CodeFromExample example="principles/di/alarm-clock" file="alarm_clock.hpp" region="ports" />
+
+The alarm clock:
+
+<CodeFromExample example="principles/di/alarm-clock" file="alarm_clock.hpp" region="alarm-clock" />
+
+<CodeFromExample example="principles/di/alarm-clock" file="alarm_clock.cpp" region="alarm-clock-impl" />
+
+<Walkthrough title="AlarmClock: tick, snooze, and stop">
+
+The alarm clock keeps a small amount of state, and the three functions
+only read and change it:
+
+- `ringing_`: is the bell ringing right now?
+- `rang_on_`: the date the alarm last rang, or was stopped (empty at
+  first).
+- `snoozed_until_`: when the current snooze ends (empty when not
+  snoozing).
+- `snoozes_`: how many snoozes have been used this morning.
+
+**`tick`** asks its questions in order and leaves at the first one that
+settles it:
+
+1. Already ringing? Then there is nothing to decide.
+2. Snoozed? Then the only question is whether the snooze has run out. If
+   it has, the snooze is cleared and the bell rings again. Either way,
+   `tick` returns here, so the daily check below is skipped while
+   snoozed.
+3. Already rang (or stopped) today, or a Saturday or Sunday? Stay quiet.
+4. Is the time since midnight at least `wake_at_`? Then record today in
+   `rang_on_`, give back all three snoozes, and ring.
+
+**`snooze`** refuses (returns `false` and changes nothing) unless the bell
+is ringing and a snooze is left. Otherwise it counts the snooze, stops
+ringing, sets `snoozed_until_` to now plus 9 minutes, and silences the
+bell. It does not ring again by itself: a later `tick` sees that the time
+has come.
+
+**`stop`** writes today's date into `rang_on_`, so step 3 of `tick` keeps
+it quiet until midnight. That one line also explains why pressing stop at
+06:59 skips today's alarm. It clears any snooze, and only calls
+`silence()` if the bell was actually ringing.
+
+**A trace of the simulated morning** below (wake time 07:00):
+
+| Call | Fake time | What happens | `ringing_` afterwards | Prints |
+| --- | --- | --- | --- | --- |
+| `tick` | Mon 06:59 | step 4: 06:59 is before 07:00 | false | nothing |
+| `tick` | Mon 07:00 | step 4: wake time reached, `rang_on_` = Monday | true | `bell: RING` |
+| `snooze` | Mon 07:00 | `snoozes_` = 1, `snoozed_until_` = 07:09 | false | `bell: quiet` |
+| `tick` | Mon 07:09 | step 2: 07:09 is not before 07:09, so ring | true | `bell: RING` |
+| `stop` | Mon 07:09 | `rang_on_` = Monday, bell was ringing | false | `bell: quiet` |
+| `tick` | Mon 07:39 | step 3: already rang today | false | nothing |
+| `tick` | Sat 07:39 | step 3: Saturday | false | nothing |
+
+Every time in that table came from a `FakeClock`. The alarm clock cannot
+tell the difference, which is the point of injecting the clock.
+
+</Walkthrough>
+
+The real parts, in a separate file that includes `alarm_clock.hpp`:
+
+<CodeFromExample example="principles/di/alarm-clock" file="devices.hpp" region="devices" />
+
+And the place where everything is put together:
+
+<CodeFromExample example="principles/di/alarm-clock" file="main.cpp" region="wiring" />
+
+### Who owns what
+
+| Object                                  | Owned by                   | How the user holds it          | Why                                                                                                                          |
+| --------------------------------------- | -------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| the clock                               | `main` (a local variable)  | `AlarmClock`: `const Clock&`   | One clock serves the whole program (the display, the log, the alarm). Nobody but `main` should destroy it.                   |
+| the bell                                | `AlarmClock`               | `std::unique_ptr<Bell>`        | Only the alarm clock rings it, and it should last exactly as long as the alarm clock. `unique_ptr` says that in the type.    |
+| the alarm clock                         | `main` (a local variable)  | by name                        | It lives for the whole program.                                                                                              |
+| the output stream                       | the C++ runtime (`std::cout`) | `TerminalBell`: `std::ostream&` | The bell writes to a stream it did not create.                                                                            |
+| the test log                            | the test (a local vector)  | `RecordingBell`: `std::vector<std::string>&` | The bell is owned by the alarm clock, so the test keeps the log itself and reads it after any call.               |
+
+The rule of thumb this table follows:
+
+- **Inject by reference** when the collaborator is **shared**, or owned by
+  someone who lives longer, and it can never be missing.
+- **Inject by `std::unique_ptr`** when the class should **own** the
+  collaborator and be its only user.
+- (Inject by `std::shared_ptr` only when ownership is genuinely shared and
+  nobody can say who lives longest. That is rare in a design like this.)
+
+A reference member comes with one danger: the object it refers to must
+outlive the class. In `main`, `clock` is declared before `alarm`, so it is
+destroyed after it, which is what we need: local variables are destroyed
+in reverse order of declaration. The deleted `const Clock&&` constructor
+catches the most common mistake at compile time:
+
+```cpp
+AlarmClock alarm{SystemClock{}, std::make_unique<TerminalBell>(std::cout), 7h};
+// error: use of deleted function; the temporary SystemClock would be
+// destroyed at the end of this line, and alarm would refer to nothing.
+```
+
+It cannot catch everything. A clock that is a local variable in a
+function that returns while the alarm clock lives on (for example, inside
+a `std::unique_ptr<AlarmClock>` returned from that function) still
+dangles, and so does a reference bound to a temporary somewhere else
+first, such as `const Clock& clock = make_clock();` in a scope that ends
+too soon. The deleted overload catches the easy, common case: a temporary
+passed straight to the constructor.
+
+## Why each choice
+
+| Choice                                                    | Why                                                                                                                                                                                       |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Clock` and `Bell` live in `alarm_clock.hpp`              | They describe what **the rules** need, so they belong to the rules. If they lived in `devices.hpp`, the rules would still depend on the devices file, and the arrow would point the wrong way. |
+| Interfaces are tiny (one or two functions)                | A fake must implement every function. Small interfaces keep fakes to a few lines, and describe exactly what the rules use, nothing more.                                                |
+| **Constructor** injection                                 | After the constructor finishes, the object is complete: there is no moment when it has no clock. Setters would allow a half-built alarm clock.                                           |
+| The constructor checks for a null bell and a bad wake time | A `unique_ptr` can be null; checking once, at the door, lets every other function assume it is not (the "never null" comment is an invariant, not a hope).                               |
+| Moves are deleted                                         | A moved-from alarm clock would have a null bell, which every function assumes is impossible. (The reference member already prevents assignment, but not move construction.) |
+| `Clock` and `Bell` have protected copy operations         | They stop code from assigning one `Clock&` to another (`a = b`), which would copy only the `Clock` part and slice off the real clock; derived classes can still be copied. The [composition page](/principles/composition-and-interfaces/) explains the same choice for `ShippingRate`. |
+| `now()` returns `std::chrono::sys_seconds`                | A type that says "a point in time, to the second" is clearer than an `int`, and `std::chrono` does the weekday and time-of-day arithmetic correctly.                                  |
+| `main` is the **composition root**                        | One place creates the real objects and connects them. Everywhere else just receives what it needs. Reading `main` tells you the whole wiring.                                            |
+| No DI container                                           | In C++, a constructor call **is** the injection. A framework that builds objects for you adds a dependency, hides the wiring, and usually needs run-time registration. A dozen lines in `main` do the same job, and the compiler checks them. |
+
+### Other ways to inject in C++
+
+| Way                                             | Looks like                                               | Good for                                                                                     | Watch out for                                                                  |
+| ----------------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| **constructor, interface** (this page)          | `AlarmClock(const Clock&, std::unique_ptr<Bell>, ...)`   | collaborators used by many member functions; swapping at run time or in tests                | a virtual call per use (rarely matters); reference lifetimes                   |
+| **function parameter**                          | `tick(sys_seconds now)`                                  | one function needs the value; pure functions                                                 | every caller must supply it                                                    |
+| **template parameter**                          | `template <class ClockT> class AlarmClock`               | hot code where a virtual call matters; the choice is fixed when compiling                    | code in headers; each choice is a different type; errors are harder to read   |
+| **`std::function`**                             | `AlarmClock(std::function<sys_seconds()> now, ...)`      | a single operation, often a lambda in tests                                                  | can be empty; copies the callable it is given (wrap it with `std::ref` to share one) |
+| **setter**                                      | `alarm.set_clock(clock)`                                 | optional collaborators added late (rare)                                                     | an object that exists without its parts                                        |
+| **global or [singleton](/patterns/singleton/)** (avoid)                 | `Clock::instance().now()`                                | rarely; prefer injection                                                                        | hidden dependency; tests interfere with each other; order of start-up          |
+
+## Check: a simulated morning
+
+The program runs the real `AlarmClock` with a `FakeClock`, and a
+`TerminalBell` that prints:
+
+<CodeFromExample example="principles/di/alarm-clock" file="main.cpp" region="usage" />
+
+<ExampleOutput example="principles/di/alarm-clock" />
+
+Five simulated days pass without any waiting. The bell rings at 07:00,
+not at 06:59; snooze silences it, and it rings again at 07:09; after stop,
+it stays quiet for the rest of Monday; and on Saturday it does not ring.
+
+The test doubles:
+
+<CodeFromExample example="principles/di/alarm-clock" file="fakes.hpp" region="fakes" />
+
+A <GlossaryTerm id="test-double">test double</GlossaryTerm> is any object
+that stands in for a real collaborator in a test. `FakeClock` is a
+**fake**: a working, simplified implementation. `RecordingBell` is
+sometimes called a **spy**: it records how it was used, so the test can
+check afterwards.
+
+<CodeFromExample example="principles/di/alarm-clock" file="test_alarm.cpp" region="tests" />
+
+(`LLD_TEST`, `LLD_CHECK`, and `LLD_CHECK_THROWS` are this site's small
+test macros: a named test, a check that must be true, and a check that a
+statement throws.) Each test builds its own clock, log, and alarm clock,
+so the tests cannot affect each other. The two `static_assert` lines check, when compiling,
+that a named clock is accepted and a temporary one is refused.
+
+### Limits of the example
+
+- **Time zones are ignored.** `sys_seconds` is UTC, and the example treats
+  it as local time. A real device would convert with a time zone
+  (`std::chrono::zoned_time` and the time-zone database, which are part
+  of C++20 but are not provided by the libstdc++ 11 and 12 libraries that this
+  site's GCC 11 and Clang 14 builds use; the calendar types the example
+  needs, such as `weekday` and `sys_days`, are). The design would not change: it
+  would be one more detail behind `Clock`.
+- **Clock jumps.** If the system time is changed (by the user, or by
+  network time correction) while snoozed, the snooze could be longer or
+  shorter. `std::chrono::steady_clock` is **monotonic** (it never goes
+  backwards) and is the usual choice for measuring a duration; a real
+  design might use it for the snooze and the system clock for the wake
+  time. That would change the interface: `Clock` would need a second
+  function (or there would be a second collaborator), and the fake would
+  have to move both times together.
+- `tick` must be called often. If it is called only once an hour, the
+  alarm rings up to an hour late. That is the main loop's job, not the
+  rules'.
+
+Some rules are left open, on purpose, because the requirements do not
+settle them. They are worth asking the product owner about:
+
+- **Late start.** If the device is switched on at 15:00 on a weekday, it
+  rings at once: "at or after the wake time" has no upper limit.
+- **Snooze across midnight.** A Friday alarm at 23:55, snoozed, rings at
+  00:04 on Saturday, although FR-1 says "never at the weekend".
+- **Never stopped.** An alarm left ringing past midnight keeps ringing,
+  and the next day's alarm is not a new event. Real clocks usually stop by
+  themselves after some minutes.
+- **Stop pressed early.** `stop` before the wake time skips today's
+  alarm, as FR-3's "until the next day" says. A test checks it, along with
+  "snooze, then stop".
+
+## When not to inject
+
+- **Values and the standard library.** Do not inject `std::vector`, a
+  `std::string`, or a `Money` value type. Injection is for collaborators
+  with **effects** or **outside state**: time, files, network, hardware,
+  randomness, other services.
+- **Pure functions.** A function that only computes from its arguments
+  is already testable. Give it its inputs as parameters.
+- **No second implementation and no test need.** If the code is not
+  tested in isolation and will only ever use one implementation, an
+  interface may be ceremony (see "interfaces with one implementation" on
+  the composition page). Time and hardware are the classic exceptions,
+  because tests almost always need to control them.
+- **Everything at once.** Injecting ten collaborators into one
+  constructor is a sign that the class has too many responsibilities, not
+  a reason to add a container.
+
+## Trade-offs
+
+| You gain                                                               | You pay                                                                                   |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Rules tested without waiting, for any day and time                     | Two interfaces and two fakes to write and keep up to date                                 |
+| New hardware (the vibration pad) without editing the rules             | Readers must look at `main` to know which `Clock` is used                                 |
+| The rules' file depends on nothing but the standard library            | A reference member, whose lifetime the programmer must get right                           |
+| One place (`main`) shows how the program is put together               | `main` grows as the program grows (split it into small "build the X" functions if needed) |
+
+## Common mistakes
+
+- **Putting the interface with the implementation.** A `Clock` declared in
+  `system_clock_wrapper.hpp` still makes the rules include the hardware
+  side. Declare it where it is used.
+- **Mirroring the hardware's interface.** A `Bell` with
+  `set_gpio_pin(int)` and `set_pwm_duty(int)` ties the rules to one kind
+  of speaker. Name the interface by what the rules need: `ring` and
+  `silence`.
+- **Injecting by raw pointer without saying who owns it.** `Bell*` leaves
+  the reader asking "may it be null? who deletes it?". Use a reference or
+  a `unique_ptr`, which answer both.
+- **Binding a reference member to a temporary.** See the deleted
+  constructor above.
+- **Creating collaborators inside "for convenience".** A default argument
+  such as `std::unique_ptr<Bell> bell = std::make_unique<SpeakerBell>()`
+  brings the hardware dependency straight back into the rules' header.
+- **Calling it a container problem.** If wiring in `main` is getting long,
+  group it into functions. Reach for a framework only if the program is
+  truly large and the team already knows one.
+
+## When a requirement changes
+
+**The next model has a speaker and a vibration pad (NFR-2).** Add one more
+`Bell` that owns two others (syntax-checked sketch, not part of the
+example):
+
+```cpp
+// A Bell made of two Bells: ringing it rings both, silencing it silences
+// both. It owns the two it is given (unique_ptr, moved in), and refuses
+// a null one, so ring() and silence() never need to check.
+class BothBells final : public Bell {
+public:
+    BothBells(std::unique_ptr<Bell> first, std::unique_ptr<Bell> second)
+        : first_{std::move(first)}, second_{std::move(second)} {
+        if (!first_ || !second_) throw std::invalid_argument("BothBells needs two bells");
+    }
+    // Moving would leave the moved-from object with null bells, as with
+    // AlarmClock, so it is not offered.
+    BothBells(BothBells&&) = delete;
+    BothBells& operator=(BothBells&&) = delete;
+    // Pass each call on to both bells, in order: speaker first, then pad.
+    void ring() override { first_->ring(); second_->ring(); }
+    void silence() override { first_->silence(); second_->silence(); }
+
+private:
+    std::unique_ptr<Bell> first_;   // owned; never null
+    std::unique_ptr<Bell> second_;  // owned; never null
+};
+```
+
+`main` creates `std::make_unique<BothBells>(std::move(speaker), std::move(pad))`; `AlarmClock`
+and its tests do not change. (This shape, an object that implements an
+interface by passing the call on to several others of the same
+interface, is a simple form of the Composite pattern, covered in the
+patterns section.)
+
+**A different wake time at the weekend.** This is a change to the
+**rules**, so it does change `AlarmClock`: `wake_at_` becomes two times,
+and `tick` picks one by weekday instead of skipping the weekend. Neither
+`Clock`, `Bell`, nor any device changes, and the fake clock makes the new
+rule as easy to test as the old one.
+
+<Exercise title="Make a class testable by injecting a clock" level={2}>
+
+A café till gives 20% off drinks from 16:00 to 18:00:
+
+```cpp
+class Till {
+public:
+    // 20% off drinks from 16:00 to 18:00 (UTC, to keep it short)
+    [[nodiscard]] int price_cents(int list_cents) const {
+        using namespace std::chrono;
+        const auto now = floor<seconds>(system_clock::now());  // the real time, read here
+        const auto time = now - floor<days>(now);  // time since midnight
+        // From 16:00 up to, but not including, 18:00.
+        const bool happy_hour = time >= hours{16} && time < hours{18};
+        // list_cents / 5 is 20%, in whole cents (integer division rounds down).
+        return happy_hour ? list_cents - list_cents / 5 : list_cents;
+    }
+};
+```
+
+1. Why is the happy-hour rule hard to test?
+2. Change `Till` so the clock is injected. Should it own the clock?
+3. Write tests for 15:59:59, 16:00:00, and 18:00:00, using a fake clock.
+   Is that enough?
+
+<Fragment slot="answer">
+
+**1.** `price_cents` reads the real time itself. A test passes or fails
+depending on when it runs, and checking the edge at 16:00 would mean
+running the test at exactly 16:00.
+
+**2.** One possible answer (compiled and run, not part of the example). It
+uses a `Clock` interface like this page's. Because the till is not an
+alarm clock, it should not include `alarm_clock.hpp` to get it; once two
+parts of a program share an interface, it moves to a neutral header such
+as `clock.hpp`, which both include.
+
+```cpp
+class Till {
+public:
+    // The clock is borrowed, not owned: the till keeps a reference to it.
+    explicit Till(const Clock& clock) : clock_{clock} {}
+    explicit Till(const Clock&&) = delete;  // no temporary clocks
+    [[nodiscard]] int price_cents(int list_cents) const {
+        using namespace std::chrono;
+        const sys_seconds now = clock_.now();  // the only line that changed in the rule
+        const auto time = now - floor<days>(now);
+        const bool happy_hour = time >= hours{16} && time < hours{18};
+        return happy_hour ? list_cents - list_cents / 5 : list_cents;
+    }
+
+private:
+    const Clock& clock_;  // not owned; must outlive the till
+};
+```
+
+It should **not** own the clock. The café has one clock, which the tills,
+the receipts, and the opening hours all share, so it belongs to `main`
+and each till holds a reference.
+
+**3.** The page's `FakeClock` only has `advance`; for this test a `set`
+function is handier, so add one: `void set(std::chrono::sys_seconds to) { now_ = to; }`.
+Three times are not quite enough; add a fourth, 17:59:59:
+
+```cpp
+// One date, and four times on it. set() jumps the fake clock straight to
+// a time; each check then asks for the price of a 500-cent drink.
+const sys_days day = 2026y / November / 18;
+FakeClock clock{day + 15h + 59min + 59s};
+Till till{clock};
+LLD_CHECK(till.price_cents(500) == 500);  // 15:59:59, full price
+clock.set(day + 16h);
+LLD_CHECK(till.price_cents(500) == 400);  // 16:00:00, 20% off
+clock.set(day + 17h + 59min + 59s);
+LLD_CHECK(till.price_cents(500) == 400);  // 17:59:59, still 20% off
+clock.set(day + 18h);
+LLD_CHECK(till.price_cents(500) == 500);  // 18:00:00, over
+```
+
+The four times sit on both sides of each edge, which is where mistakes
+like `<=` for `<` hide: with only three, a till that ended happy hour at
+17:00 would still pass. Notice how small the change was: one constructor
+(plus the deleted one) and one member. The rule did not change at all.
+(The discount uses integer division, so it rounds down: 9.99 becomes
+8.00, not 7.99. That is a separate decision, which a test should pin
+down too.)
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **Dependency direction:** the rules define the interfaces they need;
+  details implement them. Arrows point toward the stable policy.
+- **Dependency injection:** a class is **given** its collaborators, usually
+  in its constructor. It does not create them or look them up.
+- Inject **by reference** for shared collaborators that outlive the class
+  (and delete the rvalue overload, which catches temporaries passed
+  straight to the constructor); inject **by `std::unique_ptr`** for
+  collaborators the class owns alone.
+- **`main` is the composition root**: one place creates the real objects
+  and wires them. In C++, that is usually all the "framework" you need.
+- Inject things with **effects or outside state** (time, hardware, files,
+  network), not values. Time is the classic case: a fake clock makes
+  time-based rules testable without waiting.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,83 @@
+---
+// Home page (SUP-00): "welcome back" for a reader who has marked lessons
+// as read. Reads the same browser-local state as ReaderControls.astro;
+// hidden for a first-time reader, without JavaScript, or when storage is
+// blocked.
+import { buildGroups } from '../lib/navigation.ts';
+import { loadNavPages, navOptions } from '../lib/pages.ts';
+import { withBase } from '../lib/url.ts';
+import type { ResumeLesson } from '../lib/resume.ts';
+
+const pages = await loadNavPages();
+const lessons: ResumeLesson[] = buildGroups(pages, navOptions)
+  .filter((g) => g.section !== 'support')
+  .flatMap((g) =>
+    g.links.map((l) => ({ pageId: l.pageId, title: l.label, href: l.href, section: g.label })),
+  );
+---
+
+<lld-home-resume data-lessons={JSON.stringify(lessons)}>
+  <section class="lld-home-resume" aria-labelledby="lld-home-resume-title" hidden>
+    <h2 id="lld-home-resume-title">Welcome back</h2>
+    <p data-summary></p>
+    <p data-next hidden>
+      Next unread: <a data-next-link href="#"></a> <span data-next-section></span>
+    </p>
+    <p>
+      <a href={withBase('/my-progress/')}>See your progress and bookmarks</a>
+    </p>
+  </section>
+</lld-home-resume>
+
+<script>
+  import { CHANGE_EVENT, getStorage, loadState } from '../scripts/storage.ts';
+  import { resumeSummary, type ResumeLesson } from '../lib/resume.ts';
+
+  class HomeResume extends HTMLElement {
+    connectedCallback() {
+      const storage = getStorage();
+      if (!storage) return;
+      const lessons = JSON.parse(this.dataset.lessons ?? '[]') as ResumeLesson[];
+      const render = () => {
+        const summary = resumeSummary(lessons, loadState(storage).read);
+        const section = this.querySelector<HTMLElement>('.lld-home-resume')!;
+        section.hidden = !summary;
+        if (!summary) return;
+        this.querySelector('[data-summary]')!.textContent =
+          `You have marked ${summary.read} of ${summary.total} published lessons as read.`;
+        const next = this.querySelector<HTMLElement>('[data-next]')!;
+        next.hidden = !summary.next;
+        if (summary.next) {
+          const a = this.querySelector<HTMLAnchorElement>('[data-next-link]')!;
+          a.href = summary.next.href;
+          a.textContent = summary.next.title;
+          this.querySelector('[data-next-section]')!.textContent = `(${summary.next.section})`;
+        }
+      };
+      render();
+      window.addEventListener(CHANGE_EVENT, render);
+      window.addEventListener('storage', render);
+    }
+  }
+  customElements.define('lld-home-resume', HomeResume);
+</script>
+
+<style>
+  .lld-home-resume {
+    margin-block: var(--lld-space-6);
+    padding: var(--lld-space-4);
+    border-inline-start: 4px solid var(--sl-color-accent);
+    border-radius: 0.25rem;
+    background: var(--sl-color-accent-low);
+  }
+  .lld-home-resume h2 {
+    margin: 0 0 var(--lld-space-2);
+    font-size: var(--sl-text-xl);
+  }
+  .lld-home-resume p {
+    margin: 0 0 var(--lld-space-2);
+  }
+  .lld-home-resume p:last-child {
+    margin-bottom: 0;
+  }
+</style>

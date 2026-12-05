@@ -1,0 +1,539 @@
+---
+title: Designing member functions in C++
+description: How to turn each need from the class-design tables into a C++ member function signature, covering commands and queries, names, how to pass each parameter, which return type reports each outcome, const, [[nodiscard]], noexcept, explicit, static and free functions, and keeping the public interface small, using the gym front desk.
+pageId: MOD-12
+section: modeling
+difficulty: intermediate
+prerequisites: [MOD-11, CPP-03, CPP-04]
+concepts:
+  [
+    command,
+    query,
+    command-query separation,
+    parameter passing,
+    sink parameter,
+    outcome enum,
+    nodiscard,
+    noexcept,
+    explicit constructor,
+    named constructor,
+    free function,
+    minimal interface,
+  ]
+related: [CPP-05, CPP-14, ADV-03, MOD-11]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ practice (parameter-passing conventions, const correctness, [[nodiscard]], noexcept, explicit) and the command-query separation idea, all described in our own words without quoting any source. The example is the verified examples/modeling/class-design/gym-check-in. Short declarations on this page that are not taken from the example (the first draft and the exercise) were checked only for syntax (g++ and clang++ -fsyntax-only, C++20); they have no definitions or tests.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- What a member function's signature tells its caller, and how to decide
+  each part of it.
+- The difference between commands and queries, and why queries are `const`.
+- How to pass each parameter: by value, by `const&`, as a
+  `std::string_view` or `std::span`, or by value to keep it.
+- Which return type reports each kind of outcome: a value, a `bool`, an
+  outcome `enum`, `std::optional`, a pointer, or an exception.
+- When to add `[[nodiscard]]`, `noexcept`, and `explicit`, and when a
+  function should be `static` or not a member at all.
+- How to keep the public interface small enough that callers cannot get
+  around the class's rules.
+
+<Callout kind="prerequisite">
+The previous lesson, [finding classes, data members, and member
+functions](/modeling/finding-classes/), produced a table of needs for the gym
+front desk. This lesson turns each row into a signature. It assumes [value
+and reference semantics](/cpp/value-and-reference-semantics/) and [const
+correctness](/cpp/const-correctness/).
+</Callout>
+
+## What a signature says
+
+A caller reads the declaration, not the body. The declaration must answer
+five questions:
+
+| Part of the signature     | The caller's question                         | Example from the gym                         |
+| ------------------------- | --------------------------------------------- | -------------------------------------------- |
+| name                      | what does it do?                              | `check_in`, `allows_visit`                   |
+| parameters and their types | what must I give it, and does it keep it?    | `MemberId id, Day today`; `std::string name` |
+| return type               | what do I get back, and how do I learn it failed? | `CheckIn`, `const Member*`               |
+| `const`                   | does it change the object?                    | `int people_inside() const`                  |
+| `[[nodiscard]]`, `noexcept` | must I use the result? can it throw?        | `[[nodiscard]] bool allows_visit(Day) const noexcept` |
+
+If a caller has to read the body or a comment to answer one of these, the
+signature can be better.
+
+## A first draft, and the final version
+
+Here is the kind of interface many people write first for the gym. Each
+member function matches a need from the previous lesson, but the signatures
+were chosen without thinking:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="gym-first-draft"
+  caption="First draft: every need is here, but the signatures hide failures, allow rule-breaking, and copy needlessly"
+  code={`
+class Gym // first draft
+- int capacity;
+- std::map<int, Member> members;
+- std::set<int> inside;
++ Gym(int capacity);
++ void addMember(int id, const std::string& name, int lastDay, int visits);
++ bool checkIn(int id, int day);
++ void checkOut(int id);
++ void setSuspended(int id, bool suspended);
++ Member& getMember(int id);
++ std::map<int, Member>& getMembers();
++ int getPeopleInside();
+`}
+/>
+
+And the final version, from the example:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="gym.hpp" region="gym" />
+
+Every difference has a reason, and the rest of the page explains them:
+
+| First draft                              | Final                                              | Why                                                              |
+| ---------------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------- |
+| `Gym(int capacity)`                      | `explicit Gym(int capacity)`, throws if ≤ 0         | no silent conversion from `int`; no gym with a bad capacity       |
+| `addMember(int, const std::string&, int, int)` | `bool enrol(Member member)`                  | four parameters, three of them `int`, are easy to swap; the result says whether the ID was taken |
+| `bool checkIn(int id, int day)`          | `[[nodiscard]] CheckIn check_in(MemberId id, Day today)` | `false` cannot say why; the desk must show a reason        |
+| `void checkOut(int id)`                  | `bool check_out(MemberId id)`                      | the caller can tell a member who was not inside                   |
+| `setSuspended(int id, bool suspended)`   | `suspend(MemberId)`, `reinstate(MemberId)`         | `setSuspended(4, false)` is unclear at the call site               |
+| `Member& getMember(int id)`              | `const Member* find(MemberId id) const`            | no reference to a member that does not exist; no way to change a member without the gym's rules |
+| `std::map<int, Member>& getMembers()`    | (removed)                                          | it handed the gym's data to anyone                                 |
+| `int getPeopleInside()`                  | `[[nodiscard]] int people_inside() const noexcept` | a query: `const`, cannot fail                                     |
+
+## Commands and queries
+
+A **query** reports something about the object and changes nothing. A
+**command** changes the object. Keeping the two apart is called
+<GlossaryTerm id="command-query-separation">command-query separation</GlossaryTerm>.
+
+| Kind    | Gym examples                                           | Signature rules                                                                  |
+| ------- | ------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| query   | `people_inside`, `find`, `allows_visit`, `visits_between` | `const`; return the answer; usually `[[nodiscard]]`; often `noexcept`        |
+| command | `check_in`, `enrol`, `suspend`, `use_visit`, `admit`   | not `const`; return an outcome if the caller needs one, otherwise `void`          |
+
+Why it matters:
+
+- **Asking twice gives the same answer.** A caller, a test, or a debugger can
+  call a query as often as it likes. If `allows_visit` used a visit, calling
+  it twice would use two.
+- **`const` objects get only queries.** Code that receives a `const Gym&`
+  (a report, say) can read but cannot check anyone in. The compiler enforces
+  it.
+
+A command may **return** its outcome. `check_in` changes the gym and returns
+why it did or did not. Strictly, that bends the rule; it is a common,
+deliberate relaxation, and the standard library does the same
+(`std::set::insert` inserts and returns whether it did). The trouble the rule
+mainly guards against is a query with a hidden change, not a command that
+reports what happened.
+
+<Callout kind="warning" title="A query-looking function that changes things">
+`std::map::operator[]` looks like a lookup, but it inserts a default value
+when the key is missing. `ask_style::Gym` in the
+[previous lesson](/modeling/finding-classes/) uses it to read
+(`suspended_[id]`), which quietly adds an entry for every unknown ID. Read with
+`find`, `contains`, or `at`; use `operator[]` or `try_emplace` only when you
+mean to insert.
+</Callout>
+
+## Names
+
+| Kind                   | How to name it                                 | Gym examples                            | Avoid                                         |
+| ---------------------- | ---------------------------------------------- | --------------------------------------- | --------------------------------------------- |
+| command                | a verb from the domain, saying what happens     | `check_in`, `suspend`, `renew`, `enrol` | `process`, `handle`, `update`, `doCheckIn`    |
+| query returning a value | the thing returned                            | `people_inside`, `last_day`, `name`     | `get_` on everything, `calculate_` when nothing is calculated |
+| query returning `bool` | a question that reads as yes or no              | `is_suspended`, `allows_visit`          | `suspended` (adjective or verb?), `check_suspended` |
+| factory                | what it creates                                | `unlimited_until`, `visit_pass`         | `create`, `make` with a flag parameter        |
+
+Name a function from the caller's side. `admit(today)` says what the gym
+wants. `validate_and_update(today)` says how the body works, and has to be
+renamed when the body changes. A name with "and" in it often hides two
+functions.
+
+## Parameters: how to pass each one
+
+The question for each parameter is: _does the function only read it, change
+the caller's object, or keep it?_ Then use this table:
+
+| What the function does with it          | How to pass it                         | Gym example                                                     |
+| --------------------------------------- | -------------------------------------- | --------------------------------------------------------------- |
+| reads it, and it is small (a few words) | by value: `int`, `MemberId`, `Day`, an `enum`, small values | `check_in(MemberId id, Day today)`, `renew(MemberId, Membership)` |
+| reads it, and it is large or not copyable | `const T&`                           | `check_out(const MemberAccount& member, ...)` in the MOD-08 exercise |
+| reads text without keeping it           | `std::string_view`                     | `EmailAddress::parse(std::string_view)` in MOD-02               |
+| reads a sequence without keeping it     | `std::span<const T>`                   | (see "When a requirement changes")                              |
+| keeps it (stores it in a data member)   | by value, then `std::move` it in       | `Member(MemberId, std::string name, Membership)`, `enrol(Member member)` |
+| changes the caller's object             | `T&`, and say so in the name           | `charge_late_return(Member& member, ...)` in MOD-02             |
+| may be absent                           | `std::optional<T>` (small values) or `const T*` | `std::optional<int> visits` in the getter-style version |
+
+The "keeps it" row is called a **sink parameter**. `Member`'s constructor
+takes `name` by value and moves it into the data member:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="member.cpp" region="member-ctor" />
+
+A caller with a temporary pays one move; a caller with a named string pays
+one copy, which it would pay anyway; a caller who no longer needs its string
+can `std::move` it in. `const std::string&` would always copy inside the
+function. `Gym::enrol` does the same with a whole `Member`:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="gym.cpp" region="enrol" />
+
+It copies the ID into a local before moving `member`, so a reader does not
+have to work out whether `member` has already been moved from when `id()` is
+called.
+
+<Callout kind="warning" title="Three parameter traps">
+- **Keeping a view.** A `std::string_view` or `std::span` parameter does not
+  own its data. If the function stores it in a data member, the caller's
+  string may be destroyed first, and the member dangles. Store a
+  `std::string` or a `std::vector` instead (CPP-05).
+- **`bool` parameters.** `set_suspended(id, true)` and
+  `print(doc, true, false)` cannot be read at the call site. Use two named
+  functions (`suspend`, `reinstate`), or an `enum class` per choice.
+- **Several parameters of one type.** `visits_between(Day first, Day last)`
+  can be called with the days swapped and still compile. With two, the names
+  and order (earlier first) are usually enough. With three or more, pass a
+  small struct, or give each its own type. In this example `Day` is only an
+  alias for `int`, so `Membership::visit_pass(60, 2)`, with the visits and
+  the last day swapped, compiles. `MemberId` is a real type, so an ID cannot
+  be passed where a day is expected.
+</Callout>
+
+Do not use **output parameters** (`bool find(int id, Member& out)`) to return
+values. Return the value: `const Member* find(MemberId) const`. An output
+parameter makes the caller declare an object before the call, and makes it
+unclear whether the object is changed on failure. The exception is a large
+buffer that the caller reuses across many calls, such as
+`void read_into(std::vector<std::byte>& buffer)`, where returning a new one
+each time would allocate.
+
+## Return types: how to report each outcome
+
+Decide what can happen when the function runs, then choose the type that
+makes every outcome visible to the caller:
+
+| What can happen                                           | Return type                                    | Gym example                                    |
+| --------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------- |
+| always succeeds, with an answer                           | the value                                      | `int people_inside() const`                    |
+| always succeeds, nothing to report                        | `void`                                         | `void Member::suspend()`                       |
+| succeeds or not, and the caller does not need to know why | `bool`                                         | `bool check_out(MemberId)`, `bool enrol(Member)` |
+| succeeds, or fails for one of several reasons the caller shows or acts on | an `enum class` of outcomes    | `CheckIn check_in(...)`, `Admission admit(Day)` |
+| an answer that may not exist, and that is normal          | `std::optional<T>`                             | `std::optional<int> visits_left() const`       |
+| an existing object that may not exist                     | `const T*` (null if absent)                    | `const Member* find(MemberId) const`           |
+| a part of this object that always exists                  | `const T&`, valid while this object is         | `const std::string& name() const`              |
+| a read-only look at a sequence inside this object          | `std::span<const T>`, valid until the next change | `std::span<const Day> visit_days() const`  |
+| the caller broke a precondition (a bug)                   | throw an exception                             | `visit_pass(0, ...)`, `use_visit` when not allowed, `Gym(0)` |
+
+Two rows need explaining.
+
+- **Why `find` returns a pointer, not `std::optional`.** Before C++26,
+  `std::optional<const Member&>` is not allowed (C++26 adds it), and `std::optional<Member>`
+  would return a copy, which the caller could change without effect. A
+  `const Member*` refers to the real member and is null when there is none.
+  A pointer cannot say how long it stays valid, so that belongs in a
+  comment. Here the comment says it is valid until the gym is destroyed, assigned
+  to, or moved from. Members are never removed, and `std::map` does not move
+  its elements when others are added, so enrolling more members is safe.
+- **Exceptions for bugs, values for outcomes.** A refused check-in is normal:
+  it happens every day, and the desk shows the reason. It is a return value.
+  Asking for a pass with zero visits is a mistake in the calling code, and
+  continuing would create an object that breaks its own rules. It throws.
+  The lesson on [errors and failure contracts](/cpp/errors-and-contracts/)
+  covers this choice in detail.
+
+<Callout kind="bad-solution" title="Returning the internals">
+**Approach:** `Member& getMember(int id);` and
+`std::map<int, Member>& getMembers();`
+
+**Problems:** a caller can write `gym.getMember(4).admit(today)` and let a
+member in without the capacity check, or `gym.getMembers().clear()`. Every
+rule `Gym` applies becomes optional. `getMember` must also do something when
+the ID is unknown, and a reference cannot be null, so it throws or returns a
+reference to a dummy object.
+</Callout>
+
+<Callout kind="good-solution" title="Read-only access, commands through the owner">
+**Approach:** `const Member* find(MemberId id) const;` and named commands on
+`Gym` (`suspend`, `renew`) that find the member and tell it.
+
+**Why it is better:** a caller can read a member's name and visits, but the
+only way to change a member is through `Gym`, which applies its rules first.
+The pointer says "may be absent" in the type.
+</Callout>
+
+## `const`, `[[nodiscard]]`, `noexcept`, `explicit`
+
+These four keywords are part of the signature, and each one is a promise the
+compiler or the caller relies on.
+
+| Keyword          | Put it on                                                                 | Gym examples                                     | Leave it off                                        |
+| ---------------- | ------------------------------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------- |
+| `const` (after the parameter list) | every query                                       | `people_inside`, `find`, `allows_visit`, `name`  | every command                                       |
+| `[[nodiscard]]`  | queries, and commands whose result it is almost always a bug to ignore    | `check_in`, `admit`, the `Membership` factories   | commands whose result is often fine to ignore (`check_out` of someone who already left) |
+| `noexcept`       | functions that cannot fail: simple getters, flag changes, `to_string`     | `Member::suspend`, `allows_visit`, `visit_days`  | anything that allocates (`admit` appends to a vector) or throws (`use_visit`) |
+| `explicit`       | constructors callable with one argument                                   | `explicit Gym(int capacity)`                     | copy and move constructors; constructors meant as conversions (rare) |
+
+Some details:
+
+- **`[[nodiscard]]` turns a silent bug into a warning.** If a caller writes
+  `gym.check_in(id, today);` and ignores a refusal, the desk lets someone in
+  who was refused. With `[[nodiscard]]`, the compiler warns. `enrol` and
+  `check_out` are not marked in the example. That is a judgement call: a
+  duplicate enrolment may be worth a warning too, and some teams mark every
+  non-`void` function.
+- **`noexcept` is a promise first.** If a `noexcept` function throws, the
+  program calls `std::terminate`. Mark only functions that truly cannot
+  throw. It also changes what some code does: when a `std::vector` grows, it
+  moves its elements only if the move constructor is `noexcept` (or the type
+  cannot be copied); otherwise it copies them to stay safe (CPP-08).
+- **Without `explicit`, an `int` is a `Gym`.** `void open(Gym gym);
+  open(50);` would compile and create a gym with capacity 50. `explicit`
+  makes the conversion a compile error; `open(Gym(50))` says what it means.
+
+## Static member functions and free functions
+
+Not every function belongs on an object.
+
+**Named constructors.** `Membership` has two ways to be created, which differ
+in meaning, not just in arguments. A constructor would need a flag or a magic
+value (`Membership(30, -1)`). Two `static` member functions, with the real
+constructor private, make each call say what it creates:
+
+<CodeFromExample example="modeling/class-design/gym-check-in" file="membership.hpp" region="membership" />
+
+`Membership::visit_pass(2, 60)` cannot be misread, and `visit_pass` checks
+that the pass has at least one visit, so no pass with zero visits exists.
+
+**Free functions.** A function that needs only the public interface does not
+need to be a member. `to_string(CheckIn)` is a free function in the `gym`
+namespace: an `enum` cannot have member functions, and keeping display text
+out of `Gym` keeps the class about the rules. Free functions in the same
+namespace are found by argument-dependent lookup, so callers write
+`to_string(result)` without a prefix.
+
+Helpers that only one `.cpp` file uses go in an unnamed namespace in that
+file, like `from_admission` in `gym.cpp`. They are not part of the interface
+at all.
+
+A useful test: _could this function be written using only the public
+interface?_ If yes, a free function keeps the class smaller and its private
+data more private. `visits_between` could be (it could use `visit_days()`),
+but it stays a member because counting a member's visits is a question about
+the member, and a reader looks for it there. Both choices are reasonable.
+
+## Keep the public interface small
+
+Every public member function is a promise: callers will use it, and changing
+it means changing them. Start with the needs table, and add a public function
+only when a caller needs it. The gym's interface, by caller:
+
+| Caller        | Can do                                                       | Cannot do                                                     |
+| ------------- | ------------------------------------------------------------ | ------------------------------------------------------------- |
+| front desk    | `check_in`, `check_out`, `find` (read-only)                  | admit a member without the gym's checks; change a membership   |
+| staff         | `enrol`, `suspend`, `reinstate`, `renew`                     | change visits left, except by renewing with a whole new membership; edit the visit history |
+| manager       | `people_inside`, `find` then `visits_between`                | change anything through a `const Gym&`                          |
+
+The "cannot do" column is the point. A rule is enforced only if there is no
+public way around it. `Member::admit` is public, so that `Gym` can call it
+and tests can test it, but callers outside the gym only ever get a
+`const Member*`, and `admit` is not `const`.
+
+`find_enrolled`, which returns a non-`const` `Member*`, is private: it is how
+`Gym`'s own commands reach a member to tell it something.
+
+## When not to
+
+- **Do not add `[[nodiscard]]` and `noexcept` everywhere by habit.** A wrong
+  `noexcept` terminates the program; a `[[nodiscard]]` on a result that is
+  often ignored trains people to ignore warnings.
+- **Do not invent an outcome `enum` for a function with one way to fail.**
+  `bool` is clearer when there is only "it worked" or "it did not".
+- **Do not hide a plain record behind getters.** A `struct` with public
+  members (`Hold`, `Sale`) has no rules to protect.
+- **Do not wrap every `int` in its own type.** Do it when two values could be
+  confused and the mistake would compile, as with member IDs. (Days and
+  visit counts are both `int` in this example to keep it short, which is
+  exactly the kind of mix-up a real system would prevent with a day type.)
+
+## Trade-offs
+
+Careful signatures take longer to write and make headers longer:
+`[[nodiscard]] CheckIn check_in(MemberId id, Day today);` is longer than
+`bool checkIn(int, int);`. They pay back every time someone calls the
+function, because the compiler catches swapped arguments, ignored refusals,
+and changes through a `const` object, and the caller does not need to read
+the body. For a private helper used in one place, the plainer signature is
+often fine.
+
+## Common mistakes
+
+- **Getters and setters for every data member** instead of the commands and
+  queries callers need.
+- **Returning `bool` when the caller must show why** it failed.
+- **Returning a non-`const` reference to internals**, which lets callers
+  skip the rules.
+- **Forgetting `const` on queries**, so a `const` object cannot be asked
+  anything.
+- **`const std::string&` for a parameter that is stored**, which always
+  copies. Take it by value and move it.
+- **Storing a `std::string_view` parameter.**
+- **Throwing for normal outcomes** (a refused check-in) or returning error
+  codes for bugs (a pass with zero visits).
+- **`bool` flag parameters** that cannot be read at the call site.
+
+## When a requirement changes
+
+The desk asks for a **family check-in**: several members arrive together and
+are checked in with one action.
+
+- The new command takes a read-only sequence of IDs it does not keep:
+  `std::span<const MemberId> ids`. A caller can pass a `std::vector`, a
+  `std::array`, or a plain array.
+- It returns one outcome per member: `std::vector<CheckIn>`, in the same
+  order as `ids`.
+- It raises a question for the gym before any code: _if there is room for
+  two of a family of three, are two let in, or none?_ "Two" is a loop over
+  `check_in`. "None" needs every member checked before any is admitted. The
+  gym checks itself that the whole family fits under its capacity.
+  For each member's own refusals it needs a `const` query that answers
+  without using a visit, so `Member` gains
+  `[[nodiscard]] Admission can_admit(Day today) const`. `admit` keeps its
+  signature and calls `can_admit` before changing anything.
+- If none are let in, the result still has one entry per member: each
+  member's own refusal, and `gym_full` (or a new `family_refused` outcome,
+  if the desk must tell the cases apart) for those who could have come in.
+
+```cpp
+// Checks in a group (a family, say) on `today`. `ids` is a read-only view of
+// the caller's IDs: std::span<const MemberId> accepts a std::vector, a
+// std::array, or a plain array, without copying, and the function must not
+// keep it. The result has one CheckIn per ID, in the same order as `ids`.
+[[nodiscard]] std::vector<CheckIn> check_in_all(std::span<const MemberId> ids, Day today);
+```
+
+No existing signature changes; one query is added and `admit` is
+reorganized inside. That is the benefit of the small interface: new needs
+become new functions.
+
+<Exercise title="Fix six signatures" level={2}>
+
+Each declaration below comes from a different class. Say what is wrong with
+it, and write a better one. Assume the types named (`Book`, `Money`, and so
+on) exist.
+
+```cpp
+// Declarations only: return type, Class::name, then the parameters.
+bool Library::getBook(std::string title, Book& out);
+void Account::setBalance(int cents);
+int Thermostat::temperature();
+void Playlist::add(const std::string& title);  // stores the title
+void Printer::print(Document doc, bool color, bool duplex);
+std::vector<Loan>& Member::loans();
+```
+
+<Fragment slot="answer">
+
+1. **`getBook`** uses an output parameter, copies the title string for a
+   lookup, and is not `const`. Return the book, or nothing, and read the
+   title as a view:
+
+   ```cpp
+   [[nodiscard]] const Book* find(std::string_view title) const;
+   ```
+
+   (If the library's map is `std::map<std::string, Book>`, give it the
+   comparator `std::less<>` so that `find` can look up a `std::string_view`
+   without making a `std::string`.)
+
+2. **`setBalance`** lets any caller set any balance, and an `int` of cents
+   can be confused with any other number. Replace it with the commands the
+   account's rules allow, with a money type:
+
+   ```cpp
+   void deposit(Money amount);
+   [[nodiscard]] WithdrawResult withdraw(Money amount);  // ok, insufficient_funds, ...
+   ```
+
+3. **`temperature`** is a query that is not `const`, so a `const Thermostat&`
+   cannot be asked. It also returns a bare `int` (which unit?):
+
+   ```cpp
+   [[nodiscard]] Celsius temperature() const noexcept;
+   ```
+
+   (`noexcept` only if reading the temperature cannot fail. If it reads a
+   sensor that can fail, return `std::optional<Celsius>` or an outcome.)
+
+4. **`Playlist::add`** stores the title, so taking `const std::string&`
+   always copies inside the function. Take it by value and move it in:
+
+   ```cpp
+   void add(std::string title);  // body: titles_.push_back(std::move(title));
+   ```
+
+5. **`print`** takes the document by value (a copy, if it is large) and two
+   `bool` flags that cannot be read at the call site (`print(doc, true,
+   false)`). Pass the document by `const&` and the choices as named values:
+
+   ```cpp
+   enum class Color { mono, color };
+   enum class Sides { one, two };
+   struct PrintOptions { Color color = Color::mono; Sides sides = Sides::one; };
+   void print(const Document& doc, PrintOptions options);
+   ```
+
+   A call is now `print(doc, {.color = Color::color, .sides = Sides::one})`,
+   using C++20 designated initializers so each choice is named.
+
+6. **`loans`** returns a non-`const` reference to the member's data, so any
+   caller can add, remove, or edit loans, skipping whatever rules the member
+   applies. Return a read-only view, and add commands for the changes callers
+   really need:
+
+   ```cpp
+   [[nodiscard]] std::span<const Loan> loans() const noexcept;  // valid until the next change
+   ```
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A signature answers five questions for the caller: what it does, what it
+  needs, what it returns, whether it changes the object, and what can go
+  wrong. Make each answer visible in the declaration.
+- Queries are `const` and change nothing; commands change the object and may
+  return their outcome.
+- Pass small values by value, large read-only objects by `const&`, text and
+  sequences you only read as `std::string_view` and `std::span`, and
+  parameters you keep by value with `std::move`. Never store a view.
+- Report outcomes with the narrowest type that shows them all: `bool` for
+  yes or no, an `enum class` for reasons, `std::optional` for "no answer",
+  `const T*` for "maybe this object". Throw only when the caller broke a
+  precondition.
+- Use `[[nodiscard]]` where ignoring the result is a bug, `noexcept` where
+  failure is impossible, and `explicit` on one-argument constructors.
+- Use named `static` functions for ways of creating an object that differ in
+  meaning, and free functions for what needs only the public interface.
+- Keep the public interface to what callers need. A rule holds only if there
+  is no public way around it.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,343 @@
+---
+title: 'Templates: run-time versus compile-time polymorphism'
+description: How to write a function template and a class template, how a C++20 concept states what a template needs, and how to choose between virtual functions and templates, with one pricing job written both ways.
+pageId: CPP-13
+section: cpp
+difficulty: intermediate
+prerequisites: [CPP-10]
+concepts:
+  [
+    function template,
+    class template,
+    template instantiation,
+    concept,
+    requires expression,
+    run-time polymorphism,
+    compile-time polymorphism,
+    code size,
+    ABI,
+  ]
+related: [ADV-12, ADV-13, PAT-21]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for templates, template argument deduction, and concepts. Compiler messages were observed with GCC 11.4 and Clang 14 on this site's build machine and are paraphrased, not quoted in full. Examples are original (examples/cpp/templates/pricing). No external sources consulted; no timings or binary sizes are claimed.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to write a function template and a class template.
+- How a C++20 **concept** states what a template needs from its types.
+- The difference between run-time polymorphism (virtual functions) and
+  compile-time polymorphism (templates).
+- How to choose between them, by flexibility, speed, code size, error messages,
+  and how code is shipped.
+
+## One job, two kinds of polymorphism
+
+<GlossaryTerm id="polymorphism">Polymorphism</GlossaryTerm> means one piece of
+code working with several types. The inheritance lesson showed one way: code
+calls a virtual function through an interface, and the object's real type
+decides, **at run time**, which implementation runs. Templates are the other way:
+code is written once with a placeholder type, and the compiler produces a version
+for each type it is used with, **at compile time**.
+
+This lesson writes one job both ways. A checkout adds up item prices (in whole
+cents), adjusting each price by a pricing rule: no discount, a percentage off,
+half price.
+
+## The run-time form: an interface
+
+This is the shape from the inheritance lesson:
+
+<CodeFromExample example="cpp/templates/pricing" file="pricing.hpp" region="runtime" />
+
+<CodeFromExample example="cpp/templates/pricing" file="pricing.cpp" region="runtime-impl" />
+
+<Walkthrough title="rule_from_config">
+
+`rule_from_config` turns a line of configuration text into a rule object, or
+refuses it. It has three ways out: two `return`s for the texts it understands,
+and one `throw` at the bottom that every other text falls through to.
+
+1. **`"none"`** returns a new `NoDiscount` at once.
+2. **The prefix test.** `text.substr(0, prefix.size())` is the first 12
+   characters of the text (`"percent-off:"` is 12 long). If they are not the
+   prefix, the whole `if` is skipped and the function throws.
+3. **The number.** `number` is everything after the prefix. `std::from_chars`
+   tries to read an `int` from the start of it, writes the value into
+   `percent` if it succeeds, and reports where it stopped (`end`) and whether it failed
+   (`error`). It never throws; failure is reported in `error`.
+4. **Two conditions, both needed.** `error == std::errc{}` means a number
+   was read. `end == number.data() + number.size()` means reading stopped at
+   the very end, so there was nothing after the digits.
+5. **The range.** The parser does not check 0 to 100 itself. It passes
+   `percent` to `PercentOff`'s constructor, which throws
+   `std::invalid_argument` for a bad value. The rule's own constructor guards
+   its own data, wherever the value came from.
+
+Each case in the tests, traced:
+
+| Text                | What happens                                                  | Result                     |
+| ------------------- | ------------------------------------------------------------- | -------------------------- |
+| `"none"`            | first `if` matches                                            | a `NoDiscount`             |
+| `"percent-off:20"`  | prefix matches, reads 20, `end` is the end                    | a `PercentOff(20)`         |
+| `"percent-off:"`    | prefix matches, `number` is empty, nothing can be read        | throws (bottom line)       |
+| `"percent-off:20x"` | reads 20 but stops before `x`, so `end` is not the end        | throws (bottom line)       |
+| `"percent-off:120"` | reads 120 cleanly, then `PercentOff(120)` refuses it          | throws (from `PercentOff`) |
+| `"half"`            | neither `"none"` nor the prefix                               | throws (bottom line)       |
+
+In `RuntimeCheckout`, the constructor calls `set_rule`, so the "not null"
+check lives in one place. `set_rule` checks **before** it changes `rule_`, so
+a refused `nullptr` leaves the old rule in place, which is what the test
+`runtime_rule_can_be_replaced` checks.
+
+</Walkthrough>
+
+`RuntimeCheckout` holds "some pricing rule" through
+`std::unique_ptr<const PricingRule>`, and `total` calls `price` virtually. The
+rule is an ordinary run-time value: `rule_from_config` builds one from text, and
+`set_rule` can replace it at any moment. One compiled `RuntimeCheckout` works
+with every rule, including rule classes written years later in another library.
+
+## The compile-time form: templates
+
+### A function template
+
+A **function template** is a function with a type parameter:
+
+<CodeFromExample example="cpp/templates/pricing" file="pricing.hpp" region="function-template" />
+
+`template <PricingRuleLike Rule>` introduces a type parameter named `Rule` (the
+`PricingRuleLike` part is explained below; plain `template <typename Rule>` would
+also work). When code calls `total_price(prices, PercentOff(10))`, the compiler
+**deduces** `Rule = PercentOff` from the argument and **instantiates** the
+template: it generates a real function, `total_price<PercentOff>`, with `Rule`
+replaced by `PercentOff`. Calling it with a `HalfPrice` generates a second, separate
+function.
+
+Inside each generated function, `rule.price(base)` is a plain call to a known
+function, so the compiler can inline it. No base class, no virtual call, no
+pointer.
+
+Because the compiler needs the template's body to generate each version, a
+template is normally defined in the header, not in a `.cpp` file. (The exception
+is a template that is explicitly instantiated in a `.cpp` file for a fixed list
+of types; other types then cannot be used with it.)
+
+### A class template
+
+A **class template** is a class with a type parameter:
+
+<CodeFromExample example="cpp/templates/pricing" file="pricing.hpp" region="class-template" />
+
+`Checkout<HalfPrice>` is a class generated from the template, with a `HalfPrice`
+member. The rule is held **by value**: its exact type is known, so no pointer and
+no allocation are needed. `HalfPrice` has no base class and no virtual functions;
+it only has to have the right `price` function.
+
+But `Checkout<HalfPrice>` and `Checkout<NoDiscount>` are **different, unrelated
+types**. They cannot be stored in the same `std::vector`, passed to the same
+non-template function, or swapped for each other at run time. The _class_ of a
+`Checkout<Rule>`'s rule is fixed by its type; the rule's settings, such as the
+percentage in a `Checkout<PercentOff>`, can still come from configuration.
+
+<CodeFromExample example="cpp/templates/pricing" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/templates/pricing" />
+
+The last line passes a `PercentOff`, one of the run-time form's classes, to the
+function template. It works because `PercentOff` has the `price` function the
+template needs; the template does not care about its base class.
+
+## Concepts: saying what a template needs
+
+A template places requirements on its types: `total_price` calls
+`rule.price(base)` and adds the result to an `int`. Before C++20, those
+requirements existed only in the body. C++20 lets you name them as a **concept**:
+
+<CodeFromExample example="cpp/templates/pricing" file="pricing.hpp" region="concept" />
+
+The `requires` expression lists what must compile for a type to qualify: given a
+`const Rule& rule` and an `int`, `rule.price(base_cents)` must be valid, and its
+result type must be exactly `int` (`std::same_as<int>`). Writing
+`template <PricingRuleLike Rule>` instead of `template <typename Rule>` makes the
+template accept only such types.
+
+That has two effects, both observed with GCC 11.4 and Clang 14 on this site's
+build machine:
+
+- **Errors point at the call.** Passing a rule type whose `price` returns
+  `double` gives an error at the call site saying that the type does not satisfy
+  `PricingRuleLike`, and naming the requirement that failed (the return type).
+  Without the concept, an error, when there is one, is reported inside the
+  template's body, with the call site as a note ("in instantiation of…"). For a
+  small template like this one that is still readable; for templates that call
+  other templates, the messages become long.
+- **Mistakes that compile without it are rejected.** Without the concept, a rule
+  whose `price` returns `double` is **accepted**: the `double` is silently
+  converted to `int` when added to `sum`, dropping any fraction of a cent. Both
+  compilers accept that unconstrained version even with this site's
+  `-Wall -Wextra -Wpedantic -Werror`. The concept turns it into an error.
+
+A concept is also documentation: `PricingRuleLike` says in one line what a rule
+must provide, which is the same job an interface does for the run-time form.
+
+<Callout kind="advanced" title="Before C++20">
+Without concepts, templates were constrained with `static_assert` inside the body
+or with a technique called SFINAE, which is much harder to read. If you meet
+`std::enable_if` in older code, it is doing what a concept now does directly.
+</Callout>
+
+## Testing both forms
+
+<CodeFromExample example="cpp/templates/pricing" file="test_pricing.cpp" region="tests" />
+
+The `static_assert` lines test the concept itself at compile time: the right
+types qualify, and `int` and `std::string` do not. `FixedPrice`, written only for
+the tests, works with the templates without inheriting from anything, which is
+the compile-time form's version of a test double. The first test checks that both
+forms give the same totals for the same prices.
+
+## Comparing the two forms
+
+| Question                             | Virtual functions (run time)                                                       | Templates (compile time)                                                                      |
+| ------------------------------------ | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| When is the implementation chosen?   | While the program runs, for example from configuration                             | When the code is compiled                                                                     |
+| Mixing types in one collection       | Yes: `std::vector<std::unique_ptr<PricingRule>>`                                   | No: `Checkout<A>` and `Checkout<B>` are unrelated types                                       |
+| Replacing the implementation later   | Yes, `set_rule`                                                                    | Only by creating a different object of a different type                                       |
+| What a type must do                  | Inherit from the interface                                                         | Have the required operations (stated by a concept)                                            |
+| Call cost                            | An indirect call, not inlined unless the compiler can see the exact type          | A direct call, which can be inlined                                                           |
+| Code size                            | One copy of the calling code                                                       | One copy per type used; more types, more code                                                 |
+| Where the code lives                 | Implementations can be in `.cpp` files, compiled once                              | Definitions must be in headers; every user recompiles them                                    |
+| Changing the implementation          | The library can change without recompiling users, if the interface stays the same | Users recompile; the template is part of their code                                           |
+| Errors                               | At the call, or in the implementing class                                          | At the call with a concept; otherwise inside the template                                     |
+
+The last two rows matter most for libraries. A virtual interface can be the
+boundary between separately compiled parts of a system, even between a program
+and a plug-in, as long as both sides agree on the interface's binary layout (its
+**ABI**). A template defined in a header cannot be that kind of boundary for its own
+code: it is compiled into each user's program, so changing it means recompiling
+the users.
+
+The call-cost row is real but usually small. It matters for an operation called
+millions of times in a loop, such as a comparison inside a sort, and rarely for
+an operation like `price` next to everything else a checkout does. Measure before
+choosing a template for speed alone.
+
+## When to use which
+
+Use **virtual functions** when:
+
+- the implementation is chosen or changed at run time (configuration, user
+  choice, plug-ins);
+- different implementations must sit together in one collection;
+- the code must be a stable, separately compiled boundary, such as a library
+  interface.
+
+Use **templates** when:
+
+- the type is known when compiling, and every use names it (as with
+  `std::vector<int>` or a comparison passed to `std::sort`);
+- the operation is small and called very often, so inlining matters;
+- the types involved should not have to inherit from anything, such as built-in
+  types, standard types, or lambdas.
+
+When neither fits well, there are two middle grounds: a `std::variant` of a fixed
+set of rule types with `std::visit` (a closed set, chosen at run time, held by
+value), and `std::function` (any callable, chosen at run time). Later lessons
+compare them.
+
+## Common mistakes
+
+- **Making everything a template "for performance".** It costs compile time,
+  header size, and readability, and the run-time choice disappears. Start with
+  the simpler form for the job.
+- **Putting a template's definition in a `.cpp` file.** Other files cannot
+  instantiate it, and linking fails with "undefined reference" (unless the
+  `.cpp` file explicitly instantiates every type that is used).
+- **Unconstrained templates with surprising requirements.** Name the requirements
+  with a concept, so mistakes are caught at the call and do not compile silently.
+- **Expecting `Checkout<A>` and `Checkout<B>` to be interchangeable.** They are
+  different types. If they must be, you need run-time polymorphism.
+- **A virtual interface for a choice that is always fixed when compiling**, in a
+  hot loop. It works, but costs an indirect call for flexibility nobody uses.
+
+## When a requirement changes
+
+New requirement: _"Shops choose their pricing rule in a configuration file, and
+can change it without restarting the till."_
+
+The run-time form already does this: `rule_from_config` turns text into a rule,
+and `set_rule` replaces it. The compile-time form can read a percentage from configuration, but it cannot
+switch from `PercentOff` to `HalfPrice`, because the rule's class is part of the
+checkout's type. If the template had been the only form, there would be two
+options. One is to introduce the interface. The other is to give the template a
+rule type that holds a `std::function<int(int)>` chosen at run time, which is
+run-time polymorphism again under another name.
+
+The reverse requirement, _"price a million basket items per second in a batch
+job, always with the same rule"_, is where the template's direct, inlinable call
+can help. Even then, measure first.
+
+<Exercise title="Run time or compile time?" level={3}>
+
+For each scenario, choose virtual functions or templates (or something else),
+and give the deciding reason.
+
+1. A payment service supports card, bank transfer, and gift card. Which one is
+   used is chosen per payment, by the customer.
+2. A small numeric library offers `Vector3<T>` for `float` and `double`, used in
+   physics code that runs millions of times per frame.
+3. A desktop application loads export formats from plug-ins written by other
+   companies, shipped as separate shared libraries.
+4. A function sorts members by a comparison that the caller passes in, usually a
+   lambda.
+
+<Fragment slot="answer">
+
+1. **Virtual functions** (a `PaymentMethod` interface). The choice is made at run
+   time, per payment, and different payment objects may need to be handled by the
+   same code. A `std::variant` of the three methods is also reasonable if the set
+   is fixed and small.
+2. **Templates.** The element type is known when compiling, every use names it
+   (`Vector3<float>`), the operations are tiny and very frequent, and `float` and
+   `double` cannot inherit from anything.
+3. **Virtual functions.** The plug-ins are compiled separately by others, so the
+   boundary must be a stable, separately compiled interface. A template cannot
+   cross it. Even a virtual interface is fragile between code built by different
+   compilers or compiler versions; plug-in systems that must be fully robust
+   often use a plain C interface at the boundary.
+4. **A template** taking the comparison as a type parameter, as `std::sort` does.
+   Each lambda has its own type, the comparison is called many times inside the
+   sort, and inlining it is a real benefit. If the comparison had to be stored and
+   chosen at run time, `std::function` would fit instead.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A function or class template is written once with type parameters; the compiler
+  generates a separate version for each type it is used with.
+- Run-time polymorphism (virtual functions) chooses the implementation while the
+  program runs; compile-time polymorphism (templates) chooses it when compiling.
+- A concept names a template's requirements, so mistakes are reported at the call
+  and do not compile silently.
+- Choose virtual functions for run-time choice, mixed collections, and stable
+  library boundaries; choose templates for types known when compiling, very
+  frequent small operations, and types that cannot inherit.
+
+## Related pages
+
+<RelatedPages />

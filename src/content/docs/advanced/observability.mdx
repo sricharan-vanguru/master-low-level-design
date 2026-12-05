@@ -1,0 +1,917 @@
+---
+title: Observability
+description: How to make a C++ component explain itself in production without tying its design to a logging library. Builds a shipping-quote service whose core reports events through a small port, with adapters that turn them into structured log lines, counters and a latency histogram, and trace spans; shows logging-driven coupling, log injection, label cardinality, and telemetry that must never fail a request, with tests for each.
+pageId: ADV-15
+section: advanced
+difficulty: advanced
+prerequisites: [ARC-04]
+concepts:
+  [
+    observability,
+    structured logging,
+    metrics,
+    histogram,
+    tracing,
+    span,
+    cardinality,
+    log injection,
+    observability port,
+    test double,
+  ]
+related: [ARC-04, ARC-13, PAT-09, PAT-19, ADV-05, ADV-02, ADV-08, ADV-11]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules and common practice in our own words; no text is reproduced. Logs, metrics, traces, spans, histograms, and cardinality are common terms. The metric text imitates the style of the Prometheus text format but was not checked against a Prometheus server; OpenTelemetry and W3C Trace Context are named only, and were not used or tested. The quote service, the carriers, the requirements, and the exercise are invented for teaching. The example (examples/advanced/observability/instrumented-service) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer and ThreadSanitizer. The demo output shown is the example's recorded expected output, which the build compares with the program's real output. The flawed snippet and the exercise answer were compiled, without being run, in scratch files with both compilers. No performance numbers were measured. An independent review led to corrections, including comparing latencies with the bucket bounds before truncating, the limits of what noexcept checks, the Unicode caveat on escaping, and the exercise answers; the compiler errors for a non-noexcept override were observed in a scratch file.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the three common kinds of record, **logs**, **metrics**, and
+  **traces**, are each good for, and what each costs. Together they
+  give a program its <GlossaryTerm id="observability" />.
+- How to give a component's core an **observability port**: a small
+  interface it calls with events in its own words, so that the log
+  format, the metric names, and the tracing system are decisions of
+  adapters, not of the core.
+- How to write log lines that a program can parse and a caller cannot
+  forge, and metrics whose memory does not grow with traffic
+  (<GlossaryTerm id="cardinality" />).
+- Why recording must never change a result, and how `noexcept` and a
+  guarded adapter make that an explicit, tested part of the design.
+- How to test what a component reports, with a fake for the port and a
+  manual clock.
+
+<Callout kind="prerequisite" title="Before you start">
+  This page builds on [Hexagonal
+  architecture](/architecture/hexagonal/): a core that owns its ports,
+  and adapters that implement them. It also uses
+  `std::variant` for results, a mutex for shared state as in [Thread safety](/advanced/thread-safety/), and
+  `noexcept` as in [Exception safety](/advanced/exception-safety/).
+</Callout>
+
+## The problem: a service that has to explain itself
+
+A shipping company runs a quote service. A caller sends a request ID,
+a carrier's name, and a parcel's weight; the service asks the
+carrier's rate system for a price, adds a handling fee, and answers.
+Carriers are reached over a network, so they are sometimes slow and
+sometimes do not answer at all.
+
+The service works in tests. In production, the people who run it ask
+questions the code does not answer by itself:
+
+- "A customer says request `r-1003` failed. What happened to it?"
+- "What fraction of quotes failed in the last hour, and why?"
+- "Quotes are slow today. Is it us, or one of the carriers?"
+
+Nobody can attach a debugger to a production service and wait for the
+problem to happen again. The program has to **record enough, while it
+runs, to answer questions nobody has asked yet**, and it has to do
+that without slowing down, failing, or becoming hard to change.
+
+## Three kinds of record
+
+| Kind       | What it is                                                                | Answers questions like                          | Costs                                                                                     |
+| ---------- | ------------------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| **Log**    | One line per notable event, with its details                               | "What happened to request `r-1003`?"            | Grows with traffic; every line is written, shipped, stored, and searched                  |
+| **Metric** | A number kept in memory and read from time to time: a count, or a distribution of durations | "How many quotes failed in the last hour?" "How slow is the slowest 1%?" | Fixed memory for each name and label combination; no details about any single request |
+| **Trace**  | The timed steps of one request, linked by a shared ID                      | "Which step made this request slow?"            | Like logs, so often only some requests are kept                                           |
+
+They are not alternatives. A metric shows that failures went up at
+10:40; a trace shows that the failing requests all waited on one
+carrier; the log lines of one of those requests show the carrier's
+error message. Each kind is cheap for its own questions and expensive
+or useless for the others: counting failures by reading every log
+line works, but costs far more than a counter.
+
+## Requirements
+
+| #   | Requirement                                                                          | Design consequence                                                                   |
+| --- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| R1  | Everything one request causes can be found together                                  | Every record carries the caller's request ID; spans use it as their trace ID         |
+| R2  | Operators can count outcomes and see the spread of carrier latency, cheaply          | Counters labelled by outcome; a latency histogram with fixed buckets                 |
+| R3  | Recording never changes a quote's result, even if a log stream fails                 | The port is `noexcept`; the adapter guards each sink and counts what it loses        |
+| R4  | The core can be tested, and changed, without any log format or metric name           | The core reports events through a port in its own words; adapters own every format  |
+| R5  | Values from callers cannot forge or break log lines                                  | Every log value is escaped                                                           |
+| R6  | Memory use does not grow with traffic                                                | Fixed buckets, labels from closed sets only, a bounded span recorder                 |
+| R7  | Several threads may quote at once                                                    | The service keeps no state; every sink is thread-safe                                |
+
+## Step 1: the obvious version, and why it hurts
+
+The quickest way to answer "what happened?" is to write it down where
+it happens. This fragment, the end of a `quote` function, was compiled
+in a scratch file with both compilers, as a free function with the
+validation and the carrier call left out; it was not run.
+
+<Callout kind="flawed-example" title="Flawed: the core decides how it is observed">
+
+```cpp
+// FLAWED: a global map that counts quotes by outcome name. Every thread
+// and every test shares this one object, and nothing guards it.
+std::map<std::string, long long> g_quote_counts;
+
+// The end of a quote function that records what happened itself.
+QuoteResult flawed_quote(const QuoteRequest& request, QuoteResult result) {
+    // Problem: the real clock, called directly. A test cannot make time
+    // pass, so it cannot check "slow" without being slow.
+    const auto started = std::chrono::steady_clock::now();
+    // ... validate and ask the carrier, as before ...
+    // How long it took, converted to whole milliseconds; .count() gives
+    // the plain number.
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - started)
+                        .count();
+    // Problem: the core picks the destination (std::clog) and the format
+    // (an English sentence). The request ID is written unescaped, so an ID
+    // that contains a newline starts a fake line of its own. And if the
+    // stream is set to throw, a failed write ends the quote with an error.
+    std::clog << "quote " << request.request_id << ' ' << outcome_name(result) << " in " << ms
+              << "ms\n";
+    // Problem: two threads running this line at once both modify the map,
+    // a data race, which is undefined behaviour. The map's [] can also
+    // throw std::bad_alloc, which would fail the quote too.
+    ++g_quote_counts[std::string(outcome_name(result))];  // a global, shared by every thread
+    return result;
+}
+```
+
+</Callout>
+
+It works on the first day. Each problem appears later:
+
+- **The format becomes an interface.** Someone writes an alert that
+  searches for `"quote "` and `" in "`. Now changing the sentence
+  breaks the alert, and nothing in the code says so. A test that wants
+  to check what was reported has to capture `std::clog` and parse
+  English.
+- **The core chose the destination and the library.** Moving to a
+  logging library, a file, or a metrics system means editing the
+  business code, in every place that logs. This is **logging-driven
+  coupling**: the most important code in the program depends on its
+  least important detail.
+- **Time cannot be controlled.** The duration comes from the real
+  clock, so a test cannot check that a slow carrier is reported as
+  slow without being slow itself.
+- **A caller can write to the log.** A request ID containing a newline
+  starts a new line with whatever text the caller chose, such as a
+  fake error. This is **log injection**.
+- **The global map is a data race.** Two threads quoting at once both
+  modify `g_quote_counts`, which is undefined behaviour. Adding a mutex
+  fixes the race but not the global: every test shares it.
+- **Recording can fail the request.** If `std::clog` has exceptions
+  enabled and the write fails, or the map's allocation fails, the
+  exception escapes from `quote`, and the customer gets an error
+  because of a log line.
+
+None of this is a reason not to record. It is a reason to separate
+**what happened**, which the core knows, from **how it is recorded**,
+which the core should not care about.
+
+## Step 2: the observability port
+
+In [hexagonal architecture](/architecture/hexagonal/), the core owns
+the interfaces it needs, and adapters implement them. Observability is
+one more driven port. The core's types come first:
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="quote.hpp" region="domain" />
+
+`outcome_name` gives each outcome a short, fixed name. The set is
+closed, which matters later: a fixed set of values is safe to use as a
+metric label.
+
+The ports:
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="quote.hpp" region="ports" />
+
+Each choice in `QuoteEvents` answers one of the problems in Step 1:
+
+- **Events, in the core's words.** `carrier_answered`,
+  `carrier_failed`, `quote_finished`: names from the problem, not from
+  a logging library. There is no level, no format string, and no
+  metric name. The core says what happened; whoever implements the
+  port decides whether that becomes a log line, a counter, a span, all
+  three, or nothing.
+- **Typed arguments.** The adapter receives the request, the result as
+  a `QuoteResult`, and the duration as a `std::chrono` duration, not
+  text. It can label a counter with the outcome or put the price in a
+  log field without parsing anything (R4).
+- **`noexcept` is the contract.** An implementation may not throw.
+  The compiler enforces part of this: an override of a `noexcept`
+  virtual function must itself be `noexcept` (in a scratch file, GCC
+  and Clang both rejected one that was not). It does not check the
+  body. If an exception reaches a `noexcept` boundary at run time,
+  `std::terminate` ends the program, and the paths that throw, such
+  as a full disk or a failed allocation, are exactly the ones that
+  rarely run in tests. So every adapter must handle its own failures,
+  which is where the knowledge is (R3), and those failure paths need
+  tests of their own, as the `BrokenBuf` test below does.
+- **A `Clock` port.** Durations come from a clock the core is given.
+  The real one wraps `std::chrono::steady_clock`, which never goes
+  backwards; the system clock can jump when the machine's time is
+  corrected, so it is wrong for measuring durations.
+- **`NoQuoteEvents`** does nothing, for programs and tests that do not
+  record. It is the [Null Object](/patterns/null-object-and-object-pool/)
+  form of the port.
+
+The two clocks:
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="clocks.hpp" region="clocks" />
+
+`ManualClock` keeps its time in a `std::atomic`, so several threads
+may read and advance it. A test or a demo moves it forward by exactly
+as much as it wants.
+
+<Diagram
+  id="adv-observability-components"
+  kind="component"
+  caption="The core reports events through QuoteEvents. TelemetryEvents, an adapter, turns each event into records in three sinks. Only the composition root knows all of them."
+  code={`flowchart LR
+  subgraph Core["core: knows no format"]
+    QS["QuoteService"]
+    QE[["QuoteEvents port<br/>noexcept"]]
+    CR[["CarrierRates port"]]
+    CL[["Clock port"]]
+    QS --> QE
+    QS --> CR
+    QS --> CL
+  end
+  subgraph Adapters["adapters"]
+    TE["TelemetryEvents<br/>guards each sink,<br/>counts dropped records"]
+    LOG["EventLog<br/>key=value lines"]
+    MET["Metrics<br/>counters, histogram"]
+    SP["SpanRecorder<br/>bounded"]
+    CAR["carrier client"]
+    SC["SteadyClock or ManualClock"]
+  end
+  TE -.->|"implements"| QE
+  CAR -.->|"implements"| CR
+  SC -.->|"implements"| CL
+  TE --> LOG
+  TE --> MET
+  TE --> SP
+  ROOT["composition root"] -->|"creates and wires"| QS
+  ROOT -->|"creates"| TE`}
+>
+  The core contains QuoteService and three ports it owns: QuoteEvents,
+  which is noexcept, CarrierRates, and Clock. QuoteService uses all
+  three. Outside the core are the adapters. TelemetryEvents implements
+  QuoteEvents; it guards each sink and counts dropped records, and it
+  writes to three sinks: EventLog, which writes key=value lines;
+  Metrics, which holds counters and a histogram; and SpanRecorder,
+  which is bounded. A carrier client implements CarrierRates, and
+  SteadyClock or ManualClock implements Clock. The composition root
+  creates and wires QuoteService and creates TelemetryEvents.
+</Diagram>
+
+## Step 3: the core reports what happened
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="quote_service.hpp" region="service" />
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="quote_service.cpp" region="service-impl" />
+
+<Walkthrough title="QuoteService::quote and ask_carrier">
+
+1. **Start the clock.** `quote` reads the clock into `started`.
+2. **Assume the worst.** `result` starts as `invalid_weight`. Only a
+   weight from 1 to 30000 grams replaces it, by calling `ask_carrier`. A
+   weight of 0 skips the carrier entirely.
+3. **Ask the carrier.** `ask_carrier` reads the clock again into
+   `called`, then calls `rate_cents` inside a `try`. Exactly one carrier
+   event follows:
+   - the carrier returned, with or without a price: `carrier_answered`,
+     then `no_rate` for an empty `std::optional`, or a `Quote` with the
+     price plus the 99 cent fee;
+   - it threw `CarrierUnavailable`: `carrier_failed`, with the
+     exception's message, then `carrier_unavailable`;
+   - it threw anything else: there is no matching `catch`, so the
+     exception leaves `ask_carrier` and then `quote`, and no event is
+     reported at all.
+4. **Report the summary.** Back in `quote`, `quote_finished` is called
+   with the result and the whole duration, `clock_.now() - started`.
+5. **Return the result** to the caller.
+
+**A trace with the demo's five requests.** The demo's carriers move the
+manual clock by a fixed step per call (40, 120, or 2000 ms), so every
+duration is exact:
+
+| Request  | Carrier, weight      | Carrier event              | Result                        | `quote_finished` took |
+| -------- | -------------------- | -------------------------- | ----------------------------- | --------------------- |
+| `r-1001` | swiftpost, 1200 g    | answered, 40 ms            | `Quote`, 450 + 120 + 99 = 669 | 40 ms                 |
+| `r-1002` | parcelco, 15000 g    | answered, 120 ms           | `no_rate` (above 10000 g)     | 120 ms                |
+| `r-1003` | slowboat, 800 g      | failed, 2000 ms, timed out | `carrier_unavailable`         | 2000 ms               |
+| `r-1004` | swiftpost, 0 g       | none: never called         | `invalid_weight`              | 0 ms                  |
+| `r-1005` | swiftpost, 500 g     | answered, 40 ms            | `Quote`, 450 + 50 + 99 = 599  | 40 ms                 |
+
+Every request ends with exactly one `quote_finished`, and only the four
+that reached a carrier have a carrier event.
+
+</Walkthrough>
+
+The business rules are a few lines; the reporting adds three event
+calls and the clock readings, and none of them is about a format. Some details are decisions:
+
+- **One `quote_finished` for every answer.** Whatever the outcome,
+  valid or not, the request produces exactly one summary event. That
+  is the event that logs, counters, and the outer span are built from,
+  so "how many quotes" has one answer.
+- **"No rate" is an answer, not a failure.** The carrier worked and
+  said no, so `carrier_answered` reports it. Only
+  `CarrierUnavailable` means the carrier failed. Mixing the two would
+  make a carrier that has no rates for heavy parcels look broken.
+- **The failure reason travels as a `string_view`.** `error.what()`
+  stays valid while the `catch` block runs, which covers the call; an
+  adapter that wants to keep the text must copy it.
+- **An unexpected exception skips `quote_finished`.** If the carrier
+  adapter throws something other than `CarrierUnavailable`, such as a
+  bug's `std::logic_error`, it propagates to the caller, and the code
+  that catches it reports it. The core does not pretend to know what
+  went wrong. A test below fixes this behaviour, so changing it is a
+  visible decision.
+
+The service holds references to its ports and no other state, so one
+service may be shared by several threads, if its ports are
+thread-safe (R7).
+
+## Step 4: logs that a program can read and a caller cannot forge
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="telemetry.hpp" region="log" />
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="telemetry.cpp" region="log-impl" />
+
+<Walkthrough title="log_value on a hostile request ID">
+
+Take the demo's last request ID: the text `r-1005`, a real line break,
+then `level=error event=fake`.
+
+1. **First pass: does it need quotes?** `needs_quotes` starts as
+   `false`, because the value is not empty. The characters of `r-1005`
+   are all plain. The line break is not, so the flag becomes `true` and
+   stays `true` for the rest of the loop.
+2. **Second pass: copy and escape.** `out` starts as one `"`. Then each
+   character is copied, except the ones the `if` chain catches:
+   - `r-1005` is copied as it is;
+   - the line break matches `c == '\n'`, so the two visible characters
+     `\` and `n` are added instead;
+   - `level=error event=fake` is copied as it is. The `=` and the space
+     are not plain, which is why the value needed quotes, but inside
+     quotes they are harmless, so they are not escaped.
+3. **Close the quote.** A final `"` is added.
+
+The result is `"r-1005\nlevel=error event=fake"`, all on one line, which
+is what the demo prints. A reader that splits the log at line breaks sees
+one record whose `request_id` happens to contain the text `level=error`,
+not a second record.
+
+A plain value such as `r-1001` never reaches the second pass: the first
+pass finds nothing to worry about, and it is returned unchanged.
+
+</Walkthrough>
+
+**Structured lines.** Each record is one line of `key=value` fields,
+such as `level=info event=quote_finished request_id=r-1001 ...`. A
+program can split it into fields without guessing at sentences, so an
+alert can ask for `event=carrier_failed` and keep working when someone
+adds a field. Many systems write JSON objects instead; the idea is the
+same, and only the adapter would change.
+
+**Escaping.** Keys are fixed by the code. Values often come from
+callers, so `log_value` treats them as hostile: a value made only of
+letters, digits, and `- _ . : /` is written as it is, and anything else
+is quoted, with `"` and `\` escaped, newlines, tabs, and carriage
+returns written as `\n`, `\t`, `\r`, and other control characters as
+`\xHH`. A value can then never end a line or start a field of its own,
+for any reader that splits lines at `\n` (R5). Bytes above `0x7f` are
+kept, so that UTF-8 names stay readable. That is a trade-off: some
+viewers treat Unicode characters such as U+2028 (line separator) as a
+line break, or reorder text around direction marks such as U+202E, so
+a log read in such a viewer can still be made to look misleading. A
+stricter adapter escapes every byte above `0x7f`, or checks that the
+value is valid UTF-8 and escapes those characters.
+
+**One write per line.** `write` builds the whole line before it takes
+the lock, so threads that write through one `EventLog` never
+interleave halves of lines, and the lock is held only for the write
+itself. Code that writes to the same stream directly, as the demo's
+headings do, bypasses the lock; that is fine in one thread, and a
+data race otherwise.
+
+**Failures are reported, not hidden.** If the stream fails, `write`
+throws, whether the stream was set to throw or only sets its failure
+flag. Hiding the failure here would make the log lose records with no
+trace; deciding what a failure costs is the adapter's job, in Step 7.
+
+<Callout kind="trade-off" title="I/O under a lock">
+  [Thread safety](/advanced/thread-safety/) warns against slow work,
+  such as I/O, while holding a lock, and `EventLog` does exactly that:
+  every thread that logs waits for the one writing. It is the simplest
+  way to keep lines whole, and it is fine for a modest number of lines.
+  It also calls `flush` on each line, so that a crash loses at most the
+  line being written, which costs a system call per line on most
+  streams. A busy service usually hands finished lines to one writer
+  thread through a bounded queue instead, and then has to decide what
+  happens when the queue is full, as
+  [Backpressure](/advanced/backpressure/) discusses. Neither cost was
+  measured here.
+</Callout>
+
+**What to log.** This design logs one summary line for every request
+and one warning for every carrier failure, and nothing for each
+successful carrier call; the trace has those. Logging every step of
+every request is the usual way logs become too expensive to keep.
+Equally important is what **not** to log: passwords, tokens, and
+personal data stay out of log lines, because logs are copied to many
+places and kept for a long time. A request ID is safe to log because
+it was made to be.
+
+## Step 5: metrics that cost the same at any traffic
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="telemetry.hpp" region="metrics" />
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="telemetry.cpp" region="metrics-impl" />
+
+<Walkthrough title="Filling the latency histogram">
+
+`at_most_` has four slots, one for each bound (50, 250, and 1000 ms)
+and a last one for `+Inf`. `observe_carrier_latency` adds one to every
+slot whose bound the duration fits under, and always to the last one.
+So a slot holds "how many calls took at most this long", and each slot
+is at least as large as the one before it.
+
+The demo observes four carrier calls, in this order (`r-1004` never
+reached a carrier):
+
+| Call           | Took    | `le="50"` | `le="250"` | `le="1000"` | `+Inf` | `latency_sum_` |
+| -------------- | ------- | --------- | ---------- | ----------- | ------ | -------------- |
+| `r-1001`       | 40 ms   | 1         | 1          | 1           | 1      | 40 ms          |
+| `r-1002`       | 120 ms  | 1         | 2          | 2           | 2      | 160 ms         |
+| `r-1003`       | 2000 ms | 1         | 2          | 2           | 3      | 2160 ms        |
+| `r-1005`       | 40 ms   | 2         | 3          | 3           | 4      | 2200 ms        |
+
+The last row is exactly what the demo's metrics print. `render` writes
+the four slots as the four bucket lines, the last slot again as the
+count, and the sum converted to whole milliseconds.
+
+</Walkthrough>
+
+**Counters** only go up. A monitoring system reads them every few
+seconds and works out rates from the differences, so the program
+never has to know what "the last hour" means. `quotes_total` has one
+**label**, the outcome, written into the counter's name as
+`quotes_total{outcome="ok"}`; each label value is a separate series.
+
+**A histogram** answers "how slow?" without keeping every duration.
+Each bucket counts the observations at most its bound, so the buckets
+are cumulative: `le="250"` includes everything in `le="50"`. `+Inf`
+counts everything, and the sum gives the average. From the buckets, a
+monitoring system can estimate, for example, that 99% of carrier
+calls took at most 250 ms. The bounds are fixed when the program is
+written, so the memory is fixed too (R6). Choosing them is a design
+decision: they should sit around the durations that matter, here a
+fast answer, a slow one, and the point at which callers give up.
+
+**Cardinality.** Every distinct label value creates a series. This
+program keeps each one for as long as it runs, and the monitoring
+system stores each one for as long as it keeps data. An outcome
+has four values. A request ID has one value per request, so as a label
+it would make the metric grow without limit. The carrier name is the
+subtle case: it looks like a small set, but it comes from the request,
+so any caller can create a new series by inventing a name. That is why
+`carrier_errors_total` has no carrier label. The safe rule: **label
+only with values from a closed set the code controls**; put everything
+else in logs or traces, which are made for details.
+
+**Failures are timed too.** A carrier that times out after two
+seconds is the slowest call of all. If only answers were timed, the
+histogram would look better exactly when things are worst.
+
+**Compare at full precision.** `observe_carrier_latency` takes the
+clock's own duration and compares it with each bound, and converts to
+milliseconds only when it prints the sum. Converting first would be a
+quiet bug: `duration_cast` truncates, so a 50.9 ms call would become
+50 ms and be counted as at most 50 ms. A test checks exactly that
+case. (Spans and log lines show whole milliseconds, which is fine for
+reading.)
+
+## Step 6: traces that follow one request
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="telemetry.hpp" region="spans" />
+
+A **span** is one timed step. Every span of one request shares a
+**trace ID**, here the caller's request ID (R1), and names its parent,
+so a tool can draw the request as a tree: the `quote` span, and inside
+it the `carrier.rates` span. Where the time went is then visible at a
+glance; for `r-1003`, all 2000 ms are in the carrier call.
+
+This recorder keeps finished spans in memory, up to a fixed number, for
+the demo and the tests to read. It is deliberately small. Real
+tracing systems add a unique ID to each span, start times, and
+**propagation**: passing the trace ID to the carrier in the network
+request, so that the carrier's own spans join the same trace.
+OpenTelemetry is a widely used set of libraries for this, and W3C
+Trace Context defines a standard header for propagation; neither was
+used or tested here. With the port in place, using one of them would
+mean writing one new adapter.
+
+Traces are expensive like logs, so systems often keep only a sample,
+such as one request in a hundred, plus every request that failed.
+`record` returns `false` when the recorder is full, and the adapter
+counts the span as dropped, so a full recorder costs data but never
+memory (R6).
+
+## Step 7: the adapter that must not fail
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="telemetry.hpp" region="adapter" />
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="telemetry.cpp" region="adapter-impl" />
+
+<Walkthrough title="One quote with a broken log">
+
+This is the `BrokenBuf` test further down: the log's stream fails every
+write and is set to throw, and the carrier always answers 500 cents.
+
+1. **`carrier_answered`** runs two guarded steps. The latency is added
+   to the histogram, and the lambda returns `true`. The `carrier.rates`
+   span is recorded; `record` returns `true` because there is room.
+   `dropped_` is still 0.
+2. **`quote_finished`** first computes three things outside any guard:
+   the whole milliseconds, the outcome name `"ok"`, and a pointer to the
+   `Quote`. None of them can throw.
+3. **The log step.** The lambda calls `log_.write`. The broken buffer
+   accepts no characters, so the stream sets its failure flag and,
+   because the test asked it to, throws. The exception leaves the
+   lambda, and `guarded`'s `catch (...)` catches it and adds one to
+   `dropped_`, which is now 1. Nothing leaves `quote_finished`.
+4. **The counter step** runs anyway, because it has its own guard:
+   `quotes_total{outcome="ok"}` becomes 1.
+5. **The span step** records the `quote` span, with `ok` set to `true`.
+6. **Back in the service**, `quote_finished` returned normally, so
+   `quote` returns the `Quote` to its caller as if nothing had happened.
+
+The test then sees what it expects: a successful quote, one dropped
+record, the counter at 1, and two spans. If all three steps had shared
+one `try`, the exception from step 3 would have skipped steps 4 and 5.
+
+</Walkthrough>
+
+`TelemetryEvents` is the only class that knows the event names, metric
+names, and span names. Three decisions make it safe:
+
+- **Each sink is guarded on its own.** `guarded` runs one recording
+  step and catches everything it throws. Separate guards mean that a
+  broken log stream does not also lose the counter and the span; one
+  `try` around all three would.
+- **Losses are counted.** `catch (...)` that silently swallows errors
+  hides problems; here every failed guard increments `dropped()`, which a real
+  service would publish as a metric of its own. A rising dropped count
+  says the telemetry is failing, while the quotes keep working (R3).
+- **Nothing escapes.** Every function is `noexcept`, as the port
+  requires, and every statement that could throw, including building
+  strings, is inside a guard. What is computed outside the guards
+  cannot throw: a duration conversion, a `string_view` that refers to
+  one of `outcome_name`'s string literals, and a pointer from
+  `std::get_if`.
+
+The mapping from events to records is a policy, and it is all in one
+place:
+
+| Event              | Log line                                  | Metrics                                                            | Span                                         |
+| ------------------ | ----------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------- |
+| `carrier_answered` | none (the span has it)                    | latency histogram                                                  | `carrier.rates`, ok                          |
+| `carrier_failed`   | `warn`, with the reason                   | `carrier_errors_total`, latency histogram                          | `carrier.rates`, failed                      |
+| `quote_finished`   | `info` summary, with the price if any     | `quotes_total{outcome=...}`                                        | `quote`, failed only if the carrier was unavailable |
+
+A span is marked failed only when the service could not do its job.
+"No rate" and an invalid weight are answers: the service worked, and
+marking them as failures would make error rates mean "customers asked
+for something we do not offer".
+
+## Step 8: wiring and running it
+
+The demo uses three pretend carriers that move a `ManualClock`
+forward, so every duration, and the output, is the same on every run:
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="main.cpp" region="demo-carrier" />
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="main.cpp" region="composition" />
+
+The [composition root](/architecture/composition-root/) creates the
+sinks, then the adapter, then the service. Local objects are destroyed
+in reverse order, so the service goes first and the sinks last, and
+every reference stays valid while it is used. Swapping `ManualClock`
+for `SteadyClock`, or `TelemetryEvents` for `NoQuoteEvents`, changes
+only these lines.
+
+The demo quotes five shipments: a normal one, a weight with no rate, a
+carrier that times out, a weight of zero, and a request ID that tries
+to add a fake error line to the log:
+
+<ExampleOutput example="advanced/observability/instrumented-service" />
+
+Reading it as the people running the service would:
+
+- **One line per answer, and a warning for the failure.** `r-1003` has
+  two lines: the carrier's failure with its reason, and the summary.
+  Searching for `request_id=r-1003` finds both (R1).
+- **The injection failed.** The hostile request ID is written as one
+  quoted value with `\n` in it; there is no `level=error event=fake`
+  line (R5).
+- **The counters add up.** Five requests, five `quotes_total`, split
+  by outcome. Four carrier calls, because `r-1004` never reached a
+  carrier.
+- **The histogram shows the timeout.** Two calls took at most 50 ms,
+  one at most 250 ms, and one only fits in `+Inf`: the 2000 ms
+  timeout. The sum, 2200 ms, says the average carrier call took 550
+  ms, which no single call did. Averages hide shapes; buckets show them.
+- **The spans show where the time went.** For `r-1003`, the `quote`
+  span took 2000 ms, and all of it was in `carrier.rates`.
+
+## Testing what a component reports
+
+What a component reports is behaviour, and it can be tested like any
+other behaviour. The core's tests use a fake for the port that records
+each event as a short line:
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="tests/test_quote_service.cpp" region="recording-events" />
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="tests/test_quote_service.cpp" region="service-tests" />
+
+The manual clock makes the durations exact, so "the carrier failure is
+reported with 2000 ms" is an ordinary equality. None of these tests
+knows the log format or a metric name: changing the format cannot
+break them, and they check what the core promised (R4).
+
+The adapters have their own tests, for the format and for failure:
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="tests/test_telemetry.cpp" region="log-tests" />
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="tests/test_telemetry.cpp" region="failure-tests" />
+
+`BrokenBuf` is a stream buffer whose every write fails, like a full
+disk, and the stream is set to throw. The test checks the promise of
+R3 from the outside: the quote still succeeds, the counter and both
+spans are still recorded, and exactly one record, the log line, is
+counted as lost.
+
+Finally, a concurrency test runs four threads with the real clock:
+
+<CodeFromExample example="advanced/observability/instrumented-service" file="tests/test_telemetry.cpp" region="concurrency-test" />
+
+Every count must come out exact: no lost increments, no lost or
+merged lines. The test also runs in the ThreadSanitizer build, which
+reports data races that a passing count could hide. It passed in all
+four builds, including that one.
+
+## Other ways to add observability
+
+| Approach                                                    | Good for                                                                 | Falls short when                                                                                         |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| **An events port in the core's words** (this page)          | Cores with business outcomes worth reporting                             | The events are few and the format will never change; then it is ceremony                                 |
+| **A [Decorator](/patterns/decorator/) around a port**, such as a timing `CarrierRates` | Timing and counting calls without touching the core at all | It sees each call's arguments, its return value, and its exceptions, but not the request's result: not the requests that never reach the carrier, such as an invalid weight, nor the fee, nor the final outcome |
+| **A logger interface passed to the core**, `log(level, text)` | Programs whose logs are their main output                              | The core still chooses messages and levels, so tests still parse text and metrics still need a second seam |
+| **A global logger or a [Singleton](/patterns/singleton/)**  | Small programs and scripts                                               | Tests share it, it hides a dependency, and it cannot differ between two services in one process          |
+| **Several observers of one port** ([Observer](/patterns/observer/)) | Many independent listeners, added at run time                    | One fixed set of sinks is simpler as one adapter that fans out, as `TelemetryEvents` does               |
+
+These combine. A timing decorator on the carrier port is a fine way to
+add carrier metrics to a core that cannot be changed; the events port
+is better when the interesting facts are outcomes only the core
+knows. The two can live in one program.
+
+## Costs
+
+Every event is a virtual call, and the adapter builds strings, takes
+a lock for each sink call, and writes a line. That is small next to a network call
+to a carrier, which is what this service does for most requests. It
+is not small inside a loop that runs millions of times a second; there,
+record **counts in local variables** and report them once, or sample.
+No performance numbers were measured for this page; profile before
+deciding, as [Performance: allocation, locality, and data layout](/advanced/performance/)
+explains.
+
+The other cost is design effort: a port, a fake, and an adapter
+instead of one line of `std::clog`. For a small command-line tool that
+prints its progress to the terminal, that line is the right answer.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-observability-outline"
+  caption="The observability port and its adapter"
+  code={`class shipping::QuoteEvents // port owned by the core; every function noexcept
++ virtual void carrier_answered(const QuoteRequest& request, Duration took) noexcept = 0;
++ virtual void carrier_failed(const QuoteRequest& request, Duration took, std::string_view reason) noexcept = 0;
++ virtual void quote_finished(const QuoteRequest& request, const QuoteResult& result, Duration took) noexcept = 0;
+class shipping::TelemetryEvents // final; borrows its three sinks
++ TelemetryEvents(EventLog& log, Metrics& metrics, SpanRecorder& spans) noexcept;
++ long long dropped() const noexcept; // records lost to a failed or full sink
+- EventLog& log_;
+- Metrics& metrics_;
+- SpanRecorder& spans_;
+- std::atomic<long long> dropped_;
+class shipping::QuoteService // keeps no state of its own
++ QuoteService(CarrierRates& rates, const Clock& clock, QuoteEvents& events) noexcept;
++ QuoteResult quote(const QuoteRequest& request); // exactly one quote_finished per answer
+- CarrierRates& rates_;
+- const Clock& clock_;
+- QuoteEvents& events_;`}
+/>
+
+## Common mistakes
+
+- **Formatting log text in the core.** The format becomes an interface
+  that tests and alerts depend on, and changing the logging library
+  means editing business code.
+- **Using input as a metric label.** Request IDs, user names, and
+  anything a caller can choose make the metric grow without limit.
+- **Writing caller-supplied text into logs unescaped.** It lets callers
+  forge records, and can break whatever parses the log.
+- **Letting telemetry fail the request.** A full disk should cost log
+  lines, not customers. Make the port `noexcept` and guard the adapter.
+- **Swallowing telemetry failures silently.** Count them, or nobody
+  will know the logs stopped.
+- **Timing with the system clock.** It can jump; use
+  `std::chrono::steady_clock`, and take the clock as a dependency so
+  tests can control it.
+- **Logging secrets or personal data.** Logs are copied and kept; keep
+  such data out of them from the start.
+- **Measuring only successes.** Timeouts are the slowest calls; leaving
+  them out makes latency look best when it is worst.
+
+## When the requirements change
+
+- **"Add a metric for the new rate cache."** Give the cache its own
+  small port in its own words, as the exercise below does, rather than
+  passing `Metrics` into it.
+- **"Count quotes per carrier."** Only after the carrier name is
+  checked against the configured carriers; map anything else to a
+  single `other` value, so the label stays a closed set.
+- **"Send traces to a real tracing system."** Write a new adapter, or
+  replace `SpanRecorder` behind `TelemetryEvents`; the core does not
+  change. Propagating the trace ID to carriers also needs the
+  `CarrierRates` port to carry it, which is a change to the core's
+  port, and worth making on purpose.
+- **"Some requests contain card numbers."** Decide which fields may be
+  logged at all, and enforce it in the adapter. Escaping stops forged
+  lines, not leaked data. [Security-sensitive
+  boundaries](/advanced/security-boundaries/) covers validating input
+  at the edge.
+- **"Logging is slowing us down."** First measure. Then move writing to
+  a background thread with a bounded queue, sample traces, or drop the
+  lowest-value lines.
+
+## Exercise
+
+<Exercise title="Add a metric seam" level={2}>
+
+The team puts a cache in front of the carrier rate systems, so that
+the same carrier and weight are not asked twice. Operators want to see
+how often the cache helps.
+
+1. Where does the hit-or-miss fact come from, and how should it reach
+   `Metrics`? Sketch the classes.
+2. A colleague suggests passing `Metrics&` straight into the cache and
+   calling `metrics.add("rate_cache_hits")`. What does that cost?
+3. Which label, if any, should the cache counter have?
+4. For each question, choose a log, a metric, or a trace: (a) "How
+   many carrier calls took longer than a second today?" (b) "Which carrier
+   names did callers send that we do not know?" (c) "Why did request
+   `r-2040` take three seconds?"
+
+<Fragment slot="answer">
+
+1. Only the cache knows whether it hit, so it reports the fact through
+   a port of its own, in its own words, and an adapter turns that into
+   counters. The cache is a [Decorator](/patterns/decorator/) of
+   `CarrierRates`, so the core does not change. This sketch was
+   compiled with both compilers in a scratch file, together with the
+   example's headers; it was not run.
+
+   ```cpp
+   class RateCacheEvents {
+   public:
+       virtual ~RateCacheEvents() = default;
+       virtual void cache_hit() noexcept = 0;
+       virtual void cache_miss() noexcept = 0;
+   };
+
+   // The cache: a decorator that reports what it did, in its own words.
+   class CachingRates final : public CarrierRates {
+   public:
+       CachingRates(CarrierRates& inner, RateCacheEvents& events) noexcept
+           : inner_(inner), events_(events) {}
+
+       std::optional<long long> rate_cents(const std::string& carrier, int weight_grams) override {
+           const std::pair<std::string, int> key(carrier, weight_grams);
+           bool hit = false;
+           std::optional<long long> rate;
+           {
+               const std::scoped_lock lock(mutex_);
+               if (const auto found = cache_.find(key); found != cache_.end()) {
+                   hit = true;
+                   rate = found->second;
+               }
+           }
+           if (hit) {
+               events_.cache_hit();  // reported after the lock is released
+               return rate;
+           }
+           events_.cache_miss();
+           rate = inner_.rate_cents(carrier, weight_grams);
+           const std::scoped_lock lock(mutex_);
+           cache_.insert_or_assign(key, rate);
+           return rate;
+       }
+
+   private:
+       CarrierRates& inner_;
+       RateCacheEvents& events_;
+       std::mutex mutex_;
+       std::map<std::pair<std::string, int>, std::optional<long long>> cache_;
+   };
+
+   // The adapter: the only code that knows the metric names.
+   class CacheMetrics final : public RateCacheEvents {
+   public:
+       explicit CacheMetrics(Metrics& metrics) noexcept : metrics_(metrics) {}
+       void cache_hit() noexcept override { count("hit"); }
+       void cache_miss() noexcept override { count("miss"); }
+
+   private:
+       void count(std::string_view result) noexcept {
+           try {
+               metrics_.add("rate_cache_total{result=\"" + std::string(result) + "\"}");
+           } catch (...) {
+               // Lost; a real adapter would count it, as TelemetryEvents does.
+           }
+       }
+       Metrics& metrics_;
+   };
+   ```
+
+   The lock is released during the carrier call, so two threads that
+   miss on the same key at once may both ask the carrier; for a price
+   list, that is acceptable. A failed carrier call throws past the
+   cache and is not stored. A real cache would also need a size limit
+   and an expiry time, as [Cache policies and invalidation](/advanced/caching/) explains.
+   Tests give `CachingRates` a recording fake of `RateCacheEvents`, as
+   the core's tests do for `QuoteEvents`.
+
+2. The cache would then know the metric's name and the `Metrics` class,
+   so its tests must read counters by name, renaming the metric means
+   editing the cache, and moving to another metrics system means
+   editing every class that counts. Nothing would stop the cache from
+   throwing out of a counter either. It is the same coupling as Step
+   1, with a counter in place of a log line.
+
+3. `result="hit"` or `result="miss"`: a closed set of two values, so
+   the hit ratio is one division. Not the carrier, for the reason in
+   Step 5, unless the names are first checked against the configured
+   carriers; and never the weight, which has thousands of values.
+
+4. (a) A metric: the latency histogram's `+Inf` count minus its
+   `le="1000"` bucket gives the answer cheaply, without reading any
+   log. The same question about whole quotes needs a second
+   histogram, fed from `quote_finished`: carrier calls and quotes are
+   different counts, since an invalid weight or a cache hit makes no
+   carrier call. (b) A log:
+   a warning with the unknown name in a field. As a metric label, the
+   names themselves would be unbounded. (c) A trace, to see which step
+   took the time, and then the request's log lines for the details,
+   found by its request ID.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Logs say what happened to one request; metrics count and time
+  everything cheaply; traces show where one request spent its time.
+  Each is cheap for its own questions.
+- Give the core an **observability port** with events in its own
+  words. Formats, metric names, and tracing systems then belong to
+  adapters, and the core's tests check events, not text.
+- Make the port `noexcept`, and guard every sink in the adapter, so
+  recording can lose data but never a request. Count what is lost.
+- Escape every value that reaches a log line, and label metrics only
+  with values from closed sets.
+- Take time from a `Clock` port, backed by `steady_clock`, so that
+  durations can be tested exactly.
+- For a small tool, a line of output is enough; this structure pays
+  when a service runs unattended and many people need to understand
+  it.
+
+## Related pages
+
+<RelatedPages />

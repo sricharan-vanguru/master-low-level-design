@@ -1,0 +1,8 @@
+add_library(principles_thermostat_lib STATIC thermostat.cpp rest_period.cpp)
+target_include_directories(principles_thermostat_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_thermostat SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_thermostat PRIVATE principles_thermostat_lib)
+
+lld_add_test(principles_thermostat_tests SOURCES test_thermostat.cpp)
+target_link_libraries(principles_thermostat_tests PRIVATE principles_thermostat_lib)

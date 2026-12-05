@@ -1,0 +1,793 @@
+---
+title: Clean architecture concepts
+description: The hexagonal enrollment program rearranged into clean architecture's four rings, entities, use cases, interface adapters, and frameworks and drivers. Covers the dependency rule, one interactor class per use case with its own input boundary and request and response models, splitting the console into a controller and a presenter, the classic output-boundary flow and when it is worth it, CMake libraries that enforce the rule, testing each ring alone, how clean architecture relates to hexagonal, and when the ceremony costs more than it returns.
+pageId: ARC-05
+section: architecture
+difficulty: advanced
+prerequisites: [ARC-04]
+concepts:
+  [
+    clean architecture,
+    dependency rule,
+    entities,
+    use-case interactor,
+    input boundary,
+    output boundary,
+    request and response models,
+    controller and presenter,
+  ]
+related: [ARC-15, ARC-04, ARC-13, PRN-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software architecture practice in our own words. The name clean architecture and the four-ring drawing are commonly associated with Robert C. Martin; no text or figure from any source is reproduced, the dependency rule is stated in this site's own words, and the ring names are used as common vocabulary. The example is original (examples/architecture/enrollment/clean), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output, and a separate test checks that it is identical to version 0's. The claim that console code cannot include an entity header is checked by a CTest test that builds such a file linked with only the console library and expects "No such file or directory" (GCC) or "file not found" (Clang). File, line, and interface counts were measured on this site's examples with find, wc, and grep; lines include comments and snippet markers. The exercise's three applications are invented; the answers are judgements, not measurements.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The **dependency rule**: source code depends only inward, from
+  details towards policy, across four rings named **entities**, **use
+  cases**, **interface adapters**, and **frameworks and drivers**.
+- What clean architecture adds to the hexagonal version: **one
+  interactor class per use case**, an **input boundary** for each, plain
+  **request and response models** that cross the boundary, and a
+  **controller** and **presenter** where the console was.
+- How to sort a function into a ring by what it knows: syntax,
+  wording, sequencing, deciding, or storing.
+- The classic **output boundary**, where a use case pushes its result
+  to a presenter, and when that is better than returning it.
+- How CMake libraries **enforce** the rule, and how each ring is
+  tested alone.
+- When the ceremony pays for itself, and when the
+  [hexagonal version](/architecture/hexagonal/), or something smaller,
+  is the better choice.
+
+<Callout kind="prerequisite">
+  Read [Hexagonal architecture](/architecture/hexagonal/) first. This
+  page rearranges its example and assumes ports, adapters, gateways
+  that trade in copies, and the composition root in `main`.
+</Callout>
+
+## One rule, four rings
+
+Clean architecture is one of a family of designs, with hexagonal and
+onion architecture, that share one rule. The name and its drawing of
+four rings are commonly associated with Robert C. Martin, who
+presented them as a synthesis of earlier designs, ports and adapters
+among them. The drawing is memorable; the part that matters is the
+**dependency rule**, which in this site's words is: **code in an
+inner ring never refers to code in an outer ring**, whether a class,
+a function, or a data format. Every dependency in the source points
+inward.
+
+"Names" means the C++ sense: an inner file does not `#include` an outer
+header, does not mention an outer type, and does not take or return
+one. Calls still go outward at run time, through interfaces the inner
+ring owns, exactly as the hexagonal core calls its driven ports.
+
+<Diagram
+  id="arc-clean-rings"
+  kind="component"
+  caption="The four rings of the clean enrollment program, outermost first; every arrow is a source dependency and points inward, and no ring depends on one outside it"
+  code={`flowchart LR
+  subgraph FD["frameworks and drivers"]
+    Main["main, std::cout<br/>the script"]
+    subgraph IA["interface adapters"]
+      Ctl["ConsoleController<br/>and present functions"]
+      Gw["MemoryCourses, MemoryStudents<br/>StreamNotifier"]
+      subgraph UC["use cases"]
+        Bnd["request and response models<br/>input boundaries"]
+        Int["EnrollStudent, DropStudent<br/>and three more interactors"]
+        Gt["CourseGateway, StudentGateway<br/>Notifier"]
+        subgraph EN["entities"]
+          Crs["entities::Course<br/>seat rules"]
+        end
+      end
+    end
+  end
+  Main -->|creates and wires| Ctl
+  Main -->|creates and wires| Int
+  Main -->|creates and wires| Gw
+  Ctl -->|calls, depends on| Bnd
+  Int ==>|implements| Bnd
+  Int -->|calls| Gt
+  Int -->|uses| Crs
+  Gw ==>|implements| Gt
+  Gt -->|names| Crs`}
+>
+Four nested rings, outermost first. Frameworks and drivers holds main,
+std::cout, and the script. Inside it, interface adapters holds the
+ConsoleController with the present functions, and the gateway
+adapters MemoryCourses, MemoryStudents, and StreamNotifier. Inside
+that, use cases holds three groups: the request and response models
+with the input boundaries; the five interactors, such as
+EnrollStudent and DropStudent; and the gateways CourseGateway,
+StudentGateway, and Notifier. At the centre, entities holds
+entities::Course with the seat rules. Arrows, all pointing inward:
+main creates and wires the controller, the interactors, and the
+gateway adapters. The controller calls and depends on the input
+boundaries and models. The interactors implement the input
+boundaries, call the gateways, and use Course. The gateway adapters
+implement the gateways. The gateways name Course. Nothing in an inner
+ring points to anything in a ring outside it.
+</Diagram>
+
+| Ring                     | Holds                                                        | Here                                                       | Changes when                                         |
+| ------------------------ | ------------------------------------------------------------ | ---------------------------------------------------------- | ---------------------------------------------------- |
+| **Entities**             | The rules that would hold even without this program          | `entities::Course`: seats, waitlist, promotion             | The university changes its rules                     |
+| **Use cases**            | What this program does, step by step, and what it needs      | five interactors, their models and boundaries, three gateways | The registrar's office changes a procedure        |
+| **Interface adapters**   | Translation between use-case data and outside formats        | controller, presenter, in-memory gateways, stream notifier  | A command's syntax, a reply's wording, a storage format |
+| **Frameworks and drivers** | The tools themselves, and the code that starts everything | `main`, `std::cout`, the console itself                     | A tool is replaced                                   |
+
+The language and its standard library are not in any ring. They are
+the platform every ring stands on, so the entity may use
+`std::vector` and `std::string` freely. The rule is about this
+program's own code and about frameworks, libraries that would tie the
+rules to one technology.
+
+The number four is not part of the rule. A small program may merge
+two rings; a large one may split one. What must not change is the
+direction.
+
+## What clean architecture adds to hexagonal
+
+The hexagonal version already obeys the dependency rule: its core is
+the inner two rings, and its adapters are the outer two. Clean
+architecture keeps that and adds four refinements, each with a cost.
+
+| Hexagonal version                         | Clean version                                                   |
+| ----------------------------------------- | --------------------------------------------------------------- |
+| One `EnrollmentService` with five functions | Five **interactor** classes, one per use case                 |
+| One driving port, `EnrollmentUseCases`    | Five **input boundaries**, one per use case                     |
+| Functions take strings, return result structs | Each use case takes a **request model** and returns a **response model** |
+| One `Console` adapter                     | A **controller** (syntax) and a **presenter** (wording)         |
+| Driven ports                              | The same interfaces, called **gateways**                        |
+
+The terms are worth knowing because they are common in code reviews
+and job interviews. The refinements are worth using only when their
+problems are yours; the last sections of this page come back to that.
+
+## Step 1: sort the functions by what they know
+
+The clean version is the hexagonal version's code redistributed. To
+place each function, ask what it has to **know**:
+
+| A function that knows…                         | Example                                          | Goes in                               |
+| ---------------------------------------------- | ------------------------------------------------ | ------------------------------------- |
+| **Syntax**: how a command is spelled           | `enroll <student> <course>` has three words       | controller (interface adapters)       |
+| **Wording**: how a result is said              | "ok: S1 waitlisted for CS101 (position 3)"        | presenter (interface adapters)        |
+| **Sequence**: the steps of one use case        | check student, find course, decide, save, notify  | interactor (use cases)                |
+| **Policy**: what is allowed                    | a full course puts the student on the waitlist    | entity                                |
+| **Storage or delivery**: a technology          | keep courses in a `std::map`; write a line        | gateway adapter (interface adapters)  |
+
+The hexagonal `Console::run` knew both syntax and wording. That was
+fine there; here they split, so that each can be read, tested, and
+changed alone. A second syntax, such as a one-command CLI, can reuse
+the presenter's sentences without the console's parsing. The reverse
+is not free in this example: the controller calls `console::present`
+itself, so a different wording for the same commands needs either a
+second controller or the output-boundary form described below, where
+the presenter is passed in.
+
+Then sort the **data members**:
+
+- An **interactor** holds only pointers to the gateways it uses. It
+  has no state of its own; calls share state only through the
+  gateways, which is where the stored data lives.
+- The **controller** holds references to the input boundaries it
+  calls, and nothing else.
+- The **presenter** here holds nothing at all, so it is a set of
+  functions, not a class. Here, a class with no data members and no
+  virtual functions would be a namespace with extra syntax.
+- The **gateway adapters** hold the stored data; the **entity** holds
+  the state the rules depend on.
+
+## Use-case interactors
+
+An **interactor** is one use case as one class. Its constructor is
+its list of needs:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="use_cases/interactors/enroll_student.hpp"
+  region="enroll-student"
+/>
+
+The constructors of the five interactors say what each one depends
+on, which the hexagonal service's one constructor could not:
+
+| Interactor       | Students             | Courses              | Notifier |
+| ---------------- | -------------------- | -------------------- | -------- |
+| `AddCourse`      | —                    | add only             | —        |
+| `AddStudent`     | add only             | —                    | —        |
+| `EnrollStudent`  | read only (`const&`) | read and write       | yes      |
+| `DropStudent`    | —                    | read and write       | yes      |
+| `ReportCourse`   | read only (`const&`) | read only (`const&`) | —        |
+
+`DropStudent` has no student gateway because dropping never checks
+registration, and `ReportCourse` holds both gateways as pointers to
+`const`, so the compiler refuses any attempt to save from a report.
+The hexagonal service gave every use case all three ports, so none of
+this was visible or enforced.
+
+The body is the hexagonal `enroll`, now reading a request and
+building a response:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="use_cases/interactors/enroll_student.cpp"
+  region="enroll-execute"
+/>
+
+<Walkthrough title="EnrollStudent::execute">
+
+`execute` has three parts: **look up**, **decide**, and **record**.
+
+1. **Look up.** The student gateway's `find` returns an empty
+   `std::optional` for an unknown id, and the interactor answers
+   `no_such_student` at once. Only then is the course looked up; an
+   unknown code gives `no_such_course`. Each refusal leaves through
+   `respond`, so nothing has been changed or sent.
+2. **Decide.** `courses_->find` returns a **copy** of the stored course.
+   `found->enroll(...)` changes that copy and returns an
+   `EnrollOutcome`. The rules (already seated? already waiting? a free
+   seat?) live in the entity, not here.
+3. **Record.** Only `seated` and `waitlisted` changed the copy, so only
+   those two cases call `save`, which replaces the stored course with
+   the changed copy, and then `notify`. The order is deliberate: if
+   `save` threw, nobody would have been told about a change that was not
+   kept. The two "already" cases return without saving or notifying.
+
+The interactor owns none of the objects it uses: the gateways and the
+notifier are borrowed through pointers, and the course copy is a local
+variable that is destroyed when `execute` returns.
+
+**A worked example** from the program's script. `CS101` has 2 seats, and
+`S1` and `S2` already hold them:
+
+| Request          | Student found? | Course found? | `enroll` outcome     | Saved and notified? | Response                   |
+| ---------------- | -------------- | ------------- | -------------------- | ------------------- | -------------------------- |
+| `S3`, `CS101`    | yes            | yes           | `waitlisted`, 1      | yes                 | `waitlisted`, position 1   |
+| `S3`, `CS101`    | yes            | yes           | `already_waitlisted` | no                  | `already_waitlisted`       |
+| `S9`, `CS101`    | no             | not asked     | not called           | no                  | `no_such_student`          |
+
+</Walkthrough>
+
+The local lambda `respond` builds every response from the request, so
+no return statement can forget to echo the student or the course. It
+captures `request` by reference, which is safe because the lambda
+never outlives the call.
+
+<Callout kind="warning" title="Interactors should not call each other">
+  If `DropStudent` called `EnrollStudent` to seat the next student,
+  one use case would depend on another's request format, its
+  notification, and its refusal rules. Shared behaviour belongs in
+  the entity, as promotion does here (`Course::drop` promotes), or in
+  a plain function both interactors call. An interactor is the top of
+  one call stack, not a building block for others.
+</Callout>
+
+## Request and response models
+
+A **request model** is what one use case needs to start; a **response
+model** is everything an outer ring may learn from it. Both are plain
+structs of standard types:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="use_cases/boundary/models.hpp"
+  region="enroll-models"
+/>
+
+Two choices in this file are deliberate:
+
+- **No entity crosses the boundary.** `EnrollResponse` holds strings
+  and a number, not an `entities::Course`. If it held a course, the
+  controller's library would need the entities' include directory,
+  every change to `Course` would recompile the console, and console
+  code would be tempted to make decisions from the course's state
+  that belong to the use case or the entity.
+- **The response echoes the request.** It carries `student` and
+  `course` so that a presenter can word the reply from the response
+  alone. A presenter that needed the request too would have to be
+  handed both, and every caller would have to keep them together.
+
+Models cost copying and mapping: the interactor copies strings out of
+the request and into the response. That is a few short strings per
+command here. In a system where each ring defines its own models for
+the same data and copies field by field between them, the mapping code
+can outgrow the rules; the [DTO page](/architecture/dtos-and-domain-objects/)
+covers when separate models are worth it.
+
+## Input boundaries
+
+Each use case has an **input boundary**: an interface the controller
+calls and the interactor implements. All five live in the use-cases
+ring, next to the models:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="use_cases/boundary/input_boundaries.hpp"
+  region="enroll-input"
+/>
+
+The interface is what lets the console's library link only the
+boundary, never the interactors, and what lets the controller's tests
+use a fake. Reporting changes nothing, so `ReportCourseInput::execute`
+is `const`.
+
+<Callout kind="trade-off" title="Five interfaces or one">
+  Five one-function interfaces follow the [interface segregation
+  principle](/principles/isp/) to the letter: a caller that only
+  enrolls depends only on `EnrollStudentInput`. They also mean five
+  headers' worth of boilerplate, and a controller that needs all five
+  anyway. The hexagonal version's single `EnrollmentUseCases` is the
+  usual compromise when one adapter uses every use case. Split the
+  driving side when different callers really use different use cases,
+  such as a public web page that may enroll but not add courses.
+</Callout>
+
+## The controller and the presenter
+
+The controller holds the input boundaries it may call. They are
+references because none may be missing:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="interface_adapters/console/console_controller.hpp"
+  region="controller"
+/>
+
+Storing a struct of references makes `ConsoleController` impossible
+to copy-assign, which is harmless here: the program creates one
+controller and never reassigns it. The references are non-owning;
+`main` owns everything they refer to and outlives the controller.
+
+`run` knows only syntax. It turns words into a request model, calls
+one boundary, and passes the response to the presenter:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="interface_adapters/console/console_controller.cpp"
+  region="run"
+/>
+
+The presenter knows only wording. Each `present` overload takes one
+response model and returns the reply text, which is the console's
+entire **view model**: the data a view shows, already in display
+form.
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="interface_adapters/console/console_presenter.hpp"
+  region="presenter"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="interface_adapters/console/console_presenter.cpp"
+  region="present-enroll"
+/>
+
+<Walkthrough title="One enroll command, ring by ring">
+
+Follow the line `enroll S3 CS101` from the script, at the point where
+`S1` and `S2` already hold both seats of `CS101`.
+
+1. **`main` (frameworks and drivers)** prints `> enroll S3 CS101` and
+   calls `controller.run(line)`. `main` owns every object involved:
+   the gateway adapters, the notifier, the five interactors, and the
+   controller are its local variables.
+2. **`ConsoleController::run` (interface adapters)** splits the line into
+   three words, checks there are exactly three, and builds the request
+   model `EnrollRequest{"S3", "CS101"}`. It calls
+   `inputs_.enroll.execute(...)` through the `EnrollStudentInput`
+   reference. **This is the boundary:** the controller knows only the
+   interface and the models, and the call lands in `EnrollStudent`
+   without the controller knowing that class exists.
+3. **`EnrollStudent::execute` (use cases)** finds `S3` through the
+   student gateway and a copy of `CS101` through the course gateway.
+   Both gateways are interfaces from its own ring; the objects behind
+   them are `MemoryStudents` and `MemoryCourses` from the outer ring.
+4. **`Course::enroll` (entities)** finds `S3` in neither list and no free
+   seat, so it appends `S3` to the copy's waitlist and returns
+   `waitlisted` with position 1.
+5. **Back in the interactor**, `save` stores the changed copy, and
+   `notify` makes the `StreamNotifier` print
+   `notify S3: you are number 1 on the waitlist for CS101 Software Design`.
+   The interactor returns `EnrollResponse{waitlisted, "S3", "CS101", 1}`,
+   plain data with no entity in it.
+6. **`present` (interface adapters)** is chosen by overloading, because
+   the argument is an `EnrollResponse`. It returns
+   `ok: S3 waitlisted for CS101 (position 1)`.
+7. **`main`** prints that reply. The notification line appeared first,
+   because it was printed during step 5, while `run` was still working.
+
+Each arrow points inward or stays in one ring: the controller calls an
+interface owned by the use cases, the interactor calls gateway interfaces
+defined in its own ring and an entity, and nothing inner names the console. The response's
+journey outward is a return value, not a call.
+
+</Walkthrough>
+
+A malformed capacity such as `2x` gets the same reply as a capacity of
+0, but by a different path: the controller refuses `2x` because it is
+not a number, which only the controller can know, and `AddCourse`
+refuses 0 because the entity says a course needs a seat.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-clean-outline"
+  caption="The enroll path through the clean version, one box per type: the controller, its boundary, the interactor, a gateway, and the entity; the other four use cases have the same shape; members are summarized"
+  code={`class console::ConsoleController // interface adapters
+- UseCaseInputs inputs_; // references to five input boundaries, non-owning
++ std::string run(std::string_view line);
+class use_cases::EnrollStudentInput // use cases: input boundary, abstract
++ virtual EnrollResponse execute(const EnrollRequest& request) = 0;
+class use_cases::EnrollStudent // use cases: interactor, final, implements EnrollStudentInput
+- const StudentGateway* students_; // non-owning, never null; read only
+- CourseGateway* courses_; // non-owning, never null
+- Notifier* notifier_; // non-owning, never null
++ EnrollResponse execute(const EnrollRequest& request) override;
+class use_cases::CourseGateway // use cases: gateway, abstract
++ virtual std::optional<entities::Course> find(const entities::CourseCode& code) const = 0;
++ virtual void save(const entities::Course& course) = 0;
+class adapters::MemoryCourses // interface adapters, implements CourseGateway
+- std::map<entities::CourseCode, entities::Course> courses_;
+class entities::Course // entities
+- std::vector<StudentId> seated_; // size() <= capacity_
+- std::deque<StudentId> waitlist_; // first in line first
++ EnrollOutcome enroll(const StudentId& student);`}
+/>
+
+<Diagram
+  id="arc-clean-enroll-sequence"
+  kind="sequence"
+  caption="One enroll command crossing the rings: the controller builds a request, the interactor runs the use case through its gateways and the entity, and the presenter words the response"
+  code={`sequenceDiagram
+  participant C as ConsoleController
+  participant I as EnrollStudent
+  participant G as gateways
+  participant E as Course copy
+  participant P as present
+  C->>I: execute, request S3 and CS101
+  I->>G: find S3, find CS101
+  G-->>I: a student, a copy of the course
+  I->>E: enroll S3
+  E-->>I: waitlisted, position 1
+  I->>G: save the copy, then notify S3
+  I-->>C: response waitlisted, S3, CS101, 1
+  C->>P: present the response
+  P-->>C: ok, S3 waitlisted for CS101, position 1`}
+>
+A sequence diagram for one enroll command. The ConsoleController
+calls EnrollStudent's execute with a request for S3 and CS101. The
+interactor asks the gateways to find S3 and CS101 and gets a student
+and a copy of the course. It asks the copy to enroll S3, and the
+course answers waitlisted, position 1. The interactor saves the copy,
+then notifies S3, both through gateways. It returns a response
+holding waitlisted, S3, CS101, and position 1 to the controller. The
+controller passes the response to the present function, which returns
+the reply text "ok: S3 waitlisted for CS101 (position 1)".
+</Diagram>
+
+## The classic flow: an output boundary
+
+In the classic description, the interactor does not return its
+response. It hands it to an **output boundary**, an interface the
+use-cases ring owns and a presenter object implements; the presenter
+stores a view model for the view to read. The example keeps a
+compiled version of that flow for the enroll use case, used only by a
+test:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="variants/presenting_enroll.hpp"
+  region="output-boundary"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="tests/test_output_boundary.cpp"
+  region="output-boundary-tests"
+/>
+
+Both forms obey the dependency rule: `EnrollStudentOutput` would live
+in the use-cases ring, and the presenter in the adapters ring
+implements it. The difference is **control flow**, not dependency
+direction. `PresentingEnrollStudent` is built on top of the returning
+interactor to show that, for a synchronous call that produces exactly
+one result, the two are equivalent.
+
+Returning the response is the better default in C++: the result type
+is in the signature, the compiler warns about a path that returns
+nothing (with push, nothing checks that `present` was called at
+all), and nothing has to hold a view model between calls. The push
+form earns its interface when:
+
+- a use case produces **zero, one, or several** outputs, such as
+  progress updates during a long import;
+- the result arrives **later**, on another thread or after a network
+  reply, so there is nothing to return yet;
+- the presenter must be chosen **per call** by the use case, for
+  example a different output for a refused request.
+
+The presenter object also brings a lifetime question that returning
+avoids: the view must read `view_model()` after `execute` and before
+the next call overwrites it.
+
+## Making the build enforce the rule
+
+Each ring, or each part of one, is its own library:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="CMakeLists.txt"
+  lang="cmake"
+/>
+
+| Library                       | Ring               | Can include                             |
+| ----------------------------- | ------------------ | --------------------------------------- |
+| `arch_clean_entities`         | entities           | itself only                             |
+| `arch_clean_boundary`         | use cases          | itself only (no entity types)           |
+| `arch_clean_gateways`         | use cases          | entities                                |
+| `arch_clean_interactors`      | use cases          | entities, boundary, gateways            |
+| `arch_clean_console`          | interface adapters | boundary only                           |
+| `arch_clean_gateway_adapters` | interface adapters | entities, gateways                      |
+| `arch_enrollment_clean`       | frameworks and drivers | everything                          |
+
+The boundary library is what keeps the console out of the entities:
+the models and input boundaries name no entity type, so the console
+does not need the entities' include directory and does not get it.
+The test `arch_clean_console_cannot_see_entities` builds a file that
+includes `course.hpp`, linked with the console library and nothing
+else, and passes only if the compiler reports the header missing. If
+someone later links the entities into the console library, the file
+compiles and the test fails. As on the
+hexagonal page, this controls include paths, not every possible
+`#include` spelling, and it cannot stop a presenter from making a
+policy decision. Review still matters.
+
+## The outermost ring
+
+`main` is the frameworks-and-drivers ring and the composition root.
+It creates the gateway adapters, then one interactor per use case with
+only the gateways it needs, then the controller:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="main.cpp"
+  region="main"
+/>
+
+The wiring is now longer than the hexagonal version's, and it grows by
+one line per use case. That is the price of the per-use-case
+constructors, and a reason larger programs give the composition root
+its own structure; the [composition roots
+page](/architecture/composition-root/) covers that.
+
+## Same behaviour, different structure
+
+<ExampleOutput example="architecture/enrollment/clean" />
+
+The text is identical to version 0's, which a test checks.
+
+## Testing each ring alone
+
+**Interactors**, each with only the gateways its constructor asks for.
+The `AddStudent` test builds one in-memory gateway and nothing else.
+The in-memory gateways are production adapters from the outer ring,
+used here because they are fast and need no setup; a hand-written
+fake would isolate the ring completely, at the cost of more test
+code:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="tests/test_interactors.cpp"
+  region="interactor-tests"
+/>
+
+**The presenter**, with hand-made response models. No use case,
+gateway, or entity is linked into this test program:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="tests/test_presenter.cpp"
+  region="presenter-tests"
+/>
+
+**The controller**, with one fake that implements all five input
+boundaries. Each `execute` overrides the matching base class's
+function, because each takes a different request type:
+
+<CodeFromExample
+  example="architecture/enrollment/clean"
+  file="tests/test_controller.cpp"
+  region="controller-tests"
+/>
+
+The hexagonal console test checked parsing and wording together. Here
+each is checked where it lives, and a wording change touches only the
+presenter's tests.
+
+## When the ceremony is worth it
+
+The three versions of the same program, counting the `.hpp` and
+`.cpp` files of the program itself (not tests, checks, the CLI, or the
+output-boundary variant):
+
+| Version   | Files | Lines | Interfaces |
+| --------- | ----- | ----- | ---------- |
+| Layered   | 11    | 448   | 0          |
+| Hexagonal | 17    | 525   | 4          |
+| Clean     | 25    | 700   | 8          |
+
+The lines leave out blank lines and lines that hold only a comment (the
+files also carry explanatory comments for this site), so they count code;
+even so, they are a rough measure. The behaviour is identical in all three.
+
+**For this program, the clean version is more structure than the
+requirements ask for.** Five use cases and one user interface do not
+need five input boundaries or a controller–presenter split; the
+hexagonal version gets the testability and the replaceable storage
+with half the interfaces. The clean version is shown at this size so
+that every part fits on one page.
+
+The ceremony pays for itself when:
+
+- there are **many use cases**, and different people own different
+  ones, so one class per use case keeps changes and reviews apart;
+- there are **several delivery mechanisms** (a web API, a console, a
+  batch job) that share use cases but not syntax or wording;
+- use cases need **different dependencies**, and making each
+  constructor state them catches mistakes, such as a report that
+  writes;
+- the program will live for **years**, through several replacements of
+  its frameworks.
+
+It does not when:
+
+- the program is **create, read, update, delete** over a few tables:
+  the interactors would only pass data through, and the models would
+  copy the records field by field;
+- one small team owns everything and there is **one user interface**;
+- the rings are adopted as **folders** without the build enforcing the
+  direction: the cost is paid, and the benefit is not.
+
+The [cost of abstraction page](/principles/cost-of-abstraction/)
+gives the general test: an interface without variation, and without a
+test that needs a substitute, is indirection that only costs.
+
+## Common mistakes
+
+- **Entities as database records.** An entity whose members mirror a
+  table, with no rules, is the anemic model from the layered page in a
+  new ring. Entities hold policy.
+- **Framework types in models.** A response model holding a JSON
+  object or a database row makes the use-cases ring depend on that
+  library. Models use standard types.
+- **One model per ring for the same data.** Copying `EnrollRequest`
+  into an `EnrollCommand` into an `EnrollInput`, field by field, adds
+  mapping code and no protection. Add a model where two sides really
+  need different shapes.
+- **Interactors that call interactors.** Shared steps go into the
+  entity or a plain function.
+- **Presenters that decide.** "Show the waitlist only if the course is
+  full" is a rule if the registrar asked for it; the use case should
+  say so in the response, and the presenter should only word it.
+- **"Clean" as a rule that every class needs an interface.** The
+  entity has none, and the presenter is not even a class. Interfaces
+  go where the dependency rule needs to cross a ring boundary.
+- **Folders without enforcement.** Ring-named directories that every
+  target can include from are a diagram, not an architecture.
+
+## When the requirements change
+
+- **A JSON web API is added.** Write a second controller that builds
+  the same request models from HTTP requests, and a second presenter
+  that turns responses into JSON. The interactors, models, and
+  entities do not change. This is the change the use-case boundary
+  was for.
+- **Reports become slow and move to a read-only replica.**
+  `ReportCourse` already takes `const` gateways; give it a gateway
+  adapter for the replica in `main`. The other interactors keep the
+  primary store. A replica adapter would still have to implement
+  `add` and `save`, which it cannot honour; if this happens, split a
+  reader interface out of each gateway, as the [interface segregation
+  principle](/principles/isp/) suggests.
+- **Enrollment must check prerequisites.** The rule is policy and
+  goes into the entity, or a new entity for a student's record. The
+  `EnrollStudent` interactor gains one gateway to read passed courses;
+  its constructor shows the new dependency, and only its tests and the
+  one line in `main` change.
+- **Progress is reported during a bulk import of a thousand
+  students.** This is the case where an output boundary pays: the
+  import interactor reports progress several times per call.
+
+## Exercise
+
+<Exercise title="Judge the fit for three applications" level={3}>
+
+For each application, decide whether to use clean architecture as
+shown on this page, the hexagonal version, layers, or a single
+module. Justify the choice from the requirements, and name one part
+of clean architecture you would keep or drop.
+
+1. **Grade converter.** A script a teacher runs once a term: it reads
+   a CSV file of marks, converts them to letter grades with a fixed
+   table, and writes a report. One person maintains it.
+2. **Clinic appointments.** Patients book through a web site, a phone
+   menu, and the front desk's application; a nightly batch sends
+   reminders. Booking rules (who may book which doctor, cancellation
+   limits) change when regulations change, and three teams work on
+   the system for years.
+3. **Meeting-room admin tool.** Office managers add, rename, and
+   delete rooms and see a list of them, through one internal web
+   form. There are no rules beyond "a name is required".
+
+<Fragment slot="answer">
+
+1. **A single module**, perhaps with a separate function for the
+   conversion table so it can be tested. There is one use case, one
+   input format, one output, one maintainer, and the table is the only
+   rule. Rings, boundaries, and models would be several times the size
+   of the program. Keep the one idea that is free: the conversion
+   function takes values and returns values, with no file access, so
+   a test can check it.
+2. **Clean architecture, largely as shown.** Several delivery
+   mechanisms share the same use cases but not syntax or wording,
+   which is what controllers and presenters are for. The rules change
+   on their own schedule, so entities and interactors should not
+   depend on any of the four front ends. Different teams own
+   different use cases, so one interactor per use case keeps their
+   changes apart. The nightly reminders are another driver in the
+   outer ring that calls a use case. Possibly drop separate input
+   boundaries for use cases only one front end calls, and use the
+   push form only where it pays, such as progress for the batch.
+3. **Layers, or a single module.** It is create, read, update, delete
+   with one validation rule and one front end. Interactors would pass
+   data through, and request models would copy form fields one to
+   one. A thin service with the name check, behind the web handler,
+   and a data-access class is enough. If a second front end or real
+   rules appear, extract a core then; the requirement will show where
+   the boundary goes.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- The **dependency rule** is the core of clean architecture: source
+  dependencies point only inward, from frameworks and drivers through
+  interface adapters and use cases to entities.
+- The hexagonal version already obeys it. Clean architecture adds
+  **one interactor per use case**, **input boundaries**, **request and
+  response models** with no entity types, and a **controller** and
+  **presenter** split.
+- Sort a function by what it knows: **syntax** to the controller,
+  **wording** to the presenter, **sequence** to the interactor,
+  **policy** to the entity, **technology** to a gateway adapter.
+- Per-use-case constructors make each use case's dependencies, and
+  whether it may write, visible and checked by the compiler.
+- Returning a response is the better C++ default; an **output
+  boundary** pays when a use case has zero, several, or later results.
+- CMake libraries per ring make the build enforce the rule; each ring
+  is tested alone.
+- For a small program with one interface, the ceremony costs more than
+  it returns. Choose it for many use cases, several delivery
+  mechanisms, and a long life.
+
+## Related pages
+
+<RelatedPages />

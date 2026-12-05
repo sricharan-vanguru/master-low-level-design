@@ -1,0 +1,934 @@
+---
+title: Asynchronous work, cancellation, and shutdown
+description: How to design C++ code that hands work to other threads, gets results and errors back, asks long work to stop, and shuts down without losing work or touching destroyed objects. Covers std::jthread and std::stop_token, std::future and std::packaged_task, cooperative cancellation, joining versus detaching, member order as shutdown order, and the steps of a graceful shutdown. Shown with a fixed pool of worker threads.
+pageId: ADV-07
+section: advanced
+difficulty: advanced
+prerequisites: [ADV-05]
+concepts:
+  [
+    worker pool,
+    std::jthread,
+    std::stop_token,
+    cooperative cancellation,
+    std::future,
+    std::packaged_task,
+    graceful shutdown,
+    joining vs detaching,
+    member destruction order,
+  ]
+related: [ADV-05, ADV-06, ADV-08, CPP-06, CPP-02, PAT-14, PAT-32, ADV-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and concurrency practice in our own words. The behavior of std::thread, std::jthread, std::stop_token, std::condition_variable_any, std::future, and std::packaged_task follows the standard library's specification. The document service, its requirements, and the exercise are invented for teaching. The example (examples/advanced/concurrency/worker-pool) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer (Clang 14); the output shown is the example's recorded expected output, which the build compares with the program's real output. The flawed example (examples/flawed/concurrency/detached-autosaver) is compiled by the build but never run as a test; the results quoted for it come from running it by hand on one Linux machine, three times in the unoptimized gcc-debug build and three times under AddressSanitizer, and are shown only as what happened in those runs. The misordered-members snippet is illustrative and was not compiled. The exercise's starting class was compiled with GCC 11.4 and run by hand 200 times, and three times under ThreadSanitizer; the results quoted are from those runs, and from a second set of runs made during review. The misordered-members result (a race and a hang after an injected constructor throw) and the hang of the earlier discard order come from experiments run during review on modified copies of the example, not from the example's tests. Its answer was compiled with GCC 11.4 and Clang 14, run 200 times with each, and run 30 times under ThreadSanitizer, which reported nothing.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why a thread must be **joined**, never left behind, and why
+  `std::jthread` is the default for threads an object owns.
+- How a job's **result and exception** travel back to the caller
+  through a `std::future`.
+- How to ask running work to stop with a **`std::stop_token`**, and
+  why C++ cancellation is always **cooperative**.
+- Why a class's **member order** is its shutdown order.
+- The steps of a **graceful shutdown**, and the choice between
+  finishing queued work and discarding it.
+
+<Callout kind="prerequisite">
+  This page builds on [Thread safety and
+  synchronization](/advanced/thread-safety/): one mutex for one invariant,
+  condition variables with a predicate, and thread-safety contracts. It also
+  uses the rule from [Deadlocks and lock ordering](/advanced/deadlocks/) that no
+  unknown code runs under a lock, and the destruction order from
+  [Constructors, destructors, and object
+  lifetime](/cpp/constructors-and-lifetime/).
+</Callout>
+
+[Thread safety](/advanced/thread-safety/) was about threads that share
+data. This page is about threads that **hand work to each other**:
+one thread asks for something to be done, another does it, and the
+first one later wants the answer, or wants it to stop. The hard part
+is rarely starting the work. It is the end: knowing when it is
+finished, getting its errors back, stopping it early, and making sure
+nothing still runs when the objects it uses are destroyed.
+
+## The problem
+
+A document service handles requests on a few threads. Some requests
+need slow work, such as counting the words in a large document or
+exporting it, and the request thread must not do that work itself:
+
+- **W1.** A caller hands off a job and gets its **result later**. If
+  the job throws, the caller gets the exception, not a crash.
+- **W2.** A fixed number of worker threads, chosen at start, run the
+  jobs. Starting a thread per job is too expensive and has no limit.
+- **W3.** A long job can be **asked to stop**. It stops at the next
+  point where stopping is safe.
+- **W4.** Shutdown has two modes. **Finish**: run every job already
+  queued, then stop. **Discard**: drop the queued jobs and ask the
+  running ones to stop. A caller whose job was dropped must find out;
+  it must not wait forever.
+- **W5.** Once shutdown has started, new jobs are **refused**, and the
+  caller is told.
+- **W6.** No job runs after the pool is destroyed, and no thread
+  outlives the data it uses.
+
+W6 sounds obvious. The first version breaks it anyway.
+
+## A first version: a thread nobody waits for
+
+An autosave feature saves a draft every few milliseconds on a thread
+of its own. Its first version starts the thread and **detaches** it,
+so that nobody has to manage it:
+
+<CodeFromExample example="flawed/concurrency/detached-autosaver" file="detached_autosaver.cpp" region="detached" />
+
+The thread captures `this`. The destructor sets `stopping_`, which the
+thread will notice the next time it wakes, but the destructor returns
+at once, and the object's memory is freed while the thread is still
+asleep. When it wakes, it writes `saves_` and then reads `stopping_`,
+in memory that no longer belongs to any object. That is undefined
+behavior.
+
+We ran the flawed program, which destroys the `Autosaver` after 35
+milliseconds and then waits a little longer before it exits. In the
+unoptimized `gcc-debug` build, all three runs printed the expected
+lines and exited with status 0: nothing visible went wrong. Under
+AddressSanitizer, all three runs reported the same error, shortened
+here:
+
+```text
+ERROR: AddressSanitizer: heap-use-after-free
+WRITE of size 4 at 0x602000000014 thread T1
+    #1 Autosaver::Autosaver()::'lambda'()::operator()() const detached_autosaver.cpp:19:24
+freed by thread T0 here:
+    #2 std::unique_ptr<Autosaver>::~unique_ptr()
+```
+
+Line 19 is `saves_.fetch_add(1)`: the detached thread (T1) writes to
+the object after the main thread (T0) freed it. A silent run is the
+worse outcome. The freed memory could have been reused for another
+object by then, and the thread would have changed that object instead.
+
+`detach()` gives up the only way to know when a thread has finished.
+After it, nothing can wait for the thread, and the thread may still be
+running while objects it uses are destroyed, including, at the end of
+the program, global and static objects. The rule this page follows is
+short: **every thread is joined by the object that owns it, before
+the data it uses is destroyed.**
+
+<Callout kind="trade-off" title="When detach is acceptable">
+
+A detached thread is safe only if it uses nothing that it does not own
+itself, and if the program does not mind it being stopped at an
+arbitrary point when `main` returns. Those conditions are rare in
+application code, and hard to keep true as the code changes. If a
+thread's work outlives the object that started it, give the work an
+owner that lives long enough, and join it there.
+
+</Callout>
+
+## Step 1: classify the pieces
+
+Before writing the pool, sort out what is data, who owns it, and which
+thread touches it. The words come from [Thread
+safety](/advanced/thread-safety/) and [Ownership
+graphs](/advanced/ownership-graphs/).
+
+| Piece               | What it is                                            | Owner                                    | Touched by                                            |
+| ------------------- | ----------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------- |
+| A **job**           | A callable that takes a `std::stop_token` (a value)   | The queue, then the worker running it    | The submitting thread, then one worker                |
+| A **result**        | The job's return value or exception                   | Shared by the job's task and its future  | The worker sets it once; the caller reads it once     |
+| The **queue**       | Jobs waiting for a worker                             | The pool                                 | Every submitter and every worker: guarded by a mutex  |
+| **Accepting**       | Whether new jobs are allowed                          | The pool                                 | Submitters, workers, shutdown: same mutex as the queue |
+| The **workers**     | The threads that run jobs                             | The pool, as `std::jthread` members      | Started by the constructor, joined by `shutdown`      |
+| The **stop signal** | "Stop what you are doing", sent to running jobs       | The pool owns the `std::stop_source`     | `shutdown` requests it; each job checks its token     |
+
+The member functions sort the same way. `submit` is a **command** any
+thread may call. `shutdown` is a **lifecycle** command: it changes what
+the pool will do from then on, and may be called once or several
+times. `queued` is a **query**. `run` is the **private** loop each
+worker executes. Nothing about the queue or the threads is visible to
+callers, which is what lets the pool promise W6.
+
+## The tools C++20 gives you
+
+- **`std::thread`** starts a thread. If a `std::thread` object is
+  destroyed while it is still **joinable**, that is, it still
+  represents a thread that has been neither joined nor detached, even
+  one that has already finished, the program calls `std::terminate()`. Its owner must
+  call `join()` (wait for it) or `detach()` (give it up) first.
+- **`std::jthread`** is a thread that joins itself. Its destructor
+  first asks the thread to stop, then joins it. It also passes the
+  thread function a `std::stop_token`, if the function takes one.
+- **`std::stop_source`** and **`std::stop_token`** carry one signal,
+  "please stop". The source requests it once; every token made from
+  that source sees the request. A **`std::stop_callback`** runs a
+  function when the stop is requested.
+- **`std::promise`** and **`std::future`** are the two ends of a
+  one-time channel. One thread sets a value or an exception; another
+  waits for it with `get()`. **`std::packaged_task`** wraps a callable
+  so that calling it sets its future, with the return value or with
+  the exception it threw.
+- **`std::condition_variable_any`** can wait with a `std::stop_token`
+  as well as a predicate, and wakes when a stop is requested, without
+  anybody calling `notify`.
+
+<Callout kind="warning" title="An exception that leaves a thread ends the program">
+
+If the function a `std::thread` or `std::jthread` runs lets an
+exception escape, the program calls `std::terminate()`. Nothing passes
+it to the thread that started the work. That is one reason the pool
+wraps every job in a `std::packaged_task`: the task catches the
+exception and stores it in the future, and the caller's `get()`
+throws it again (W1).
+
+</Callout>
+
+<GlossaryTerm id="cooperative-cancellation">Cooperative cancellation</GlossaryTerm>
+is the only kind C++ offers. There is no safe way to kill another
+thread: a thread stopped at an arbitrary instruction could be holding
+a lock or be halfway through changing an object, and nothing would
+ever release the lock or finish the change. So one side **asks**, and
+the code that is running **checks** at points where it knows stopping
+is safe, and stops itself.
+
+## The design
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="worker_pool.hpp" region="types" />
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="worker_pool.hpp" region="pool" />
+
+- **The header comment is the contract.** It says which threads may
+  call what, and it states the lifetime promise (W6) and the rules it
+  puts on callers: a worker must not call `shutdown`, and a job, with
+  everything it captures, must not use something that its submitter
+  may destroy once the job's future is ready. The second rule is
+  subtle: `std::packaged_task` makes the future ready first, and the
+  job object, with its captures, is destroyed on the worker a moment
+  later, possibly after the caller's `get()` has returned.
+- **`workers_` is declared last.** Members are destroyed in the
+  reverse of the order they are declared, so `workers_` is destroyed
+  **first**. Normally the destructor's `shutdown()` has already joined
+  every worker by then. The order is the safety net for the paths where
+  it has not, such as a constructor that throws after starting some
+  workers: each `std::jthread` then asks its worker to stop and joins
+  it while `mutex_`, `queue_`, and the condition variable still exist.
+  Starting the threads in the constructor body, not the member
+  initializer list, means every member exists before any worker runs.
+- **Two stop signals, for two different things.** `cancel_jobs_` means
+  "jobs, stop what you are doing", and `shutdown` sends it only in the
+  discard mode. Each `std::jthread` also has its own stop token, which
+  means "worker, leave your loop". The worker loop listens to its own
+  token; the jobs get the other.
+- **`std::condition_variable_any`**, not `std::condition_variable`,
+  because only the `_any` version can wait with a stop token.
+
+<Callout kind="flawed-example" title="The same members in the wrong order">
+
+```cpp
+// FLAWED: the same members as the real pool, but the threads come first.
+// Members are built top to bottom and destroyed bottom to top.
+class WorkerPool {
+    // FLAWED: declared first, so destroyed last. Each std::jthread's
+    // destructor asks its worker to stop and joins it, but by then the
+    // three members below are already gone.
+    std::vector<std::jthread> workers_;
+    // Destroyed before the workers are joined: a worker still waiting on
+    // the condition variable, or about to lock this mutex, uses a dead
+    // object. That is undefined behavior.
+    mutable std::mutex mutex_;
+    std::condition_variable_any work_or_shutdown_;
+    std::deque<Task> queue_;  // the jobs, also destroyed while in use
+    // ...
+};
+```
+
+This code is illustrative and was not compiled.
+
+Every member function could be correct and this class would still be
+broken. The destructor's `shutdown()` normally joins every worker
+before any member is destroyed, so the wrong order stays hidden until
+the path where the destructor body does not run: the constructor
+throws after starting some workers. Then the members already built are
+destroyed in reverse order: the queue, the condition variable, and the
+mutex go first, while workers are still waiting on them. Only after
+that does each `std::jthread` ask its worker to stop and join it. (When we
+injected such a throw into a copy of the pool with this order,
+ThreadSanitizer reported a race and the program hung.) The same
+order would also matter if a later edit removed the `shutdown()` call
+from the destructor, or started the workers in the member initializer
+list, before the members declared after `workers_` were constructed.
+Nothing in the code shows the problem except the order of the
+declarations, so put a comment on the member that must be last.
+
+</Callout>
+
+### Submitting a job
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="worker_pool.hpp" region="submit" />
+
+<Walkthrough title="One job, from submit to its future">
+
+Follow one job through the pool, and count who owns its
+`std::packaged_task`.
+
+1. **Wrap the job.** `std::make_shared` builds the packaged task on the
+   heap and moves the job into it. The local `task` is the only owner.
+2. **Take the future.** `get_future` connects `result` to the task's
+   shared state. Nothing is in it yet.
+3. **Check and queue, under `mutex_`.** If `accepting_` is false,
+   `submit` throws `PoolClosed`. As the exception leaves, the lock is
+   released and `result` and `task` are destroyed, so the job never
+   reaches the queue and the caller gets no future. Otherwise the queue
+   gets a lambda holding its own copy of the `std::shared_ptr`: the
+   task now has two owners.
+4. **Wake a worker and return.** After the lock is released,
+   `notify_one` wakes one sleeping worker, if any. `submit` returns
+   `result`, and the local `task` is destroyed. Usually the lambda
+   (still in the queue, or already taken by a worker) is now the only
+   owner. If a worker was fast enough to run the job and finish its
+   pass before `submit` returned, the local `task` was the last owner,
+   and step 6 happens here, on the submitting thread.
+5. **A worker runs it.** The worker moves the `std::function` out of
+   the queue (still one owner) and calls it with the cancel token. The
+   packaged task calls the job and stores the value it returned, or
+   the exception it threw, in the shared state; `result.get()` can now
+   return it.
+6. **The last owner goes.** At the end of that pass of the worker's
+   loop the `std::function` is destroyed, so the lambda and its
+   `std::shared_ptr` go too, and (unless `submit` still holds its local
+   copy) the packaged task is destroyed. Its result stays in the shared
+   state, which the future also owns.
+
+If a discard shutdown takes the job before a worker does, step 6
+happens without step 5: the packaged task is destroyed without ever
+running, and its future reports `std::future_errc::broken_promise`.
+
+</Walkthrough>
+
+- **The return type is worked out from the job.**
+  `std::invoke_result_t<Job&, std::stop_token>` is whatever the job
+  returns when it is called with a stop token. A job that returns
+  `std::size_t` gives a `std::future<std::size_t>`.
+- **`std::packaged_task` connects the job to its future.** When a
+  worker calls the task, the task calls the job and stores what it
+  returned, or what it threw, in the future's shared state. The caller
+  gets it from `future.get()`.
+- **The queue holds `std::function`s, and they must be copyable.**
+  `std::packaged_task` cannot be copied, so the queue holds a lambda
+  that owns a `std::shared_ptr` to the task, and the lambda can be
+  copied. That costs extra allocations per job.
+- **`accepting_` is checked under the same lock as the push.** If it
+  were checked first and the job pushed later, a shutdown in between
+  would let a job into a queue that nobody will run (W5).
+- **The notification comes after the lock is released**, as in
+  [Thread safety](/advanced/thread-safety/), and `notify_one` is
+  enough: one new job needs one worker.
+
+<Callout kind="later-standard" title="C++23: std::move_only_function">
+
+C++23 adds `std::move_only_function`, a `std::function` that can hold
+a callable that can only be moved. With it, the queue could hold the
+`std::packaged_task` directly, without the `std::shared_ptr`. This
+site's examples use C++20, so they keep the shared pointer.
+
+</Callout>
+
+### The worker loop
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="worker_pool.cpp" region="constructor" />
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="worker_pool.cpp" region="run" />
+
+<Walkthrough title="What a worker does after each wakeup">
+
+Each pass of the loop locks `mutex_` and calls the wait. The wait first
+checks the predicate, "the queue is not empty, or the pool is not
+accepting". If the predicate is true, the wait returns `true` at once.
+If it is false, the wait releases `mutex_` and sleeps, as one step,
+until a notification, a stop request on `worker_stop`, or a spurious
+wakeup; then it locks `mutex_` again and checks once more. Once a stop
+has been requested, it stops sleeping and returns whatever the
+predicate says.
+
+What the worker then does depends on the state it sees, with `mutex_`
+held:
+
+| `queue_`  | `accepting_` | `worker_stop` requested? | The wait returns    | Then the worker              |
+| --------- | ------------ | ------------------------ | ------------------- | ---------------------------- |
+| empty     | true         | no                       | (keeps sleeping)    | does nothing yet             |
+| not empty | true         | no                       | `true`              | takes the oldest job, runs it |
+| not empty | false        | no                       | `true`              | takes the oldest job, runs it |
+| empty     | false        | no                       | `true`              | returns: the pool shut down  |
+| empty     | true         | yes                      | `false`             | returns                      |
+
+The third row is the finish mode at work: the pool has stopped
+accepting, but the worker keeps taking jobs until the queue is empty.
+The last row happens only when `workers_` is destroyed without a
+`shutdown` first. In every row where the worker takes a job, it moves
+the job out and pops the queue while it still holds the lock, unlocks,
+and only then runs the job.
+
+</Walkthrough>
+
+- **The wait has a predicate and a stop token.** It returns when there
+  is a job or the pool is shutting down. It also returns if this
+  worker's `std::jthread` is asked to stop, which happens only when
+  `workers_` is destroyed without a `shutdown` first: for example, if
+  starting the third thread throws in the constructor, and the first
+  two are destroyed with the half-built pool.
+- **"Shutting down and the queue is empty" ends the loop.** In the
+  finish mode, `accepting_` is false but the queue still holds jobs,
+  so each worker keeps taking jobs until the queue is empty, and only
+  then returns. That is what makes the finish mode finish (W4).
+- **The job runs with no lock held.** A job is unknown code, it may be
+  slow, and it may call `submit`, which takes the same mutex. Under the
+  lock, the first two would hold up every other worker, and the third
+  would lock a `std::mutex` the thread already holds, which is
+  undefined behavior and in practice usually a deadlock.
+- **The job gets the pool's cancel token**, copied into each worker
+  when it was started, so the workers never touch the
+  `std::stop_source` itself while `shutdown` uses it.
+
+### Shutting down
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="worker_pool.cpp" region="shutdown" />
+
+<Diagram
+  id="adv-pool-shutdown-sequence"
+  kind="sequence"
+  caption="shutdown(discard_queued): stop accepting, take the queue, ask the running job to stop, wake the workers, drop the taken jobs, and join"
+  code={`sequenceDiagram
+  participant C as Caller
+  participant P as WorkerPool
+  participant W as Worker
+  participant J as Running job
+  C->>P: shutdown(discard_queued)
+  P->>P: under the lock, accepting = false, take the queued jobs
+  P->>J: request stop through the cancel token
+  P->>W: notify all workers
+  P->>P: destroy the taken jobs, their futures report broken promise
+  P->>W: join
+  J->>J: sees the stop request at its next check
+  J-->>W: returns its result
+  W->>W: queue empty and not accepting, so leave the loop
+  W-->>P: thread finished, join returns
+  P-->>C: shutdown returns`}
+>
+The caller calls `shutdown` with the discard mode. Under the pool's
+lock, the pool sets `accepting_` to false, so no new job is accepted,
+and moves the queued jobs out into a local container. It then requests
+a stop through the cancel token that every running job received,
+and wakes every worker. Next it destroys the jobs it took out; each
+one was never run, so its future now reports a broken promise. Only
+then does it start joining the workers. The running job sees the stop
+request the next time it checks, returns, and its worker goes back to
+the queue. The queue is empty and the pool is no longer accepting, so
+the worker leaves its loop, its thread finishes, and the join returns.
+Then `shutdown` returns to the caller. In the finish mode, the pool
+skips taking the queue, requesting the stop, and destroying jobs, and the workers keep running
+queued jobs until the queue is empty before they leave their loops.
+</Diagram>
+
+- **The order of the steps is the design.** New jobs are refused
+  first, so the work can only shrink. Then the queue is taken or left,
+  the running jobs are asked to stop, the workers are woken, and the
+  taken jobs are destroyed. Only then does the pool wait. Waiting before waking would wait forever
+  for idle workers that are asleep.
+- **Discarded jobs are not silently lost.** Destroying a
+  `std::packaged_task` that never ran stores a `std::future_error`
+  with the code `std::future_errc::broken_promise` in its future, so a
+  caller waiting in `get()` wakes up with an exception (W4).
+- **They are destroyed with no lock held, and before the joins.**
+  Destroying a job runs the destructors of whatever it captured, which
+  is unknown code, and wakes any thread waiting on its future. Neither
+  should happen under `mutex_`. Doing it before the joins matters too:
+  a running job that waits on the future of a job the discard dropped
+  would otherwise wait for a broken promise that comes only after the
+  join, while the join waits for that job. An earlier version of this
+  pool destroyed them after the joins, and our review found that it
+  hung in exactly that case.
+- **`joining_` lets several threads call `shutdown`.** Calling `join`
+  on the same `std::jthread` from two threads at once is a data race.
+  With the second mutex, the second caller waits until the first has
+  joined every worker, then finds none joinable and returns. Both
+  return only when the pool has stopped. `joining_` is never held
+  together with `mutex_`, so there is no lock order to keep.
+- **A job must not call `shutdown`.** Its worker would try to join
+  itself. `std::thread::join` reports that with a `std::system_error`,
+  which in this pool comes out of that job's future, but a job calling
+  `shutdown` while another thread also calls it could instead wait
+  forever, so the contract forbids it.
+- **The destructor finishes the queue.** `~WorkerPool` calls
+  `shutdown(Shutdown::finish_queued)`, so a pool that goes out of scope
+  never drops work it accepted. A caller who wants the faster mode
+  calls it first. A second call does nothing harmful: the pool is
+  already closed and every worker already joined.
+
+<Callout kind="advanced" title="When a job is blocked, a token is not enough">
+
+A job checks its token only when it runs code. A job blocked inside a
+call, such as reading from a network connection or waiting on its own
+condition variable, never reaches the check. For those, register a
+`std::stop_callback` on the token that unblocks the call, for example
+by closing the connection. The callback runs on the thread that
+requests the stop, which waits for it to finish, or at once on the
+registering thread if the stop was already requested; so it must be
+short and thread safe. To wait on a condition variable, prefer
+`std::condition_variable_any::wait(lock, token, pred)`, which handles
+the stop correctly; a hand-written callback that notifies must lock
+the waiter's mutex first, or the wakeup can be lost. If the blocking call offers no way to
+be interrupted, give it a timeout, and check the token each time it
+returns. Shutdown can never be faster than the slowest job's next
+check.
+
+</Callout>
+
+## Running it
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/concurrency/worker-pool" />
+
+<Walkthrough title="The discard demo, step by step">
+
+The second half of `main` uses a pool with one worker. These are the
+steps behind the last five lines of the output.
+
+| Step | Main thread                                         | The one worker                         | `queue_`     | `accepting_` |
+| ---- | --------------------------------------------------- | -------------------------------------- | ------------ | ------------ |
+| 1    | builds `pool(1)`                                    | starts; sleeps while there is no job   | empty        | true         |
+| 2    | submits the export, notifies                        | wakes, takes the export, runs it       | empty        | true         |
+| 3    | waits on `export_started`                           | export calls `set_value`, then loops   | empty        | true         |
+| 4    | wait returns; submits report A and report B         | still inside the export                | A, B         | true         |
+| 5    | prints `jobs queued behind the export: 2`           | still inside the export                | A, B         | true         |
+| 6    | `shutdown`: sets the flag, swaps the queue out      | still inside the export                | empty        | false        |
+| 7    | requests the cancel stop, notifies, drops A and B   | export sees the stop, returns its text | empty        | false        |
+| 8    | joins the worker, waiting                           | wait returns, queue empty: returns     | empty        | false        |
+| 9    | join returns; `shutdown` returns                    | (finished)                             | empty        | false        |
+
+Steps 7 and 8 overlap: the export may see the stop request before or
+after the two reports are destroyed. Either way, `join` returns only
+once the export has returned. Then:
+
+- `exported.get()` returns the export's text, and `main` prints
+  `export stopped between chunks`.
+- Each report's packaged task was destroyed without running, so each
+  `get()` throws `std::future_error` with the code `broken_promise`:
+  `a queued report was dropped`, twice.
+- The last `submit` finds `accepting_` false and throws `PoolClosed`:
+  `new job refused: the pool is shut down`.
+- At the closing brace, `~WorkerPool` calls `shutdown` again. The flag
+  is already false, the queue is empty, and the worker is no longer
+  joinable, so it has nothing left to do.
+
+The notifications from the two report `submit` calls in step 4 wake
+nobody: the only worker is busy running the export, not waiting.
+
+</Walkthrough>
+
+- **Results come back in submission order** because the program reads
+  the futures in that order. The two workers may have run the jobs in
+  any order; the output does not depend on it.
+- **The empty document's exception** came back through its future.
+  The program calls `get()` before it prints anything about that
+  document. Our first version wrote `"document 2: "` and only then
+  called `get()`, so the output stream already held half a line when
+  the exception was thrown, and the line came out as
+  `document 2: document 2: failed`.
+- **The first pool is destroyed at the closing brace**, and its
+  destructor finishes the queue. By the time the futures are read,
+  every job has run.
+- **`export_started` is declared before the second pool.** The export
+  job refers to it, so it must outlive every job: declared first, it
+  is destroyed after the pool, which joins its worker first. This is
+  W6 again, written as declaration order in `main`.
+- **The two reports are queued, not running**, because the program
+  waits until the export has started on the only worker. Without that
+  wait, the export might still be queued: `queued()` could print 3,
+  and the discard would drop the export too, so `exported.get()` would
+  throw.
+- **The export stops between chunks** after the discard. Its loop is a
+  stand-in for real work in steps, checking the token between steps.
+
+## Testing
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="tests/test_worker_pool.cpp" region="shutdown-tests" />
+
+- **The finish mode** runs every one of 100 queued jobs before
+  `shutdown` returns, and leaves the queue empty.
+- **The discard mode** is tested with one worker held busy by a job
+  that waits for its stop token, so the next five jobs are certainly
+  queued. `shutdown` returns, which it can do only after the running
+  job has seen the stop and returned; none of the five ran, and every one of their futures throws
+  `std::future_error`.
+- **A running job that waits for a dropped job** gets a broken promise
+  instead of waiting forever. The test hands a running job the future
+  of a job that is still queued, then discards the queue. With the
+  dropped jobs destroyed after the joins, this test would hang until
+  the 120-second test timeout failed it.
+- **A refused job** throws `PoolClosed`, and the test checks the type.
+
+<CodeFromExample example="advanced/concurrency/worker-pool" file="tests/test_worker_pool.cpp" region="concurrency-tests" />
+
+- **Four threads submit while two threads shut down.** A `std::latch`
+  releases all six at once. Some jobs are accepted and some refused,
+  in proportions that change from run to run, so the test checks only
+  what must always hold: every job was either accepted or refused, and
+  every accepted job ran, because the destructor of a pool shut down
+  in the finish mode loses nothing.
+- **A job can queue a follow-up** and return its future. It must not
+  wait for it: with one worker, the follow-up could never start,
+  because the job waiting for it holds the only worker. That is a
+  deadlock without any mutex, sometimes called **pool starvation**.
+- All of these run under the `tsan` preset as well, and ThreadSanitizer
+  reports nothing for them. Every test in the examples also has a
+  120-second CTest timeout, so a shutdown that never finishes fails
+  the test instead of hanging the run.
+
+What these tests cannot show is that every interleaving of submit and
+shutdown is handled. The concurrent test makes some interleavings
+likely; the argument that the rest are handled is the one above: one
+lock covers `accepting_` and the queue, so every `submit` happens
+entirely before or entirely after the moment the pool closes.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-worker-pool-outline"
+  caption="The worker pool: one lock for the queue and the open flag, workers joined before anything they use is destroyed"
+  code={`class work::WorkerPool // safe; any thread may submit, any non-worker thread may shut down
++ explicit WorkerPool(std::size_t threads);
++ ~WorkerPool(); // shutdown(Shutdown::finish_queued)
++ std::future<R> submit(Job job); // job(std::stop_token) returns R; throws PoolClosed after shutdown
++ void shutdown(Shutdown how); // refuse, then finish or discard, then join every worker
++ std::size_t queued() const;
+- void run(std::stop_token worker_stop, std::stop_token cancel); // one worker's loop
+- mutable std::mutex mutex_;
+- std::condition_variable_any work_or_shutdown_;
+- std::deque<Task> queue_; // guarded by mutex_
+- bool accepting_; // guarded by mutex_
+- std::stop_source cancel_jobs_; // stop request for running jobs
+- std::mutex joining_; // one shutdown joins at a time
+- std::vector<std::jthread> workers_; // last member: joined first
+class work::Shutdown // enum class
++ finish_queued
++ discard_queued
+class work::PoolClosed // exception, derives from std::runtime_error
++ PoolClosed();`}
+/>
+
+## When this design fits, and when it does not
+
+A fixed pool with futures and cooperative cancellation fits when:
+
+- **Many short, independent jobs** arrive from several threads, and the
+  number of threads must stay fixed (W2).
+- **Callers want results or errors back**, one per job.
+- **Shutdown must be predictable**: either everything accepted runs,
+  or the caller learns which jobs never will.
+
+Something else fits better when:
+
+- **There is one long-lived background task**, such as the autosaver.
+  Give its owner a `std::jthread` member, declared last, whose loop
+  checks its stop token; a pool adds nothing.
+- **There is one job, once.** `std::async(std::launch::async, job)`
+  returns a future directly. Its future is unusual: its destructor
+  waits for the job to finish, so a discarded future makes the call
+  block.
+- **Jobs depend on each other**, one waiting for another's result.
+  Waiting inside a job ties up a worker and can starve the pool. Pass
+  futures along, or chain the next job from the end of the first, or
+  use a library designed for task graphs.
+- **The queue must not grow without limit**, which this one does. The
+  page on [backpressure and bounded queues](/advanced/backpressure/)
+  is about exactly that.
+
+<Callout kind="later-standard" title="C++26: std::execution">
+
+C++26 adds `std::execution`, a framework of schedulers, senders, and
+receivers for describing asynchronous work, chaining it, and
+propagating cancellation through the chain. It builds on the same
+idea as `std::stop_token`. This site's examples use C++20, so they
+use threads, futures, and stop tokens directly.
+
+</Callout>
+
+## Common mistakes
+
+- **Detaching a thread** that uses an object, a reference, or a
+  global. Join it in the destructor of whatever owns it.
+- **Destroying a joinable `std::thread`**, which calls
+  `std::terminate()`. Prefer `std::jthread`, or join on every path,
+  including when an exception is thrown.
+- **Declaring the thread member before the data it uses.** It starts
+  too early and is joined too late. Declare it last, and say why.
+- **Waiting for workers before waking them**, or setting the shutdown
+  flag without the mutex the workers wait with. A worker can then
+  check the flag, miss the change, and sleep through the only
+  notification.
+- **Treating a stop request as a kill.** Nothing stops until the
+  running code checks its token. A job that never checks makes
+  shutdown wait for it to finish on its own.
+- **Dropping queued jobs without telling their callers.** A caller
+  waiting on a future for a job that will never run waits forever,
+  unless the job's promise or task is destroyed so that the future
+  reports a broken promise.
+- **Waiting inside a job for another job** in the same pool. With all
+  workers waiting, nothing runs the jobs they wait for.
+- **Letting an exception escape a thread function.** It ends the
+  program. Catch it in the thread, or let a `std::packaged_task` carry
+  it to a future.
+
+## When the requirements change
+
+- **"A job can have a deadline."** Give each job its own
+  `std::stop_source`, combined with the pool's: the job checks both
+  tokens, or a `std::stop_callback` on the pool's token requests a
+  stop on the job's source. A separate timer thread requests the job's
+  stop when the deadline passes. The job still decides where it can
+  stop.
+- **"Urgent jobs go first."** The `std::deque` becomes a priority
+  queue, still under the same mutex. Decide what happens to old,
+  low-priority jobs, or they may never run.
+- **"Show progress for long jobs."** The job reports progress through
+  an object the caller owns and the job only writes to, such as one
+  `std::atomic` value. The caller must keep that object alive until the
+  job's future is ready, the rule in the pool's contract.
+- **"The service must stop within five seconds."** Shut down in the
+  finish mode, and if the workers have not stopped in time, request
+  the stop as well. That needs a `shutdown` that waits with a time
+  limit; joining a thread has no timeout, so the workers must signal
+  that they are done, for example by decrementing a counter under the
+  mutex and notifying a condition variable that `shutdown` waits on
+  with `wait_for`. (`std::latch` has no timed wait.) If the time runs
+  out, request the stop, then still join: a thread cannot be left
+  running.
+- **"Stop the whole service in order."** Shut down in the reverse of
+  the order things were started: first stop accepting requests at the
+  edge, then shut down the pool, then flush and close what the jobs
+  used, such as files and connections. If each is an object that owns
+  the next, declared in the order they depend on each other, their
+  destructors do this by themselves.
+
+## Exercise
+
+<Exercise title="Fix a shutdown race" level={2}>
+
+An uploader sends files on a background thread:
+
+```cpp
+// What it is meant to do: upload() queues a file name for sending; one
+// background thread sends the queued files, oldest first.
+// Whether it really does that is the exercise.
+class Uploader {
+public:
+    // Starts the background thread at once. The lambda captures `this`,
+    // so the thread can call run() on this object.
+    Uploader() : worker_([this] { run(); }) {}
+
+    // Meant to stop the thread: set the flag, wake the thread, and wait
+    // in join() until run() has returned.
+    ~Uploader() {
+        stopping_ = true;
+        wake_.notify_one();
+        worker_.join();
+    }
+
+    // Any thread may call this. Adds the name to the queue under the
+    // lock, then, after unlocking, wakes the background thread.
+    void upload(std::string file) {
+        {
+            const std::scoped_lock lock(mutex_);
+            files_.push_back(std::move(file));
+        }
+        wake_.notify_one();
+    }
+
+private:
+    // The background thread's body. It locks mutex_ once, at the start;
+    // wait() unlocks it while sleeping and locks it again on waking.
+    void run() {
+        std::unique_lock lock(mutex_);
+        while (!stopping_) {
+            wake_.wait(lock);  // sleep until notified (no condition given)
+            // Send everything queued, oldest first: send() the front name,
+            // then remove it.
+            while (!files_.empty()) {
+                send(files_.front());
+                files_.pop_front();
+            }
+        }
+    }
+
+    std::thread worker_;  // the background thread, started by the constructor
+    std::mutex mutex_;  // upload() and run() lock it around files_
+    std::condition_variable wake_;  // upload() and the destructor notify it
+    std::deque<std::string> files_;  // names waiting to be sent
+    bool stopping_ = false;  // set by the destructor, read by run()
+};
+```
+
+This class, with the needed includes, a `send` that prints the file
+name, and a `main` that uploads three files, was compiled with
+GCC 11.4; the results of running it are given in the answer. The requirement is that destroying an `Uploader` sends every
+file already passed to `upload`, then stops.
+
+1. A program makes an `Uploader`, uploads three files, and lets it go
+   out of scope. Without running it, list everything that can go wrong
+   and why.
+2. Rewrite the class to meet the requirement, using `std::jthread`.
+
+<Fragment slot="answer">
+
+**1.** Five problems, from the first line of the constructor to the
+last line of the destructor:
+
+- **`worker_` is declared first**, so the thread starts before
+  `mutex_`, `wake_`, `files_`, and `stopping_` are constructed. The
+  thread may lock a mutex that does not exist yet.
+- **`stopping_` is written without the mutex** while the worker reads
+  it: a data race. It also allows a lost wakeup: the destructor can
+  set the flag and notify between the worker's check of `stopping_`
+  and its `wait`, and the worker then sleeps forever, so `join` never
+  returns.
+- **The `wait` has no predicate.** A file uploaded before the worker
+  first waits sends a notification nobody hears, and then the worker
+  sleeps although there is work, until the next notification.
+- **Files queued at shutdown are dropped.** If the worker checks
+  `stopping_` after the destructor set it, the loop ends, and any files
+  in the queue are never sent.
+- **`send` runs under the lock**, so every `upload` waits while a file
+  is sent.
+- **An exception ends the program.** If `send` throws, the exception
+  leaves the thread function, which calls `std::terminate`. And if a
+  member declared after `worker_` throws while it is constructed (the
+  default constructor of `std::deque` may allocate, and so throw, in
+  some standard libraries), the already started `std::thread` is
+  destroyed while joinable, which also calls `std::terminate`.
+
+When we compiled this class with GCC 11.4 and ran the three-file
+program by hand 200 times, every run printed **nothing** and exited
+normally: the main thread uploaded the files and set `stopping_`
+before the worker first checked it, so the worker never sent
+anything. In other runs and on other machines the timing differs: when
+our review ran it again, a few runs out of 200 sent all three files.
+The bugs show up only some of the time, which is what makes them
+dangerous. Under ThreadSanitizer, each of three runs reported two data
+races, both at the start: the worker locked `mutex_` while the
+constructor was still initializing it, and read `stopping_` before its
+initializer had run.
+
+**2.**
+
+```cpp
+// Thread safety: safe. Any thread may call upload(). The destructor sends
+// every file already queued, then joins the worker.
+class Uploader {
+public:
+    void upload(std::string file) {
+        {
+            const std::scoped_lock lock(mutex_);
+            files_.push_back(std::move(file));
+        }
+        wake_.notify_one();
+    }
+
+private:
+    // The background thread's body. `stop` is the jthread's own token: the
+    // jthread destructor requests it. Each pass takes one file out under
+    // the lock and sends it with the lock released.
+    void run(std::stop_token stop) {
+        for (;;) {
+            std::string file;  // the file this pass sends, owned by this thread
+            {
+                // unique_lock, because the wait unlocks and relocks it.
+                std::unique_lock lock(mutex_);
+                // Returns at once if a file is queued. Otherwise sleeps, with
+                // mutex_ released, until a file is queued or a stop is
+                // requested, rechecking the condition after every wakeup,
+                // spurious ones included. Returns true if there is a
+                // file, even after a stop request; false only if a stop was
+                // requested and the queue is empty.
+                if (!wake_.wait(lock, stop, [this] { return !files_.empty(); })) {
+                    return;  // asked to stop, and nothing is left to send
+                }
+                // Move the name out of the queue, then drop the moved-from
+                // entry. The lock is still held for both steps.
+                file = std::move(files_.front());
+                files_.pop_front();
+            }  // mutex_ unlocked here
+            send(file);  // no lock held while sending
+        }
+    }
+
+    std::mutex mutex_;  // guards files_
+    // The _any version, because only it can wait with a stop token.
+    std::condition_variable_any wake_;
+    std::deque<std::string> files_;  // guarded by mutex_
+    // Last: started after everything it uses, and joined before they go.
+    // Its lambda takes a std::stop_token, so jthread passes in its own.
+    std::jthread worker_{[this](std::stop_token stop) { run(std::move(stop)); }};
+};
+```
+
+This class, with a `send` that prints the file name and the same
+three-file `main`, was compiled with GCC 11.4 and Clang 14 and run 200
+times with each; every run sent all three files in order. Thirty runs
+under ThreadSanitizer reported nothing.
+
+- **`worker_` is last**, so it starts after everything it uses exists,
+  and, being destroyed first, it is joined while they still exist.
+- **There is no destructor to write.** The `std::jthread` destructor
+  requests a stop and joins. The stop request wakes the `wait` through
+  the token; nobody has to set a flag or notify.
+- **The wait has a predicate and a token.** It returns `true` while
+  there are files, even after a stop was requested, so the worker
+  sends everything queued. It returns `false` only once a stop was
+  requested **and** the queue is empty: that is the requirement.
+- **The stop flag is gone.** The token's state is the flag, and the
+  standard library makes reading and requesting it safe from any
+  thread.
+- **`send` runs with no lock held.**
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- **Join every thread**, in the object that owns it, before the data
+  it uses is destroyed. Do not detach.
+- Prefer **`std::jthread`**: its destructor requests a stop and joins.
+  Declare it **last**, so it starts after and is joined before
+  everything it uses.
+- A job's **result or exception** travels back through a
+  `std::future`; a `std::packaged_task` fills it in.
+- Cancellation is **cooperative**: a `std::stop_token` asks, and the
+  running code checks at safe points. A blocked job needs a
+  `std::stop_callback` or a timeout.
+- A graceful shutdown **refuses new work, finishes or discards the
+  queue, wakes the workers, and then waits**. Dropped jobs must break
+  their futures, so no caller waits forever.
+- Never wait inside a job for another job in the same pool.
+
+## Related pages
+
+<RelatedPages />

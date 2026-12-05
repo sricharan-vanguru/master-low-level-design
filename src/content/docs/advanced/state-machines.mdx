@@ -1,0 +1,803 @@
+---
+title: State machines and invalid-state prevention
+description: How to design a state machine in C++ so that impossible states cannot be written. Each state becomes a struct holding only its own data inside a std::variant, events and commands become values too, and the whole machine is one pure function that visits the state and the event together. Covers late events from the network and timers, applying a step with the strong guarantee, transition tables as a specification, and testing every state against every event. Shown with the lifecycle of a client connection that retries.
+pageId: ADV-04
+section: advanced
+difficulty: advanced
+prerequisites: [MOD-10, PAT-20]
+concepts:
+  [
+    state machine,
+    invalid state,
+    std::variant,
+    std::visit,
+    transition table,
+    late event,
+    pure function,
+    command,
+    exhaustive testing,
+    property-based test,
+  ]
+related: [MOD-10, PAT-20, ADV-03, ADV-02, MOD-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and software design practice in our own words. Modelling states as a sum type, returning commands from a pure transition function, and checking a state machine against a table are common ideas; the connection, its requirements, and its retry policy are invented for teaching. The example is original (examples/advanced/state/connection-lifecycle), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The two experiments in the trade-off callout and the testing section (deleting one handler, and adding a Ping event) were run by hand on GCC 11.4 by editing the example, building, running the tests, and restoring the files; they are not part of the build. That Clang 14 needs the deduction guide for Overloaded was observed by compiling a small separate file with both compilers. The exercise answer's types were compiled as a separate file with both compilers. The flawed flag-based class, the exercise's starting class, and the table-driven snippet are illustrative and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to count the states a class **allows**, compare them with the
+  states the requirements **mean**, and remove the difference.
+- How to model each state as a type holding **only its own data**, in
+  a `std::variant`, so that an impossible state cannot be written.
+- How to make the whole machine **one pure function** of a state and an
+  event, which returns the next state and a **command** for the outside
+  world, and why that makes it easy to test.
+- How to handle **late events**, such as a network reply or a timer
+  that arrives after the state it was meant for has gone.
+- How to use a **transition table** as the specification, and test
+  **every state against every event**.
+
+<Callout kind="prerequisite">
+  This page builds on states, events, and the state/event table from [State
+  machine diagrams](/modeling/state-diagrams/), and on the State pattern and
+  its `std::variant` form from [State](/patterns/state/). Those pages
+  changed state inside member functions; this one moves all the decisions
+  into one function that changes nothing, and adds the things a machine
+  driven by a network has to survive. Applying a step uses the strong
+  guarantee from [Exception safety and failure
+  atomicity](/advanced/exception-safety/).
+</Callout>
+
+## The problem
+
+A client program keeps one connection to a server. The requirements:
+
+- **C1.** On request, dial the server.
+- **C2.** If a dial fails, wait and dial again. The wait starts at
+  100 ms and doubles after each failure, up to 2 s. After 3 attempts
+  in all, give up, go back to idle, and remember why. (With 3 attempts
+  the waits are 100 ms and 200 ms; the 2 s cap matters if the number of
+  attempts is raised.)
+- **C3.** If a working connection is lost, dial again at once, starting
+  again from attempt 1.
+- **C4.** The connection can be closed at any time. Closing is final; a
+  request to connect after closing is a mistake in the calling code.
+- **C5.** Replies from the network and timers can arrive **late**: a
+  reply for an earlier attempt, or a timer started before a close. A
+  late event must not change the state.
+- **C6.** A session that the server opened must never be leaked. If a
+  dial succeeds when nobody wants the connection any more, hang it up.
+- **C7.** The rules must be testable without a network or a clock.
+
+The first version kept a flag for each thing that might be true:
+
+<Callout kind="flawed-example" title="A flag for every fact">
+
+```cpp
+// FLAWED: the state is spread over seven members that every function must
+// keep in step by hand, and the class also does the network work itself.
+class Connection {
+public:
+    // One function per event. Each one reads and writes several of the
+    // members below and calls network_ or timers_ directly.
+    void connect();
+    // Takes no attempt number, so a late success cannot be told apart from
+    // the one being waited for. Run after close(), it set connected_ and
+    // kept the session (the "closed and connected" bug).
+    void on_dial_succeeded(SessionId session);
+    void on_dial_failed(const std::string& reason);  // no attempt number either
+    void on_connection_lost();                       // must remember to reset retry_delay_
+    void on_retry_timer();                           // cannot tell an old timer from a new one
+    void close();
+
+private:
+    // Three flags that are meant to be "at most one true", but nothing
+    // stops connected_ and closed_ from both being true.
+    bool connecting_ = false;
+    bool connected_ = false;
+    bool closed_ = false;
+    int attempt_ = 0;                                       // meaningful only while connecting
+    std::optional<SessionId> session_;                      // should be set only when connected
+    std::optional<std::chrono::milliseconds> retry_delay_;  // only while waiting to retry
+    std::optional<std::string> last_error_;                 // only after giving up
+    Network& network_;  // dials and hangs up
+    Timers& timers_;    // starts retry timers
+};
+```
+
+This code is illustrative and was not compiled.
+
+</Callout>
+
+Every member function has to keep seven members consistent with each
+other, and the bug reports showed where it did not:
+
+- After `close()` during a dial, the dial's success arrived and
+  `on_dial_succeeded` set `connected_ = true` and stored the session.
+  The object was now closed **and** connected, and the session was
+  never hung up (C6).
+- A retry timer started before a successful reconnect fired later and
+  started a second dial while connected (C5).
+- `on_connection_lost` forgot to reset `retry_delay_`, so a later
+  failure waited 2 s on its first retry instead of 100 ms (C2).
+- Testing any of this needed a fake network and a fake clock, because
+  the decisions and the calls to `network_` were mixed in the same
+  functions (C7).
+
+## Step 1: count the states
+
+Count the shapes the members allow. Three `bool`s give 8 combinations.
+Each of the three `std::optional`s doubles that, so there are 64
+shapes before counting the numbers in them. The requirements describe
+**five** states:
+
+| State                | What is true                                     | Data that exists only here                  | Left by                                   |
+| -------------------- | ------------------------------------------------ | ------------------------------------------- | ----------------------------------------- |
+| **Idle**             | not connected, not trying                        | why the last attempt gave up, if it did     | a connect request; a close                |
+| **Connecting**       | a dial is in progress                            | which attempt this is (1, 2, or 3)          | the dial's reply; a close                 |
+| **Connected**        | a session is open                                | the session                                 | losing it; a close                        |
+| **Waiting to retry** | a dial failed, and a timer is running            | which attempt failed; how long the wait is  | the timer; a close                        |
+| **Closed**           | finished for good                                | nothing                                     | nothing                                   |
+
+Only six of the 64 shapes mean anything: one for each state, and two
+for Idle, with and without a reason. Every function in the flawed class
+had to avoid the other 58 by hand. "Closed and connected" is one of
+the 58, and that bug was a function that did not.
+
+The fix is to choose a type that can hold **only** the five. A struct
+of members allows every **combination** of its members' values, so
+the number of shapes is their product. A `std::variant` holds **one**
+of its alternatives, so the number of shapes is their sum. Each state
+is an alternative, and each alternative holds only that state's data.
+
+## The states as types
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.hpp" region="states" />
+
+- **The session exists only in `Connected`.** "Closed with a session"
+  cannot be written: `Closed` has no member to put it in.
+- **The attempt number exists only where it means something**: in
+  `Connecting`, the attempt in progress, and in `WaitingToRetry`, the
+  attempt that failed. Nothing has to reset it; leaving the state
+  destroys it.
+- **The reason for giving up lives in `Idle`**, because that is the
+  only state in which "why are we not connected?" has that answer.
+- **`Closed` is empty and final.** No function changes it into another
+  state.
+- **The defaulted `==`** compares a state member by member, so a test
+  can write `step.next == State(Connecting{3})`.
+
+Not everything about the connection is state. The server's address,
+or the retry policy, is the same in every state, so it belongs to the
+object that **holds** the state, not inside any alternative. A fact
+that is true in every state, or independent of the lifecycle, is an
+ordinary member.
+
+## Events and commands are values too
+
+[State](/patterns/state/) called a member function for each event. Here
+each event is a struct, and all of them are one more `std::variant`:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.hpp" region="events" />
+
+An event as a value can be queued, logged, replayed in a test, or
+delivered from another part of the program, all without knowing the
+machine's interface. The replies carry **which attempt** or **which
+session** they belong to. That is what makes C5 possible: if the
+network code ever delivers a reply for an attempt that is not in
+progress, such as `DialFailed{1}` while attempt 2 is in progress, it
+can be recognised and ignored. The advanced callout below says when
+that can happen.
+
+The machine never dials, hangs up, or starts a timer itself. It
+returns a **command** that says what should happen, and the code that
+owns the network and the clock carries it out:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.hpp" region="commands" />
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.hpp" region="step" />
+
+`transition` is a **pure function**: its result depends only on its
+arguments, and calling it changes nothing. That is C7. A test passes a
+state and an event and looks at the `Step`; there is no network to
+fake and no clock to wait for. The `Verdict` says whether the state
+changed, whether the event was ignored, or whether the caller asked for
+something impossible (C4).
+
+## The machine as a diagram
+
+<Diagram
+  id="adv-connection-states"
+  kind="state"
+  caption="The connection's states, with each transition's event, guard, and command"
+  code={`stateDiagram-v2
+  [*] --> Idle
+  Idle --> Connecting : connect requested / dial 1
+  Connecting --> Connected : dial n succeeded
+  Connecting --> WaitingToRetry : dial n failed [n below 3] / start retry timer
+  Connecting --> Idle : dial n failed [n is 3] / remember why
+  WaitingToRetry --> Connecting : retry timer for n fired / dial n + 1
+  Connected --> Connecting : session lost / dial 1
+  Idle --> Closed : close requested
+  Connecting --> Closed : close requested / cancel dial
+  Connected --> Closed : close requested / hang up
+  WaitingToRetry --> Closed : close requested
+  Closed --> [*]`}
+>
+The machine starts idle. A connect request moves it from idle to
+connecting and dials attempt 1. From connecting, the reply for the
+attempt in progress moves it to connected if the dial succeeded. If it
+failed, it moves to waiting to retry and starts a retry timer when the
+attempt was below 3, or back to idle, remembering the reason, when it
+was attempt 3. When the retry timer for that attempt fires, it moves
+from waiting to retry back to connecting and dials the next attempt.
+From connected, losing the session moves it to connecting and dials
+attempt 1. A close request from idle, connecting, connected, or
+waiting to retry moves it to closed; from connecting it also cancels
+the dial, and from connected it hangs up the session. Closed is final.
+Every other event leaves the state as it is; a successful dial that is
+not wanted is hung up.
+</Diagram>
+
+The diagram shows the transitions that **change** the state. The last
+sentence of its text is the one the flawed class got wrong, and the
+diagram does not draw it. The table does.
+
+## Every state against every event
+
+[State machine diagrams](/modeling/state-diagrams/) filled in a table
+with one row per state and one column per event, so that every
+combination gets a decision. Here it is for the connection. "Same"
+means the state does not change.
+
+| State ↓ / Event →    | connect requested | dial succeeded               | dial failed                                   | connection lost          | retry timer fired              | close requested       |
+| -------------------- | ----------------- | ---------------------------- | --------------------------------------------- | ------------------------ | ------------------------------ | --------------------- |
+| **Idle**             | Connecting 1, dial 1 | same, hang up             | same                                          | same                     | same                           | Closed                |
+| **Connecting n**     | same              | if for n: Connected; else same, hang up | if for n: Waiting n, start timer (or Idle after 3); else same | same | same                  | Closed, cancel dial n |
+| **Connected s**      | same              | same, hang up                | same                                          | if for s: Connecting 1, dial 1; else same | same          | Closed, hang up s     |
+| **Waiting n**        | same              | same, hang up                | same                                          | same                     | if for n: Connecting n + 1, dial; else same | Closed |
+| **Closed**           | **rejected**      | same, hang up                | same                                          | same                     | same                           | same                  |
+
+Each cell is a decision, and several were not obvious from the
+requirements:
+
+- **A successful dial in any state except the right `Connecting`**
+  hangs up. The server has opened a session, and nobody else will close
+  it (C6). This is the cell the "closed and connected" bug was in.
+- **Close while waiting to retry** sends no command. Cancelling the
+  timer would be tidy, but it is not needed: when the timer fires,
+  `Closed` ignores it. Fewer commands means fewer things that can go
+  wrong in the code that carries them out. This assumes the timer code
+  delivers into an object that is still alive: if the `Connection` is
+  destroyed after closing, its timers must be cancelled first, or must
+  not hold a reference to it.
+- **Connect while connecting, connected, or waiting** is ignored rather
+  than rejected. A user who presses "connect" twice is not wrong.
+- **Connect after close** is rejected, because C4 says the caller is
+  wrong. **Close after close** is ignored: closing twice is harmless.
+
+## Writing the table as code
+
+One function, `on`, has an overload for each cell that does something.
+`transition` visits the state and the event together and calls the
+right one:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.cpp" region="handlers" />
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.cpp" region="transition" />
+
+<Walkthrough title="transition and the on overloads">
+
+What happens when `transition(state, event, policy)` is called:
+
+1. **`std::visit` looks inside both variants.** It finds which
+   alternative `state` holds (say `Connecting`) and which `event` holds
+   (say `DialFailed`).
+2. **It calls the lambda with those two objects**, as a
+   `const Connecting&` and a `const DialFailed&`. Inside the lambda the
+   types are now known, so `on(now, happened, policy)` is an ordinary
+   function call.
+3. **The compiler has already chosen which `on` that call means**, once
+   for each of the 30 pairs, while compiling. The rules: a plain
+   function that matches the exact types wins over any template; among
+   templates, the one that names more exact types wins; the last
+   template, which accepts anything, is used only when nothing else
+   fits.
+4. **The chosen `on` returns a `Step`**, and the lambda and `std::visit`
+   pass it straight back. Nothing has been changed anywhere: the caller
+   decides what to do with the `Step`.
+
+Some pairs, with the overload that runs and the `Step` it returns
+(using the default policy):
+
+| State                      | Event                           | `on` that runs                         | Next state                   | Command                   | Verdict   |
+| -------------------------- | ------------------------------- | -------------------------------------- | ---------------------------- | ------------------------- | --------- |
+| `Idle{}`                   | `ConnectRequested{}`            | `(const Idle&, const ConnectRequested&)` | `Connecting{1}`              | `Dial{1}`                 | changed   |
+| `Connecting{2}`            | `DialFailed{2, "refused"}`      | `(const Connecting&, const DialFailed&)` | `WaitingToRetry{2, 200ms}`   | `StartRetryTimer{2, 200ms}` | changed |
+| `Connecting{2}`            | `DialFailed{1, "timeout"}`      | the same; the attempts differ          | `Connecting{2}`              | none                      | unchanged |
+| `Idle{}`                   | `CloseRequested{}`              | template `(const S&, const CloseRequested&)` | `Closed{}`             | none                      | changed   |
+| `Closed{}`                 | `DialSucceeded{1, SessionId{18}}` | template `(const S&, const DialSucceeded&)` | `Closed{}`            | `HangUp{SessionId{18}}`   | unchanged |
+| `Closed{}`                 | `CloseRequested{}`              | `(const Closed&, const CloseRequested&)`, which beats both templates | `Closed{}` | none   | unchanged |
+| `Connected{SessionId{5}}`  | `RetryTimerFired{2}`            | the catch-all `(const S&, const E&)`   | `Connected{SessionId{5}}`    | none                      | unchanged |
+
+In the second row, attempt 2 is below `max_attempts` (3), so the
+machine retries, and `delay_after(2)` doubles the first delay of
+100 ms once, to 200 ms. Had the state been `Connecting{3}`, the same
+handler would have returned `Idle{"refused"}` with no command.
+
+</Walkthrough>
+
+How the right `on` is chosen:
+
+- **`std::visit` with two variants** calls the lambda with the
+  alternative each one holds: a `const Connecting&` and a
+  `const DialFailed&`, say. The compiler makes one version of the
+  lambda for each of the 5 × 6 = 30 pairs of types, and in each one
+  `on(now, happened, policy)` is an ordinary overloaded call with known
+  types.
+- **A non-template function that matches exactly is preferred** over
+  a template, so `on(const Connecting&, const DialFailed&, ...)` wins
+  for that pair.
+- **Between two templates, the more specialized one is preferred.**
+  For `Idle` and `CloseRequested`, both `on(const S&, const
+  CloseRequested&, ...)` and `on(const S&, const E&, ...)` match, and
+  the first is more specific. That is how "close from any other state"
+  and "a late success from any other state" are written once.
+- **The last template catches everything else** and returns the state
+  unchanged. Those are the "same" cells of the table.
+
+Each handler for a reply or a timer checks the attempt or session first. A reply for
+an attempt that is no longer in progress is late, and is ignored, or
+hung up if it opened a session. That is C5 and C6 in one line each.
+
+<Callout kind="trade-off" title="A catch-all is short, and it hides new events">
+
+The generic `on(const S&, const E&, ...)` saves writing 15 functions
+that return "same". It also means that adding a new event type
+compiles without a word, and the new event is silently ignored in
+every state.
+
+We tried it, by adding an empty `Ping` event to the `Event` variant.
+`describe(const Event&)`, which has a lambda for each event and no
+catch-all, stopped compiling, as it should. `transition` compiled
+without complaint. The table test then failed, because the table had
+30 rows and there were now 35 pairs. The compiler found one of the two
+places to change; the test found the other.
+
+The alternative is no catch-all at all: write every one of the 30
+cells, and the compiler refuses any pair that is missing. That is the
+right choice when most cells do something different. When most cells
+are "ignore", the catch-all plus a table test that counts the pairs is
+shorter, and still cannot be forgotten.
+
+</Callout>
+
+The `describe` functions use the other common form of `std::visit`: a
+set of lambdas, one per alternative, combined into one callable:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.cpp" region="overloaded" />
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.cpp" region="describe" />
+
+`Overloaded` inherits the call operator of every lambda it is built
+from, so overload resolution picks the lambda for the alternative the
+variant holds. C++20 lets the compiler deduce the template
+arguments of an aggregate like this one from its initializers. When we
+compiled it without the deduction guide, GCC 11.4 accepted it and
+Clang 14 did not, because Clang 14 does not implement that rule yet,
+so the guide stays. For
+`describe`, where every state needs its own text, no catch-all is the
+right choice.
+
+## Applying a step
+
+`Connection` holds the current state and applies one event at a time:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.hpp" region="connection" />
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="connection.cpp" region="handle" />
+
+- **Everything that can throw comes first.** `transition` builds a
+  complete new `State`, which can throw while copying a string, before
+  `state_` is touched.
+- **The assignment cannot throw.** Every alternative moves without
+  throwing, so moving a `State` into `state_` cannot throw either; a
+  test checks that with `static_assert(std::is_nothrow_move_assignable_v<State>)`.
+  Together, these give `handle` the strong guarantee: if it throws, the
+  state is what it was.
+- **This also keeps the variant from becoming empty.** When a
+  `std::variant` is move-assigned from a variant that holds a
+  different alternative, it destroys its old alternative and
+  move-constructs the new one in its place. If
+  building throws, the variant holds nothing, and
+  `valueless_by_exception()` is true. A nothrow move cannot leave it
+  there.
+- **The caller carries out the command.** `handle` returns it rather
+  than doing it, so the class still has no network or clock in it.
+  It is `[[nodiscard]]`, because a dropped `HangUp` is a leaked
+  session (C6).
+
+<Callout kind="advanced" title="What attempt numbers can and cannot tell apart">
+
+Attempt numbers start again at 1 after a lost connection (C3), so
+`DialFailed{1}` from an hour ago looks the same as one for the attempt
+just started. The machine relies on assumptions about the code around
+it: each dial gets **exactly one** reply, each timer fires **at most
+once**, session ids are never reused, and each session reports its loss
+at most once.
+
+Then the number checks rarely have anything to catch. Leaving
+`Connecting` needs its own dial's reply, or a close; leaving
+`WaitingToRetry` needs its own timer, or a close; and nothing leaves
+`Closed`. So at most one dial and one timer are outstanding at a time,
+and every reply or timer the machine meets before a close is the
+current one. After a close, `Closed` ignores everything except a
+success, which it hangs up. The checks are a cheap defence that starts
+to matter as soon as a change leaves an old dial or timer behind: see
+"retry now" in the requirement changes below.
+
+If replies could be duplicated or delayed for a long time, attempt
+numbers are not enough. Give each dial an id that never repeats, such
+as a counter held by `Connection`, and match on that. [Idempotency,
+retries, and duplicate handling](/advanced/idempotency-and-retries/) covers duplicate messages in
+general.
+
+</Callout>
+
+## Running it
+
+The example drives one connection through a script of events, as a
+network and a timer would deliver them, including three that are
+repeated, late, or wrong:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/state/connection-lifecycle" />
+
+Reading the output:
+
+- The first dial fails, so the machine waits 100 ms and dials attempt
+  2, which succeeds with session 17.
+- "Connect requested" while connected changes nothing and asks for
+  nothing.
+- When session 17 is lost, the machine dials again from attempt 1
+  (C3).
+- Closing during the dial cancels it. The cancel crossed with the
+  dial's success, which still arrives late (C5), and the machine asks for the new session 18 to be hung up
+  (C6) instead of becoming connected.
+- Connecting after the close is rejected, and the state stays closed
+  (C4).
+
+## Testing every state against every event
+
+The table above is the specification. The tests write it down again as
+data, from the diagram and the requirements, not by reading the code,
+and check the code against it. First, names for each alternative's
+index, checked against the variants, and one sample of each state and
+event:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="tests/test_transitions.cpp" region="names" />
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="tests/test_transitions.cpp" region="samples" />
+
+Then the table, one row per cell:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="tests/test_transitions.cpp" region="table" />
+
+And two tests, one that the table is complete and one that the code
+agrees with it:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="tests/test_transitions.cpp" region="exhaustive-tests" />
+
+- **The completeness test** checks that there are exactly
+  `states.size() * events.size()` rows and no pair twice, so none is
+  missing. Both sizes come from `std::variant_size_v`, so adding a
+  state or an event makes the test fail until its rows are written.
+  That is the failure the `Ping` experiment above produced.
+- **The agreement test** runs every cell and reports the first one
+  that disagrees. To check that it can fail, we deleted the handler for
+  close-after-close; the test failed and named "state 4, event 5", the
+  `Closed` row and `CloseRequested` column.
+- **The table checks the kind of result** (which state, which verdict,
+  which command), not the data inside. The data has its own tests:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="tests/test_transitions.cpp" region="detail-tests" />
+
+The samples' events all match the samples' attempt and session, so
+the table covers each cell's main behavior; the late-event test covers
+the other branch of every cell that checks.
+
+### Properties over random sequences
+
+A table checks one step at a time. Some rules are about **sequences**,
+such as "nothing ever leaves `Closed`" or "no session is ever leaked".
+A test can check those after every step of many random sequences:
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="tests/test_properties.cpp" region="random-walk" />
+
+- **The seed is fixed**, so the test makes the same sequences every
+  time it runs with the same standard library, and a failure can be
+  repeated. (`std::mt19937` gives the same numbers everywhere, but
+  `std::uniform_int_distribution` may turn them into different values
+  on another library.)
+- **Each property is checked after every step**: 10,000 steps here.
+- **Random events are not a proof.** They only reach the states the
+  generator happens to reach, and a rule that needs a long, exact
+  sequence may never be tested. The table is what guarantees every
+  cell is checked once; the random test adds sequences nobody wrote
+  by hand. [Property-based and table-driven
+  tests](/testing/property-and-table-tests/) goes further.
+
+<CodeFromExample example="advanced/state/connection-lifecycle" file="tests/test_transitions.cpp" region="connection-tests" />
+
+## When the table can be the code
+
+When the states carry **no data** and the transitions have **no
+guards**, the table itself can be the implementation: an array indexed
+by state and event.
+
+```cpp
+// Three states and two events, with no data and no conditions.
+enum class Light { red, green, yellow };
+enum class Signal { timer, emergency };
+
+// The whole table as a 3 x 2 array: row = current light, column = signal.
+// Each entry is the light that comes next.
+constexpr Light next[3][2] = {
+    // timer          emergency
+    {Light::green,  Light::red},  // red
+    {Light::yellow, Light::red},  // green
+    {Light::red,    Light::red},  // yellow
+};
+
+// static_cast<int> turns each enumerator into its position (red is 0,
+// green 1, yellow 2; timer 0, emergency 1), which is used as the index.
+// So step(Light::green, Signal::timer) reads next[1][0], Light::yellow.
+Light step(Light now, Signal signal) {
+    return next[static_cast<int>(now)][static_cast<int>(signal)];
+}
+```
+
+This code is illustrative and was not compiled.
+
+That is compact, and every cell is visible on one screen. It is not
+checked, though: a row with a missing initializer still compiles, and
+the missing cell silently becomes `Light::red`, the first enumerator.
+A test that checks every cell is still needed.
+It fits lexers, protocol parsers, and simple device modes. It stops
+fitting as soon as a state carries data (the attempt number), a
+transition has a guard ("if below 3"), or a transition does something
+(dial). Each cell then needs a function, and the table becomes an
+array of function pointers that is harder to read than the overloads
+above. The connection is on the far side of that line.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-connection-outline"
+  caption="The connection state machine; the states, events, and commands are summarized"
+  code={`class conn::Connection // holds the state; one thread at a time
++ explicit Connection(RetryPolicy policy);
++ [[nodiscard]] std::optional<Command> handle(const Event& event); // strong; throws std::logic_error if rejected
++ const State& state() const noexcept;
+- RetryPolicy policy_;
+- State state_; // starts as Idle
+class conn::Step // what one event does
++ State next;
++ std::optional<Command> command;
++ Verdict verdict; // changed, unchanged, or rejected
+class conn::RetryPolicy // 3 attempts, 100 ms doubling to 2 s
++ int max_attempts;
++ std::chrono::milliseconds delay_after(int failed_attempt) const;
+class conn::State // a std::variant; each state holds only its own data
++ Idle{optional last_error} or Connecting{attempt} or Connected{session}
++ or WaitingToRetry{failed_attempt, delay} or Closed{}
+class conn::Event // a std::variant; replies say which attempt or session
++ ConnectRequested or DialSucceeded{attempt, session} or DialFailed{attempt, reason}
++ or ConnectionLost{session} or RetryTimerFired{attempt} or CloseRequested
+class conn::Command // a std::variant; carried out by the caller
++ Dial{attempt} or StartRetryTimer{attempt, delay} or CancelDial{attempt} or HangUp{session}`}
+/>
+
+The free function `Step transition(const State&, const Event&, const
+RetryPolicy&)` is the whole machine; `Connection` only stores its
+result.
+
+## When this design fits, and when it does not
+
+It fits when:
+
+- **States carry different data.** That is where a struct of members
+  allows shapes that mean nothing, and a variant does not.
+- **Events come from outside**, at times the code does not control:
+  networks, timers, users, hardware. Late and repeated events are
+  normal there, and each one needs a decision.
+- **The rules matter enough to test exhaustively**: payments,
+  connections, devices, workflows with money or safety attached.
+
+It is more than you need when:
+
+- **There are two states and no data.** A `bool`, or a
+  `std::optional`, is a state machine already.
+- **The "states" are really independent facts.** A connection that is
+  connected or not, and separately compressed or not, has four valid
+  combinations, all meaningful. A product of members is right for
+  independent facts; a variant is for facts that exclude each other.
+- **Each state's rules are long.** When a state needs many lines for
+  each event, the state classes of [State](/patterns/state/) keep a
+  state's rules together and may read better than one overload per
+  cell.
+
+## Common mistakes
+
+- **A flag next to the variant.** Adding `bool is_connected_` "for
+  speed" brings back a second copy of the truth that can disagree.
+  Ask the variant: `std::holds_alternative<Connected>(state_)`.
+- **`std::get` without checking.** `std::get<Connected>(state_)` throws
+  `std::bad_variant_access` if the state is anything else. Use
+  `std::get_if`, or `std::visit`, which cannot pick the wrong one.
+- **Events with no identity.** A `DialFailed` that does not say which
+  attempt failed cannot be told apart from a late one (C5).
+- **Doing the work inside the transition.** A transition that dials
+  the network cannot be tested without one, and a dial that throws
+  half way leaves the state and the world disagreeing. Return a
+  command.
+- **Keeping a reference into the variant across an assignment.** A
+  `Connecting*` from `std::get_if` points into `state_`; after
+  `state_ = ...` it dangles if the alternative changed, and sees a
+  different value if it did not. Either way, look it up again. [State](/patterns/state/) showed the same
+  trap.
+- **Putting shared data in every state.** If each alternative carries
+  the server address, every transition has to copy it across, and one
+  will forget. Data that is the same in every state belongs to the
+  holder.
+- **A catch-all with no table test**, which makes every new event
+  silently ignored.
+
+## When the requirements change
+
+- **"Retry now" while waiting.** `WaitingToRetry` with
+  `ConnectRequested` becomes `Connecting n + 1` and a dial. The old
+  timer for `n` is still pending. Usually it will not match when it
+  fires, but after a lost connection the numbers start again, and it
+  can match a new `WaitingToRetry` for the same `n` and skip that wait.
+  So this change must also cancel the timer, with a new
+  `CancelRetryTimer` command, or give each timer an id that never
+  repeats. Add the handler and the command, and change one row of the
+  table.
+- **A heartbeat.** `Connected` gains a `last_heard` time, and a
+  `HeartbeatMissed` event joins `Event`. The compiler stops at
+  `describe(const Event&)`, and the table test fails until five new
+  rows are written, one for each state.
+- **A TLS handshake** between connecting and connected. That is a new
+  state, `Handshaking`, with its own data (the session and the
+  attempt). `describe(const State&)` stops compiling until it has a case,
+  and the table test fails until six new rows are written, one for
+  each event.
+- **Duplicate replies from a new network layer.** The attempt number is
+  no longer enough to recognise a late reply (see the advanced callout
+  above). Give each dial an id that never repeats.
+- **Several threads deliver events.** `Connection` is not thread safe,
+  and the order of events matters. Deliver them through one queue that
+  one thread drains, as [Asynchronous work, cancellation, and
+  shutdown](/advanced/async-cancellation-shutdown/) describes.
+
+## Exercise
+
+<Exercise title="Remove an impossible state" level={2}>
+
+A file upload is tracked by this class:
+
+```cpp
+struct Upload {
+    bool started = false;
+    bool finished = false;
+    bool failed = false;
+    int percent = 0;                   // 0 to 100 while uploading
+    std::optional<std::string> url;    // set when finished
+    std::optional<std::string> error;  // set when failed
+    int retries_left = 3;              // goes down on each failure
+};
+```
+
+This code is illustrative and was not compiled.
+
+1. How many shapes do the three `bool`s and two `std::optional`s
+   allow? List three combinations that mean nothing.
+2. Rewrite the state as a `std::variant` in which none of them can be
+   written.
+3. Where does `retries_left` go, and why?
+
+<Fragment slot="answer">
+
+**1.** 2 × 2 × 2 × 2 × 2 = 32 shapes, before counting `percent` and
+`retries_left`. Three that mean nothing:
+
+- `finished` and `failed` both true.
+- `finished` true but `url` empty, or `url` set while not finished.
+- `url` and `error` both set.
+
+Others: `failed` with no `error`; `finished` without `started`; and,
+counting `percent`, `started` false but `percent` at 40.
+
+**2.** Four states, each with only its own data:
+
+```cpp
+struct Pending {};
+struct Uploading {
+    int percent;  // 0 to 100
+};
+struct Done {
+    std::string url;
+};
+struct Failed {
+    std::string error;
+};
+using UploadState = std::variant<Pending, Uploading, Done, Failed>;
+```
+
+These types, with a small class that uses them, were compiled as a
+separate file with GCC 11.4 and Clang 14. Now the URL exists only when
+the upload is done, the error only when it failed, and the percentage
+only while uploading. Nothing can be both done and failed. `percent`
+still has a rule, 0 to 100, which a type could check once, as in
+[Strong types and API contracts](/advanced/strong-types/).
+
+**3.** `retries_left` is not part of any one state: it counts failures
+across the whole upload, and it has to survive moving from `Failed`
+back to `Uploading`. If it lived in `Failed`, every retry would have
+to copy it into `Uploading` and back. It belongs to the class that
+holds the state, next to it:
+
+```cpp
+class Upload {
+    UploadState state_ = Pending{};
+    int retries_left_ = 3;  // counts across attempts, in every state
+};
+```
+
+That class was part of the compiled file. A fact that is the same kind
+of fact in every state is ordinary data, not state.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- **Count the shapes** a class's members allow and compare them with
+  the states the requirements mean. The difference is the impossible
+  states, and every function has to avoid them by hand.
+- A struct of members allows every **combination**; a `std::variant`
+  allows **one of** its alternatives. Give each state a struct with
+  only its own data, and the impossible states cannot be written.
+- Make **events and commands values** too. Then the whole machine is
+  one **pure function** from a state and an event to the next state
+  and a command, and it can be tested without a network or a clock.
+- Events from outside can be **late**. Make them say which attempt or
+  session they belong to, decide what each late event does, and clean
+  up anything a late success opened.
+- Apply a step with the **strong guarantee**: build the new state
+  first, then move it in with an assignment that cannot throw.
+- Write the **table** of every state against every event, and test
+  the code against it, with a check that the table has a row for every
+  pair. Add **properties** over random sequences for the rules that
+  span many steps.
+
+## Related pages
+
+<RelatedPages />

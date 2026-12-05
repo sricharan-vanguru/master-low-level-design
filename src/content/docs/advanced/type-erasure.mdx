@@ -1,0 +1,879 @@
+---
+title: Type erasure
+description: How to hold and use objects of unrelated types through one value type, without a common base class. Builds an owning, copyable Drawable from a private interface and a model template, compares it with std::function and std::any, then adds small-buffer storage with a hand-written table of functions and a non-owning view, and counts what each costs.
+pageId: ADV-13
+section: advanced
+difficulty: advanced
+prerequisites: [ADV-12, CPP-10]
+concepts:
+  [
+    type erasure,
+    value semantics,
+    concept and model,
+    small-buffer optimization,
+    function pointer table,
+    non-owning view,
+    std::function,
+    std::any,
+    strong exception guarantee,
+  ]
+related: [PAT-29, PAT-31, ADV-12, CPP-10, PAT-04, PAT-06, ADV-11, PAT-21]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules and common C++ practice in our own words. Type erasure, concept and model, and small-buffer optimization are common terms; no text is reproduced. The drawing program, the requirements, and the exercise are invented for teaching. The example (examples/advanced/type-erasure/drawable) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer; the main tests also run under ThreadSanitizer, and the demo and allocation tests, which replace operator new, do not. The output shown is the example's recorded expected output, which the build compares with the program's real output. The object sizes were printed by a scratch program built with both compilers. The mutation results were observed by compiling changed copies of the example's tests with GCC 11.4 and AddressSanitizer. The dangling-view result was observed by compiling a scratch program with both compilers, at -O0 and -O2, with and without AddressSanitizer. The exercise answer was compiled with GCC 11.4 and Clang 14 and run, including under AddressSanitizer and UndefinedBehaviorSanitizer, and the counts quoted are what it printed. An independent review led to corrections, which were checked the same way. A scratch copy of Drawable whose constructor had only the StorableShape constraint failed to compile a copy with both compilers; one with only ShapeLike compiled, and a copy of a non-const Drawable made two allocations instead of one with both compilers. A copy of the example with every std::launder removed passed all its tests with both compilers at -O0 and -O2 and under AddressSanitizer and UndefinedBehaviorSanitizer. A scratch program confirmed that a moved-from std::function is empty with this library and that calling it throws std::bad_function_call.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What <GlossaryTerm id="type-erasure">type erasure</GlossaryTerm> is: one value type that can hold and use
+  objects of many unrelated types, chosen at run time, with no base
+  class in the stored types.
+- How to build one from a private interface and a **model** template,
+  and why its copy, move, and assignment are written the way they are.
+- What `std::function` and `std::any` erase, and what they keep.
+- How a **small buffer** avoids the heap for small objects, and what it
+  takes to get right, using a hand-written table of functions.
+- How a **non-owning view** erases the type without owning anything,
+  and the lifetime rule it brings.
+- What each form costs, counted, and when inheritance, `std::variant`,
+  or a template is the better choice.
+
+<Callout kind="prerequisite">
+  [Inheritance, virtual functions, and
+  interfaces](/cpp/inheritance-and-interfaces/) covers virtual
+  functions, which the first version uses inside. [Generic programming:
+  templates, concepts, and policies](/advanced/generic-programming/)
+  covers concepts and compile-time choices, the other half of the
+  technique. [C++ idioms alongside patterns](/patterns/cpp-idioms/)
+  builds a small type-erased `Cell`; this page goes further.
+</Callout>
+
+## The problem: a scene of shapes from different places
+
+A drawing program shows a scene: a list of shapes, drawn in order, with
+a total area for the status bar. The shapes come from different places:
+
+- **`Circle` and `Rectangle`** are small structs the team wrote, plain
+  values.
+- **`Path`** is a larger class that owns a list of points.
+- **More shapes are coming**, some from other teams, who do not want to
+  derive from a base class of ours, and from libraries whose types we
+  cannot change at all.
+
+The program also needs to **copy the scene**, to keep an undo snapshot,
+and the copy must not change when the scene does. Most shapes are tiny,
+and the scene is rebuilt often, so an allocation per tiny shape is a
+cost worth avoiding. And helper functions, such as one that draws a
+frame around a shape, should accept any shape without copying it.
+
+## Requirements
+
+| #   | Requirement                                                              | Design consequence                                                |
+| --- | ------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| R1  | One list holds shapes of different types, and new types can be added      | One type that can hold any shape, chosen at run time              |
+| R2  | Shape types need no common base class                                    | The wrapper adapts each type; the types only need the operations  |
+| R3  | Copying the scene copies the shapes; the copy is independent             | The wrapper has value semantics: copying it copies its shape      |
+| R4  | A failed copy of a shape, for example out of memory, changes nothing     | The wrappers' copy assignment gives the strong guarantee          |
+| R5  | Small shapes need no heap allocation                                     | A second wrapper stores small shapes inside itself                |
+| R6  | Helpers take any shape without copying or allocating                     | A non-owning view type for parameters                             |
+
+## Step 1: what inheritance would need
+
+The familiar design is an interface: an abstract `Shape` with virtual
+`draw` and `area`, every shape derived from it, and a
+`std::vector<std::unique_ptr<Shape>>` for the scene. That meets R1, and
+it is the right design in many programs. Measured against the rest:
+
+- **R2 fails.** Every shape must derive from `Shape`. A library type
+  cannot, so it needs a wrapper class that does.
+- **R3 needs work.** A vector of `unique_ptr` cannot be copied. Copying
+  needs a virtual `clone` in `Shape`, an override in every shape, and a
+  copy loop.
+- **R5 fails.** Every shape is a separate heap object, as the
+  [performance page](/advanced/performance/) counted for particles.
+- **The scene holds pointers, not values.** Code that uses it says
+  `shape->draw()`, and must think about who owns what.
+
+Type erasure keeps the run-time choice of inheritance, and hides the
+inheritance inside one class, so that the rest of the program deals in
+values.
+
+## Step 2: what every shape provides
+
+Type erasure needs a fixed list of operations, as an interface does.
+Here it is written as a concept, which states what the wrappers need
+without asking for a base class:
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="shape_concept.hpp" region="concept" />
+
+The shapes only have to provide those members:
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="shapes.hpp" region="shapes" />
+
+`Circle` and `Rectangle` are structs, because they are plain values with
+no rule tying their fields together. `Path` is a class with private
+members, because its name and points are set once and read through its
+operations. None of them knows that a drawing program will hold it in
+a list of different types.
+
+<Callout kind="trade-off" title="Members or free functions">
+  Some type erasure designs call free functions, `draw(shape, canvas)`,
+  instead of members, so that a type can be made drawable without
+  touching it at all, by writing the function next to it. That is more
+  flexible, but which function a template call finds then depends on
+  argument-dependent lookup and on what was declared before the
+  template, which is a subtle part of C++. This page uses members: a
+  type that has other names, such as a library's `render`, gets a small
+  adapter struct with the right members.
+</Callout>
+
+## Step 3: an owning, copyable Drawable
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="drawable.hpp" region="drawable" />
+
+<Walkthrough title="Drawable: what is made, copied, and moved">
+
+Follow three lines of code and watch the heap:
+
+```cpp
+Drawable d = Circle{2};
+Drawable e = d;
+Drawable f = std::move(d);
+```
+
+1. **`Drawable d = Circle{2};`** The template constructor runs with
+   `T = Circle`, because the argument is a temporary. `std::make_unique`
+   allocates one `Model<Circle>` on the heap, and `std::forward` moves the
+   circle into its `shape` member. `d.self_` owns that model. From now
+   on, `d` knows only that it has "some `Concept`"; the word `Circle`
+   appears nowhere in `d`'s type.
+2. **`d.draw(canvas)`**, if it were called now, would follow `self_` to
+   the model and make a virtual call. The model is a `Model<Circle>`, so
+   its `draw` runs, and that calls `Circle::draw` on the stored circle.
+3. **`Drawable e = d;`** The copy constructor asks `d`'s model to
+   `clone` itself. `Model<Circle>::clone` knows the real type, so it
+   allocates a second `Model<Circle>` with a copy of the circle. `e` owns
+   the second model. There are now two circles, and changing one cannot
+   affect the other.
+4. **`Drawable f = std::move(d);`** The move constructor is the
+   `unique_ptr`'s: `f.self_` takes the pointer and `d.self_` becomes
+   null. No allocation, nothing copied, and the first model has not
+   moved in memory. `d` is now empty: it may be assigned, copied (the
+   copy is empty too), or destroyed, but not drawn.
+5. **At the end of the scope** `f`, `e`, and `d` are destroyed. `f` and
+   `e` each delete their model, which destroys its circle; `d` holds
+   nothing and deletes nothing.
+
+| After line                  | `d`               | `e`                | `f`               | Models on the heap |
+| --------------------------- | ----------------- | ------------------ | ----------------- | ------------------ |
+| `Drawable d = Circle{2};`   | model 1           | (not yet made)     | (not yet made)    | 1                  |
+| `Drawable e = d;`           | model 1           | model 2, a copy    | (not yet made)    | 2                  |
+| `Drawable f = std::move(d);` | empty            | model 2            | model 1           | 2                  |
+
+The allocation test below checks exactly this count: two allocations,
+for the first `Drawable` and the copy, and none for the move.
+
+</Walkthrough>
+
+<Diagram
+  id="adv-type-erasure-concept-model"
+  kind="uml-class"
+  caption="Drawable owns one object of a private interface, Concept. The compiler writes a Model for each stored type from a template, and each Model holds the shape by value."
+  code={`classDiagram
+  class Drawable {
+    -self_ unique_ptr to Concept
+    +Drawable(shape)
+    +draw(canvas)
+    +area() double
+  }
+  class Concept {
+    <<interface>>
+    +draw(canvas)*
+    +area() double*
+    +clone() unique_ptr to Concept*
+  }
+  class Model~T~ {
+    +shape T
+    +draw(canvas)
+    +area() double
+    +clone() unique_ptr to Concept
+  }
+  class Circle
+  class Path
+  Drawable "1" *-- "0..1" Concept : self_
+  Concept <|.. Model~T~
+  Model~T~ *-- Circle : shape, when T is Circle
+  Model~T~ *-- Path : shape, when T is Path`}
+>
+  Five boxes: `Drawable`, `Concept`, `Model<T>`, and two shapes, `Circle` and `Path`. `Drawable` has a private member `self_`, a unique
+  pointer to `Concept`, and public operations: a constructor from any
+  shape, `draw`, and `area`. `Concept` is an interface with three
+  abstract operations: `draw`, `area`, and `clone`. `Model<T>` is a
+  class template that implements `Concept` and holds a public member
+  `shape` of type `T`. `Drawable` owns zero or one `Concept` (zero
+  after being moved from). `Model<T>` implements `Concept`, and owns a
+  `Circle` when `T` is `Circle`, or a `Path` when `T` is `Path`;
+  `Circle` and `Path` know nothing about `Drawable`.
+</Diagram>
+
+Each part, and why it is there:
+
+- **`Concept` is an interface, and it is private.** The name is
+  traditional for this technique and has nothing to do with the C++20
+  `concept` keyword used for `ShapeLike`. It lists the operations, plus
+  `clone` for copying. Nothing outside `Drawable` can
+  name it, so no one can derive from it or hold a `Concept*`: the
+  inheritance is an implementation detail.
+- **`Model<T>` is an [Adapter](/patterns/adapter/) written by the
+  compiler.** For each type a `Drawable` is constructed from, the
+  compiler instantiates `Model<T>`, which holds the shape by value and
+  forwards each virtual call to the shape's own member. The shape is
+  not changed and does not know.
+- **`clone` is [Prototype](/patterns/prototype/)'s copy.** A
+  `Drawable` does not know its shape's type, so it asks the model to
+  copy itself. `Model<T>::clone` does know `T`, and copies `shape`.
+- **The constructor is a template, and implicit on purpose.** A
+  `Circle` can be passed wherever a `Drawable` is expected, as a lambda
+  can be passed as a `std::function`. That is the value-semantic
+  feel: `scene.emplace_back(Circle{2})`, no `make_unique`, no
+  `->`. It is constrained by `StorableShape`, so `Drawable d = 42;` does
+  not compile.
+- **The `same_as` test comes first.** Copying a non-`const` `Drawable`
+  passes a `Drawable&`. For that argument the template constructor,
+  with `T = Drawable&`, is a better match than the copy constructor,
+  which takes `const Drawable&`, and a `Drawable` has `draw` and `area`
+  too. The `same_as` test takes the template out of the choice. It must
+  come first, because `&&` stops at the first false part: the compiler
+  then never asks whether `Drawable` is a `StorableShape`. Asking would
+  mean checking whether `Drawable` can be copied, which means looking at
+  this same constructor again. With the `StorableShape` part alone,
+  GCC 11.4 and Clang 14 both rejected `Drawable b = a;` with an error
+  about a constraint that depends on itself: the recursive constraint
+  that [C++ idioms alongside patterns](/patterns/cpp-idioms/) warns
+  about.
+- **Copy assignment builds the copy first.** `Drawable copy(other)` may
+  throw, while `*this` is untouched; only then does `*this` take the
+  copy's model, which cannot throw. That is the
+  strong guarantee (R4), by the copy-and-swap reasoning of [Exception
+  safety](/advanced/exception-safety/). This holds for one `Drawable`.
+  Assigning a whole vector, `scene = saved`, gives only the basic
+  guarantee: if a shape's copy throws partway, `scene` is valid but
+  partly changed. To restore a scene with the strong guarantee, build
+  the copy first and then move it in: `scene =
+  std::vector<Drawable>(saved);`.
+- **Move is the `unique_ptr`'s move**: no allocation, no throw. A
+  moved-from `Drawable` holds nothing. It can be assigned, copied, and
+  destroyed, but calling `draw` or `area` on it is undefined behaviour:
+  it dereferences a null pointer. Callers cannot ask whether a
+  `Drawable` is empty; a design that needs to would add an `explicit
+  operator bool`, as `std::function` has. `std::function` is safer
+  here: calling an empty one throws `std::bad_function_call`. A
+  moved-from `std::function` is valid but unspecified by the standard;
+  this site's standard libraries leave it empty.
+
+<Callout kind="warning" title="The type is erased, not forgotten">
+  Each `Model<T>` keeps the full type `T`; it is the code that **uses**
+  a `Drawable` that cannot see it. So the set of operations is fixed
+  when `Concept` is written. A new operation, such as `bounds`, must be
+  added to `ShapeLike`, `Concept`, `Model`, `Drawable`, `SmallDrawable`
+  and its table, the view, and every shape.
+  That is the same cost as adding a function to an interface, and the
+  opposite of [Visitor](/patterns/visitor/)'s trade.
+</Callout>
+
+## Using it
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="main.cpp" region="main" />
+
+The helper functions it calls, one taking a view and one a list of
+owned shapes:
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="scene.hpp" region="scene" />
+
+<ExampleOutput example="advanced/type-erasure/drawable" />
+
+- **The scene** holds a `Circle`, a `Rectangle`, and a `Path` in one
+  `std::vector<Drawable>`, and draws each. Their areas, 4π, 12, and 6,
+  total 30.57.
+- **`draw_framed`** was given a `Drawable` and then a temporary
+  `Circle`. It takes a `DrawableRef`, a view, described in Step 6.
+- **The saved copy** still has the circle's area, 12.57, after
+  `scene[0]` was replaced by a unit square: copying the vector copied
+  the shapes (R3).
+- **The allocation table** is explained in Steps 5 and 6.
+
+## Step 4: type erasure in the standard library
+
+The standard library has two type-erased types that every C++ program
+can use, and they show the range of the idea.
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="tests/test_drawable.cpp" region="standard-tests" />
+
+- **`std::function<R(Args...)>`** keeps **one** operation: calling with
+  `Args...`. It holds any copyable callable: a lambda, a function
+  pointer, an object with `operator()`. If a design needs one
+  operation, it is the answer, and this page's `Drawable` would be
+  overkill. Here it cannot answer `area`: only the call survived.
+- **`std::any`** keeps the value's type and what it needs to copy,
+  move, and destroy the value, and **no operation on the value**
+  itself. It can hold any copyable value: to use it,
+  the code must name the exact type again with `std::any_cast`, which
+  fails for any other type. It suits passing a value through code that
+  does not care what it is, and suits little else.
+- **Allocation.** Both may allocate. Implementations commonly store
+  small objects inside: on this site's build machine `sizeof` printed
+  32 bytes for a `std::function<void()>` and 16 for a `std::any` with
+  both compilers. The standard does not say which objects are small
+  enough.
+
+<Callout kind="later-standard" title="C++23 and C++26">
+  C++23 adds `std::move_only_function`, for callables that cannot be
+  copied, such as a lambda that owns a `std::unique_ptr`. C++26 adds
+  `std::function_ref`, a non-owning view of a callable, the same idea
+  as Step 6's `DrawableRef`, and `std::copyable_function`. This site's
+  compilers do not provide them, so the examples do not use them.
+</Callout>
+
+`Drawable` sits between the two: it keeps exactly the operations a
+shape needs, no more, as an interface would.
+
+## Step 5: a small buffer, for shapes that fit
+
+`Drawable` allocates for every shape, even an eight-byte `Circle` (R5
+fails). `std::function` avoids that for small callables by storing them
+inside itself; `SmallDrawable` does the same for shapes. The idea is
+called **small-buffer optimization**.
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="small_drawable.hpp" region="small-drawable" />
+
+<Walkthrough title="SmallDrawable, in place and on the heap">
+
+A `SmallDrawable` is two things side by side: `ops_`, a pointer to a
+table of functions, and `storage_`, 32 bytes of raw memory. What the
+bytes mean depends on the table.
+
+**Storing a `Circle` (8 bytes, `noexcept` move):**
+
+1. `SmallDrawable a = Circle{1};` runs the template constructor with
+   `T = Circle`. It sets `ops_ = &Handler<Circle>::ops`, the table the
+   compiler built for circles.
+2. `Handler<Circle>::create` checks `stores_in_place<Circle>`, which is
+   true, so it uses placement `new` to build the circle **inside**
+   `storage_`. No heap memory is used.
+3. `a.area()` calls `ops_->area(storage_)`, which is
+   `Handler<Circle>::area`. Its `get` treats the buffer's address as the
+   circle's address, and calls `Circle::area`.
+4. `SmallDrawable b = std::move(a);` first takes `a.ops_` with
+   `std::exchange`, leaving `a.ops_` null, so `a` is now empty. Then
+   `Handler<Circle>::move` builds a new circle in `b.storage_` from the
+   old one and calls the old one's destructor by hand. Exactly one
+   circle exists afterwards, in `b`.
+
+**Storing a `Path` (56 bytes, too big):**
+
+1. `SmallDrawable p = path;` sets `ops_ = &Handler<Path>::ops`.
+   `stores_in_place<Path>` is false, so `create` does `new Path(...)`,
+   a heap allocation, and stores only the resulting `Path*` in the
+   first bytes of `storage_`.
+2. `p.area()` calls `Handler<Path>::area`, whose `get` reads the
+   pointer out of the buffer and follows it: two `*`s instead of one.
+3. Moving `p` copies just that pointer into the new buffer. The `Path`
+   stays where it is on the heap, which is why the move allocates
+   nothing.
+4. Destroying the `SmallDrawable` calls `Handler<Path>::destroy`, which
+   `delete`s the heap `Path`.
+
+**Empty.** `ops_ == nullptr` is the only sign of "empty". The copy and
+move constructors, move assignment, and `reset` all check it before
+using the table. `draw` and `area` do not, so calling them on a
+moved-from object is undefined behaviour, as with `Drawable`.
+
+**Why the move must clear the source first.** If `b` took the table
+pointer but `a.ops_` kept it, both destructors would call `destroy`.
+For a circle that destroys the same object twice; for a `Path` it
+deletes the same heap object twice. The failure list below includes
+exactly that mistake.
+
+</Walkthrough>
+
+Reading it in order:
+
+- **The storage is a byte buffer**, 32 bytes, aligned for any ordinary
+  type. A shape is stored **in place** if it fits, its alignment is
+  supported, and its move constructor is `noexcept`. Otherwise the
+  shape goes on the heap and the buffer holds a pointer to it.
+  `stores_in_place<T>` is public so that tests can check the choice.
+- **Why the `noexcept` rule.** Moving a `SmallDrawable` moves its
+  in-place shape. Its move constructor is one function for every stored
+  type, so its `noexcept` cannot depend on the shape: the shape's type
+  is erased. It promises never to throw, so only shapes that move
+  without throwing may go in the buffer. The promise matters because a
+  `std::vector<SmallDrawable>` moves its elements when it grows only if
+  their move cannot throw; otherwise it copies them. A shape whose move
+  may throw is stored on the heap, where a move only copies a pointer.
+  `std::any` follows the same rule: the standard lets it store a value
+  inside itself only if the value's move cannot throw.
+- **A table of function pointers replaces the virtual functions.**
+  Each stored type `T` has one constant table, `Handler<T>::ops`, built by the compiler, and the
+  `SmallDrawable` holds a pointer to it. Each function takes the buffer
+  and knows, from `T`, whether the shape is in it or behind a pointer.
+  This is what a compiler's virtual table holds, written out. It is
+  one choice, not the only one: the buffer could instead hold a
+  `Model<T>`, built there with placement `new`, and be used through a
+  `Concept*` to it. The table was chosen here because it shows every
+  operation in one place, and the buffer then holds only the shape,
+  without a model's hidden virtual-table pointer.
+- **`std::launder`** turns a pointer to the buffer into a pointer to
+  the shape that placement `new` built there. A cast alone is not
+  enough. The buffer is an array of `std::byte`, which provides storage
+  for the shape, but a byte of it and the shape are not
+  *pointer-interconvertible*, so the cast still points to the byte.
+  `std::launder` returns a pointer to the object that lives at that
+  address. The alternative is to keep the pointer that placement `new`
+  returned, at the cost of storing one more pointer.
+- **The special members are written by hand**, because the buffer holds
+  raw bytes that the compiler cannot copy correctly. The copy
+  constructor asks the table to copy; the move
+  constructor takes the source's table pointer with `std::exchange`,
+  which marks the source empty, and then asks the table to move the
+  shape; the destructor asks it to destroy.
+  Copy assignment builds a copy first, for the strong guarantee, as in
+  `Drawable`. Move assignment destroys its own shape, then moves.
+
+All of this is a precise use of object lifetime rules, and it is easy
+to get slightly wrong in ways that still pass simple tests. Changed
+copies of the example were tested to see what the tests catch:
+
+- **Forgetting to destroy the source after an in-place move**: two
+  checks of the lifetime test failed, because the count of live small
+  shapes was two too high: each in-place move left one extra shape,
+  once in a move constructor and once inside a copy assignment, which
+  moves its copy in.
+- **Forgetting to `delete` a heap shape in `destroy`**: one check
+  failed, and AddressSanitizer's leak checker reported the leaked
+  shapes.
+- **Copy assignment that destroys its old shape before copying**: the
+  exception test failed, because a failed copy left the target empty.
+- **A move constructor that does not mark the source empty**:
+  AddressSanitizer reported a heap use after free, because both objects
+  then destroyed the same heap shape.
+
+The lifetime test counts live objects of a small and a big shape type
+through moves, copies, and assignments:
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="tests/test_drawable.cpp" region="small-tests" />
+
+<Walkthrough title="Counting the shapes in the lifetime test">
+
+`Small` (8 bytes) is stored in place and `Big` (64 bytes) on the heap.
+The counts after each line of the inner block (written here without
+the `SmallDrawable` in front), which the checks then confirm:
+
+| Line                     | What happens                                                                                       | `Small::alive` | `Big::alive` |
+| ------------------------ | -------------------------------------------------------------------------------------------------- | -------------- | ------------ |
+| `a = Small{}`            | the temporary is moved into `a`'s buffer, then the temporary dies                                  | 1              | 0            |
+| `b = Big{}`              | a heap `Big` is built from the temporary, which then dies                                          | 1              | 1            |
+| `c = std::move(a)`       | a new `Small` is built in `c`, and `a`'s is destroyed                                              | 1              | 1            |
+| `d = std::move(b)`       | only the pointer moves to `d`                                                                      | 1              | 1            |
+| `a = d`                  | copy assignment copies the `Big` onto the heap and moves the pointer into `a`                     | 1              | 2            |
+| `b = c`                  | copy assignment copies the `Small`, then moves it into `b`'s buffer and destroys the copy's        | 2              | 2            |
+| `c = std::move(a)`       | `c` destroys its `Small`, then takes `a`'s `Big` pointer                                           | 1              | 2            |
+| end of the block         | the three that hold a shape (`b`, `c`, `d`) destroy it; `a` is empty                               | 0              | 0            |
+
+At the end, `b` holds the last `Small`, `c` and `d` hold the two
+`Big`s, and `a` is empty. If any path forgot to destroy a shape, a
+count would stay above 0; if a shape were destroyed twice, a count
+would go below the expected value.
+
+</Walkthrough>
+
+The first test moves and assigns both kinds of storage, including an
+assignment to itself. The growth test is a smoke test: it fills a
+vector past several reallocations and checks the total, which catches
+crashes and sanitizer reports, but would not notice a copy where a
+move was meant. The lifetime test is the one that counts.
+
+
+<Callout kind="trade-off" title="A small buffer is not free">
+  A `SmallDrawable` is 48 bytes on this site's compilers, against 8 for a
+  `Drawable`, whether its shape is in place or not. Moving one
+  with an in-place shape runs that shape's move constructor, through
+  the table, instead of copying one pointer. And the class is several times longer and harder
+  to review. Choose it when measurements show that allocations of
+  small objects matter, as the [performance page](/advanced/performance/)
+  recommends, not by default.
+</Callout>
+
+## Step 6: a view, for parameters
+
+`draw_framed` uses a shape during the call and keeps nothing. Taking a
+`const Drawable&` would force callers with a plain `Circle` to build a
+`Drawable`, with an allocation, just to call it. Taking a template
+parameter would put `draw_framed` in a header and compile it for each
+shape type. A **view** erases the type without owning anything:
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="drawable_ref.hpp" region="drawable-ref" />
+
+<Walkthrough title="DrawableRef: a view through three pointers">
+
+Take `Rectangle rectangle{1, 1};` and `const DrawableRef view = rectangle;`.
+
+1. **The constructor runs with `T = Rectangle`.** It stores the
+   rectangle's address in `object_` as a `const void*`: an address with
+   no type attached. From here on, the view does not know it is looking
+   at a rectangle.
+2. **It stores two function pointers.** Each comes from a lambda with an
+   empty capture list, and such a lambda converts to a plain function
+   pointer. Because the lambdas are written inside the template, the
+   compiler makes a fresh pair for `Rectangle`, and inside them `T` still
+   means `Rectangle`. That is where the type is remembered: in the code,
+   not in the data.
+3. **`view.area()` calls `area_(object_)`.** The function made for
+   `Rectangle` casts the `const void*` back to `const Rectangle*` and
+   calls `Rectangle::area` on the rectangle itself.
+4. **Nothing was copied.** If the code then sets `rectangle.width = 5`,
+   `view.area()` returns 5, because it reads the same object. The view
+   test checks exactly that.
+
+The cast back in step 3 is safe only because the same template both
+stored the address and wrote the function that casts it back, so the
+two always agree on `T`. What the view cannot check is whether the
+rectangle is still alive: that is the caller's job, as the flawed
+example below shows.
+
+</Walkthrough>
+
+- **Three pointers, 24 bytes**: the object, and one function per
+  operation. The functions are captureless lambdas, which convert to
+  plain function pointers; each one knows `T` and casts the `void*`
+  back.
+- **It never allocates, and never copies the shape.** It sees the
+  object itself, so a change to the object shows through the view.
+- **It can view anything shape-like**, including a `Drawable` or a
+  `SmallDrawable`, which are shapes too. It is passed by value, like
+  `std::string_view`.
+- **The owning wrappers refuse it.** `StorableShape` excludes
+  `DrawableRef`, because a `Drawable` that owned a view would look like
+  a safe value while depending on another object's lifetime. This is
+  a guard against one mistake, not a guarantee: a shape that holds a
+  raw pointer or a reference to another object can still be stored,
+  and has the same problem.
+
+<Callout kind="flawed-example" title="A view that outlives its shape">
+
+```cpp
+const DrawableRef saved = Circle{1};  // the Circle is destroyed at the semicolon
+std::cout << saved.area() << '\n';    // reads a destroyed object
+```
+
+This fragment was compiled in a scratch program, not in the example.
+It compiles without a warning in this site's debug builds,
+with GCC 11.4 and Clang 14 and the site's warning flags. With
+optimization (`-O2`), GCC warned only that a value "may be used
+uninitialized", which does not name the cause; Clang did not warn.
+Built with AddressSanitizer, both reported a stack use after scope when
+it ran. A view is safe as a parameter,
+because a temporary argument lives until the call returns, as in
+`draw_framed(Circle{0.5}, canvas)`. It is unsafe as a member or a
+variable that outlives the expression. The same rule applies to
+`std::string_view` and `std::span`.
+
+</Callout>
+
+### What each form costs
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="main.cpp" region="allocations" />
+
+The table in the output above counts heap allocations for each
+operation, with the counter from the performance page:
+
+- **Making one from a `Circle`**: `Drawable` allocates its model;
+  `SmallDrawable` stores the circle in place; the view allocates
+  nothing.
+- **Making one from a `Path`**: both owning forms copy the path, which
+  allocates for its points, and put it on the heap: two allocations
+  each. The 56-byte `Path` does not fit the 32-byte buffer.
+- **Copying**: a `Drawable` clones, so it allocates again; a
+  `SmallDrawable` with a circle copy-constructs the circle in its own
+  buffer, with no allocation, as `small_shapes_stay_in_the_small_drawable`
+  checks. A shape that owns heap memory of its own, such as a long
+  `std::string`, would still allocate for that memory when copied.
+- **Moving**: no allocation for any of them. A heap shape's pointer
+  moves; an in-place shape's move constructor builds it in the new
+  buffer.
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="tests/test_allocations.cpp" region="allocation-tests" />
+
+The allocation tests turn the table into checks, so that a change that
+adds an allocation fails a test. Each call through any of the three
+forms is an indirect call that the compiler usually cannot inline,
+which matters only in loops hot enough to measure.
+
+## Testing
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="tests/test_drawable.cpp" region="concept-checks" />
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="tests/test_drawable.cpp" region="value-tests" />
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="tests/test_drawable.cpp" region="exception-tests" />
+
+<CodeFromExample example="advanced/type-erasure/drawable" file="tests/test_drawable.cpp" region="view-tests" />
+
+- **The compile-time checks** confirm what may be stored and where:
+  the shapes satisfy the concept, `int` does not, the owning wrappers
+  refuse a view, both owning wrappers move without throwing, and the
+  in-place rule puts `Path` and a shape with a throwing move on the
+  heap.
+- **The value tests** check R1 and R3: one vector holds three different
+  shapes and totals their areas, a copy is unaffected by a change to
+  the original, and a moved-from `Drawable` can be assigned and
+  copied.
+- **The exception test** makes a shape's copy throw, and checks that
+  both the source and the target of a failed assignment are unchanged
+  (R4), for both owning wrappers.
+- **The view tests** check that a view sees the object itself, and that
+  `draw_framed` accepts a `Drawable` and a temporary.
+
+The tests run with GCC and Clang and under AddressSanitizer and
+UndefinedBehaviorSanitizer, which is where lifetime mistakes in
+`SmallDrawable` show up. In the tsan build only the main tests run; the
+demo and the allocation tests replace `operator new`, which Clang's
+ThreadSanitizer runtime also defines.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-type-erasure-outline"
+  caption="Three wrappers that can hold or refer to any shape with draw and area members"
+  code={`class drawing::Drawable // owns a copy of any StorableShape; 8 bytes
++ Drawable(T&& shape); // implicit; one heap allocation
++ Drawable(const Drawable& other); // clones the shape
++ Drawable& operator=(const Drawable& other); // strong guarantee
++ Drawable(Drawable&&) noexcept; // leaves other empty
++ void draw(Canvas& canvas) const;
++ double area() const;
+- std::unique_ptr<Concept> self_; // Concept and Model<T> are private
+class drawing::SmallDrawable // owns; in place if small, else on the heap; 48 bytes
++ static constexpr std::size_t buffer_size = 32;
++ static constexpr bool stores_in_place<T>;
++ SmallDrawable(T&& shape); // implicit
++ SmallDrawable(const SmallDrawable& other);
++ SmallDrawable(SmallDrawable&& other) noexcept; // leaves other empty
++ void draw(Canvas& canvas) const;
++ double area() const;
+- const Ops* ops_; // one table of functions per stored type
+- std::byte storage_[buffer_size]; // the shape, or a pointer to it
+class drawing::DrawableRef // views a shape it does not own; 24 bytes
++ DrawableRef(const T& shape) noexcept; // implicit; the shape must outlive the view
++ void draw(Canvas& canvas) const;
++ double area() const;
+- const void* object_;
+- void (*draw_)(const void*, Canvas&);
+- double (*area_)(const void*);`}
+/>
+
+## Choosing a way to hold different types
+
+| You have                                                      | Prefer                                                    | Why                                                             |
+| ------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------- |
+| A fixed set of types you own                                  | `std::variant` and `std::visit`                           | Usually no allocation; calls can often be inlined; adding an operation is easy |
+| Types you own that share data or behaviour, used by reference | An interface and derived classes                          | Simple and familiar; objects with identity are not values        |
+| One operation, such as a callback                             | `std::function`                                           | Already written and tested                                      |
+| An open set of types, used as values, with a few operations   | A type-erased wrapper like `Drawable`                     | Value semantics, no base class in the stored types              |
+| The same, with many small objects, after measuring            | A small-buffer wrapper like `SmallDrawable`               | No allocation for small objects                                 |
+| A parameter used only during the call                         | A view like `DrawableRef`, or a template                  | No copy, no allocation                                          |
+| The type known where it is used                               | A template                                                | No erasure needed; [Generic programming](/advanced/generic-programming/) |
+
+Type erasure does not remove the costs of run-time polymorphism; it
+moves them inside one class, so that the rest of the program deals in
+values. Its own cost is code: three versions of every operation (in the
+wrapper, the interface, and the model) and special members that must be
+exactly right. A design with two or three shape types that one team
+owns is simpler with `std::variant`. [Composition-based alternatives to
+inheritance-heavy patterns](/patterns/composition-alternatives/)
+compares these alternatives for patterns.
+
+## Common mistakes
+
+- **An under-constrained converting constructor.** In a scratch copy
+  whose constructor was constrained only by `ShapeLike`, copying a
+  non-`const` `Drawable` compiled, chose the template, and wrapped the
+  `Drawable` inside a new one: two allocations instead of one, with
+  both compilers, and a copy that is not the same kind of object.
+  Without the `same_as` test but with `StorableShape`, the copy does
+  not compile at all, as Step 3 explains.
+- **A copy that is not deep.** Holding the model in a `std::shared_ptr`
+  makes copying cheap, but the copies share one shape, so R3 breaks as
+  soon as a shape can change. A shared, immutable model is a valid
+  design, but it should be a decision, documented as such.
+- **Copy assignment that destroys before it copies.** If the copy
+  throws, the object is left empty, as the mutation above showed.
+- **Small-buffer storage for types whose move can throw**, which makes
+  the wrapper's move throw and turns vector growth into copying.
+- **Forgetting `std::launder`, or the destructor call, after placement
+  `new`.** A missing destructor call shows up in a counting test, as
+  the mutation above did. A missing `std::launder` is undefined
+  behaviour that nothing here detects: a copy of the example with every
+  `std::launder` removed passed all its tests with both compilers, at
+  `-O0` and `-O2`, and under both sanitizers. It can still break with
+  another compiler or optimizer. Keep such code small and reviewed.
+- **Storing a view.** A `DrawableRef` member, or one returned from a
+  function, usually outlives what it refers to.
+- **Type erasure for a closed set of types.** If every type is known and
+  owned, `std::variant` does the job with less code.
+- **An ever-growing interface.** Every operation is written three
+  times; if the list keeps growing, the abstraction is probably wrong.
+
+## When the requirements change
+
+- **"Add a `bounds` operation."** Add it to `ShapeLike`, `Concept`, `Model`,
+  `Drawable`, `SmallDrawable` and its table, the view, and every
+  shape. The compiler finds every place, because a shape without it no
+  longer satisfies `ShapeLike`.
+- **"Shapes can hold a `std::unique_ptr` and cannot be copied."** This
+  conflicts with R3: a scene of such shapes cannot be copied for undo,
+  so undo needs another plan, such as recording the commands that
+  changed the scene. If that is accepted, make a move-only wrapper:
+  drop `clone`, the copy constructor, and copy assignment, and relax
+  `StorableShape` to ask for `std::move_constructible` instead of
+  `std::copy_constructible`. C++23's `std::move_only_function`, in the
+  callout in Step 4, made the same decision for callables.
+- **"Thousands of shapes of only three types, drawn every frame."** Use
+  a `std::variant`, or a separate vector per type, as the performance
+  page did for particles; measure first.
+- **"A plug-in, compiled separately, supplies new shapes."** Type
+  erasure works across a plug-in boundary only if both sides agree on
+  the wrapper's layout and table, which is an ABI question. [PImpl, ABI,
+  versioning, and compatibility](/advanced/pimpl-abi-versioning/) covers it.
+
+## Exercise
+
+<Exercise title="Compare with inheritance" level={2}>
+
+A colleague proposes the inheritance design from Step 1:
+
+```cpp
+// An abstract base class: every shape derives from it and overrides the
+// two pure virtual (= 0) functions. The virtual destructor makes deleting
+// a shape through a Shape pointer destroy the whole derived object.
+class Shape {
+public:
+    virtual ~Shape() = default;
+    virtual void draw(Canvas& canvas) const = 0;
+    [[nodiscard]] virtual double area() const = 0;
+};
+// The scene owns each shape through a unique_ptr, one heap object each.
+using Scene = std::vector<std::unique_ptr<Shape>>;
+```
+
+This code is illustrative and was not compiled as shown; the answer
+was compiled.
+
+1. The program must copy the scene for undo. What must be added to the
+   inheritance design, and where? What does `Drawable` need?
+2. A library type `vendor::Sprite` has `render(Canvas&) const` and
+   `covered() const` instead of `draw` and `area`, and cannot be
+   changed. What does each design need?
+3. Count the heap allocations to build a scene of ten circles and to
+   copy it, in each design, with `reserve` called first. Which design
+   allocates less?
+4. Name two situations in which the inheritance design is the better
+   choice.
+
+<Fragment slot="answer">
+
+1. **Inheritance:** `std::unique_ptr` cannot be copied, so `Shape`
+   needs a `virtual std::unique_ptr<Shape> clone() const`, every
+   derived class must override it, and the scene needs a copy function
+   that clones each element:
+
+   ```cpp
+   // A deep copy of the scene: a new heap object for every shape.
+   Scene copy_of(const Scene& scene) {
+       Scene copy;
+       copy.reserve(scene.size());  // one allocation for the vector itself
+       // `shape` is a const unique_ptr<Shape>&. shape->clone() is the
+       // virtual call that makes a copy of the real derived type and
+       // returns it as a new unique_ptr<Shape>, which push_back moves in.
+       for (const auto& shape : scene) copy.push_back(shape->clone());
+       return copy;
+   }
+   ```
+
+   `Shape` is abstract, so no one can copy a `Shape&` into a plain
+   `Shape` by mistake. The remaining hole is assignment through
+   references: `*scene[0] = *scene[1]` runs only `Shape`'s assignment
+   and leaves the derived parts unchanged, even when the two shapes are
+   of different types. So `Shape` should make its copy assignment
+   `protected`, or delete it if derived classes need no assignment. Its
+   copy constructor can be `protected` too; `clone` in a derived class
+   can still use it. **`Drawable`:** nothing; `clone` is written
+   once, in `Model<T>`, and `std::vector<Drawable>` is copied with `=`.
+
+2. **Both need an adapter**, because the names differ. For inheritance,
+   a class `SpriteShape : public Shape` holding a `vendor::Sprite`, and
+   overriding `draw`, `area`, and `clone`. For `Drawable`, a plain
+   struct holding a `vendor::Sprite` with `draw` and `area` members, and
+   no base class or `clone`. The difference is smaller than it first
+   looks; it grows with the number of such types.
+
+3. **The same**: in a scratch program built with GCC 11.4 and Clang 14
+   and the example's allocation counter, both designs made 11
+   allocations to build (the vector, then one per circle) and 11 to
+   copy. Type erasure by itself is not cheaper than inheritance; it
+   moves the allocation inside. `SmallDrawable` would make one
+   allocation for each, the vector's, because a circle fits in place.
+
+4. **For example:**
+   - The objects have **identity**, not value: widgets in a window
+     tree, with parents and children that refer to each other. Copying
+     them makes no sense, and type erasure's value semantics buy
+     nothing.
+   - The types are **yours** and share data or behaviour that belongs
+     in a base class, or are extended by deriving, as in a framework.
+   - The interface is **large**: twenty operations written three times
+     each is a lot of code to keep in step.
+   - Readers and debuggers should see a plain class hierarchy; type
+     erasure's machinery is unfamiliar to many developers.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- **Type erasure** gives one value type that holds and uses any type
+  with the right operations, chosen at run time, without a base class
+  in the stored types.
+- Inside, it is a private **interface**, a **model** template that
+  adapts each type to it, and `clone` for copying; the inheritance
+  never appears in the public interface.
+- `std::function` erases all but one call, `std::any` erases
+  everything; a hand-written wrapper keeps exactly the operations a
+  design needs.
+- A **small buffer** avoids allocations for small objects, at the cost
+  of size and delicate lifetime code. A **view** avoids ownership
+  entirely, and must not outlive what it views.
+- Copy assignment should build the copy first, for the **strong
+  guarantee**, and moves should not throw.
+- Prefer `std::variant` for closed sets, inheritance for objects with
+  identity, and templates when the type is known; use type erasure for
+  open sets of value types.
+
+## Related pages
+
+<RelatedPages />

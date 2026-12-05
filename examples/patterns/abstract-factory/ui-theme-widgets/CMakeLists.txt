@@ -1,0 +1,9 @@
+add_library(patterns_abstract_factory_lib STATIC
+  families.cpp before.cpp widget_factory.cpp screens.cpp)
+target_include_directories(patterns_abstract_factory_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_abstract_factory SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_abstract_factory PRIVATE patterns_abstract_factory_lib)
+
+lld_add_test(patterns_abstract_factory_tests SOURCES test_widgets.cpp)
+target_link_libraries(patterns_abstract_factory_tests PRIVATE patterns_abstract_factory_lib)

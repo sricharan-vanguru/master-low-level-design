@@ -1,0 +1,687 @@
+---
+title: 'Generic programming: templates, concepts, and policies'
+description: How to design with C++ templates beyond a single function. Covers writing and composing concepts, testing them with static_assert, policy-based design with several independent policies, compile-time choices with if constexpr and requires-expressions, empty policies with no_unique_address, and the costs - error messages, compile time, code size, and readability - with a logger built from format, sink, and locking policies.
+pageId: ADV-12
+section: advanced
+difficulty: advanced
+prerequisites: [CPP-13]
+concepts:
+  [
+    generic programming,
+    concept,
+    requires-expression,
+    constraint,
+    policy-based design,
+    policy,
+    if constexpr,
+    no_unique_address,
+    template instantiation,
+    compile-time choice,
+  ]
+related: [CPP-13, PAT-31, PAT-21, PAT-29, ADV-11, ADV-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for templates, concepts, and requires-expressions in our own words. Policy-based design is a common term; no text is reproduced. The logger, the requirements, and the exercise are invented for teaching. The example (examples/advanced/generic/policy-logger) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The compiler messages and their line counts were observed with GCC 11.4 and Clang 14 on this site's build machine, compiling a scratch file, and are paraphrased. The list of instantiated functions was read with nm from the gcc-debug build of the demo. The claim that ThreadSanitizer reports data races with SingleThreaded was checked by compiling the test with that policy. The exercise answer was compiled with GCC 11.4 and Clang 14 and run, including under AddressSanitizer and UndefinedBehaviorSanitizer. No compile times or binary sizes are claimed. During review, LogFormat stopped requiring a void return the logger ignores, the logger now calls write with exactly the string_view that LogSink checks and constrains log_with on calling an lvalue, and caveats were added on formatting outside the lock, on flush detection failing silently (now guarded by a static_assert), on explicit instantiation, and on what an empty log level leaves in a debug build.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to write **concepts** for the parts of a design, compose them,
+  and **test** them with `static_assert`, including the cases that must
+  fail.
+- How **policy-based design** builds one class from several independent
+  choices, each a template parameter checked by a concept.
+- How `if constexpr` and a **requires-expression** let a template use
+  an operation only when a type has it.
+- What generic code **costs**: error messages, compile time, code size,
+  and readability, and how to keep those costs down.
+- When to choose a template and when a virtual function, for a design
+  rather than a single function.
+
+<Callout kind="prerequisite">
+  [Templates: run-time versus compile-time
+  polymorphism](/cpp/templates-and-polymorphism/) introduces function and
+  class templates and a first concept. [C++ idioms alongside
+  patterns](/patterns/cpp-idioms/) shows a class template with one
+  policy. This page combines several policies, and looks at the costs.
+</Callout>
+
+## The problem: one logger, many programs
+
+A company has a command-line tool, a server, and a set of tests, and
+all of them log. They need different things:
+
+- The **command-line tool** prints readable lines to the console, from
+  one thread, and keeps debug lines while it is being developed.
+- The **server** writes JSON lines that a log collector can parse, from
+  many threads at once, and must not pay for debug messages it never
+  keeps.
+- The **tests** capture lines in memory and check them.
+
+The choices are independent: how a line **looks**, where it **goes**,
+and whether threads **share** the logger. Every program knows all three
+when it is compiled. And logging is called very often, so a call that
+is disabled should cost nothing.
+
+## Requirements
+
+| #   | Requirement                                                                                     | Design consequence                                                    |
+| --- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| R1  | Format, destination, and thread safety can be chosen independently                              | Three separate policies, not one class per combination                |
+| R2  | A program that logs from one thread pays nothing for locking                                     | Locking is a policy, and the single-threaded one does nothing          |
+| R3  | Messages below a minimum level cost nothing, including building the message when it is expensive | The minimum level is a template parameter; an expensive message is passed as a function |
+| R4  | A wrong choice, such as a sink without `write`, is rejected where the logger type is named       | Each policy parameter is constrained by a concept                     |
+| R5  | One destination can still be chosen at run time, from configuration                             | One sink policy holds a function chosen at run time                   |
+| R6  | Formats are tested on their own, and the logger is tested with each policy                       | Policies are small types with no hidden dependencies                  |
+
+## Step 1: name what each part must do
+
+Before writing the logger, write down what it needs from each policy.
+That is a **concept** per policy:
+
+<CodeFromExample example="advanced/generic/policy-logger" file="policies.hpp" region="concepts" />
+
+<Walkthrough title="checking a type against a concept">
+
+A concept is a question the compiler answers with `true` or `false`.
+Writing `LockingPolicy<MutexLocked>` asks it about one type. The parts
+joined by `&&` are checked from left to right, and the first `false`
+ends the check: the parts after it are not looked at.
+
+Here is `LockingPolicy` asked about three types. The first two are the
+site's locking policies; the third, `std::mutex`, is one of the
+negative checks in the tests.
+
+| Part of `LockingPolicy<L>`                     | `SingleThreaded` | `MutexLocked` | `std::mutex`     |
+| ---------------------------------------------- | ---------------- | ------------- | ---------------- |
+| 1. `std::default_initializable<L>`             | yes              | yes           | yes              |
+| 2. `requires { typename L::Guard; }`           | yes              | yes           | no               |
+| 3. `std::constructible_from<typename L::Guard, L&>` | yes         | yes           | not checked      |
+| **Answer**                                     | **true**         | **true**      | **false**        |
+
+For `MutexLocked`, part 1 holds because its only member, a
+`std::mutex`, can be made with no arguments. Part 3 holds because its
+`Guard` has the constructor `Guard(MutexLocked& policy)`.
+
+`std::mutex` fails at part 2: it has no nested type called `Guard`.
+That is not a compile error. Inside a concept, a requirement that
+would not compile just makes the answer `false`.
+
+`LogSink<int>` fails the same way, one step later. An `int` can be
+moved, so `std::move_constructible<int>` is true. But `sink.write(line)`
+does not compile for an `int`, so the requires-expression is false, and
+so is the concept.
+
+</Walkthrough>
+
+- **A concept is a contract for a type**, the compile-time counterpart
+  of an interface. `LogFormat` says: default-constructible, and has a
+  `const` member `format` that can be called with a `Level`, a
+  `std::string_view`, and a `std::string&` to append to. Nothing about a
+  base class, and nothing about a return type, which the logger
+  ignores.
+- **Concepts compose with `&&`.** Each one combines a standard concept
+  from `<concepts>` (`std::default_initializable`,
+  `std::move_constructible`, `std::constructible_from`, `std::same_as`)
+  with a **requires-expression** listing operations that must compile.
+- **A requires-expression can ask for a type.** `typename L::Guard`
+  requires a nested type named `Guard`. The conjunction then asks that
+  `Guard` can be constructed from `L&`. If `Guard` does not exist, the
+  whole concept is simply false, not an error.
+- **The requirement is on what code does, not on every detail.**
+  `LogSink` asks that `sink.write(line)` compiles for a
+  `std::string_view`; it does not ask for a return type, because the
+  logger ignores it. The logger then calls `write` with exactly a
+  `std::string_view`, so that it uses no more than the concept checked. Ask for what the
+  template uses, no more, so that reasonable types are not rejected.
+
+Concepts are code, so they are tested:
+
+<CodeFromExample example="advanced/generic/policy-logger" file="tests/test_logger.cpp" region="concept-checks" />
+
+The negative checks matter as much as the positive ones. A concept
+that accepts everything is as useless as an interface with no
+functions, and a typo in a requires-expression can make a concept
+accept nothing, or everything, without any error. The `MakesLogger` checks
+test R4 directly: `Logger<PlainFormat, int>` is not a type at all.
+A `requires { typename ... }` around it turns "does not compile" into a
+`false` that `static_assert` can test. That only works when the
+types are template parameters: outside a template, an invalid
+requirement is an ordinary compile error, not `false`. Hence the small
+`MakesLogger` concept, whose parameters let the check fail quietly.
+
+## Step 2: the policies
+
+A **policy** is a small type that supplies one piece of behaviour.
+Each one does one job, and knows nothing about the others. Building a
+class from several of them is called
+<GlossaryTerm id="policy-based-design">policy-based design</GlossaryTerm>.
+
+<CodeFromExample example="advanced/generic/policy-logger" file="policies.hpp" region="formats" />
+
+The formats hold no data, so they are `struct`s: there is no invariant
+to protect. `JsonFormat` escapes quotes, backslashes, and control
+characters, because a message such as `user "kim"` would otherwise
+break the line.
+
+<CodeFromExample example="advanced/generic/policy-logger" file="policies.hpp" region="sinks" />
+
+The sinks do hold data, and that data has rules: a `StreamSink` refers
+to a stream it does not own, and a `MemorySink`'s lines are read
+through a `const` accessor. So they are classes with private members.
+Only `StreamSink` has `flush`; the concept does not require it.
+
+`CallbackSink` holds a `std::function`, which chooses where lines go
+at **run time** (R5). Policies do not force every choice to compile
+time: a policy can itself contain a run-time choice, at the cost of one
+indirect call per line for that policy only.
+
+<CodeFromExample example="advanced/generic/policy-logger" file="policies.hpp" region="locking" />
+
+The locking policy is a small piece of RAII: constructing its `Guard`
+holds the lock, destroying it releases it. `SingleThreaded::Guard`
+does nothing, so in an optimized build no code remains for it (R2).
+`MutexLocked` owns a `std::mutex`, which cannot be copied or moved, so
+a logger that uses it cannot be either. That is correct: moving a
+logger that other threads are using would be a bug.
+
+## Step 3: the logger
+
+<CodeFromExample example="advanced/generic/policy-logger" file="logger.hpp" region="logger" />
+
+<Walkthrough title="Logger::log, log_with, and flush">
+
+Most of the decisions in `Logger` are made by the **compiler**, once
+per combination, not by the running program on each call.
+
+1. **Each combination is its own class.** When the demo names
+   `AuditLog`, which is
+   `Logger<JsonFormat, MemorySink, MutexLocked, Level::info>`, the
+   compiler first checks the four arguments against their concepts.
+   When `main` then creates an `AuditLog` object, the compiler makes a
+   class just for those arguments: `format_` is a `JsonFormat`,
+   `locking_` a `MutexLocked`, and `sink_` a `MemorySink`.
+2. **Each level used gets its own `log`.** `log` is a template too, so
+   `log<Level::debug>` and `log<Level::warning>` are two separate
+   functions. In each one, `if constexpr (L >= Min)` is worked out
+   while compiling, and a `false` branch is thrown away. For `AuditLog`
+   (`Min` is `info`), the demo's calls come out like this:
+
+   | Call in `main`                     | `L >= Min`?          | What the compiled function does    |
+   | ---------------------------------- | -------------------- | ---------------------------------- |
+   | `audit.debug(...)`                 | debug >= info: no    | nothing                            |
+   | `audit.log_with<Level::debug>(...)`| debug >= info: no    | nothing; the lambda is never called |
+   | `audit.warning(...)`               | warning >= info: yes | format, lock, write, unlock        |
+   | `audit.error(...)`                 | error >= info: yes   | format, lock, write, unlock        |
+
+3. **Inside a kept call**, for `audit.error("disk\tfull")`, in order:
+   - `line` starts as an empty `std::string`;
+   - `format_.format` appends the JSON line to it. No lock is held yet,
+     so other threads can format their own lines at the same time;
+   - `guard` is created. For `MutexLocked` this locks the mutex, waiting
+     if another thread holds it. For `SingleThreaded` it does nothing;
+   - `sink_.write` gets a `std::string_view` of `line`. A `MemorySink`
+     copies the characters into its vector, because `line` is about to
+     go away;
+   - at the closing brace the local objects are destroyed in reverse
+     order: first `guard`, which unlocks the mutex, then `line`.
+4. **`log_with` calls the function only for a kept level.** For a
+   dropped level its body is empty, so the lambda is never called; in
+   the demo, `built` stays 0. For a kept level, `std::invoke` calls it
+   once, its result becomes `message`, and `log<L>` does the rest. The
+   difference from `debug(...)` is when the text is made: an argument
+   to `debug` is worked out before the call starts, even if `debug`
+   then does nothing.
+5. **`flush` asks whether the sink has `flush`.** For `ConsoleLog`,
+   whose sink is a `StreamSink`, `s.flush()` compiles, so the body
+   takes the guard and calls `std::cout`'s flush. For `AuditLog`, whose
+   `MemorySink` has no `flush`, the requires-expression is `false`, and
+   `flush` is an empty function.
+
+So at run time a kept call does only the work in step 3, and a dropped
+one does nothing at all. There is no virtual call, and no check of the
+level while the program runs.
+
+</Walkthrough>
+
+Reading the class, member by member:
+
+- **The template header is the design.** Four parameters, each
+  constrained: `LogFormat Format` instead of `typename Format`.
+  `Locking` and `Min` have defaults, so the common case is short.
+- **`Min` is a value, not a type.** A non-type template parameter of
+  enum type. `log<L>` tests `L >= Min` with `if constexpr`, so for a
+  level below the minimum the body is discarded: no formatting, no
+  lock, no write (R3). What is left is an empty function, and with
+  optimization the call to it usually disappears entirely.
+- **The message is formatted outside the lock**, and only the write is
+  locked. Holding a lock for less time means threads wait less. The
+  price is a rule for formats: under `MutexLocked`, several threads may
+  call `format` at once, so a format with state, such as a shared
+  buffer or a clock that uses `std::localtime`, must make that safe
+  itself. The formats here hold no data, so they are safe, like `const`
+  functions of standard library types.
+- **`log_with` takes a function**, not a string. A string argument is
+  built by the caller before the call, even if the level is compiled
+  out; a function is called only inside the `if constexpr`, so an
+  expensive message is never built for a dropped level. Its constraint
+  uses standard concepts: `std::invocable<MakeMessage&>`, because the
+  body calls it as an lvalue, and a result convertible to
+  `std::string`.
+- **`flush` uses an optional capability.** `if constexpr (requires(Sink&
+  s) { s.flush(); })` asks, at compile time, whether this sink has
+  `flush`. For `StreamSink` it does, and the call is compiled. For
+  `MemorySink` the branch is discarded, so `flush` compiles and does
+  nothing. The policy gets to have a feature without every policy being
+  forced to have it. The price is silence: a sink whose `flush` is
+  misspelt, private, or takes an argument is simply never flushed. The
+  tests guard against that with `static_assert(requires(StreamSink&
+  sink) { sink.flush(); })`, so losing the feature breaks the build.
+- **Empty policies take no space.** `[[no_unique_address]]` (C++20)
+  allows an empty member to share its address with another member, so
+  `Logger<PlainFormat, StreamSink>` is exactly as big as `StreamSink`; a
+  test checks it. MSVC ignores the standard attribute and has its own
+  spelling, `[[msvc::no_unique_address]]`, so code that must be small
+  there needs a macro.
+- **The logger owns its sink by value.** Moving a `MemorySink` in is
+  cheap, and a `StreamSink` is a pointer. There is no heap allocation
+  for the logger itself and no virtual call anywhere.
+
+Using it means naming a combination. Long template arguments are hard
+to read, so a program names the ones it uses with an alias, once:
+
+<CodeFromExample example="advanced/generic/policy-logger" file="main.cpp" region="main" />
+
+## Running it
+
+<ExampleOutput example="advanced/generic/policy-logger" />
+
+- **`ConsoleLog`** keeps every level, so both the info and the debug
+  line are printed, then flushed.
+- **`AuditLog`** keeps `info` and above. The debug call keeps nothing, and the expensive message passed to `log_with` was never
+  built: the counter is still 0. The warning and the error are kept as
+  JSON, with the quotes and the tab escaped.
+- **The routed logger** sends its line to a function chosen when the
+  program runs.
+
+## Step 4: what generic code costs
+
+### Error messages
+
+A constraint moves an error to where the bad type is chosen, and names
+the rule it broke. Compiling `Logger<PlainFormat, PutSink>`, where
+`PutSink` has `put` instead of `write`, gave these results on this
+site's build machine, with GCC 11.4 and Clang 14:
+
+- **With the constraints**, both compilers reported that the
+  constraints of `Logger` were not satisfied, at the line naming the
+  type. Clang added that `PutSink` does not satisfy `LogSink`, because it has
+  no member named `write`: 10 lines in all. GCC gave the same reason in
+  23 lines, partly because it went on to report follow-on errors from
+  the same statement.
+- **Without them** (each concept replaced by `typename`), both
+  compilers reported that `PutSink` has no member named `write`, at the
+  line **inside** `logger.hpp` that calls it, with the instantiation
+  chain as notes: 7 lines from GCC and 11 from Clang.
+
+So for a small template, a constraint does not always make the message
+shorter, and that is worth knowing. What it changes is **where** and
+**what**: the error points at the user's line and names the broken
+requirement, instead of pointing into the library. The real gains are
+elsewhere:
+
+- **Without constraints, a bad type can compile.** A logger with
+  `PutSink` that never logs compiles, because the member functions that
+  call `write` are never instantiated. The mistake waits until someone
+  first calls `info`. With `LogSink`, the type itself is rejected.
+- **Without constraints, a wrong type can compile and do the wrong
+  thing**, as the `double` price on [Templates: run-time versus
+  compile-time polymorphism](/cpp/templates-and-polymorphism/) shows.
+- **For deep templates**, those calling other templates, an
+  unconstrained error is reported at the bottom of a long chain.
+  Constraints stop it at the top.
+
+### Compile time and code size
+
+A class template is compiled again for **each combination** of
+arguments, in every source file that uses it, and only the member
+functions a program calls are compiled at all. Listing the demo's
+symbols with `nm -C` in the gcc-debug build shows exactly that:
+`ConsoleLog` has `info`, `debug`, `flush`, and its constructor (its
+destructor is trivial, so none is emitted), but no `warning` or `error`, which the demo never calls on
+it; `AuditLog` has its own separate `debug`, `warning`, `error`, and
+`log<L>` for each level used, even the empty one.
+
+So the costs grow with the number of combinations and the size of the
+template, and they fall on build time and binary size rather than on
+the running program:
+
+- **Keep templates thin.** Code that does not depend on the template
+  arguments, such as JSON escaping, goes in an ordinary function in a
+  `.cpp` file, compiled once. `JsonFormat::format` is defined in
+  `policies.cpp` for that reason.
+- **Use few combinations.** Each program here uses one or two. A
+  library with four kinds of policy and ten choices of each offers ten
+  thousand combinations, and each one used is compiled separately.
+- **Measure if build time matters.** GCC's `-ftime-report` and Clang's
+  `-ftime-trace` show where compile time goes. This page claims no
+  compile times or sizes.
+
+<Callout kind="advanced" title="Explicit instantiation">
+  When a library knows the few combinations its users need, it can
+  compile them once in one `.cpp` file with `template class
+  Logger<...>;` and declare them in the header with `extern template
+  class Logger<...>;`, so that other files do not compile them again.
+  It covers members that are neither templates nor inline: member
+  templates such as `log<L>`, and member functions defined inside the
+  class, which are inline, are still compiled where they are used. So
+  it helps most when the members are defined outside the class, and for
+  this `Logger` it would save little. This site's example does not do
+  this; it is a build-time measure for large code bases.
+</Callout>
+
+### Readability
+
+`Logger<JsonFormat, MemorySink, MutexLocked, Level::info>` says a lot
+in one line, and the error messages repeat it in full. A reader must
+also understand concepts, `if constexpr`, and requires-expressions to
+follow the class. Aliases help, and so does keeping the number of
+policies small: every policy is a new axis of variation that someone
+must understand, document, and test. Add a policy when a real program
+needs a different choice, not because one might.
+
+## Testing
+
+<CodeFromExample example="advanced/generic/policy-logger" file="tests/test_logger.cpp" region="format-tests" />
+
+<CodeFromExample example="advanced/generic/policy-logger" file="tests/test_logger.cpp" region="level-tests" />
+
+<CodeFromExample example="advanced/generic/policy-logger" file="tests/test_logger.cpp" region="threads-test" />
+
+<CodeFromExample example="advanced/generic/policy-logger" file="tests/test_logger.cpp" region="size-test" />
+
+- **Policies are tested alone.** A format is a function from a level
+  and a message to text; testing it needs no logger and no sink (R6).
+- **The concept checks run at compile time.** If someone changes
+  `MemorySink` so that it no longer satisfies `LogSink`, the test file
+  stops compiling, which is a failed test.
+- **The level tests** check that dropped levels leave nothing and that
+  `log_with` does not call its function for a dropped level.
+- **The thread test** shares a `MutexLocked` logger between four
+  threads and checks that all 1000 lines arrive whole. Its real check
+  is ThreadSanitizer, which runs it in the tsan preset: with
+  `SingleThreaded` swapped in, a compiled copy of the test made
+  ThreadSanitizer report data races.
+- **The size test** checks the `[[no_unique_address]]` claim on the
+  compilers this site uses.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-policy-logger-outline"
+  caption="A logger template with three constrained policy parameters and a minimum level, and the policies it is built from"
+  code={`class logging::Logger<Format, Sink, Locking, Min> // Format: LogFormat, Sink: LogSink, Locking: LockingPolicy
++ explicit Logger(Sink sink); // Locking = SingleThreaded, Min = Level::debug by default
++ void log<L>(std::string_view message); // compiled to nothing when L is below Min
++ void log_with<L>(MakeMessage&& make_message); // a callable returning text; builds it only if L is kept
++ void debug(std::string_view message); // and info, warning, error
++ void flush(); // calls sink.flush() only if the sink has one
++ const Sink& sink() const noexcept; // not locked
+- Format format_; // no_unique_address
+- Locking locking_; // no_unique_address
+- Sink sink_;
+struct logging::PlainFormat // no data
++ void format(Level level, std::string_view message, std::string& out) const;
+struct logging::JsonFormat // no data; escapes the message
++ void format(Level level, std::string_view message, std::string& out) const;
+class logging::MemorySink // for tests
++ void write(std::string_view line);
++ const std::vector<std::string>& lines() const noexcept;
+- std::vector<std::string> lines_;
+class logging::StreamSink // does not own the stream
++ explicit StreamSink(std::ostream& out);
++ void write(std::string_view line);
++ void flush();
+- std::ostream* out_;
+class logging::CallbackSink // the run-time choice
++ explicit CallbackSink(std::function<void(std::string_view)> callback);
++ void write(std::string_view line);
+- std::function<void(std::string_view)> callback_;
+struct logging::SingleThreaded
++ struct Guard; // Guard(SingleThreaded&) does nothing
+class logging::MutexLocked
++ class Guard; // Guard(MutexLocked&) holds a lock on mutex_ while it exists
+- std::mutex mutex_;`}
+/>
+
+## Templates or virtual functions, for a design
+
+[Templates: run-time versus compile-time
+polymorphism](/cpp/templates-and-polymorphism/) compares the two for
+one function. For a design built from several choices, the same
+questions decide, with more weight:
+
+| Question                                                   | Policies (templates)                          | Interfaces (virtual functions)                             |
+| ---------------------------------------------------------- | --------------------------------------------- | ---------------------------------------------------------- |
+| When is each choice known?                                 | When the program is compiled                  | Any time, including from configuration                     |
+| Can different choices be stored together?                  | No: each combination is a different type      | Yes: one base type                                         |
+| Can a disabled call cost nothing?                          | Yes, with `if constexpr`                      | It still costs a call and a check                          |
+| Can a policy add an optional feature?                      | Yes, detected with a requires-expression      | Only by adding it to the interface, or by a cast           |
+| Where does the code live?                                  | In headers, compiled per combination          | In `.cpp` files, compiled once                             |
+| What does a change to a policy's header recompile?        | Every file that uses the template             | The files that include that header                         |
+
+Choose policies when the choices are known at compile time, are few,
+and are on a path that runs often enough that a call matters, like
+logging, containers, allocators, and numerical code. Choose interfaces
+when a choice comes from configuration or user input, when objects
+with different choices must live in one container, or when a stable
+binary interface matters more than the last nanosecond. Mix them where
+it helps, as `CallbackSink` does. The [Strategy](/patterns/strategy/)
+page shows both forms of a single choice.
+
+## Common mistakes
+
+- **Unconstrained templates.** `template <typename T>` accepts anything,
+  and the mistake shows up deep inside the template, or not at all.
+- **Concepts that ask for too much**, such as an exact return type the
+  template ignores, or for too little, such as only the existence of a
+  function. Ask for what the template uses, and test the concept with
+  both kinds of type.
+- **A concept that is never tested negatively.** It may accept
+  everything without anyone noticing.
+- **Using more than the concept promises.** If the template calls an
+  operation the concept does not list, the concept is no longer the
+  whole contract, and types that satisfy it can still fail to compile.
+- **A policy for every possible choice.** Each policy multiplies the
+  number of types and the documentation; add one when a program needs
+  it.
+- **Building an expensive argument for a compiled-out level.** The
+  argument is evaluated before the call; pass a function instead.
+- **Policies that depend on each other's internals.** A format that
+  assumes a particular sink is not a separate policy, and the
+  combinations stop being free.
+- **Putting all the work in the template.** Code that does not depend on
+  the template parameters belongs in a `.cpp` file.
+
+## When the requirements change
+
+- **"Choose the format from a configuration file."** Then the format is
+  a run-time choice. Either give `Logger` a format policy that holds a
+  run-time choice, as `CallbackSink` does for sinks, or switch that axis
+  to an interface. Keep the others as policies if they are still known
+  at compile time.
+- **"Each line needs a timestamp."** Add it as a format that wraps
+  another format, so that existing formats do not change; the exercise
+  does exactly that.
+- **"Change the minimum level while the program runs."** A template
+  parameter cannot change; add a run-time level check as well, and keep
+  `Min` as the floor below which nothing is ever compiled.
+- **"Ship the logger in a shared library with a stable binary
+  interface."** Templates expose their whole implementation in headers,
+  and each change recompiles users. [PImpl, ABI, versioning, and
+  compatibility](/advanced/pimpl-abi-versioning/) covers the alternative.
+
+## Exercise
+
+<Exercise title="Add a concept constraint" level={2}>
+
+This format puts the time in front of another format's line. It works
+with suitable types, but it accepts anything, and a mistake shows up
+as an error inside `format`. This code is illustrative and was not
+compiled as shown; the answer was.
+
+```cpp
+// A format that wraps another format: it writes the time, a space, and
+// then whatever the inner format writes. Clock supplies the time as text;
+// Inner is the format that writes the rest. Plain `typename` means any
+// type is accepted here, so a wrong one is only noticed inside format.
+template <typename Clock, typename Inner>
+struct Timestamped {
+    void format(Level level, std::string_view message, std::string& out) const {
+        out += clock.now_text();  // ask the clock for the time, append it
+        out += ' ';
+        inner.format(level, message, out);  // the inner format appends its line
+    }
+
+    // Both parts are held by value: a Timestamped owns its clock and its
+    // inner format, and makes them when it is made.
+    Clock clock;
+    Inner inner;
+};
+```
+
+1. Write a concept `LogClock` for the clock: what does `Timestamped`
+   need from it?
+2. Constrain both parameters.
+3. Does `Timestamped<SomeClock, PlainFormat>` satisfy `LogFormat`, so
+   that it can be used as a `Logger`'s format? What would make it fail
+   to?
+4. Write `static_assert` checks that would catch a mistake in your
+   concept, in both directions.
+
+<Fragment slot="answer">
+
+```cpp
+// A clock policy gives the current time as text.
+// `{ clock.now_text() } -> std::convertible_to<std::string>;` is a compound
+// requirement: the expression in braces must compile, and the type of its
+// result must satisfy std::convertible_to<that type, std::string>. The
+// pretend `clock` is const, so now_text() must be a const member.
+template <typename C>
+concept LogClock = std::default_initializable<C> && requires(const C& clock) {
+    { clock.now_text() } -> std::convertible_to<std::string>;
+};
+
+// A format that puts the time in front of another format's line.
+// Both parameters are now constrained: a type that is not a clock, or not
+// a format, is rejected where Timestamped<...> is named.
+template <LogClock Clock, LogFormat Inner>
+struct Timestamped {
+    void format(Level level, std::string_view message, std::string& out) const {
+        const std::string time = clock.now_text();  // only what LogClock promises
+        out += time;
+        out += ' ';
+        inner.format(level, message, out);
+    }
+
+    // Empty members take no bytes of their own, as in Logger.
+    [[no_unique_address]] Clock clock;
+    [[no_unique_address]] Inner inner;
+};
+
+// For tests: always the same time, so the expected output never changes.
+struct FixedClock {
+    [[nodiscard]] std::string now_text() const { return "12:00:00"; }
+};
+
+// Checked while compiling, in both directions: a real clock passes, and an
+// int, which has no now_text(), does not.
+static_assert(LogClock<FixedClock>);
+static_assert(!LogClock<int>);
+static_assert(LogFormat<Timestamped<FixedClock, PlainFormat>>);  // a format made of formats
+
+// Like MakesLogger in the tests: true if Timestamped<C, F> is a valid type,
+// false (not a compile error) if an argument breaks a constraint.
+template <typename C, typename F>
+concept MakesTimestamped = requires { typename Timestamped<C, F>; };
+static_assert(MakesTimestamped<FixedClock, JsonFormat>);
+static_assert(!MakesTimestamped<int, PlainFormat>);        // int is not a clock
+static_assert(!MakesTimestamped<FixedClock, MemorySink>);  // a sink is not a format
+```
+
+This answer was compiled with GCC 11.4 and Clang 14 with this site's
+warnings as errors, and run with a `MemorySink` logger, printing
+`12:00:00 [warning] battery low`.
+
+1. **What it needs:** `format` is `const`, so it calls `now_text()` on
+   a `const` clock, and appends the result to a `std::string`. The
+   concept asks for exactly that: a `const` `now_text()` whose result
+   converts to `std::string`. It also asks for
+   `std::default_initializable`: `Logger` default-constructs its
+   `Format`, which `LogFormat` requires, so a `Timestamped` used as a
+   format must default-construct its clock. The body converts the
+   result to a `std::string` before appending, so that it uses only
+   what the concept promises. Appending the raw result asks for more: a
+   type that converts both to `std::string` and to `const char*`
+   satisfies "convertible to string", but `out += x` is ambiguous for
+   it.
+2. **`Inner` is constrained by `LogFormat`**, the concept that already
+   exists. Reusing it means `Timestamped` accepts any format, including
+   another `Timestamped`.
+3. **Yes**: `Timestamped` has the `format` member `LogFormat` asks for,
+   and it is default-initializable when its clock and inner format are,
+   which the two constraints guarantee. The first `static_assert` after
+   the struct checks it. It would fail to if `format` were not `const`,
+   or had a parameter list that a `Level`, a `std::string_view`, and a
+   `std::string&` cannot be passed to. A member without a default
+   constructor cannot happen here, because both constraints already
+   require one; only the unconstrained version could fail that way.
+4. **Both directions:** the positive checks catch a concept that
+   rejects good types; the negative ones, `int` as a clock and a sink
+   as the inner format, catch a concept that accepts anything. The
+   `MakesTimestamped` helper turns "this type cannot be named" into a
+   `false` that `static_assert` can check.
+
+The `[[no_unique_address]]` members are optional, but with them a
+`Timestamped<FixedClock, PlainFormat>` is as small as an empty struct:
+`sizeof` printed 1 with both compilers.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A **concept** is a type's contract: write one per policy, compose it
+  from standard concepts and requires-expressions, and **test** it with
+  `static_assert` in both directions.
+- **Policy-based design** builds a class from independent choices, each
+  a constrained template parameter. Each combination is its own type,
+  with no virtual calls.
+- **`if constexpr`** compiles away disabled work, such as a dropped log
+  level; a **requires-expression** inside it lets a template use an
+  optional feature of a type.
+- **Empty policies** cost no space with `[[no_unique_address]]`.
+- Generic code costs **build time, code size, and readability**, and
+  its errors are not always shorter. Keep templates thin, combinations
+  few, and policies to the choices programs actually make.
+- Choose **templates** for compile-time choices on hot paths, and
+  **interfaces** for run-time choices and heterogeneous collections; mix
+  them where it helps.
+
+## Related pages
+
+<RelatedPages />

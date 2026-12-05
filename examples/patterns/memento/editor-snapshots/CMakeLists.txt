@@ -1,0 +1,8 @@
+add_library(patterns_memento_lib STATIC canvas.cpp history.cpp before.cpp)
+target_include_directories(patterns_memento_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_memento SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_memento PRIVATE patterns_memento_lib)
+
+lld_add_test(patterns_memento_tests SOURCES test_memento.cpp)
+target_link_libraries(patterns_memento_tests PRIVATE patterns_memento_lib)

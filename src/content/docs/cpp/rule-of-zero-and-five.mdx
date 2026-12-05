@@ -1,0 +1,459 @@
+---
+title: The Rule of Zero and the Rule of Five
+description: Which special member functions the compiler generates and when, why a class that manages a resource itself needs all five, why most classes should need none, and how = default, = delete, and std::unique_ptr with a custom deleter let you follow the Rule of Zero.
+pageId: CPP-09
+section: cpp
+difficulty: intermediate
+prerequisites: [CPP-08]
+concepts:
+  [
+    special member functions,
+    Rule of Zero,
+    Rule of Five,
+    Rule of Three,
+    = default,
+    = delete,
+    double free,
+    custom deleter,
+    copy and swap,
+  ]
+related: [CPP-06, ADV-14]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for implicitly declared special member functions, = default and = delete, and std::unique_ptr deleters; the Rule of Three, Five, and Zero are long-standing community guidelines. Examples are original (examples/cpp/rule-of-five/handle, examples/flawed/rule-of-five/double-free). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Which special member functions the compiler writes for you, and when it does
+  not.
+- Why a class that manages a resource directly needs all five: the Rule of Five.
+- Why most classes should declare none: the Rule of Zero.
+- How to use `= default`, `= delete`, and `std::unique_ptr` with a custom deleter
+  to stay at zero.
+
+## The five, and what the compiler generates
+
+The previous lesson introduced the copy and move operations. Together with the
+destructor, they are the five special member functions that decide what happens
+when an object is copied, moved, and destroyed:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+class Widget {
+public:
+    ~Widget();                                  // destructor
+    Widget(const Widget& other);                // copy constructor
+    Widget& operator=(const Widget& other);     // copy assignment
+    Widget(Widget&& other) noexcept;            // move constructor
+    Widget& operator=(Widget&& other) noexcept; // move assignment
+};
+```
+
+If you do not declare them, the compiler generates them, and each generated one
+works **member by member**: the generated copy constructor copies each member,
+the generated destructor destroys each member, and so on. Whether that is right
+depends entirely on the members.
+
+The compiler also stops generating some of them when you declare others. The
+rules that matter in practice:
+
+| If you declare…                              | then the compiler…                                                             |
+| -------------------------------------------- | ------------------------------------------------------------------------------ |
+| nothing                                      | generates all five.                                                            |
+| a destructor, or either copy operation       | does **not** generate the moves. Moving falls back to copying.                 |
+| either move operation                        | deletes the copies, and does not generate the other move. Declare both moves.  |
+| a destructor, or one copy operation          | still generates the (other) copies, but that is deprecated, and often a bug.   |
+
+The second row is the subtle one. Adding a destructor "just to log something"
+silently turns every move of that class into a copy.
+
+## The problem: a destructor without the copies
+
+Here is a class that owns a raw character array:
+
+<CodeFromExample example="flawed/rule-of-five/double-free" file="double_free.cpp" region="double-free" />
+
+The destructor is correct by itself: it releases the array. But the class
+declares no copy operations, so the compiler generates a copy constructor that
+copies each member, and the only member is the **pointer**. During
+`print(original)`, `original` and the parameter `title` hold the same address.
+When `title` is destroyed at the end of `print`, it deletes the array. Then `original`
+reads freed memory, and its destructor deletes the same array again: a **double
+free**. Both are <GlossaryTerm id="undefined-behaviour">undefined
+behaviour</GlossaryTerm>. GCC 11 and Clang 14 compile this without a warning under
+this site's flags, so it is compiled to show that, and never run.
+
+The generated copy is wrong because the class manages its resource **itself**: the
+destructor knows the pointer owns something, but the generated copy does not.
+That observation gives two possible fixes, and they are the two rules.
+
+## The Rule of Five
+
+> If a class needs a user-written destructor, copy constructor, copy assignment,
+> move constructor, or move assignment, it almost certainly needs to decide all
+> five.
+
+(Before C++11 had moves, this was the **Rule of Three**: destructor, copy
+constructor, copy assignment.) "Decide" means each one is written, defaulted, or
+deleted on purpose; none is left to the generation rules by accident.
+
+A class that wraps a C library handle is the honest case for the Rule of Five. Here
+is a small stand-in for such a library, which also counts how many handles are
+open so tests can check for leaks:
+
+<CodeFromExample example="cpp/rule-of-five/handle" file="connection_api.hpp" region="api" />
+
+`ConnectionHandle` owns one connection and decides what each of the five means:
+
+<CodeFromExample example="cpp/rule-of-five/handle" file="handle.hpp" region="handle" />
+
+<CodeFromExample example="cpp/rule-of-five/handle" file="handle.cpp" region="handle-impl" />
+
+<Walkthrough title="the two ConnectionHandle assignments">
+
+Assignment is the hard case, because the object on the left already owns a
+connection that must be closed, and the one on the right must not be harmed.
+
+**Copy assignment, `b = a;`**, where `a` owns connection "one" and `b` owns
+"two". Count the open connections, as the first test does (a third handle
+`c` also holds a duplicate of "one", so the count starts at 3):
+
+| Step                                   | `b` owns       | `copy` owns   | Open |
+| -------------------------------------- | -------------- | ------------- | ---- |
+| before                                 | "two"          | (not created) | 3    |
+| `ConnectionHandle copy(other);`        | "two"          | new "one"     | 4    |
+| `swap(copy);`                          | new "one"      | "two"         | 4    |
+| `return *this;`, then `copy` destroyed | new "one"      | (closed)      | 3    |
+
+If `connection_duplicate` had failed in the first step, it would have thrown
+before `b` was touched: `b` would still own "two". The same steps make
+`a = a` safe: the duplicate is made from `a` before anything of `a`'s is
+closed, so it only costs one extra open and close.
+
+**Move assignment, `c = std::move(b);`** (`c` owns a duplicate of "one", `b`
+owns another):
+
+1. `this != &other`: they are different objects, so the body runs.
+2. `connection_close(conn_)` closes `c`'s own connection. Open goes from 3 to 2.
+3. `conn_ = std::exchange(other.conn_, nullptr)` makes `c` own `b`'s
+   connection and leaves `b` null, so `b.valid()` is now `false`.
+4. Later, `b`'s destructor calls `connection_close(nullptr)`, which does
+   nothing, and `c`'s closes the connection it took over. Each connection is
+   closed once.
+
+Without the self-check, `a = std::move(a)` would run step 2 on `a`'s own
+connection and then, in step 3, take back the pointer it had just closed.
+
+</Walkthrough>
+
+- **Destructor:** closes the connection. `connection_close(nullptr)` does nothing,
+  so a moved-from handle is safe to destroy.
+- **Copy constructor:** a copy must own its _own_ connection, so it calls
+  `connection_duplicate`. Copying the pointer would recreate the double free.
+- **Copy assignment, by copy and swap:** build the new copy first, then swap it
+  with `*this`. If duplicating throws, `*this` has not been touched. The old
+  connection ends up in `copy`, which closes it when it is destroyed. This one
+  pattern also handles self-assignment (`a = a` through an alias) correctly,
+  though it makes and discards a needless duplicate.
+- **Move constructor:** takes the pointer and leaves `nullptr` behind, using
+  `std::exchange`. No library call, so it cannot fail: `noexcept`. Move
+  assignment calls `connection_close`, which does not throw (a C-style API like
+  this one reports problems through return values, not C++ exceptions), so it is
+  `noexcept` too.
+- **Move assignment:** closes what it owns, then takes over. The self-check matters
+  here: without it, `a = std::move(a)` would close `a`'s connection and then keep
+  the dangling pointer.
+
+The moved-from state is part of the invariant ("or `nullptr` after this object has
+been moved from"), and the header says what may be done with such an object.
+Supporting moves on a class that owns a resource adds this state, and every
+member function must respect it: here `address()` documents that it requires `valid()`.
+
+<CodeFromExample example="cpp/rule-of-five/handle" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/rule-of-five/handle" />
+
+That is a lot of careful code, around 30 lines, for one pointer. Each line is a
+chance for a mistake, which is why the next rule is the default.
+
+## The Rule of Zero
+
+> Classes that are not specifically about managing a resource should declare
+> none of the five.
+
+Instead, make every member manage itself. Then the generated special members,
+which work member by member, are automatically correct.
+
+<CodeFromExample example="cpp/rule-of-five/handle" file="handle.hpp" region="zero" />
+
+- **`Session`** declares nothing. Copying a `Session` copies the `std::string` and
+  copies the `ConnectionHandle`, which duplicates the connection; moving moves
+  both; destroying it closes the connection. The output above shows the open count
+  rise to 3 when `session` is created from `moved`. The resource-management code
+  exists once, in `ConnectionHandle`, and every class that contains one benefits.
+- **`UniqueConnection`** is `std::unique_ptr` with a **custom deleter**: a small
+  function object that `unique_ptr` calls instead of `delete`. It needs no class of
+  its own at all. Because `unique_ptr` cannot be copied, neither can anything that
+  contains one (unless it writes its own copy operations), so a connection that should never be duplicated is protected for
+  free.
+
+The `Title` class from the flawed example needs no rule of five either: holding the
+text in a `std::string` instead of a `char*` makes all five generated operations
+correct, and the class shrinks to a constructor and an accessor.
+
+The same technique makes the RAII lesson's `File` movable:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// The deleter: unique_ptr calls CloseFile{}(handle) instead of delete.
+// unique_ptr only calls its deleter when it holds a non-null pointer.
+struct CloseFile {
+    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+};
+
+// Invariant: handle_ is open, or null after this File has been moved from.
+class File {
+public:
+    File(const std::filesystem::path& path, const char* mode);  // throws on failure
+    void write(std::string_view text);   // requires an open handle
+    [[nodiscard]] std::string read_all();
+
+private:
+    // Owns the FILE* and closes it with CloseFile; moving the File moves
+    // this pointer and leaves the source null.
+    std::unique_ptr<std::FILE, CloseFile> handle_;
+};
+```
+
+No destructor and no copy or move declarations: the generated destructor closes
+the file, the generated copies are deleted (because `unique_ptr`'s are), and the
+generated moves transfer the handle. Note that the invariant changed: a movable
+`File` has a moved-from state, which the comment must now admit.
+
+## = default and = delete
+
+Sometimes you must declare a special member for another reason, and you want the
+generated behaviour anyway. `= default` asks for the generated version explicitly;
+`= delete` forbids an operation.
+
+The common case is a base class used through pointers, which needs a `virtual`
+destructor (see the smart pointers lesson). Declaring that destructor stops the
+moves from being generated, and copying a polymorphic object risks slicing (see the
+value semantics lesson). So a base class usually decides all five in one go:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+class FeePolicy {
+public:
+    // Virtual, so deleting a derived object through a FeePolicy pointer runs
+    // the derived destructor. `= default`: the generated body is right.
+    virtual ~FeePolicy() = default;
+    [[nodiscard]] virtual int fee_for(int days_late) const = 0;
+
+// protected: usable by derived classes (their constructors call
+// FeePolicy()), but not by outside code.
+protected:
+    // Neither this class nor any derived class can be copied or moved, so
+    // nothing can be sliced.
+    FeePolicy() = default;
+    FeePolicy(const FeePolicy&) = delete;
+    FeePolicy& operator=(const FeePolicy&) = delete;
+    FeePolicy(FeePolicy&&) = delete;
+    FeePolicy& operator=(FeePolicy&&) = delete;
+};
+```
+
+This is still in the spirit of the Rule of Zero: no special member has a
+hand-written body. Making all five explicit costs a few lines and leaves no doubt
+about what the class supports. (Deleting the copy operations is enough on its own
+to suppress the moves; deleting the moves too says so directly.) If derived
+classes need to be copyable, declare the base's copy operations `protected` and
+`= default` instead: derived classes can then use them, but outside code cannot
+copy a `FeePolicy` out of a derived object.
+
+## Testing special members
+
+Resource bugs in special members rarely show up as wrong output; they show up as
+leaks, double releases, and crashes later. So the tests count open connections
+after every combination of copies, moves, assignments, self-assignment, and a
+failed open, and check that the count returns to zero when the objects are gone.
+The AddressSanitizer build also runs them; it detects leaks and double frees
+of the memory the stand-in library allocates.
+
+<CodeFromExample example="cpp/rule-of-five/handle" file="test_handle.cpp" region="tests" />
+
+The `static_assert` lines check which operations each type supports at compile
+time: the handle's move must be `noexcept`, a `Session` must be copyable, and a
+`UniqueConnection` must not be.
+
+## When to use which rule
+
+- **Rule of Zero (the default):** for almost every class. Hold resources through
+  standard types (`std::string`, `std::vector`, `std::unique_ptr`,
+  `std::shared_ptr`) or through your own resource-managing class.
+- **Rule of Zero with `unique_ptr` and a custom deleter:** for a C handle that
+  should have exactly one owner and needs only a release function.
+- **Rule of Five:** only in a small class whose single job is managing one
+  resource, when the standard types cannot express it, for example a handle that
+  must be duplicated with a library call when copied. Keep such a class tiny, test
+  it hard, and build everything else from it.
+- **All five `= default` or `= delete`:** when you need to declare one of them (such
+  as a virtual destructor) and want the class's copy and move behaviour stated
+  explicitly.
+
+## Common mistakes
+
+- **A destructor without copy operations**, for a class that owns a raw pointer:
+  double free.
+- **Adding a destructor to a class that was fine without one**, for example for
+  logging. It silently turns moves into copies.
+- **Copy assignment that releases first and copies second.** If the copy throws,
+  the object is left holding a released resource. Use copy and swap, or copy into
+  locals first.
+- **Move assignment without a self-check**, when it releases before taking over.
+- **Forgetting the moved-from state.** Every member function must say whether it
+  works on a moved-from object.
+- **Writing the five for a class that could hold a `std::unique_ptr` or a
+  `std::vector` instead.**
+
+## When a requirement changes
+
+New requirement: _"Connections are expensive. Copying a session should share its
+connection instead of opening a new one."_
+
+Under the Rule of Zero, this is a change of **member type**, not of special
+members. Change `Session::connection` to `std::shared_ptr<const ConnectionHandle>`
+(or a `std::shared_ptr<api::Connection>` with a deleter that closes it). Copying a
+`Session` now copies the `shared_ptr`, so both sessions share the one connection,
+and it is closed when the last session is destroyed. `Session` still declares no
+special members. The trade-off is the one from the smart pointers lesson: shared
+ownership makes it harder to say when the connection closes, and if the connection
+holds state that sessions change, they now affect each other, so the sharing must
+be documented.
+
+<Exercise title="Refactor a Rule-of-Five class to the Rule of Zero" level={3}>
+
+This `Roster` manages its own array of names. It is correct, as far as anyone has
+checked, but long:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Owns a heap array of size_ strings through the raw pointer names_
+// (nullptr when empty), so it must decide all five special members.
+class Roster {
+public:
+    Roster() = default;
+    ~Roster() { delete[] names_; }  // delete[] of nullptr does nothing
+    // Copy: allocate a new array of the same size (none if empty), then copy
+    // each string into it; names_ + size_ is one past the last element.
+    Roster(const Roster& other)
+        : names_(other.size_ ? new std::string[other.size_] : nullptr), size_(other.size_) {
+        std::copy(other.names_, other.names_ + size_, names_);
+    }
+    // Copy and swap, as in ConnectionHandle: copy first, then swap both
+    // members; `copy` deletes the old array when it is destroyed.
+    Roster& operator=(const Roster& other) {
+        Roster copy(other);
+        std::swap(names_, copy.names_);
+        std::swap(size_, copy.size_);
+        return *this;
+    }
+    // Move: take the pointer and size, leave other empty (nullptr, 0).
+    Roster(Roster&& other) noexcept
+        : names_(std::exchange(other.names_, nullptr)), size_(std::exchange(other.size_, 0)) {}
+    // Move assignment: free our array, then take over other's.
+    Roster& operator=(Roster&& other) noexcept {
+        if (this != &other) {
+            delete[] names_;
+            names_ = std::exchange(other.names_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+        }
+        return *this;
+    }
+
+    // Adds one name: allocate an array one longer, move the old names into
+    // it (this std::move, with three arguments, moves a whole range), put
+    // the new name last, free the old array, and keep the new one.
+    void add(std::string name) {
+        auto* bigger = new std::string[size_ + 1];
+        std::move(names_, names_ + size_, bigger);
+        bigger[size_] = std::move(name);
+        delete[] names_;
+        names_ = bigger;
+        ++size_;
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] const std::string& at(std::size_t index) const;  // throws if out of range
+
+private:
+    std::string* names_ = nullptr;
+    std::size_t size_ = 0;
+};
+```
+
+1. Rewrite it to follow the Rule of Zero, keeping the public interface.
+2. List the bugs and costs that disappear.
+
+<Fragment slot="answer">
+
+1. Hold the names in a `std::vector<std::string>`. This version is compiled and
+   tested with this page's examples (`roster_copies_are_independent` above):
+
+<CodeFromExample example="cpp/rule-of-five/handle" file="roster.hpp" region="roster" />
+
+2. What disappears:
+   - **All five special members**, and the chance of getting one wrong or
+     forgetting one, as `Title` did.
+   - **The cost of `add`.** The original reallocates and moves every name on
+     _every_ call, so adding n names does about n²/2 moves (and default-constructs
+     a whole new array of strings each time). `std::vector` grows
+     its capacity geometrically, so adding is cheap on average.
+   - **A hidden exception-safety assumption.** The original `add` is safe only
+     because nothing after the `new` can throw: moving a `std::string` does not.
+     If the element type's moves could throw, `bigger` would leak and the roster
+     would be half-moved. `std::vector::push_back` handles this itself (with the
+     strong guarantee when the element's moves are `noexcept` or it is
+     copyable).
+   - **`at` needs no hand-written bounds check:** `std::vector::at` throws
+     `std::out_of_range` itself.
+
+The generated special members of the new `Roster` are correct because every
+member, here just one, already has correct ones.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- The five special members are the destructor, copy constructor, copy assignment,
+  move constructor, and move assignment. The generated ones work member by member.
+- Declaring a destructor or a copy operation stops the moves from being generated;
+  declaring a move operation deletes the copies.
+- **Rule of Five:** a class that manages a resource directly must decide all five,
+  including what a moved-from object is.
+- **Rule of Zero:** every other class declares none, holding its resources in
+  members that manage themselves; `std::unique_ptr` with a custom deleter covers
+  most C handles.
+- Use `= default` and `= delete` to state the five explicitly when you must declare
+  one of them, such as a virtual destructor.
+
+## Related pages
+
+<RelatedPages />

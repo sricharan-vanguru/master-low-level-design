@@ -1,0 +1,723 @@
+---
+title: API contracts and validation placement
+description: Deciding where each check on incoming data belongs in a C++ program. Covers syntactic and semantic validation, a boundary that reports every problem at once and turns request text into commands holding domain values, value objects that own their formats, domain invariants that hold even when the boundary is skipped, application checks that need stored data, an error-reporting contract with stable codes and one status per outcome, and exceptions that become an internal error without leaking details.
+pageId: ARC-12
+section: architecture
+difficulty: intermediate
+prerequisites: [CPP-14, ARC-11]
+concepts:
+  [
+    validation,
+    syntactic validation,
+    semantic validation,
+    API contract,
+    error reporting,
+    invariant,
+    boundary,
+  ]
+related: [ARC-11, CPP-14, ARC-09, ARC-10, ARC-14]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The phrase "parse, don't validate" is the title of a 2019 essay by Alexis King; it is quoted as a name only, and the idea is explained here in this site's own words. The status codes follow the common meanings of HTTP 200, 201, 400, 404, 409, and 500, and 422 is mentioned as a common alternative; no network code is involved and no HTTP specification text is reproduced. The example is original (examples/architecture/enrollment/validation), reuses the domain library of examples/architecture/enrollment/aggregate unchanged, and is compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. Request text is not URL-encoded, and the JSON is written by hand. The "checks everywhere" code is illustrative and was not compiled. The exercise's checks are invented; the answers are judgements, not measurements.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The difference between **syntactic** checks (is the request well
+  formed?) and **semantic** checks (does it make sense, given the rules
+  and what is stored?).
+- A simple way to place each check: by **what it needs to know**.
+- How a C++ boundary turns request text into a **command holding
+  domain values**, so later code cannot receive a malformed id.
+- Why the domain still **enforces its invariants** when the boundary
+  already checked them.
+- How to write an **error-reporting contract**: stable codes, one
+  status per outcome, every field problem at once, and no internal
+  details.
+
+<Callout kind="prerequisite">
+  This page builds on [Errors and contracts](/cpp/errors-and-contracts/),
+  which explains error values against exceptions and preconditions,
+  and on [DTOs, domain objects, and persistence
+  records](/architecture/dtos-and-domain-objects/), which separates
+  the request shape from the domain shape. The domain is the `Course`
+  and `StudentLoad` from [DDD building
+  blocks](/architecture/ddd-building-blocks/), unchanged.
+</Callout>
+
+## The problem: checks with no home
+
+The registrar's web service gains two requests: create a course, and
+enroll a student. Each can be wrong in many ways. A field may be
+missing, a capacity may be `two`, a course code may be `cs101`, the
+course may already exist, or the student may already take three
+courses.
+
+Without a plan, each check lands wherever its author happened to be
+working.
+
+<Callout kind="flawed-example" title="Flawed: checks wherever they were written">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// Every kind of check (format, number, stored data) mixed into one
+// function, each in the form that was handiest when it was written.
+std::string handle_create(const std::map<std::string, std::string>& fields) {
+    // Copy of the code format, which CourseCode::parse also knows.
+    // fields.at("code") throws std::out_of_range if there is no code, and
+    // this line is outside the try below, so that escapes the function.
+    if (!std::regex_match(fields.at("code"), std::regex{"[A-Z]{2,4}[0-9]{3}"})) {
+        return "error: bad code";  // free text, and the first problem only
+    }
+    try {
+        // std::stoi reads "12abc" as 12 and ignores the rest; for "two"
+        // it throws, with a message chosen by the library.
+        const int capacity = std::stoi(fields.at("capacity"));
+        // `courses` is some map outside the function. If the code is
+        // already a key, emplace adds nothing, and "ok" is still returned.
+        // A capacity of 0 makes the Course constructor throw.
+        courses.emplace(fields.at("code"),
+                        Course{*CourseCode::parse(fields.at("code")), fields.at("title"), capacity});
+    } catch (const std::exception& failure) {
+        // Any exception's message, whatever its source, goes to the client.
+        return std::string{"error: "} + failure.what();   // sent to the client
+    }
+    return "ok";
+}
+```
+
+Several things are wrong at once:
+
+- **`fields.at` throws** `std::out_of_range` for a missing field. A
+  missing title becomes a library-specific message, such as `map::at`
+  with GCC's library, sent to the client. A missing code is worse: that
+  `at` is outside the `try`, so the exception escapes the handler
+  entirely.
+- **An existing course is not noticed.** `emplace` with a code that is
+  already stored does nothing, and the handler still says `ok`.
+- **The client learns one problem per attempt.** A request with three
+  mistakes needs three round trips to fix.
+- **The code format is written twice**, once here and once in
+  `CourseCode::parse`. When one changes, the other is wrong.
+- **`std::stoi` accepts `12abc`** as 12, and its exception messages
+  depend on the library.
+- **Errors are free text.** A client program cannot tell "the course
+  exists" from "the request is malformed" without matching strings
+  that may change.
+- **Internal details leak.** Whatever an exception says, including
+  text from deep inside the program, goes to the client.
+
+</Callout>
+
+## Step 1: classify each check by what it needs
+
+| Check                               | Kind      | Needs                              | Where it goes                           | Reported as              |
+| ----------------------------------- | --------- | ---------------------------------- | --------------------------------------- | ------------------------ |
+| field present, not repeated, known  | syntactic | the request alone                  | boundary                                | 400, field problem       |
+| capacity is a whole number          | syntactic | the request alone                  | boundary                                | 400, field problem       |
+| title at most 60 bytes              | syntactic | the request and the API's limits   | boundary                                | 400, field problem       |
+| `CS101` is a well-formed code       | syntactic | the value's format                 | value object, asked by the boundary     | 400, field problem       |
+| capacity is at least 1              | semantic  | the domain's rule, no stored data  | domain; pre-checked by the boundary     | 400, field problem       |
+| the course code is free             | semantic  | stored data                        | application service                     | 409, refused             |
+| the course and the student exist    | semantic  | stored data                        | application service                     | 404, not found           |
+| at most three courses per student   | semantic  | stored data and the domain's rule  | domain, called by the service           | 409, refused             |
+
+**Syntactic** checks ask whether the request is well formed: the right
+fields, the right types, sensible lengths. They need only the request,
+so they run first, at the boundary, before anything else is touched.
+
+**Semantic** checks ask whether the request makes sense. Some need
+only a rule ("capacity is at least 1"); most also need stored data
+("is CS101 taken?"). They run where that knowledge lives: in the
+domain for rules, and in the application service for questions about
+what exists.
+
+The **"Needs" column** is the placement rule. A check's **home** is
+the first place that has everything it needs; checking only later lets
+bad data travel further than it must. A rule that needs no stored data
+may also be **pre-checked** earlier, at the boundary, so the client
+hears about it as a field problem. The capacity rule is the example:
+its home is the domain, and the boundary keeps a copy.
+
+The status follows the same line. A request that is wrong **in
+itself**, whether malformed or against a rule that needs no stored
+data, is a 400 with field problems: the client can fix it from the
+request alone. A request that is fine in itself but **refused given
+what is stored** is a 409. An id that names **nothing stored** is a
+404.
+
+<Diagram
+  id="arc-validation-sequence"
+  kind="sequence"
+  caption="Where checks happen for one create-course request: the boundary checks the shape and asks the value object about the code, the service checks stored data, and the Course constructor enforces its own rule"
+  code={`sequenceDiagram
+  participant C as client
+  participant H as handler
+  participant B as boundary
+  participant V as CourseCode parse
+  participant S as service
+  participant D as Course
+  C->>H: POST /courses with code, title, capacity
+  H->>B: check_create_course
+  B->>B: 1 field names known, none repeated
+  B->>V: 2 code present, and is it well formed
+  V-->>B: a CourseCode, or nothing
+  B->>B: 3 title present and short enough, capacity present, a whole number, at least 1
+  B-->>H: every problem found, or a command
+  H-->>C: 400 with the problems, if any
+  H->>S: create_course with the command
+  S->>S: 4 is the code free in the stored courses
+  S-->>H: 409 course_exists, if taken
+  S->>D: 5 construct, enforcing capacity of at least 1
+  D-->>S: a Course, or std::invalid_argument
+  S-->>H: created
+  H-->>C: 201 created, or 500 if anything threw`}
+>
+A sequence diagram with six participants: client, handler, boundary,
+CourseCode parse, service, and Course. The client sends POST /courses
+with a code, a title, and a capacity. The handler calls
+check_create_course on the boundary. Check 1: the boundary checks that
+every field name is known and none is repeated. Check 2: it checks
+that the code is present, and asks CourseCode parse whether it is well
+formed, getting back a CourseCode or nothing. Check 3: it checks that
+the title is present and short enough, and that the capacity is
+present, a whole number, and at least 1. The boundary returns
+every problem found, or a command. If there are problems, the handler
+replies 400 with them. Otherwise the handler calls create_course on the
+service with the command. Check 4: the service checks whether the code
+is free among the stored courses, and replies 409 course_exists if it
+is taken. Check 5: the service constructs a Course, whose constructor
+enforces a capacity of at least 1 and throws std::invalid_argument
+otherwise. The service returns created, and the handler replies 201
+created, or 500 if anything threw.
+</Diagram>
+
+## The contract: what every reply can say
+
+Before writing any check, decide what a failure looks like to the
+client. This is the **error-reporting contract**, and clients will
+write code against it.
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="api/contract.hpp"
+  region="contract"
+/>
+
+The contract makes four promises:
+
+- **One status code per outcome.** A client can branch on 400, 404,
+  409, or 500 without reading text. Here, a request refused given what
+  is stored is 409 Conflict; some APIs use 422 for that, and some use
+  422 for an id in the request body that names nothing, keeping 404 for
+  an address that does not exist. Each choice is defensible. What
+  matters is that the contract says which, and keeps saying it.
+- **Stable codes, not sentences.** `course_exists` and `bad_format` are
+  names a client program can compare. A sentence for people can be
+  added, but the code is what programs rely on.
+- **Every field problem at once.** A 400 lists all the problems found,
+  so a form can mark every wrong field in one round trip.
+- **No internal details.** `internal_error` carries nothing: the
+  client cannot fix our bug, and the message of an exception may reveal
+  how the program works inside.
+
+## The boundary: from text to commands
+
+The boundary's job is to turn request text into a **command**, a
+struct that has passed every check the request alone allows, or into a
+list of problems:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="boundary/requests.hpp"
+  region="commands"
+/>
+
+`CreateCourse` holds a `domain::CourseCode`, not a string. Since a
+`CourseCode` can only be made by `parse`, a command that exists holds a
+well-formed code, and the service never checks the format again. Only
+the ids are guaranteed by their types, though: `capacity` and `title`
+are plain values that any caller can set, which is why the domain
+checks the capacity again. This
+idea is often summed up by the phrase "parse, don't validate", the
+title of a 2019 essay by Alexis King: instead of checking text and
+passing the same text on, turn it into a type that cannot hold a bad
+value.
+
+`Checked<Command>` is a `std::variant` of the command and the list of
+problems. A bad request is expected now and then, so it is a value,
+not an exception, as the [errors and contracts
+page](/cpp/errors-and-contracts/) recommends for expected failures.
+
+<Callout kind="later-standard" title="C++23: std::expected">
+  C++23's `std::expected<CreateCourse, std::vector<FieldProblem>>`
+  says the same thing more directly: a value, or the reason there is
+  none. GCC 11 does not provide it, so the example uses `std::variant`.
+</Callout>
+
+The first step splits the text into fields, refusing names the request
+type does not have:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="boundary/requests.cpp"
+  region="fields"
+/>
+
+Refusing **unknown fields** is a contract decision. If a client sends
+`capasity=30` and unknown fields were ignored, the reply would say
+that `capacity` is missing, although the client believes it sent it;
+for an optional field, the typo would be dropped without any error at
+all. Naming the unknown field tells the client exactly what went
+wrong. Some APIs ignore unknown fields instead, so that old
+servers accept requests from newer clients. That is also a valid
+contract, but it should be chosen, not fallen into.
+
+Two helpers read single fields. Each records a problem and returns
+nothing when the field is missing or wrong:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="boundary/requests.cpp"
+  region="field-values"
+/>
+
+Then each field is checked, and every problem is collected:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="boundary/requests.cpp"
+  region="check-create"
+/>
+
+<Walkthrough title="check_create_course on a request with four mistakes">
+
+The second request in `main` is
+`code=cs101&title=&capacity=two&room=B12`. Every check adds to one
+`problems` list, and none of them stops the others.
+
+**1. `split_fields`** cuts the text at each `&`, then each part at its
+first `=`:
+
+| Part          | Name       | Value   | What happens                        |
+| ------------- | ---------- | ------- | ----------------------------------- |
+| `code=cs101`  | `code`     | `cs101` | allowed, stored                     |
+| `title=`      | `title`    | (empty) | allowed, stored with an empty value |
+| `capacity=two`| `capacity` | `two`   | allowed, stored                     |
+| `room=B12`    | `room`     | `B12`   | not allowed: `room:unknown_field`   |
+
+**2. The code.** `id_field<domain::CourseCode>` finds `cs101`, which is
+not empty, and asks `CourseCode::parse`. Small letters are refused, so
+it adds `code:bad_format` and returns an empty optional.
+
+**3. The title.** `required` finds the field, but its value is empty, so
+it adds `title:empty` and returns `nullptr`. The length check is
+skipped, because `title != nullptr` is false.
+
+**4. The capacity.** `int_field` gets the text `two`. `std::from_chars`
+finds no digit at the start and sets its error code, so it adds
+`capacity:not_a_whole_number` and returns an empty optional. The
+`below_1` check is skipped, because the optional is empty.
+
+**5. The result.** The list has four problems, in the order they were
+found: `room`, `code`, `title`, `capacity`. It is returned, and the
+variant holds the list instead of a command. The handler later writes
+exactly this list as a 400 reply, as the program output below shows.
+
+Had the list been empty, every `*` in the last line would be safe: each
+check adds a problem whenever it fails, so an empty list means `code`
+and `capacity` hold values and `title` points at real text.
+
+</Walkthrough>
+
+Three details:
+
+- **The code's format is not written here.** `id_field` calls
+  `CourseCode::parse` and turns `std::nullopt` into a `bad_format`
+  problem. The value object is the one place that knows what a course
+  code looks like.
+- **`int_field` uses `std::from_chars`** and requires it to use the
+  whole text, so `12abc` and `1.5` are refused, unlike with
+  `std::stoi`. `from_chars` also refuses `+7` and leading spaces, and
+  reads `-1`, which the range check then reports as `below_1`. A number
+  too large for an `int` is reported as `out_of_range`, not as "not a
+  whole number".
+- **The title limit is the API's**, not the domain's. A `Course` can
+  hold any title; 60 is what the website can show. Keeping it in the
+  boundary lets the domain stay free of display concerns. It counts
+  bytes, so a title with accented letters fits fewer characters; real
+  code would count characters or display width.
+
+## The domain still enforces its rules
+
+The capacity check appears twice: as `below_1` in the boundary, and in
+the `Course` constructor, which throws `std::invalid_argument`. That
+looks like the duplication the flawed example was criticized for, but
+the two copies have different jobs.
+
+- The **domain's check is the guarantee.** Every `Course` ever built
+  has at least one seat, whoever builds it: this service, an import
+  job, a test, or code written next year.
+- The **boundary's check is for the client.** It turns a broken rule
+  into a field problem with a name, instead of an exception that can
+  only become a 500.
+
+The cost is two copies that can drift apart. A test pins them
+together, as the testing section shows. If the rule were more complex,
+the domain could expose it once, for example as a static
+`Course::valid_capacity(int)` that both places call. The DDD page's
+`Course` is reused unchanged here, so the example keeps the copy and
+the test.
+
+<Callout kind="trade-off" title="Why not let the domain do all the checking">
+
+The domain could be the only checker: build the `Course` and catch
+whatever it throws. That has one copy of each rule, but:
+
+- the exception says one thing, so the client learns one problem per
+  attempt;
+- the exception's type and text become part of the API, by accident;
+- an exception from a real bug, deep inside, looks the same as a
+  client's mistake.
+
+Checking early at the boundary, and treating a domain exception as a
+bug, keeps the two kinds of failure apart.
+
+</Callout>
+
+## The service: checks that need stored data
+
+Some questions cannot be answered from the request: whether CS101 is
+taken, or whether student S7 exists. They belong to the application
+service, which owns the stored data:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="app/enrollment_service.hpp"
+  region="service"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="app/enrollment_service.cpp"
+  region="create"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="app/enrollment_service.cpp"
+  region="enroll"
+/>
+
+The service checks **existence**, then hands the decision to the
+domain's `enroll`, which applies the course's seats and the student's
+limit. The service does not repeat the limit: it translates the
+domain's answer, such as `at_course_limit`, into the contract's
+`refused`. The domain decides; the service reports.
+
+A check that needs stored data, made at the boundary, would need the
+stored data there.
+That would make the boundary a second owner of the data, with all the
+risk of two places reading it at different moments.
+
+## The handler: one place turns failures into replies
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="app/handler.cpp"
+  region="route"
+/>
+
+`run` is the gate: only a checked command reaches the service. A list
+of problems goes straight back as a 400.
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="app/handler.hpp"
+  region="answer"
+/>
+
+<Walkthrough title="One request through boundary, service, and domain">
+
+The sixth request in `main` is `POST /enroll student=S2&course=CS101`.
+By then CS101 exists with one seat, and S1 holds it.
+
+1. **`main`** calls `app::handle(service, request, std::cerr)`. It
+   passes the service and the log stream by reference: `handle` borrows
+   them and owns neither.
+2. **`handle`** calls `answer` with a lambda that calls
+   `route(service, request)`. Everything from here on runs inside
+   `answer`'s `try`.
+3. **`route`** sees that the text starts with `POST /enroll `, and
+   passes the rest, `student=S2&course=CS101`, to
+   `boundary::check_enroll`.
+4. **The boundary** splits the fields and parses both ids with
+   `StudentId::parse` and `CourseCode::parse`. No problems, so the
+   `Checked<Enroll>` holds an `Enroll` command made of two domain
+   values. The request text is not used after this.
+5. **`run`** finds no problem list in the variant, so it calls the
+   lambda with the command, and the lambda calls `service.enroll`.
+6. **The service** asks the stored-data questions: CS101 is in
+   `courses_`, S2 is in `loads_`. It copies the stored `Course` and
+   `StudentLoad`, and gives the copies to `domain::enroll`.
+7. **The domain** decides: S2 is not in the course, is under the
+   three-course limit, and the one seat is taken, so S2 joins the
+   waitlist and the answer is `waitlisted`.
+8. **The service** keeps the change by moving both copies back into its
+   maps, and returns `api::ok("waitlisted")`.
+9. **`answer`** turns the reply into `200 {"result":"waitlisted"}`,
+   which `main` prints.
+
+The same path also shows where each refusal stops. A malformed id stops
+at step 4 (400) and the service is never called. An unknown course or
+student stops at step 6 (404). A domain refusal such as
+`already_in_course` stops at step 7 (409), and the copies are dropped,
+so the stored data is unchanged. An exception thrown anywhere in steps
+3 to 8 is caught in `answer` and becomes `500 internal_error`.
+
+</Walkthrough>
+
+`answer` wraps every request's work. An exception means something the
+contract did not foresee: a bug, or a failure such as running out of
+memory. The client gets `500` and `internal_error`; the details go to
+the log, where the people who can fix the bug will see them. The
+`catch (...)` covers exceptions not derived from `std::exception`.
+Writing the reply happens after the `try`, so a failure there, such as
+running out of memory while building the text, is left to the caller.
+The main program passes `std::cerr` as the log.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-validation-outline"
+  caption="The validation example's pieces: the contract, the boundary's commands and checks, the service, and the handler; members are summarized"
+  code={`namespace api // the contract, no domain types
++ enum class Outcome { created, ok, invalid_request, not_found, refused, internal_error };
++ struct FieldProblem { std::string field; std::string problem; };
++ struct Reply { Outcome outcome; std::string detail; std::vector<FieldProblem> problems; };
++ int status_code(Outcome outcome);
++ Reply refused(std::string why); // and one such function per outcome
++ std::string to_json(const Reply& reply);
+namespace boundary // request text to commands
++ struct CreateCourse { domain::CourseCode code; std::string title; int capacity; };
++ struct Enroll { domain::StudentId student; domain::CourseCode course; };
++ Checked<CreateCourse> check_create_course(std::string_view query);
++ Checked<Enroll> check_enroll(std::string_view query);
+class app::EnrollmentService // checks that need stored data
++ api::Reply create_course(const boundary::CreateCourse& command);
++ api::Reply enroll(const boundary::Enroll& command);
+- std::map<domain::CourseCode, domain::Course> courses_;
+- std::map<domain::StudentId, domain::StudentLoad> loads_;
+namespace app // the handler
++ std::string answer(Work&& work, std::ostream& log); // template
++ std::string handle(EnrollmentService& service, std::string_view request, std::ostream& log);`}
+/>
+
+## Running it
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/enrollment/validation" />
+
+Reading the replies against the table in step 1:
+
+- The second request has four problems, and all four come back in one
+  reply: an unknown field `room`, a badly formed code, an empty title,
+  and a capacity that is not a number.
+- `capacity=0` is a whole number, so it passes the syntactic check,
+  but it breaks the course's rule. That rule needs no stored data, so
+  the request is wrong in itself: the boundary's pre-check reports it
+  as a 400 field problem, and the client knows which field to fix.
+- Creating CS101 again is well formed, so it reaches the service, which
+  refuses it with `course_exists`: a 409, not a 400.
+- S1 takes CS101's only seat and S2 is waitlisted. S2's second attempt
+  is refused by the domain as `already_in_course`.
+- `student=S2&student=S1` repeats a field and lacks `course`; both are
+  reported.
+- S7 and PH101 are well formed but do not exist: 404, with a detail
+  saying which.
+- An unknown route is a 404 as well, with `route` as the detail.
+
+No request reached a bug, so nothing was written to the log.
+
+## Testing each place
+
+**The boundary**, alone, with no service: good requests become
+commands, every problem is reported, the title limit holds, and the
+boundary agrees with the domain about capacity:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="tests/test_requests.cpp"
+  region="boundary-tests"
+/>
+
+The last test is the guard against drift. It tries capacities from −1
+to 2, and checks that the boundary accepts exactly those the `Course`
+constructor accepts. If someone changes the domain's minimum to 5, this
+test fails until the boundary agrees.
+
+**The service**, with commands built directly: questions about stored
+data, the domain's limit, and a command that skipped the boundary:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="tests/test_service.cpp"
+  region="service-tests"
+/>
+
+The last test builds a `CreateCourse` with capacity 0, which the
+boundary would never produce. The constructor still refuses it, and
+nothing is stored. That is the domain's guarantee, tested without the
+boundary.
+
+**The handler**: an exception becomes a 500 with no details, each
+outcome has one status, and text from the client is escaped before it
+is echoed:
+
+<CodeFromExample
+  example="architecture/enrollment/validation"
+  file="tests/test_handler.cpp"
+  region="handler-tests"
+/>
+
+The escaping test matters because the reply repeats an unknown field's
+name, which the client chose. Without escaping, a name containing `"`
+would produce broken JSON. The escaping handles quotes, backslashes,
+and control characters; bytes that are not valid UTF-8 are still
+copied as they are, which a real service would refuse or replace.
+Echoing client text is always a place to be careful; [Security-sensitive
+boundaries](/advanced/security-boundaries/) goes further.
+
+## When this structure fits
+
+- **Clients you do not control.** Other teams, mobile apps, or the
+  public depend on the replies, so the codes must be stable and the
+  problems complete.
+- **Several entry points into one domain.** A web API, an import job,
+  and an admin tool each have a boundary of their own, and the domain's
+  invariants protect all of them.
+- **Forms.** Reporting every problem at once is what lets a form mark
+  every wrong field.
+
+It is more than a small tool needs. A command-line program used by its
+own authors can parse its arguments, let the domain throw, and print
+the message. Even there, keep the domain's invariants: they are what
+make the program's data trustworthy, whoever calls it.
+
+## Common mistakes
+
+- **Validating only in the domain.** Clients get one exception at a
+  time, as a 500 or with internal text, and cannot tell a mistake from
+  a bug.
+- **Validating only at the boundary.** Every other caller, such as an
+  import job or a test, can build a course with no seats. The domain's
+  invariant is what all callers share.
+- **Copying formats into the boundary.** A regular expression for
+  course codes in the handler drifts from `CourseCode::parse`. Ask the
+  value object.
+- **Stored-data checks at the boundary.** Looking up whether a course
+  exists before the service does reads the data twice, possibly with
+  different answers.
+- **Free-text errors.** Clients end up matching sentences. Give each
+  failure a stable code.
+- **Passing exception messages to clients.** They reveal internals and
+  change when the code changes. Log them; reply `internal_error`.
+- **Passing request text on after checking it.** A `std::string` that
+  was once checked looks the same as one that was not. Turn it into a
+  domain value at the boundary.
+
+## When the requirements change
+
+- **A course code may now have five letters.** Only
+  `CourseCode::parse` changes; the boundary asks it, so it follows.
+- **Courses may have at most 400 seats.** If the limit is the
+  university's rule, it goes in the `Course` constructor, with the
+  boundary's pre-check and the agreement test updated alongside. If it
+  is only what the website can display, it goes in the boundary, like
+  the title limit.
+- **A batch import of 500 courses.** The import gets its own boundary,
+  reading a file and producing the same `CreateCourse` commands. It
+  might collect problems per line and report a summary, but the
+  service and the domain do not change.
+- **Clients want messages in their language.** Add a message for
+  people next to each stable code, chosen by the client's language.
+  Client programs keep relying on the codes.
+
+## Exercise
+
+<Exercise title="Place six checks" level={2}>
+
+The registrar adds a request to **book a room** for a course's exam:
+`room=B12&course=CS101&date=2027-01-20&seats=120`. Place each check:
+boundary, value object, domain, or application service. Say what each
+is reported as.
+
+1. `date` is a real calendar date in the form `YYYY-MM-DD`.
+2. `seats` is a whole number.
+3. Room B12 exists.
+4. The room has at least as many seats as requested.
+5. A room is never booked twice for the same date.
+6. The request has no more than the four fields.
+
+<Fragment slot="answer">
+
+1. **A value object**, such as `ExamDate::parse`, asked by the
+   boundary. The format and the calendar (no 30 February) are the
+   value's own rules. Reported as a 400 field problem, `bad_format`.
+2. **The boundary.** It needs only the text. A 400 field problem,
+   `not_a_whole_number`.
+3. **The application service.** Whether B12 exists depends on stored
+   data. A 404 with detail `room`.
+4. **The domain**, for example in a `Room` aggregate's `book`, called
+   by the service. It is a rule comparing two values, one of them
+   stored. A 409 refusal, such as `room_too_small`. The boundary
+   cannot check it: it does not know the room's size.
+5. **The domain**, as an invariant of the room's bookings, so it holds
+   for every caller. The service loads the room and asks it to book; a
+   clash is a 409 refusal, `room_taken`. With several clients at once,
+   the check and the save must also be one transaction, or two
+   bookings can both pass; [Transaction and persistence
+   boundaries](/architecture/transaction-boundaries/) covers that.
+6. **The boundary**, while splitting the fields. A 400 field problem,
+   `unknown_field` for each extra name, and `repeated` for a name
+   given twice.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **Syntactic** checks ask whether a request is well formed; **semantic**
+  checks ask whether it makes sense, given rules and stored data.
+- Place each check at the **first place that has what it needs**: the
+  boundary for the request alone, value objects for formats, the
+  domain for rules, the service for stored data.
+- The boundary turns text into **commands holding domain values**, so
+  later code cannot receive a malformed id.
+- The **domain enforces its invariants** for every caller. A boundary
+  pre-check is for the client's benefit; a test keeps the two in step.
+- The **error contract** gives one status per outcome, stable codes,
+  every field problem at once, and no internal details.
+- An exception reaching the top is **our fault**: reply
+  `internal_error`, and log the details.
+
+## Related pages
+
+<RelatedPages />

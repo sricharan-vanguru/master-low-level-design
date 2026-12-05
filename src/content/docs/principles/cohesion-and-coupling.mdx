@@ -1,0 +1,658 @@
+---
+title: Cohesion and coupling
+description: How to judge whether the parts of a C++ design belong together (cohesion) and how much each part must know about the others (coupling), with a ladder of coupling kinds, a data-usage table for measuring cohesion by hand, and a refactoring of an invoicing service whose global tax table silently changed invoices already sent.
+pageId: PRN-02
+section: principles
+difficulty: beginner
+prerequisites: [PRN-01]
+concepts:
+  [
+    cohesion,
+    coupling,
+    data coupling,
+    stamp coupling,
+    control coupling,
+    common coupling,
+    content coupling,
+    data-usage table,
+    reasons to change,
+  ]
+related: [PRN-03, PRN-01, MOD-11, ARC-03]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The names for kinds of coupling and cohesion are traditional terms from structured design (1970s) and are used here informally, without quoting any source. The example is original (examples/principles/coupling/invoice), including the flawed version, which is compiled and tested. The "rates passed in" and "fragmented" designs are outlines only, and the requirement-change function is a fragment that was syntax-checked with g++ and clang++ but is not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What cohesion and coupling mean, in plain words, and why they are usually
+  discussed together.
+- The common kinds of coupling, from the loosest to the tightest, with a
+  C++ example of each and how to loosen it.
+- How to measure cohesion by hand with a **data-usage table**, and two
+  quick tests: the one-sentence test and the "who asks for changes" test.
+- How to reduce coupling without breaking a design into dozens of tiny
+  classes that are coupled to each other instead.
+- When some coupling is the right choice.
+
+<Callout kind="prerequisite">
+This page builds on [encapsulation and abstraction](/principles/encapsulation-and-abstraction/):
+a class that hides its decisions is the main tool for loosening coupling.
+The way responsibilities are split follows
+[finding classes](/modeling/finding-classes/).
+</Callout>
+
+## The problem
+
+A bicycle repair shop sends invoices to its customers, some of them in
+other countries. The owner describes what the program must do:
+
+| ID   | Requirement                                                                                               |
+| ---- | --------------------------------------------------------------------------------------------------------- |
+| FR-1 | Each invoice gets the next number: 1, 2, 3, and so on.                                                    |
+| FR-2 | An invoice lists lines: a description, a quantity, and a unit price.                                      |
+| FR-3 | VAT is added at the rate of the customer's country on the day the invoice is created.                     |
+| FR-4 | An invoice can be printed as text, at any time, for example again at the end of the year for the accountant. |
+| FR-5 | When a country changes its VAT rate, new invoices use the new rate.                                       |
+
+The first version works for months. Then the accountant finds that an
+invoice printed again in December shows a different total from the one the
+customer paid in June. Nobody changed the invoice. The VAT rate for
+the customer's country changed, and the program recomputed the tax with today's rate. FR-3 and FR-4
+together say that must not happen.
+
+(The countries are real, but the rates on this page are made up for the
+example.) The cause is not a typo. It is how the parts of the program are connected,
+and that is what this page is about.
+
+## Two ideas
+
+| Idea                                              | In plain words                                                                       | Good when                                                                              |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| <GlossaryTerm id="cohesion">Cohesion</GlossaryTerm> | How strongly the things **inside** one class (or file, or module) belong together. | **High:** every member serves one purpose; a change to that purpose stays inside.       |
+| <GlossaryTerm id="coupling">Coupling</GlossaryTerm> | How much one part must know **about another** to work.                             | **Low:** each part knows only what it must, through a small interface.                  |
+
+They are two views of the same question: where should the lines between
+parts go? Draw a line through the middle of a cohesive group, and the two
+halves must talk to each other a lot (high coupling). Put unrelated things
+in one class, and every change to one of them disturbs the others (low
+cohesion). Good boundaries give high cohesion and low coupling at the same
+time.
+
+Coupling is never zero. A program whose parts know nothing about each other
+does nothing. The aim is coupling that is **small, visible, and stable**:
+few names, all in the header, unlikely to change.
+
+## Kinds of coupling
+
+Some kinds of coupling are much looser than others. This ladder runs from
+the loosest to the tightest. The names are traditional; what matters is
+being able to recognise each one.
+
+| Kind        | What one part knows about another                                           | C++ example                                                                                           | How to loosen it                                                                     |
+| ----------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **data**    | only the values it is given                                                 | `tax_on(int cents, int percent)`                                                                       | usually the goal                                                                     |
+| **stamp**   | a whole structure, when it uses one field                                   | `int percent_for(const Customer& c)` that reads only `c.country`                                       | pass the field: `percent_for(const std::string& country)`                           |
+| **control** | a flag that chooses what the other part does                                | `render(number, bool html)`, `total_cents(number, bool with_tax)`                                      | two functions (`render_text`, `render_html`)                          |
+| **common**  | shared global data that both read or write                                  | `inline std::map<std::string, int> vat_percent` read by several functions                              | give the data an owner and pass it, or ask the owner (`TaxRates`)                    |
+| **content** | the other part's internals: its private data or how it works inside         | a `friend` added only so another class can change private members directly; code that depends on another class's memory layout | use the public interface; if it is missing something, add it there              |
+
+Two more kinds do not fit the ladder but are just as common:
+
+- **Coupling to a concrete type.** `class ReportWriter { SqlDatabase db_; }`
+  cannot be tested without a database. An interface or a smaller type
+  loosens it (PRN-04 and the dependency-injection lessons).
+- **Temporal coupling** (coupling to an order of calls). "Call `load()`
+  before `total()`" is a rule the compiler cannot check. A constructor that
+  does the loading, or a type that only exists once loaded, removes it.
+
+The bigger the step down the ladder, the more a change in one part breaks
+the other, and the less you can tell from a function's signature what it
+depends on. A function that reads a global has a dependency that no caller
+can see.
+
+## Measuring cohesion: the data-usage table
+
+Cohesion sounds vague, but it can be checked by hand. List the member
+functions as rows and the data members (and any globals) as columns. Mark
+which data each function reads or writes. Here is the first version of the
+invoicing code:
+
+<CodeFromExample example="principles/coupling/invoice" file="before.hpp" region="before" />
+
+| Member function | `invoices_` | `next_number_` | global `vat_percent` | Purpose               |
+| --------------- | :---------: | :------------: | :------------------: | --------------------- |
+| `create`        | ✔           | ✔              |                      | numbering and storage |
+| `add_line`      | ✔           |                |                      | storage               |
+| `total_cents`   | ✔           |                | ✔                    | tax calculation       |
+| `render`        | ✔           |                | ✔                    | formatting (two ways) |
+
+Read the table, not the class name:
+
+1. **`next_number_` is used by one function only.** Numbering is a separate
+   job that happens to live here.
+2. **The global is a column.** Two functions depend on data that the class
+   does not own and cannot protect. That is common coupling, and it is the
+   cause of the bug: `render` reads today's rate.
+3. **Every function uses `invoices_`**, which looks cohesive. But the
+   "purpose" column has four different answers. One map is shared by four
+   jobs.
+
+Two quick tests give the same answer:
+
+- **The one-sentence test.** Describe the class in one sentence without
+  "and". "`InvoiceService` numbers invoices **and** stores them **and**
+  computes tax **and** prints them in two formats." Each "and" is a
+  candidate split.
+- **The "who asks for changes" test.** List who would ask for a change to
+  each part. The tax rules change when a government changes them. The
+  layout changes when the owner wants a logo. The numbering changes when
+  the accountant wants a yearly prefix. Three different people, three
+  reasons to change one class. (The single-responsibility principle, PRN-08,
+  builds on this test.)
+
+### Kinds of cohesion
+
+Cohesion also has traditional names, from the weakest to the strongest.
+They are useful for spotting a weak group; there is no need to memorise
+them.
+
+| Kind               | Why the things are together                             | Example                                                                  |
+| ------------------ | ------------------------------------------------------- | ------------------------------------------------------------------------ |
+| coincidental       | no reason; they had to go somewhere                     | `Utils` with `trim`, `send_email`, and `vat_for`                         |
+| logical            | they are the same kind of thing                         | `Validators` holding every validation function in the program            |
+| temporal           | they run at the same time                               | `startup()` that opens the log, loads the rates, and connects to the printer |
+| procedural         | they run in a fixed order, but pass no data to each other | `open_shop()` that unlocks the till, switches on the lights, then prints the day sheet |
+| communicational    | they work on the same data                              | `InvoiceService` above: everything touches `invoices_`                   |
+| sequential         | the output of one is the input of the next              | parse a line, then validate it, then convert it                          |
+| functional         | together they do one well-defined job, and nothing else | `TaxRates`: set a rate, look up a rate                                   |
+
+`InvoiceService` is communicational: better than a grab bag, but it still
+mixes four jobs. The aim is functional cohesion for each class.
+
+## Bad, good, great: where does the tax rate live?
+
+<Callout kind="bad-solution" title="A global table, read at print time">
+
+The `InvoiceService` above. Its tax and printing code:
+
+<CodeFromExample example="principles/coupling/invoice" file="before.cpp" region="before-impl" />
+
+<Walkthrough title="How a reprint picks up a new rate">
+
+Follow invoice 1 from the example program: Ana Byrne in Ireland, with
+lines of 2 × 12.50 and 1 × 40.00.
+
+1. **`render(1, false)`** looks up the draft with `invoices_.at(1)`. The
+   draft holds the customer and the lines, but no rate.
+2. It reads `percent` from the global `vat_percent` for `"IE"`.
+3. It calls `total_cents(1, false)`. Because `with_tax` is `false`, that
+   call adds up the lines (2 × 1250 + 1 × 4000 = 6500 cents) and returns
+   early.
+4. It calls `total_cents(1, true)`. This time the function goes past the
+   early return and reads the global **again** to add `tax_on(6500,
+   percent)`. `tax_on` computes `(cents * percent + 50) / 100`, which
+   rounds to the nearest cent.
+5. The `else` branch builds the text layout, with the VAT shown as
+   `total - subtotal`.
+
+Nothing stored with the invoice says which rate applied. So the answer
+depends on when `render` is called:
+
+| When printed               | `vat_percent["IE"]` | Tax: `(6500 * percent + 50) / 100` | Total printed |
+| -------------------------- | :-----------------: | :--------------------------------: | :-----------: |
+| when issued                | 23                  | 149550 / 100 = 1495                | 79.95         |
+| after the rate change      | 21                  | 136550 / 100 = 1365                | 78.65         |
+
+The same invoice number, the same lines, and a different total. The two
+`bool` parameters add a second problem: every caller has to know which
+value selects which path inside the function.
+
+</Walkthrough>
+
+Two of its functions depend on `vat_percent`, a global that anyone can change and
+that no signature mentions. `render` asks for today's rate each time it
+prints, so an old invoice changes when the rate does. The two `bool`
+parameters are control coupling: each caller chooses a path inside the
+function, and `render` contains two layouts that have nothing to do with
+each other. Testing the tax means changing a global and remembering to put
+it back.
+
+</Callout>
+
+<Callout kind="good-solution" title="Better, but not enough: pass the rates in">
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="invoice-rates-passed-in"
+  caption="Better: no global, but the rate is still looked up at print time"
+  code={`
+class InvoiceService // still four jobs
+- const TaxRates& rates_; // given to the constructor; not owned
+- std::map<int, Draft> invoices_;
+- int next_number_ = 1;
++ explicit InvoiceService(const TaxRates& rates);
++ int create(const Customer& customer);
++ void add_line(int number, Line line);
++ int total_cents(int number, bool with_tax) const;
++ std::string render(int number, bool html) const;
+`}
+/>
+
+The common coupling is gone: the dependency on the rates is in the
+constructor, where every reader can see it, and a test can pass its own
+`TaxRates`. But the bug is still there. `render` still asks the rates for
+today's value, so changing the rate still changes old invoices. The
+dependency is now visible, but it is in the wrong place. (An outline for
+discussion; not compiled.)
+
+</Callout>
+
+<Callout kind="great-solution" title="Fix the rate on the invoice; give each job its own home">
+
+Four small parts, each with one job. Storing issued invoices so that they
+can be printed again (FR-4) is a fifth job; the example leaves it out and
+simply keeps the `Invoice` object, because it does not change the
+argument.
+
+<CodeFromExample example="principles/coupling/invoice" file="tax_rates.hpp" region="tax-rates" />
+
+<CodeFromExample example="principles/coupling/invoice" file="invoice.hpp" region="invoice" />
+
+<CodeFromExample example="principles/coupling/invoice" file="invoicing.hpp" region="invoicing" />
+
+<CodeFromExample example="principles/coupling/invoice" file="format.hpp" region="format" />
+
+The rate is looked up **once**, when the invoice is created, and stored in
+it. After that, `Invoice` depends only on its own data members, the plain
+`Line` record, and the small `tax_on` helper. `render_text` depends on
+`Invoice`'s public functions, `Line`, and the `euros` helper, and nothing
+else.
+
+</Callout>
+
+The key move was not "split the class". It was to ask **which part needs
+to know the rate, and when**. Only `Invoicing::create` needs today's rate.
+Everything after creation needs the invoice's rate, which is a fact about
+the invoice.
+
+## The new design
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="invoice-after-outline"
+  caption="After: four parts, each with one reason to change"
+  code={`
+class TaxRates // the current rate per country
+- std::map<std::string, int> percent_by_country_;
++ void set(const std::string& country, int percent); // throws outside 0 to 100
++ int percent_for(const std::string& country) const; // throws if unknown
+
+class Invoicing // creates invoices: numbering and today's rate
+- const TaxRates& rates_; // not owned; must outlive this
+- int next_number_ = 1;
++ explicit Invoicing(const TaxRates& rates);
++ explicit Invoicing(TaxRates&&) = delete; // a temporary would leave rates_ dangling
++ Invoice create(const Customer& customer); // throws if no rate
+
+class Invoice // one invoice; its rate never changes
+- int number_;
+- std::string bill_to_;
+- int tax_percent_; // fixed when created
+- std::vector<Line> lines_;
++ Invoice(int number, std::string bill_to, int tax_percent); // throws on bad values
++ void add_line(Line line); // throws on bad values
++ int number() const;
++ const std::string& bill_to() const;
++ int tax_percent() const;
++ std::span<const Line> lines() const; // valid until the next add_line or the invoice is destroyed
++ int subtotal_cents() const;
++ int tax_cents() const;
++ int total_cents() const;
+
+struct Line // value: a plain record
+- std::string description;
+- int quantity = 0;
+- int unit_cents = 0;
+`}
+/>
+
+`render_text(const Invoice&)` is a free function, not a member, so it is
+not in the outline. Printing is a separate job that uses an invoice's
+public functions; making it a member would put a layout decision inside
+`Invoice`.
+
+Run the data-usage table again on `Invoice`: the three calculating
+functions use `lines_` and `tax_percent_`, and the other functions return
+one fact about the same invoice. Every member is about one invoice, and the
+one-sentence test passes ("an
+invoice holds its lines and computes its totals at its own rate"). Notice
+also what `Invoice` no longer stores: the customer's email and country.
+It needs only the name to print (`bill_to_`), so `Invoice` no longer
+knows `Customer` at all. `Invoicing::create` still takes a whole
+`Customer` and uses two of its fields. That is mild stamp coupling, and it
+is acceptable here: `Customer` is a small, stable record.
+
+The dependencies, before and after:
+
+<Diagram
+  id="invoice-dependencies"
+  kind="flowchart"
+  caption="Before, one service reads a global table at print time; after, only Invoicing reads the rates, once per invoice, and the invoice carries its own rate"
+  code={`flowchart LR
+  subgraph Before
+    S["InvoiceService<br/>numbering, storage,<br/>tax, two formats"] -.->|reads at print time| G[("global<br/>vat_percent")]
+    S -->|"owns 0..*"| D["Draft<br/>a whole Customer, lines"]
+  end
+  subgraph After
+    I["Invoicing<br/>numbering"] -.->|reads once, at create| R["TaxRates"]
+    I -.->|creates| V["Invoice<br/>its own rate, lines"]
+    F["render_text"] -.->|uses| V
+  end`}
+>
+Two parts. Before: the InvoiceService box (numbering, storage, tax, two
+formats) has a dashed arrow labelled "reads at print time" to a global
+vat_percent table, and a solid arrow labelled "owns 0..\*" to Draft, which
+holds a whole Customer and the lines. After: Invoicing (numbering) has a
+dashed arrow labelled "reads once, at create" to TaxRates, and a dashed
+arrow labelled "creates" to Invoice, which holds its own rate and its
+lines. render_text has a dashed "uses" arrow to Invoice. Nothing in After
+points to Invoicing or to render_text, and Invoice points to nothing.
+(Plain records such as Line and Customer, and small helpers, are not
+drawn.)
+</Diagram>
+
+`Invoicing::create` is the only place that reads the rates:
+
+<CodeFromExample example="principles/coupling/invoice" file="invoice.cpp" region="create" />
+
+The number is taken only after the lookup succeeds, so an unknown country
+does not use up a number: no number is lost to a failed lookup. (Keeping
+numbers gap-free across program runs, or when a caller throws an invoice
+away, would need the numbers to be stored; the example does not do that.)
+
+## Check: change the rate after issuing an invoice
+
+The example program issues the same invoice with both designs, then changes
+Ireland's rate from 23% to 21% and prints invoice 1 again:
+
+<CodeFromExample example="principles/coupling/invoice" file="main.cpp" region="usage" />
+
+<ExampleOutput example="principles/coupling/invoice" />
+
+The two designs agree when the invoice is issued: a subtotal of 65.00, VAT
+of 14.95 at 23%, and a total of 79.95. After the rate changes, the old
+design prints 21% and a total of 78.65 for an invoice the customer has
+already paid at 79.95. The new design prints the invoice as it was issued.
+
+Both tax amounts in the output happen to be whole cents. The tests check
+the totals and one case that needs rounding (19% of 19.99), that an issued
+invoice keeps its rate while a new one gets the new rate, that a failed
+create uses no number, that bad values are refused, and that both designs print
+exactly the same text when no rate has changed:
+
+<CodeFromExample example="principles/coupling/invoice" file="test_invoice.cpp" region="tests" />
+
+The example keeps some simplifications that a real billing system would
+not. Money is an `int` count of cents, which can overflow for very large
+invoices; a real system would use a wider or dedicated money type.
+`euros` assumes the amount is not negative, so credit notes would need more
+work. And the span returned by `lines()` is a view: it stays valid only
+until the next `add_line` or until the invoice is destroyed.
+
+## Reducing coupling without fragmenting
+
+Splitting a class lowers coupling only if the parts can do their jobs
+without talking to each other all the time. Split too finely, and the
+coupling moves between the pieces:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="invoice-fragmented"
+  caption="Too fine: each class does one step, and every step depends on the others"
+  code={`
+class LineTotalCalculator // quantity times price
++ int total(const Line& line) const;
+
+class SubtotalCalculator // uses LineTotalCalculator
++ int subtotal(std::span<const Line> lines) const;
+
+class TaxRateFinder // uses TaxRates
++ int percent(const std::string& country) const;
+
+class TaxAmountCalculator // uses SubtotalCalculator and TaxRateFinder
++ int tax(std::span<const Line> lines, const std::string& country) const;
+
+class InvoiceTotalCalculator // uses SubtotalCalculator and TaxAmountCalculator
++ int total(std::span<const Line> lines, const std::string& country) const;
+`}
+/>
+
+Five classes, none owning data (one holds a reference to `TaxRates`), and
+most need one or two of the others. To understand how a total is computed, a reader opens five files.
+The country is passed through three layers. The tax is still computed from
+today's rate, so the bug is still there. (An outline for discussion; not
+compiled.)
+
+Guidelines for where to split:
+
+- **Split where the data-usage table splits.** If two groups of functions
+  use different data, they are two classes. If they use the same data,
+  keep them together.
+- **Split where the reasons to change differ.** Tax rules, layout, and
+  numbering change for different people. Subtotal and total change
+  together, so they stay together in `Invoice`.
+- **Keep a rule with the data it reads** (finding classes, step 7).
+  `subtotal_cents` reads `lines_`, so it belongs to `Invoice`, not to a
+  calculator.
+- **Count the arrows** (a rule of thumb, not a law). After a split, draw
+  the dependencies. If there are more arrows between the new parts than
+  there are jobs, the split has probably gone too far.
+
+## Measuring coupling informally
+
+There is no single number, but these questions work in a code review:
+
+| Question                                                                          | Before                               | After                                      |
+| --------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------ |
+| What must a test set up to check the tax on one invoice?                          | a service, a customer, the global    | an `Invoice` with a rate                   |
+| Which parts change if the rule for which rate applies changes?                                      | `total_cents` and `render`           | `Invoicing::create`                        |
+| Which parts change if the layout changes?                                         | `render`, next to the tax code       | `render_text` only                         |
+| Can you tell from the signatures what each function depends on?                    | no: the global is hidden             | yes                                        |
+| How many names from other parts does each part use?                               | `InvoiceService`: the global, `Customer`, `Line` | `Invoice`: `Line`; `render_text`: `Invoice`, `Line`; `Invoicing`: `Customer`, `TaxRates`, `Invoice` |
+
+## When not to
+
+Low coupling and high cohesion are not goals on their own; they are ways to
+make change cheap. They are worth less when:
+
+- **The code is small and will not change.** A 40-line tool that prints one
+  report does not need four classes.
+- **Two parts always change together.** If every change to A also changes
+  B, coupling them tightly (one class, or one file) is honest. Splitting
+  them only adds an interface to maintain.
+- **Performance needs the data close together.** Code that processes
+  millions of items may keep data in one array and loop over it in one
+  function on purpose. Measure first, and keep the decision in one place.
+
+A global is also sometimes right: a logger, or a constant table that never
+changes (`constexpr`). The danger is global data that **changes**, as
+`vat_percent` did.
+
+## Trade-offs
+
+| Benefit                                                       | Cost                                                                               |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| A change stays inside one part                                 | More types and files to name and find                                              |
+| Each part can be tested with little setup                      | Dependencies must be passed in (constructor parameters, references with lifetimes) |
+| Signatures show what each part depends on                      | Longer constructor parameter lists                                                 |
+| Parts can be reused (`render_text` for any invoice)            | A wrong split is costly, because the pieces now depend on each other               |
+
+## Common mistakes
+
+- **Mutable global data**, read by functions whose signatures do not show
+  it.
+- **`bool` parameters that choose a path**, so one function holds two
+  unrelated behaviours.
+- **Passing a whole object** when one field is needed, so the callee
+  depends on everything in it.
+- **Splitting by step** (calculator, finder, writer) instead of by data and
+  reasons to change, which multiplies the arrows.
+- **Naming a class after a technical role** (`Manager`, `Service`,
+  `Utils`): the name gives no hint of what belongs in it, so everything
+  does.
+- **Measuring cohesion by the class name** instead of by what the
+  functions use.
+
+## When a requirement changes
+
+The shop starts doing repairs for a charity, which has a tax-exemption
+certificate. **An exempt customer pays 0% VAT.**
+
+**In the old design**, two functions read the global rate, `total_cents`
+and `render`. Both must learn about exemptions, in the same way. If only
+one is changed, the printed VAT and the total disagree.
+
+**In the new design**, only the place that chooses the rate changes. The
+customer record gains a field, and `Invoicing::create` gains one condition.
+`Invoice`, `TaxRates`, and `render_text` do not change, and every existing
+test still passes, because an invoice already just stores the rate it was
+given. The changed function, as a sketch (it was syntax-checked, but it is
+not part of the compiled example):
+
+```cpp
+struct Customer {
+    std::string name;
+    std::string email;
+    std::string country;
+    bool tax_exempt = false;  // new: false unless a certificate is on file
+};
+
+// The one function that changes. `?:` reads "if the condition is true, the
+// first value, otherwise the second": an exempt customer gets 0 without
+// looking up the rates at all, so an exempt customer in a country with no
+// rate does not throw. Everyone else gets today's rate, as before.
+Invoice Invoicing::create(const Customer& customer) {
+    const int percent = customer.tax_exempt ? 0 : rates_.percent_for(customer.country);
+    return Invoice{next_number_++, customer.name, percent};
+}
+```
+
+A new test would create an invoice for an exempt customer in a country with
+a rate and check that `tax_percent()` is 0.
+
+<Exercise title="Rank four classes by cohesion" level={2}>
+
+For each class, say which kind of cohesion it has (use the table above),
+rank the four from weakest to strongest, and say how you would improve the
+weakest two.
+
+```cpp
+// `static` member functions are called on the class, as
+// StringHelpers::trim(text), without making an object first.
+class StringHelpers {
+public:
+    static std::string trim(std::string_view text);
+    static std::string format_money(int cents);
+    static bool send_email(const std::string& to, const std::string& body);
+    static int vat_for(const std::string& country);
+};
+
+class Startup {
+public:
+    void run();  // opens the log file, loads the tax rates, connects to the printer
+};
+
+class Order {
+public:
+    void add_line(Line line);
+    bool cancel();
+    [[nodiscard]] int total_cents() const;  // const: reads the order, changes nothing
+private:
+    std::vector<Line> lines_;
+    bool cancelled_ = false;
+};
+
+class MonthEnd {
+public:
+    // Reads the month's invoices, totals them by country, and writes a CSV file.
+    void run(const std::string& month, const std::string& csv_path);
+};
+```
+
+Then name the kind of coupling in each of these calls:
+
+1. `print_receipt(order, true)`, where `true` means "include prices".
+2. `days_overdue(invoice)`, which reads only `invoice.due_day()`.
+3. `next_number()`, which increments a global counter.
+
+<Fragment slot="answer">
+
+**Ranking, weakest first.**
+
+| Class           | Kind                                   | Why                                                                                          |
+| --------------- | -------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `StringHelpers` | coincidental                           | Sending email and looking up VAT have nothing to do with strings or with each other.         |
+| `Startup`       | temporal                               | The three jobs are together only because they happen at the same moment.                   |
+| `MonthEnd`      | sequential                             | Each step feeds the next, but reading, totalling, and writing a file are three concerns.     |
+| `Order`         | functional                             | Every function uses `lines_` or `cancelled_` and serves one job: an order and its rules.     |
+
+**Improving the weakest two.** Move each function in `StringHelpers` to
+the part that owns its job: `trim` to a small text utility (that one is
+fine as a free function), `format_money` next to the money type,
+`send_email` behind an email interface, and `vat_for` into `TaxRates`.
+For `Startup`, keep `run()` if you like (some code has to start things),
+but let it only call the owners: the log opens itself in its constructor,
+`TaxRates` loads itself, the printer connection is a class. Then `run()`
+is a short list of calls with no logic of its own.
+
+`MonthEnd` would come next: split totalling (a pure function from a
+sequence of invoices to totals by country, easy to test) from reading and
+writing, which the next lesson, on separation of concerns, covers.
+
+**Coupling in the calls.**
+
+1. **Control coupling.** The `bool` chooses a path inside
+   `print_receipt`. Better: two functions. An `enum class` still chooses a path inside, but at least makes the call readable.
+2. **Stamp coupling.** The function needs one day but takes the whole
+   invoice. Better: `days_overdue(Day due, Day today)`, which also makes
+   the hidden "today" visible.
+3. **Common coupling.** A hidden global, changed by every call. Better: an
+   object that owns the counter (like `Invoicing`), passed to whoever
+   needs numbers.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **Cohesion** is how strongly the things inside a part belong together;
+  **coupling** is how much one part must know about another. Good
+  boundaries give high cohesion and low coupling.
+- Coupling runs from **data** (only the values needed) through **stamp**,
+  **control**, and **common** (shared globals) to **content** (another
+  part's internals). Move down the ladder towards data coupling.
+- Measure cohesion with a **data-usage table**, the **one-sentence test**,
+  and the **"who asks for changes" test**.
+- Ask which part needs to know a fact, and **when**. In the invoice, only
+  creation needs today's rate; the invoice keeps its own.
+- Split where data usage and reasons to change split. Splitting by step
+  moves coupling between the pieces instead of removing it.
+- Tight coupling is honest when two parts always change together.
+
+## Related pages
+
+<RelatedPages />

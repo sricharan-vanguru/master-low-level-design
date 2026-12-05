@@ -1,0 +1,886 @@
+---
+title: Idempotency, retries, and duplicate handling
+description: How to design C++ code that calls a service that can fail without answering, so that trying again is safe. Covers why a timeout leaves the outcome unknown, idempotency keys on the caller's and the service's side, which failures to retry, capped exponential backoff with jitter, testing retries without sleeping or randomness, dropping repeated messages in a bounded window, and when retrying is unsafe.
+pageId: ADV-09
+section: advanced
+difficulty: advanced
+prerequisites: [REQ-07, CPP-14]
+concepts:
+  [
+    idempotency,
+    idempotency key,
+    unknown outcome,
+    transient failure,
+    retry,
+    exponential backoff,
+    jitter,
+    deduplication,
+    at-least-once delivery,
+  ]
+related: [REQ-07, CPP-14, REQ-08, ARC-14, ARC-07, PRN-07, ADV-02, ADV-08]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Idempotency keys, exponential backoff, jitter, and at-least-once delivery are common terms; no text is reproduced and no real payment provider's API is shown. The shop, the payment provider, the requirements, and the exercise are invented for teaching. The example (examples/advanced/reliability/idempotent-payments) is original, uses a stub provider instead of any network, and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The naive retry snippet and the exercise's add_points declaration are illustrative and were not compiled. The exercise answer was compiled with GCC 11.4 and Clang 14 and run, including under AddressSanitizer and UndefinedBehaviorSanitizer. The numbers in the jitter and layered-retry discussions are arithmetic, not measurements. During review, the example's overflow guards were added after UndefinedBehaviorSanitizer reported signed overflow and an out-of-range conversion for absurd retry policies and for a random source that returned NaN.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why a call that **times out** leaves you not knowing whether it
+  happened, and why that makes "just try again" dangerous.
+- How an **idempotency key** makes a repeated request safe, and what
+  the caller and the service each have to do for it.
+- **Which failures to retry**, how many times, and how long to wait
+  between tries: **capped exponential backoff with jitter**.
+- How to **test** retry logic without sleeping and without randomness.
+- How to **ignore repeated messages** when a sender delivers "at least
+  once", with bounded memory.
+- **When retrying is unsafe**, even with all of the above.
+
+<Callout kind="prerequisite">
+  [Quality constraints](/requirements/quality-constraints/) introduced
+  reliability and the idea that a message may arrive twice. [Errors and
+  contracts](/cpp/errors-and-contracts/) covers failure contracts, error
+  values, and exceptions, which this page uses to separate failures that may
+  pass from those that will not.
+</Callout>
+
+## The problem: a timeout is not a "no"
+
+A shop charges a customer's card through a payment provider. The shop
+sends "charge 42.00 to Bob's card" and waits. After five seconds,
+nothing has come back. What happened?
+
+1. The request **never arrived**. No money moved.
+2. The request arrived and the provider **charged the card**, but the
+   reply was lost on the way back.
+3. The provider is **still working** on it.
+
+From the shop's side, the three look the same: no answer. If the shop
+tries again and the truth was 2, Bob pays twice. If it does not try
+again and the truth was 1, the shop has lost a sale, and Bob may think
+they have paid. Neither "always retry" nor "never retry" is right,
+because the shop **does not know the outcome**.
+
+```cpp
+// A naive "retry on timeout" loop. It returns the first receipt that comes
+// back, retries a timeout up to 3 tries in all, and then gives up by
+// rethrowing the last timeout. The flaw: nothing tells the gateway that
+// try 2 is the same payment as try 1.
+Receipt pay_for_order(PaymentGateway& gateway, const Order& order) {
+    // a request with only an account and an amount: no key yet. (In this
+    // sketch ChargeRequest has just those two fields; the real one, shown
+    // later, starts with the key.)
+    const ChargeRequest request{order.account, order.total_cents};
+    // No loop condition: the loop ends only by `return` or `throw`.
+    for (int attempt = 1; ; ++attempt) {
+        try {
+            // If try 1 charged the card but its reply was lost, this line
+            // runs again on try 2 and the provider, seeing an ordinary new
+            // request, charges the card a second time. This is where it goes
+            // wrong.
+            return gateway.charge(request);
+        } catch (const TimeoutError&) {
+            if (attempt == 3) throw;  // give up: rethrow the third timeout
+            // "it timed out, try again"
+        }
+    }
+}
+```
+
+This code is illustrative and was not compiled.
+
+This loop looks careful: it gives up after three tries. But every try
+is, to the provider, a **new** payment. If the first reply was lost,
+the second try charges the card again. The example's first line of
+output shows exactly that against a stub provider that loses one
+reply: the card is charged twice.
+
+The fix is not on the shop's side alone. The provider must be able to
+recognize "this is the same payment again", and the shop must tell it
+which payment each request is. That is what an idempotency key does.
+
+## The requirements
+
+- **R1.** A payment for an order is made **at most once**, however
+  many times the shop tries.
+- **R2.** A failure whose outcome is unknown is **retried
+  automatically**, a few times.
+- **R3.** A **decline** ("insufficient funds") is shown to the customer
+  at once. It is an answer, not a failure, and is not retried.
+- **R4.** Retries must not pile onto a provider that is already
+  struggling: the waits **grow**, are **capped**, and are **spread
+  out** between clients.
+- **R5.** The retry logic is **tested** without real waiting and
+  without randomness.
+- **R6.** The provider tells the shop "payment succeeded" by a
+  notification that **may arrive more than once**. The receipt email
+  is sent once.
+
+## Step 1: classify the failures and the operations
+
+The first decision is not about code. It is which failures may be
+retried, and that depends on two questions: **is the outcome known?**
+and **could another try give a different answer?**
+
+| What came back                                   | Outcome known? | Can a retry help? | What to do                                         |
+| ------------------------------------------------ | -------------- | ----------------- | -------------------------------------------------- |
+| A receipt: charged                               | yes            | no need           | done                                               |
+| A receipt: declined                              | yes            | no                | tell the customer (R3)                             |
+| "This key was used for a different request"      | yes, a bug     | no                | fix the caller; never retry                        |
+| "Unavailable, try later", before doing anything  | yes: not done  | yes               | retry after a wait                                 |
+| A timeout, or the connection dropped mid-request | **no**         | yes               | retry, **only** if repeating is safe (an idempotency key) |
+
+The example models the last two as one exception type,
+`TransientFailure`: "no answer; a later try may succeed". It does not
+need to know which of the two happened, because with an idempotency
+key, both are safe to retry.
+
+The second decision is about the operation itself. An operation is
+<GlossaryTerm id="idempotency">idempotent</GlossaryTerm> when doing it
+twice has the same effect as doing it once:
+
+- **Naturally idempotent:** "set the order's status to paid", "store
+  this file under this name", "delete item 7". Repeating them changes
+  nothing more.
+- **Not idempotent:** "charge 42.00", "add 50 points", "send an email",
+  "append a line to the log". Each repeat does it again.
+
+A naturally idempotent operation can be retried without a key. One
+that is not needs something extra to become safe to repeat: a key that
+lets the receiver recognize the repeat.
+
+Idempotent is not the same as safe to repeat _late_. If "set the
+status to paid" is repeated after someone else has set it to
+"refunded", the repeat undoes their change. Repeats that can arrive
+late need a condition ("set it to paid only if it is still pending")
+or a version number.
+
+## The idempotency key: the caller's half
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="payments.hpp" region="types" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="payments.hpp" region="gateway" />
+
+- **The key names the intent, not the attempt.** "Pay for order 1042"
+  is one intent. Every retry of it sends the same key; a second order
+  gets a different key. A key made fresh for each attempt would make
+  every attempt look new, which is the bug the key exists to prevent.
+- **The key is made before the first attempt**, and kept with the
+  order. Deriving it from the order's ID, as the example does, is one
+  way: the shop can rebuild it after a restart. A random key (such as
+  a UUID) also works, but it must then be saved with the order before
+  the first try, or a shop that crashes and restarts will make a new
+  one.
+- **A decline is a `Receipt`, not an exception.** It is one of the two
+  normal answers. Exceptions are for the cases where there is no answer
+  (`TransientFailure`) or the caller broke the rules (`KeyReused`).
+  That follows the three kinds of failure in [Errors and
+  contracts](/cpp/errors-and-contracts/): a decline is an expected
+  failure, reported as a value the caller must look at; a lost reply is
+  an unexpected failure, reported as an exception; a reused key is a
+  bug in the caller, which is why `KeyReused` derives from
+  `std::logic_error`.
+- **The gateway's comment is its contract.** It lists which exceptions
+  mean what, so the retry code can decide without guessing.
+
+<Callout kind="trade-off" title="Where should the key come from?">
+
+From the order, when one order means one payment: it survives restarts
+without being stored separately, and it is easy to find in logs. A
+random key, when one order can lead to several payments, such as a
+second try with a different card after a decline: each new intent
+needs a new key, and a repeat of the same intent must reuse the old
+one. A key built from the order and a payment number
+(`order-1042-payment-2`) does both. What must never happen is a key
+shared by two different intents: the provider would refuse the second,
+or, if the two requests happen to be identical, answer it with the
+first one's receipt and never charge.
+
+</Callout>
+
+## The idempotency key: the service's half
+
+The caller's key does nothing unless the receiver remembers it. The
+example's stub provider does what a real one must:
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="fake_provider.hpp" region="provider" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="fake_provider.cpp" region="provider-charge" />
+
+<Walkthrough title="FakeProvider::charge">
+
+Every call goes through the same four stages, and the order of the
+stages is what makes the two faults behave differently.
+
+1. **Count the call and take its fault.** `calls_` goes up first, so
+   failed calls and repeats are counted too. If a fault is scripted, the
+   front one is taken off the `deque`: each call uses exactly one.
+2. **"Unavailable" fails at once.** It throws before any record is
+   looked at or made, so nothing has happened, and a retry will be a
+   first try.
+3. **A key with a record is answered from the record.** If the stored
+   request equals this one (the defaulted `==` compares key, account,
+   and amount), the stored receipt is handed to `reply`. No money moves.
+   If they differ, `KeyReused` is thrown.
+4. **Otherwise, do the work.** A new receipt gets the next number, the
+   money is taken unless the amount is above the limit, and, with a key,
+   the request and receipt are stored under it. Then `reply` hands back
+   the receipt, or, for `lose_response`, throws **after** the work.
+
+**A worked example: the demo's calls.** The limit is 500.00. Scene 1
+sends no key, scene 2 the key `order-1042`, and the 11th call is scene
+5's `order-1042` for 99.00.
+
+| Call | Request                 | Fault           | Record found?        | What happens                   | Caller sees               |
+| ---- | ----------------------- | --------------- | -------------------- | ------------------------------ | ------------------------- |
+| 1    | no key, alice, 42.00    | `lose_response` | no key, not looked up | `ch-1`, alice charged          | `TransientFailure`        |
+| 2    | no key, alice, 42.00    | none            | no key, not looked up | `ch-2`, alice charged again    | receipt `ch-2`            |
+| 3    | `order-1042`, bob, 42.00 | `lose_response` | no                   | `ch-3`, bob charged, stored    | `TransientFailure`        |
+| 4    | `order-1042`, bob, 42.00 | none            | yes, same request    | nothing new                    | receipt `ch-3` again      |
+| 11   | `order-1042`, bob, 99.00 | none            | yes, different amount | nothing                        | `KeyReused`               |
+
+Calls 1 and 2 are the double charge; calls 3 and 4 are the same
+situation made safe by the key.
+
+</Walkthrough>
+
+- **The first request with a key is carried out and its result
+  stored under the key.** A repeat gets the stored result, and no money
+  moves. The repeat's reply is the same receipt, with the same
+  `charge_id`, so the shop cannot tell whether its first try or its
+  fifth was the one that worked, and does not need to.
+- **The stored result includes declines.** Asking again with the same
+  key gets the same decline, even if the customer has since added
+  money. That is correct: a new attempt after the customer fixes the
+  problem is a **new intent**, with a new key.
+- **The same key with a different request is refused.** It means the
+  caller has a bug, such as a key built from the wrong field. Answering
+  with the old receipt would hide it, and charging anew would break
+  the promise of the key.
+- **"Unavailable" fails before anything is recorded**, so a retry is
+  a first try. "Lose the response" fails after the record is made, so a
+  retry is a repeat. The stub lets the tests produce both.
+
+<Callout kind="warning" title="What this stub leaves out">
+
+The stub keeps its records in memory, handles one request at a time,
+and keeps every key forever. A real service must do three more things,
+and they are where real implementations go wrong:
+
+- **Store the key record in the same transaction as the effect.**
+  Otherwise a crash between the two leaves a charge with no record (the
+  next retry charges again) or a record with no charge.
+  [Transaction and persistence boundaries](/architecture/transaction-boundaries/)
+  covers keeping two changes together.
+- **Handle two requests with the same key at the same time.** The
+  second may arrive while the first is still running. One common way:
+  the record exists, marked "in progress", before the work starts, and
+  the second request waits or is told "in progress, try again later".
+  An "in progress" record left behind by a crash must expire or be
+  recovered, or every retry with that key is told "try again later"
+  forever. A
+  check-then-act on the key without that is the race from [Thread
+  safety](/advanced/thread-safety/), across machines.
+- **Decide how long to keep keys.** Records cannot be kept forever. A
+  service typically keeps them for a stated period, such as a day, and
+  callers must not retry with a key older than that.
+
+</Callout>
+
+## Retrying: which, how often, how long to wait
+
+The charger waits between tries using
+<GlossaryTerm id="exponential-backoff">capped exponential backoff with
+jitter</GlossaryTerm>. The policy and the limit come first:
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="retry.hpp" region="policy" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="retry.cpp" region="backoff" />
+
+<Walkthrough title="backoff_limit">
+
+The loop doubles `limit` once for each retry before this one, and stops
+early once the cap is reached. Each time round, it asks one question:
+is `limit` already more than half the cap? If so, doubling would pass
+the cap, so it jumps straight to the cap; otherwise it doubles. Because
+`limit * 2` is only computed when `limit` is at most half the cap, the
+result always fits, even when the cap is the largest number a
+`milliseconds` can hold.
+
+**A worked example**, with the test's policy: first delay 100 ms, cap
+1000 ms, so half the cap is 500 ms.
+
+| `retry` | Times round the loop | `limit` after each time  | Returned |
+| ------- | -------------------- | ------------------------ | -------- |
+| 1       | 0                    | (stays 100)              | 100 ms   |
+| 2       | 1                    | 200                      | 200 ms   |
+| 3       | 2                    | 200, 400                 | 400 ms   |
+| 4       | 3                    | 200, 400, 800            | 800 ms   |
+| 5       | 4                    | 200, 400, 800, 1000      | 1000 ms  |
+| 60      | 4, then the cap stops it | 200, 400, 800, 1000  | 1000 ms  |
+
+On the fourth time round, 800 is more than 500, so the limit becomes
+the cap, 1000, instead of 1600. For retry 60 the loop's condition
+`limit < policy.max_delay` is then false, so it stops there instead of
+running 59 times.
+
+</Walkthrough>
+
+- **The wait grows.** With a first delay of 100 milliseconds, the
+  limits are 100, 200, 400, 800, ... milliseconds. A failure that is
+  over in a moment is retried quickly; a provider that is down for a
+  minute is not hit ten times a second (R4).
+- **The wait is capped.** Without `max_delay`, the limit for the tenth
+  retry would be 51 seconds (100 ms × 2⁹). The cap keeps the worst wait known.
+- **The attempts are counted, and limited.** `max_attempts` includes
+  the first try, so the default of 4 means at most 3 retries.
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="retry.hpp" region="sleeper" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="retry.hpp" region="charger" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="retry.cpp" region="charge" />
+
+<Walkthrough title="RetryingCharger::charge">
+
+1. **Refuse a request with no key**, before calling anything. Without a
+   key, a retry could charge twice.
+2. **Try.** `return gateway_->charge(request)` leaves the function with
+   the first answer that comes back, a charge or a decline.
+3. **If the outcome is unknown,** the `catch` runs. On the last allowed
+   attempt, `throw;` rethrows the same `TransientFailure` and the
+   function ends. Any other exception, such as `KeyReused`, is not
+   caught here at all, so it leaves the function at once, from
+   whichever attempt threw it, with no retry.
+4. **Otherwise wait, then loop.** The `catch` block ends, the limit for
+   this retry is worked out, a random fraction from 0 to 1 is drawn and
+   kept in range, and the sleeper is asked to wait that fraction of the
+   limit. Then `++attempt` and back to step 2, with the same `request`.
+
+**A worked example**, from the test
+`the_charger_waits_a_jittered_fraction_of_each_limit`: a policy of 4
+attempts, 100 ms first delay, 1000 ms cap; a "random" source that
+always returns 0.5; and the provider scripted to be unavailable three
+times.
+
+| `attempt` | Gateway                      | Limit for this retry | Wait (half the limit) |
+| --------- | ---------------------------- | -------------------- | --------------------- |
+| 1         | unavailable                  | 100 ms               | 50 ms                 |
+| 2         | unavailable                  | 200 ms               | 100 ms                |
+| 3         | unavailable                  | 400 ms               | 200 ms                |
+| 4         | no fault: charged, `ch-1`    | (none)               | (none): returns       |
+
+The recorded waits are 50, 100, and 200 ms, which is what the test
+checks. In the demo's third scene every reply is lost: the same thing
+happens for attempts 1 to 3, with random waits of up to 5, 10, and 20
+ms, and on attempt 4 `attempt >= policy_.max_attempts` is true, so the
+failure is rethrown with no fourth wait.
+
+</Walkthrough>
+
+- **Only `TransientFailure` is retried.** A decline returns as a
+  receipt; `KeyReused` and any other exception leave the loop on the
+  first try. The `catch` names exactly the one type that means "a later
+  try may succeed".
+- **The same request is sent every time**, so the key is the same
+  every time. The charger takes the request as `const&` and never
+  builds a new one.
+- **A request without a key is refused.** Retrying it is exactly the
+  double-charge of the first section, so the charger makes that
+  impossible rather than documenting it.
+- **No wait after the last attempt.** The loop rethrows the last
+  failure at once. The caller then knows that the outcome is still
+  unknown, and must not show the customer either "paid" or "failed";
+  it can ask again later with the same request, as the demo does.
+- **The wait happens after the `catch` block ends.** Nothing slow runs
+  while the exception is being handled, and the code reads as "try;
+  if it failed, wait; loop".
+- **The `Sleeper` and the random source are injected**, as in
+  [Dependency direction and dependency
+  injection](/principles/dependency-injection/). The program passes a
+  sleeper that really sleeps and a random number engine; the tests pass
+  a sleeper that records the waits and a "random" source that always
+  returns one half (R5).
+- **`gateway_` and `sleeper_` are pointers, set from references.** The
+  constructor takes references, so neither can be null, and storing
+  pointers keeps the class assignable. The objects are not owned; the
+  header states that they must outlive the charger.
+
+### Why jitter?
+
+Suppose the provider has a short outage, and 1,000 shops' requests
+fail at the same moment. Without jitter, all 1,000 retry exactly 100
+milliseconds later, and fail again together, because the provider has
+just been hit by 1,000 requests at once. Then all 1,000 retry at 200
+milliseconds, and so on. The backoff spaces the retries out in time,
+but they all stay together.
+
+**Jitter** picks a random wait instead. With "full jitter", as here,
+each client waits a random time between zero and the limit. The 1,000
+first retries are spread over the whole 100 milliseconds, roughly 10
+per millisecond instead of 1,000 at once. The average wait is half the
+limit, so jitter also makes the typical retry sooner.
+
+<Diagram
+  id="adv-retry-key-sequence"
+  kind="sequence"
+  caption="A lost reply is retried with the same key: the provider answers the repeat from its record, and the card is charged once"
+  code={`sequenceDiagram
+  participant S as Shop, RetryingCharger
+  participant P as Provider
+  participant R as Key records
+  S->>P: charge order-1042, 42.00
+  P->>R: no record for order-1042
+  P->>P: charge the card, receipt ch-3
+  P->>R: store order-1042, request, ch-3
+  P--xS: reply lost, TransientFailure
+  Note over S: wait a random time up to 5 ms
+  S->>P: charge order-1042, 42.00, same request
+  P->>R: record found, same request
+  P-->>S: receipt ch-3, no new charge
+  Note over S: charged once, as ch-3`}
+>
+The shop's retrying charger sends "charge order-1042, 42.00" to the
+provider. The provider finds no record for the key order-1042, charges
+the card, creates receipt ch-3, and stores the key with the request and
+the receipt. Its reply is lost, so the shop sees a transient failure.
+The shop waits a random time up to the first backoff limit, then sends
+exactly the same request again. This time the provider finds the
+record for order-1042, checks that the request is the same, and replies
+with the stored receipt ch-3 without charging again. The card has been
+charged once, and the shop has the receipt of that one charge.
+</Diagram>
+
+<Callout kind="warning" title="Retries multiply across layers">
+
+If the shop's checkout makes up to 4 attempts, and each attempt calls
+a payment library that also makes up to 4, and that library's HTTP
+client also makes up to 4, one click can send 4 × 4 × 4 = 64 requests to a
+provider that is already failing. Retry in **one** layer, usually the
+one that knows whether the operation is safe to repeat, and make the
+others fail fast. A further safeguard, a **retry budget** (for
+example, retries may be at most a tenth of all requests) or a **circuit
+breaker** that stops calling a service after many failures, limits the
+total load when everything fails at once.
+
+</Callout>
+
+## Duplicates on the receiving side
+
+R6 is the same problem from the other direction. The provider sends
+"payment ch-3 succeeded" to the shop and retries until the shop says
+it received it. If the shop's acknowledgement is lost, the
+notification comes again. This is **at-least-once delivery**: nothing
+is lost, but repeats are possible. The receiver must make the repeat
+harmless.
+
+The first tool is the one from Step 1: make the handler's effect
+**naturally idempotent** where you can. "Mark order 1042 as paid" can
+run twice. "Send the receipt email" cannot, so for that effect, the
+receiver remembers which notifications it has handled:
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="recent_ids.hpp" region="recent-ids" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="recent_ids.cpp" region="first-time" />
+
+<Walkthrough title="RecentIds::first_time">
+
+1. **Ask and add in one step.** `seen_.insert(id)` adds the id if it is
+   new and says so in `.second`. If it was already there, the function
+   returns `false` and changes nothing.
+2. **Add the id to the back of the queue.** If that throws, the `catch`
+   removes the id from the set again and rethrows, so the set and the
+   queue still hold the same ids. That undo is what gives the strong
+   guarantee: either the id is fully remembered, or nothing changed.
+3. **Forget the oldest if there are too many.** Each call adds at most
+   one id, so at most one has to go: the one at the front of the queue,
+   removed from the set and then from the queue. Neither step can throw.
+
+**A worked example**, from the test with room for 2 ids:
+
+| Call               | New? | `seen_` after   | `order_` after (oldest first) | Returns |
+| ------------------ | ---- | --------------- | ----------------------------- | ------- |
+| `first_time("a")`  | yes  | `a`               | `a`                             | `true`  |
+| `first_time("b")`  | yes  | `a`, `b`            | `a`, `b`                          | `true`  |
+| `first_time("c")`  | yes  | `b`, `c`            | `b`, `c` (`a` is forgotten)         | `true`  |
+| `first_time("c")`  | no   | `b`, `c`            | `b`, `c`                          | `false` |
+| `first_time("a")`  | yes  | `c`, `a`            | `c`, `a` (`b` is forgotten)         | `true`  |
+
+The last row is the window's known limit: `"a"` was a repeat, but it
+came after two newer ids, so it is taken as new.
+
+</Walkthrough>
+
+- **Two containers, one for each question.** The `unordered_set`
+  answers "have I seen this id?" quickly. The `deque` remembers the
+  order in which ids arrived, so the oldest can be forgotten.
+- **Bounded memory, at a price.** Like the bounded queue in
+  [Backpressure and bounded queues](/advanced/backpressure/), the window
+  has a fixed size. A repeat that arrives after `capacity` newer
+  notifications is not recognized. Choose the capacity from how late a
+  repeat can come: if the provider retries for at most an hour, the
+  window must hold at least an hour of notifications.
+- **The strong guarantee.** `first_time` inserts into the set first,
+  because that also tells it whether the id is new. If the `deque`
+  then fails to grow, it removes the id from the set again, so the two
+  containers never disagree: the technique from [Exception
+  safety](/advanced/exception-safety/).
+- **In memory only.** The window is lost when the program restarts, and
+  the first repeats after a restart get through. Where that matters,
+  the handled ids are stored with the effect, in the same transaction:
+  the **idempotent receiver** in [Transaction and persistence
+  boundaries](/architecture/transaction-boundaries/).
+
+<Callout kind="trade-off" title="Remember first, or act first?">
+
+When the handler remembers the id **before** it sends the email, a
+crash between the two means the email is never sent: **at most once**.
+When it sends **first** and remembers afterwards, a crash between the
+two means the repeat sends it again: **at least once**. Without a
+transaction that covers both, there is no third choice; pick the one
+whose failure is cheaper. A lost receipt email can be resent by hand;
+a duplicate refund cannot be taken back. The demo remembers first. The
+way out is to make the effect itself idempotent, for example by
+passing the notification id to an email service that accepts an
+idempotency key of its own.
+
+</Callout>
+
+## Running it
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/reliability/idempotent-payments" />
+
+- **No key: charged twice.** The stub loses the first reply, the naive
+  retry tries again, and the provider has no way to know it is a
+  repeat. This is the bug from the first section, really happening.
+- **With a key: charged once**, and the receipt is `ch-3`, the charge
+  made by the first attempt, whose reply was lost.
+- **Every reply lost.** The charger gives up after four attempts and
+  rethrows. The program does not know the outcome, so it says so. When
+  it asks again later with the same key, the provider answers from its
+  record: the first attempt had charged the card, as `ch-4`, and no
+  second charge is made.
+- **A decline** comes back after one call: no retry, no wait (R3).
+- **The same key for a different amount** is refused, which exposes the
+  bug in the caller.
+- **A repeated notification** is ignored, so the receipt email is sent
+  once (R6).
+- **The program's waits are real** but short: the demo uses a policy of
+  4 attempts starting at 5 milliseconds, and a real random engine.
+  The output does not depend on how long each wait was.
+
+## Testing
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="tests/test_payments.cpp" region="fakes" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="tests/test_payments.cpp" region="backoff-tests" />
+
+- **`backoff_limit` is a pure function**, so its test needs no fakes:
+  given a policy and a retry number, check the limit, including the
+  cap and a retry number far past it.
+- **The charger's waits are checked exactly.** Three failures, a fixed
+  jitter of one half, and the recorded waits must be 50, 100, and 200
+  milliseconds. No test sleeps, and none depends on chance (R5).
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="tests/test_payments.cpp" region="retry-tests" />
+
+- **Each rule of the charger has its own test:** a lost reply is
+  retried and charges once; a decline is not retried; after the last
+  attempt the failure reaches the caller, with no wait after it; a
+  reused key is not retried; a request without a key never reaches the
+  gateway; a policy without attempts is refused.
+- **The tests count calls and charges separately.** Three calls and
+  one charge is the whole point of the key, and the stub can report
+  both.
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="tests/test_payments.cpp" region="provider-tests" />
+
+<CodeFromExample example="advanced/reliability/idempotent-payments" file="tests/test_payments.cpp" region="dedup-tests" />
+
+- **The stub provider is tested too.** The retry tests trust it to
+  behave like a provider with idempotency keys, so its own two rules
+  are checked directly.
+- **The window's limit is tested**, including the case it gets wrong
+  on purpose: a repeat of `"a"` after two newer ids is taken as new.
+  A test that shows a known limit documents it.
+
+These tests run the code on one thread. Nothing in this example is
+thread safe, and the headers say so. A charger shared by several
+threads would need its random engine guarded, or one engine per
+thread, as [Thread safety](/advanced/thread-safety/) describes for
+other shared state; and the gateway and sleeper it calls would have to
+be safe to call from several threads, which `FakeProvider` is not.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-idempotent-payments-outline"
+  caption="The caller's side (RetryingCharger), the service's side (FakeProvider), and the receiver's window (RecentIds)"
+  code={`struct pay::ChargeRequest // a value; the key names the intent
++ std::string idempotency_key;
++ std::string account;
++ long long amount_cents;
+interface pay::PaymentGateway
++ virtual Receipt charge(const ChargeRequest& request) = 0; // nodiscard; throws TransientFailure or KeyReused
+class pay::RetryingCharger // not thread safe; does not own its gateway or sleeper
++ RetryingCharger(PaymentGateway& gateway, RetryPolicy policy, Sleeper& sleeper, std::function<double()> random_fraction);
++ Receipt charge(const ChargeRequest& request); // nodiscard; retries TransientFailure only; refuses an empty key
+- PaymentGateway* gateway_;
+- RetryPolicy policy_;
+- Sleeper* sleeper_;
+- std::function<double()> random_fraction_;
+class pay::FakeProvider // a stub; implements PaymentGateway
++ void script(std::initializer_list<Fault> faults);
++ Receipt charge(const ChargeRequest& request) override; // a repeated key returns the stored receipt
++ int calls() const noexcept;
++ int charges_to(std::string_view account) const;
+- std::map<std::string, Stored, std::less<>> by_key_; // the idempotency records
+class pay::RecentIds // not thread safe; bounded memory
++ explicit RecentIds(std::size_t capacity);
++ bool first_time(const std::string& id); // nodiscard; strong guarantee
+- std::unordered_set<std::string> seen_;
+- std::deque<std::string> order_; // oldest first`}
+/>
+
+## When retrying is unsafe
+
+Even with backoff and jitter, some calls must not be retried
+automatically:
+
+- **The operation is not idempotent, and the receiver has no key.**
+  Many services, including many email, SMS, and printing services,
+  offer no idempotency key. A retry after a timeout may repeat the effect. Then
+  either accept a rare duplicate, or do not retry and report the
+  unknown outcome to a person.
+- **The failure is not transient.** A decline, a validation error, or
+  "permission denied" will give the same answer every time. Retrying
+  only adds load and delay.
+- **Someone is waiting.** A user who clicked "pay" should not watch a
+  spinner through a minute of backoff. Keep the total retry time
+  shorter than the user's patience, and then say "we are checking your
+  payment" rather than "failed".
+- **The request has a deadline.** If the caller will give up after two
+  seconds, a retry scheduled for the third second does nothing useful.
+- **The service is overloaded, and everyone is retrying.** Retries are
+  extra load at the worst moment. Limit them (the warning above about
+  layers) and spread them out (jitter).
+- **The effect happened elsewhere first.** If the call failed after a
+  local change, such as reserving stock, retrying the call is not
+  enough; decide what happens to the local change, as [Invariants and
+  failure scenarios](/requirements/invariants-and-failures/) asks for
+  every failure.
+
+## When this design fits, and when it does not
+
+Idempotency keys with a retrying caller fit when:
+
+- **A call crosses a boundary that can fail silently**: a network, a
+  queue, another process.
+- **The effect is valuable and not easily undone**, such as money,
+  stock, or messages to customers.
+- **The receiver can store a record per key**, in the same
+  transaction as the effect.
+
+Something simpler fits when:
+
+- **The call is in the same process** and either returns or throws.
+  There is no unknown outcome, and no reason to retry.
+- **The operation is naturally idempotent.** Retry it without keys,
+  as long as a late repeat cannot overwrite a newer change.
+- **A duplicate is cheap.** A repeated "the page was viewed" counter
+  update may not be worth a key store; count it as noise.
+- **The receiver cannot store keys.** Then the caller cannot make the
+  retry safe, and must decide, per operation, between a possible
+  duplicate and a possible loss.
+
+## Common mistakes
+
+- **Retrying every exception**, including declines and bugs.
+- **A new key for each attempt**, which makes the key useless.
+- **One key for two intents**, which returns the first intent's result
+  to the second.
+- **Treating a timeout as a failure** and telling the customer "your
+  payment failed" when it may have succeeded.
+- **Retrying without a delay, or without a limit**, which turns a
+  short outage into a long one.
+- **Backoff without jitter**, so that every client retries at the
+  same moment.
+- **Retrying in several layers at once.**
+- **Sleeping in tests**, which makes them slow, and using real
+  randomness, which makes them unrepeatable.
+- **An unbounded set of handled ids**, which grows for the life of the
+  program.
+
+## When the requirements change
+
+- **"The provider sometimes says 'slow down, retry after 30
+  seconds'."** Add the suggested wait to `TransientFailure`, and let the
+  charger wait at least that long. It is still the same rule: retry
+  only what may pass, after a wait.
+- **"Checkout must answer within 3 seconds."** Give the charger a
+  deadline as well as a number of attempts, through an injected clock
+  so that tests stay deterministic, and stop retrying when the next
+  wait would pass it.
+- **"Several threads share one charger."** Its own state is the policy,
+  which never changes, and the random source, which does. Give each
+  thread its own random engine, or guard the shared one with a mutex;
+  and the gateway and sleeper it calls must themselves be safe to call
+  from several threads.
+- **"Notifications must not be handled twice, even across
+  restarts."** The in-memory window is not enough. Store each handled
+  id with the effect, as the idempotent receiver in [Transaction and
+  persistence boundaries](/architecture/transaction-boundaries/) does.
+- **"A customer may retry a declined payment with another card."** It
+  is a new intent: give it a new key, such as the order ID with a
+  payment number.
+
+## Exercise
+
+<Exercise title="Make an operation idempotent" level={3}>
+
+A loyalty program gives points when an order is delivered. A message
+"order delivered" is sent to the loyalty service at least once, and
+its handler calls:
+
+```cpp
+// Adds `points` to the customer's balance. Every call adds again, so a
+// repeated message adds the points twice.
+void add_points(const std::string& customer, int points);
+```
+
+This code is illustrative and was not compiled.
+
+1. Explain why a repeated message gives the customer too many points.
+2. Change the design so that a repeat has no effect. Write the new
+   function, and say what it must remember.
+3. What should happen if a message for the same order arrives with a
+   different number of points?
+4. Which guarantee does your function give if it throws, and why does
+   that matter here?
+
+<Fragment slot="answer">
+
+**1.** "Add 50 points" is not idempotent: each call adds again. With
+at-least-once delivery, a repeat is normal, so the handler will
+sometimes run twice for one order.
+
+**2.** Make the operation about the order, not just the customer, and
+remember which orders have been awarded. The order's ID is the
+idempotency key; it names the intent "points for order 1042".
+
+```cpp
+// Thread safety: not safe. Points for one order are awarded once, however
+// many times the "order delivered" message arrives.
+class LoyaltyLedger {
+public:
+    // True if the points were added now; false for a repeat. Throws
+    // std::logic_error if the order was already awarded to a different
+    // customer or amount.
+    // Strong guarantee: every step that can throw comes before the one
+    // change a reader can see (adding to the balance).
+    bool award_for_order(const std::string& order_id, const std::string& customer, int points) {
+        // [] finds the customer's balance, or creates it at 0 first. `total`
+        // is a reference to the int inside the map, so += below changes the
+        // stored balance. A std::map element never moves, so the reference
+        // stays valid while awarded_ changes.
+        int& total = balance_[customer];  // may throw; an empty balance changes nothing
+        // try_emplace adds the order only if its id is not there yet, and
+        // returns a pair: an iterator to the entry for order_id (new or
+        // old), and true if it was just added. The structured binding
+        // [found, inserted] names the two halves.
+        const auto [found, inserted] = awarded_.try_emplace(order_id, Award{customer, points});
+        if (!inserted) {
+            // A repeat. found->second is what that order earned the first time.
+            if (found->second.customer != customer || found->second.points != points) {
+                throw std::logic_error("order " + order_id + " was already awarded differently");
+            }
+            return false;  // a repeat: nothing changes
+        }
+        total += points;  // cannot throw, so the award and the points stay together
+        return true;
+    }
+
+    [[nodiscard]] int balance(const std::string& customer) const {
+        const auto found = balance_.find(customer);
+        return found == balance_.end() ? 0 : found->second;
+    }
+
+private:
+    struct Award {
+        std::string customer;
+        int points;
+    };
+    std::map<std::string, Award> awarded_;  // order id -> what it earned
+    std::map<std::string, int> balance_;
+};
+```
+
+This class, with the needed includes and a `main` that awards the
+points for one order three times and then once with a different
+amount, was compiled with GCC 11.4 and Clang 14 with warnings as
+errors, and run, also under AddressSanitizer and
+UndefinedBehaviorSanitizer. It printed `bob has 50 points`, then the
+`std::logic_error` message.
+
+Unlike the notification window on this page, the record of awarded
+orders is never forgotten: points are money-like, and a late repeat
+must still be recognized. In a real service, `awarded_` and `balance_`
+would be stored together, in one transaction.
+
+**3.** Refuse it, loudly. The same key with a different request means
+something upstream is wrong, such as an order whose total changed after
+delivery. Silently keeping the first amount hides the problem, and
+adding the second amount breaks the guarantee. This is what `KeyReused`
+does in the example.
+
+**4.** The strong guarantee: if it throws, nothing changed. The only
+steps that can throw come first: looking up or creating the balance
+(an empty balance changes nothing a reader can see, because
+`balance()` returns 0 either way) and inserting the award record. The
+one step after the insert, adding to an `int`, cannot throw. If the
+order were reversed, an exception after the points were added but
+before the award was recorded would let the next repeat add the points
+again, which is the bug the function exists to prevent.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A **timeout leaves the outcome unknown**. Retrying may repeat the
+  effect; not retrying may lose it.
+- An **idempotency key** names one intent. The caller sends the same
+  key on every try; the receiver stores the result under the key and
+  answers repeats from that record.
+- **Retry only failures that may pass**, a limited number of times,
+  waiting longer each time up to a cap, with **jitter** so that clients
+  do not retry together. Retry in one layer only.
+- Inject the **waiting and the randomness**, so tests check every delay
+  exactly without sleeping.
+- With **at-least-once delivery**, make handlers naturally idempotent
+  where possible, and otherwise remember the handled ids, in a bounded
+  window or, when it must survive restarts, with the effect.
+- Some calls **must not be retried automatically**: those without a
+  key, those that will fail the same way again, and those whose caller
+  can no longer use the answer.
+
+## Related pages
+
+<RelatedPages />

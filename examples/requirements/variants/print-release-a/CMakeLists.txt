@@ -1,0 +1,8 @@
+add_library(requirements_variant_a_lib STATIC jobs.cpp quota.cpp release_station.cpp)
+target_include_directories(requirements_variant_a_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(requirements_variant_a SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(requirements_variant_a PRIVATE requirements_variant_a_lib)
+
+lld_add_test(requirements_variant_a_tests SOURCES test_variant_a.cpp)
+target_link_libraries(requirements_variant_a_tests PRIVATE requirements_variant_a_lib)

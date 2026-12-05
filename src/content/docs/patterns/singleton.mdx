@@ -1,0 +1,596 @@
+---
+title: Singleton (and why to avoid it)
+description: What Singleton is for, how to write one correctly in C++ with a function-local static, and why it usually hurts - hidden dependencies, tests that share state, data races, and start-up and shut-down order. Shown with a C++ shop whose settings singleton is refactored into settings passed in from main.
+pageId: PAT-05
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, PRN-07]
+concepts:
+  [
+    singleton pattern,
+    function-local static,
+    hidden dependency,
+    global mutable state,
+    initialization order,
+    composition root,
+  ]
+related: [PAT-34, PRN-07, PAT-02, CPP-02, CPP-16, PRN-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Singleton is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The shop example is original (examples/patterns/singleton/config); the singleton, the function that reads it, the shared-state test, the parsed ShopSettings, and the Checkout that takes them are compiled, run, and tested. These claims were checked in scratch programs in /tmp, not in the examples - sixteen threads calling a function with a slow function-local static constructed it once (Clang 14 ThreadSanitizer reported nothing); a load() in one thread while another priced a cart was reported as a data race by Clang 14 ThreadSanitizer (GCC 11's ThreadSanitizer did not report even a trivial race on the test machine, so it was not relied on); a namespace-scope std::string read by another file's global constructor was empty or not depending only on link order; a global whose destructor used a function-local static singleton read it after its destructor had run. The exercise answer (a coupon that takes the time, and an injected clock) was compiled and run with GCC 11.4 and Clang 14 under AddressSanitizer and UndefinedBehaviorSanitizer.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What Singleton is meant to do, and how to write one correctly in
+  modern C++: a **function-local static**, which C++ initializes once,
+  even when several threads arrive at the same time.
+- Why it usually hurts, shown with code and tests: a **hidden
+  dependency**, tests that **share state**, **data races** when the
+  object can change, and problems with **start-up and shut-down
+  order**.
+- How to replace it: create the object once, in `main`, and **pass it**
+  to the code that needs it.
+- The few cases where a single, global object is acceptable.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read the patterns overview,
+[how to study design patterns](/patterns/), and
+[dependency injection](/principles/dependency-injection/), which this
+page builds on. You should know what a `static` local variable is.
+
+</Callout>
+
+## The problem
+
+A small online shop prices shopping carts. The prices depend on a few
+**settings** that the shop owner keeps in a file, `shop.conf`.
+
+**Requirements:**
+
+1. **FR-1** A cart's price is its subtotal, plus tax at the shop's
+   **tax rate**, plus a **shipping** charge, which is free when the
+   subtotal reaches a **threshold**.
+2. **FR-2** The settings are read from `shop.conf` once, at start-up,
+   and checked. A mistake in the file stops the program with a message
+   that names the line.
+3. **FR-3** Tests price carts with **their own settings**, in any
+   order, and without affecting each other.
+4. **FR-4** (planned for next quarter) The same program will also run
+   an **outlet** shop, with its own tax and shipping settings, next to
+   the main shop.
+
+**Where Singleton shows up in requirements.** Listen for "there is
+**only one**" (one configuration, one logger, one database, one
+connection pool) and "it must be **reachable from anywhere**". Both
+deserve a question. "Only one" is usually true of **this program
+today**, not a law about the type: FR-4 already plans a second shop.
+And "reachable from anywhere" usually means "I do not want to pass it
+as a parameter". That is the convenience Singleton offers, and its
+whole cost.
+
+## The pattern, written correctly
+
+<GlossaryTerm id="singleton-pattern">Singleton</GlossaryTerm> makes a
+class that can have **only one object**, and gives the whole program
+**one global way to reach it**. The usual C++ form keeps the object in a
+function-local `static`:
+
+<CodeFromExample example="patterns/singleton/config" file="before.hpp" region="singleton" />
+
+<CodeFromExample example="patterns/singleton/config" file="before.cpp" region="instance" />
+
+- **The constructor is private**, so no code outside the class can
+  create a second `Config`. The copy operations are deleted, so no code
+  can copy the one there is.
+- **`instance()` holds the object in a function-local `static`.** It is
+  created the first time control passes through its declaration, and
+  destroyed after `main` returns.
+- **The creation is thread-safe.** Since C++11, if several threads
+  reach the declaration while the object is still being created, the
+  others wait until it is done, and the constructor runs once. If the
+  constructor throws, the object is not created, and the next call
+  tries again. (A
+  scratch program in which sixteen threads called such a function with
+  a slow constructor built the object once.) Hand-written locking, such
+  as the "double-checked locking" found in older code, is not needed.
+  This form is often called a **Meyers singleton**.
+- **`load()` exists because of the pattern.** Callers cannot pass
+  arguments to a constructor they never call, so the settings must
+  arrive later, through a member function. Until something calls
+  `load()`, the object holds the defaults.
+
+The code that prices a cart now reaches the settings from anywhere:
+
+<CodeFromExample example="patterns/singleton/config" file="before.hpp" region="before-checkout" />
+
+<CodeFromExample example="patterns/singleton/config" file="before.cpp" region="before-total" />
+
+<CodeFromExample example="patterns/singleton/config" file="main.cpp" region="before-usage" />
+
+It works, and it is short. The rest of this section is what it costs.
+
+## What it costs
+
+### The dependency is hidden
+
+`int total_cents(const Cart& cart)` says that the price depends on the
+cart. It also depends on three settings, and nothing in the signature
+says so. To learn what a function depends on, a reader must now read
+its body, and the body of everything it calls. A function that calls
+`total_cents` depends on the settings too, also invisibly.
+
+### Tests share one object
+
+<CodeFromExample example="patterns/singleton/config" file="test_checkout.cpp" region="before-tests" />
+
+- **The same call gives different answers.** `total_cents(cart)`
+  returned one price, then, with no change to its argument, another.
+  Its result depends on state that is not in the call.
+- **Every test sees every other test's changes.** The first test must
+  restore the defaults by hand. If it throws or returns early before
+  the restore line (for example, through a test framework's fatal
+  assertion), every later test that prices through the singleton runs
+  with a tax rate of 0, and may fail for a reason unrelated to its own
+  code.
+- **FR-3 fails.** Tests cannot each have their own settings, and they
+  cannot run at the same time in one process.
+
+### It allows only one, and FR-4 needs two
+
+The outlet needs other settings in the **same** program. A singleton
+cannot have two objects; the type itself forbids it. Every function that
+calls `Config::instance()` would need to change to learn which shop it
+is pricing for.
+
+### Global mutable state invites data races
+
+The function-local static makes **creation** thread-safe, and nothing
+else. A `load()` in one thread while another thread prices a cart is a
+data race, which is undefined behaviour; ThreadSanitizer (Clang 14)
+reported exactly that for this example's `Config` in a scratch program.
+Making the singleton safe would mean a mutex held by `load()` and by
+every read, with `settings()` returning a copy instead of a reference,
+for data that, in this program, never changes after start-up.
+
+<Callout kind="warning" title="Start-up and shut-down order">
+
+C++ does not define the order in which objects at namespace scope in
+**different source files** are created. A global in one file whose
+constructor reads a global from another file may read it before its
+constructor has run. (Globals initialised with `constexpr` or
+`constinit` values are set before any code runs, so they are not
+affected. AddressSanitizer can catch some cases with the run-time
+option `check_initialization_order=1`.) In a scratch program, a global `std::string` copied by another
+file's global constructor was empty or not depending only on the order
+in which the files were linked. This is often called the **static
+initialization order problem**.
+
+A function-local static fixes the start-up half: the object is created
+on first use, so it always exists when it is read. Shut-down is still a
+trap. Static objects are destroyed in the reverse order of their
+creation, so a global whose constructor **finished before** the
+singleton's first use is destroyed **after** the singleton. If its
+destructor reads the singleton, it reads a destroyed object, which is
+undefined behaviour. Calling `instance()` from that global's
+constructor changes the order, but it is a fragile fix that the next
+edit can undo.
+A scratch program showed exactly this, with no warning from the
+compiler.
+
+Passing objects from `main` avoids both: they are local variables of
+`main`, created and destroyed in an order you can read.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+Sort the singleton's parts by what they are, rather than by "the one
+configuration object":
+
+| Data or job                                  | What it really is                                 | Where it goes                                                  |
+| -------------------------------------------- | ------------------------------------------------- | -------------------------------------------------------------- |
+| tax percent, shipping, free-shipping threshold | **plain data**, checked once                    | `ShopSettings`, a struct of values with defaults               |
+| reading and checking `shop.conf`'s text      | a **pure function** of the text                   | `parse_settings(text)`, a free function with no state          |
+| pricing a cart                               | **behaviour** that needs the settings             | `Checkout::price(cart)`, a `const` member function             |
+| "which settings does this checkout use?"     | a **constructor parameter**                        | `Checkout`'s constructor; stored as a data member              |
+| "there is only one"                          | a **decision of this program**, not of the type   | `main`, which creates one `Checkout` for each shop it runs      |
+| reading the file, choosing what goes where   | start-up                                          | `main`, the <GlossaryTerm id="composition-root">composition root</GlossaryTerm> |
+
+Each row now has an owner you can see in the code. The settings become a
+value. The parser keeps no state, so it can be tested with a string.
+And "only one" moves from the type, where it was enforced everywhere,
+to `main`, where it is one line that can change.
+
+## The refactor: pass it in
+
+<CodeFromExample example="patterns/singleton/config" file="settings.hpp" region="settings" />
+
+<CodeFromExample example="patterns/singleton/config" file="checkout.hpp" region="checkout" />
+
+<CodeFromExample example="patterns/singleton/config" file="checkout.cpp" region="price" />
+
+<Walkthrough title="Checkout::price, for the shop and the outlet">
+
+`price` fills in a `Receipt` in four steps, each using the result of the
+one before:
+
+1. **Subtotal.** Add `unit_cents * quantity` for every line.
+2. **Tax.** `(subtotal * tax_percent + 50) / 100`. Dividing two `int`s
+   throws the fraction away, so on its own `/ 100` would always round
+   down. Adding 50 first (half of 100) makes anything from half a cent up
+   round up instead.
+3. **Shipping.** `0` if the subtotal is at least
+   `free_shipping_from_cents`, otherwise `shipping_cents`. The comparison
+   is `>=`, so a subtotal exactly at the threshold ships free.
+4. **Total.** The sum of the three.
+
+The cart in `main` is one book at 1999 cents and two pens at 250 cents.
+The shop's text sets 19% tax and 499 shipping, and keeps the default
+free-shipping threshold of 5000. The outlet's text sets 20% tax and a
+threshold of 2000, and keeps the default 499 shipping.
+
+| Step     | Shop (19%, free from 5000)                 | Outlet (20%, free from 2000)               |
+| -------- | ------------------------------------------ | ------------------------------------------ |
+| subtotal | 1999 × 1 + 250 × 2 = 2499                  | 2499                                       |
+| tax      | (2499 × 19 + 50) / 100 = 47531 / 100 = 475 | (2499 × 20 + 50) / 100 = 50030 / 100 = 500 |
+| shipping | 2499 is below 5000: 499                    | 2499 is at least 2000: 0                   |
+| total    | 2499 + 475 + 499 = 3473                    | 2499 + 500 + 0 = 2999                      |
+
+These are the totals 34.73 and 29.99 in the program's output, in the
+Check section below. The singleton
+version, `before::total_cents`, does exactly the same arithmetic; it
+differs only in reading the percentages and amounts from
+`Config::instance()` at the moment it runs, where `price` reads
+`settings_`, the copy this checkout was built with.
+
+</Walkthrough>
+
+- **The dependency is in the constructor.** A `Checkout` cannot be
+  created without settings (there is no default constructor), and a
+  reader sees what it needs from its declaration.
+- **The settings are stored by value.** `ShopSettings` is three `int`s,
+  so a copy is cheap, and the checkout does not depend on the lifetime
+  of any other object. Storing `const ShopSettings&` would also work,
+  but then the settings must outlive the checkout. A line such as
+  `Checkout checkout{parse_settings(text)};` would compile and leave
+  the checkout holding a reference to a temporary that is destroyed at
+  the end of the line.
+- **`price()` depends only on the cart and the checkout**, so the same
+  call on the same checkout always gives the same answer.
+- **`parse_settings` is a free function.** It has no state to share, so
+  tests can call it with any text, in any order. A setting left out
+  keeps its default, and a setting given twice takes the later line's
+  value.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="singleton-refactor-outline"
+  caption="After the refactor: plain data, a pure function, and a class that takes its settings"
+  code={`class ShopSettings // a struct: plain data with defaults
+- int tax_percent = 20;
+- int shipping_cents = 499;
+- int free_shipping_from_cents = 5000;
+class Checkout final
+- ShopSettings settings_; // a copy, given to the constructor
++ explicit Checkout(ShopSettings settings);
++ Receipt price(const Cart& cart) const; // depends on the cart and settings_ only
+namespace global // not a real namespace: free functions at file scope
++ ShopSettings parse_settings(std::string_view text); // throws std::invalid_argument naming the line`}
+/>
+
+The outline leaves out `Receipt` (four amounts in cents), `Cart`,
+`Checkout::settings()`, and the defaulted `operator==` on `ShopSettings`
+and `Receipt` that the tests use.
+
+<Diagram
+  id="singleton-dependencies"
+  kind="before-after"
+  caption="Before, the pricing code reaches a global; after, main reads the settings once and passes them to each checkout"
+  code={`flowchart TB
+  subgraph Before
+    BM["main"] -.->|"load(shop.conf)"| BC["Config::instance()<br/>one global object"]
+    BT["total_cents(cart)"] -.->|"reads, unseen<br/>in its signature"| BC
+    BX["tests"] -.->|"load(...), restore by hand"| BC
+  end
+  subgraph After
+    AM["main"] -->|"parse_settings(shop.conf)"| AS["ShopSettings<br/>for the shop"]
+    AM -->|"creates, with the settings"| AC["Checkout shop"]
+    AM -->|"creates, with other settings"| AO["Checkout outlet"]
+    AX["each test"] -->|"creates its own"| AT["Checkout<br/>test settings"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. A dashed arrow means "uses", and a solid
+arrow means "creates". The arrow from Before to After shows the
+refactor. Before: main calls load with the contents of
+shop.conf on Config::instance(), one global object. total_cents(cart)
+reads that object, which its signature does not show. The tests also
+call load on the same object and must restore it by hand. After: main
+calls parse_settings on the contents of shop.conf to make the shop's
+ShopSettings, then creates a Checkout for the shop with those settings
+and a second Checkout, for the outlet, with other settings. Each test
+creates its own Checkout with its own settings. Nothing is global.
+</Diagram>
+
+## Ownership and lifetime
+
+| Object                     | Owner                         | Lives                                                    |
+| -------------------------- | ----------------------------- | -------------------------------------------------------- |
+| before: the `Config`       | nobody you can see: a static  | from the first `instance()` call until after `main` returns |
+| after: each `ShopSettings` | the `Checkout` that holds it, by value | as long as that checkout                       |
+| after: each `Checkout`     | `main`, or a test, as a local variable | until the end of its scope                     |
+
+The singleton's lifetime is the program's, and its creation and
+destruction happen out of sight. After the refactor every object is a
+local variable of a function you can read.
+
+## Check
+
+<CodeFromExample example="patterns/singleton/config" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/singleton/config" />
+
+Read the output against the requirements:
+
+- The shop's receipt gives the same total as the singleton version for
+  this cart, 34.73 (FR-1). The pricing code is the same; only the way
+  it gets the settings changed.
+- The outlet's receipt, with 20% tax and free shipping from 20.00, is
+  priced in the same program, next to the shop (FR-4).
+- A mistake in the settings text is reported with its line number
+  (FR-2).
+
+The tests create their own checkouts and settings, so they share
+nothing and can run in any order (FR-3):
+
+<CodeFromExample example="patterns/singleton/config" file="test_checkout.cpp" region="tests" />
+
+## When a single global object is acceptable
+
+A global object is not always wrong. It is acceptable when it causes
+**none** of the problems above:
+
+- **It is immutable after it is made, and it does not depend on
+  configuration.** A table of constants computed once, returned from a
+  function-local `static const`, is a good use of a function-local
+  static: there is no state to share, and tests have no reason to
+  replace it.
+- **It is a genuine, process-wide resource, and its effects do not
+  change results.** `std::cout` is a global object. A log sink that
+  only adds output is often treated the same way, though tests that
+  check log messages will want to replace it.
+- **The platform makes it one per process**, such as a hardware
+  device that really exists once. Even then, wrap it in an object that
+  `main` creates, and pass that, so code that uses it can be tested
+  with a fake. A signal handler is the narrow exception: it receives no
+  arguments, so it can reach only globals, and it may safely touch only
+  a `volatile std::sig_atomic_t` or a lock-free atomic flag that normal
+  code then reads.
+
+The test is simple: would any test, now or later, want a **different**
+one? If yes, pass it in.
+
+## Costs of passing it in
+
+Honesty about the alternative:
+
+- **More parameters.** Every class that needs the settings takes them
+  in its constructor, and code that creates those classes must have the
+  settings to give. In a deep call chain this is tedious.
+- **Mitigations:** pass dependencies to **constructors**, not to every
+  function; group several related dependencies in one struct; and
+  create the long-lived objects in one place, `main`, so most code
+  receives objects that are already set up. See
+  [dependency injection](/principles/dependency-injection/).
+
+These costs are visible in the code, where you can see and manage them.
+A singleton's costs are invisible until a test fails for no reason, or
+a second shop is needed.
+
+## Common misuse
+
+- **A singleton for convenience.** "Many classes need it" is a reason
+  to pass it, not a reason to make it global.
+- **A `set_instance()` for tests.** A singleton whose object tests can
+  swap is still a global: tests still share it, and must still restore
+  it.
+- **A class of only `static` members**, or several objects that share
+  `static` data (sometimes called a _monostate_). The syntax differs;
+  the global state and all its costs are the same.
+- **A service locator**, a global registry from which code fetches its
+  dependencies by type or name. It is a singleton that holds other
+  objects, and hides every dependency behind one.
+- **Hand-written double-checked locking** around a pointer. A
+  function-local static already does this correctly.
+
+## When the requirements change
+
+- **"A third shop."** After the refactor: one more `parse_settings` and
+  one more `Checkout` in `main`. With the singleton, every caller of
+  `Config::instance()` would have to change.
+- **"Reload the settings while the program runs."** Now the settings
+  really are shared and changing. Make the sharing explicit: keep a
+  `std::shared_ptr<const ShopSettings>` behind a mutex in an object
+  that `main` creates, and have checkouts take a fresh copy of the
+  pointer at the start of each sale. A sale that started with the old
+  settings finishes with them, and a reload never changes settings
+  while they are in use.
+- **"Log every sale."** Pass a logger to `Checkout`'s constructor,
+  exactly as the settings are passed. Tests can pass one that records
+  messages, and check them.
+
+## Exercise
+
+<Exercise title="Remove a singleton">
+
+A coupon checks whether it has expired by asking a clock singleton:
+
+```cpp
+// A singleton that tells the time: the same shape as Config above, with
+// a private constructor and one static instance() that returns the one
+// object (the copy operations are left out here to keep it short).
+class Clock final {
+public:
+    static Clock& instance();
+    // The current date and time, read from the computer's real clock.
+    // A time_point is one moment in time.
+    std::chrono::system_clock::time_point now() const {
+        return std::chrono::system_clock::now();
+    }
+
+private:
+    Clock() = default;
+};
+
+// A discount code that stops working at a fixed moment.
+class Coupon final {
+public:
+    Coupon(std::string code, std::chrono::system_clock::time_point expires);
+    // Valid while "now" is before the expiry moment. "Now" comes from the
+    // clock singleton, read inside the function.
+    bool is_valid() const { return Clock::instance().now() < expires_; }
+
+private:
+    std::string code_;
+    std::chrono::system_clock::time_point expires_;
+};
+```
+
+1. Why is `is_valid()` hard to test? Describe a test you would want to
+   write and cannot.
+2. Remove the singleton with the smallest change that makes
+   `is_valid()` testable.
+3. A `Checkout` reads the time in many places (coupons, opening hours,
+   receipts). Suggest a design for it, and say where the real clock is
+   created.
+
+<Fragment slot="answer">
+
+**1.** The result depends on the real time, which a test cannot set. A
+test that a coupon is valid one second before it expires, and invalid
+at the moment it expires, would have to run at exactly those moments.
+A test can set the expiry relative to the current time, but the clock
+moves between building the coupon and checking it, so the boundary
+cases pass or fail depending on timing.
+
+**2.** Pass the time in. `is_valid` then depends only on its argument
+and the coupon:
+
+```cpp
+// A short name for the long type of "a moment in time".
+using Time = std::chrono::system_clock::time_point;
+
+// The caller says what time it is; the coupon only compares.
+bool is_valid(Time now) const { return now < expires_; }
+
+// in a test, with Time t0{} and std::chrono_literals:
+// Time t0{} is a fixed moment the test chooses (the clock's starting
+// point), and std::chrono_literals is what lets 24h mean "24 hours".
+const Coupon coupon{"SPRING", t0 + 24h};  // expires 24 hours after t0
+LLD_CHECK(coupon.is_valid(t0 + 23h));     // an hour before: still valid
+LLD_CHECK(!coupon.is_valid(t0 + 24h));    // at the expiry moment: not valid (< is strict)
+```
+
+The `Clock` class is no longer needed for coupons at all. The caller
+reads the clock once and passes the time, which also makes every check
+in one sale agree on what time it is.
+
+**3.** When many functions need the time, inject a clock interface
+instead:
+
+```cpp
+// An interface: "something that can tell the time". `= 0` means every
+// real clock must write its own now(). The virtual destructor makes it
+// safe to destroy a clock through a Clock pointer or reference.
+class Clock {
+public:
+    virtual ~Clock() = default;
+    virtual Time now() const = 0;
+};
+
+// The real clock, which main creates once. A test would pass its own
+// class instead, whose now() returns whatever time the test sets.
+class SystemClock final : public Clock {
+public:
+    Time now() const override { return std::chrono::system_clock::now(); }
+};
+
+// The checkout is given a clock instead of finding one. It keeps a
+// reference, not a copy: Clock is abstract (it has a `= 0` function), so a
+// member of type Clock cannot exist, and the reference lets the checkout
+// use whichever clock it was given, the real one or a test's.
+class Checkout final {
+public:
+    explicit Checkout(const Clock& clock) : clock_{clock} {}
+    // A const Clock& also binds to a temporary, as in
+    // Checkout checkout{SystemClock{}}; this deleted overload is a better
+    // match for a temporary, so that line fails to compile instead.
+    Checkout(const Clock&&) = delete;  // a temporary clock would dangle
+    // Reads the time from the clock it was given, and lets the coupon judge.
+    bool accepts(const Coupon& coupon) const { return coupon.is_valid(clock_.now()); }
+
+private:
+    const Clock& clock_;  // must outlive the checkout
+};
+```
+
+`main` creates the one `SystemClock` and passes it to the checkout;
+tests pass a `FixedClock` that returns a time the test chose. There is
+still only one real clock in the program, because `main` made one, not
+because the type forbids a second. Storing a reference means the clock
+must outlive the checkout; `main`'s local variables do, if the clock
+is declared before the checkout. The deleted constructor stops
+`Checkout{SystemClock{}}` from compiling.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Abstract Factory:** a concrete factory is often made a singleton.
+  It does not need to be; create one in `main` and pass it in. See
+  [Abstract Factory](/patterns/abstract-factory/).
+- **Facade:** a facade over a subsystem is another common singleton.
+  The same refactor applies. See [Facade](/patterns/facade/).
+- **Dependency injection** is the general technique this page uses to
+  remove the singleton. See
+  [dependency injection](/principles/dependency-injection/).
+- [When patterns hurt](/patterns/when-patterns-hurt/) shows Singleton
+  alongside other unneeded patterns, and the costs of shared mutable
+  state.
+
+## Summary
+
+- Singleton gives a class one object and the whole program one global
+  way to reach it. In C++, write it with a function-local `static`,
+  whose creation is thread-safe.
+- Its costs: dependencies hidden from every signature, tests that share
+  one object, data races when it can change, start-up and shut-down
+  order traps, and a type that forbids the second object the program
+  later needs.
+- The replacement: plain data, pure functions, and classes that take
+  their dependencies in their constructors, all created in `main`.
+- "Only one" is a decision of the program. Make it in `main`, not in
+  the type.
+- A global is acceptable when it is immutable, or has no effect on
+  results, and no test would ever want a different one.
+
+## Related pages
+
+<RelatedPages />

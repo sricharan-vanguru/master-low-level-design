@@ -1,0 +1,8 @@
+add_library(principles_devices_lib STATIC before.cpp devices.cpp clients.cpp)
+target_include_directories(principles_devices_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_devices SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_devices PRIVATE principles_devices_lib)
+
+lld_add_test(principles_devices_tests SOURCES test_devices.cpp)
+target_link_libraries(principles_devices_tests PRIVATE principles_devices_lib)

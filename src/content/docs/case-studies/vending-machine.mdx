@@ -1,0 +1,1335 @@
+---
+title: 'Case study: vending machine'
+description: A complete design of a coin vending machine in C++, from a one-line request to tested code. Coins held apart until a sale, exact change found by a bounded search, cancel that returns the customer's own coins, a jammed item that costs nothing, a service door that stays shut while credit is pending, states as a std::variant, and a later change, card payment through a stand-in.
+pageId: CS-02
+section: case-studies
+difficulty: intermediate
+prerequisites: [PAT-20, ADV-04]
+sidebar:
+  label: Vending machine
+concepts:
+  [
+    state machines,
+    std::variant states,
+    exhaustive std::visit,
+    escrow,
+    change-making,
+    ordering side effects,
+    authorize and capture,
+    test doubles,
+    requirement changes,
+  ]
+related: [PAT-27, PAT-20, ADV-04, TST-02, CPP-14, MOD-06, REQ-08, CS-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The example is examples/case-studies/vending-machine in two steps; each step compiles on its own with GCC 11 and Clang 14 at C++20 with warnings as errors, and its tests and demo pass under the gcc-debug, clang-debug, and asan-ubsan presets. The claim that adding AwaitingCard stops the build at five visits was checked with GCC 11 by adding only AwaitingCard to the step-1 State and building the step-1 machine.cpp. The step-1 tests were checked with ten hand-made mutations; the nine that change behaviour each made at least one test fail, and the tenth, which only loosens an early stop in the change search, passed as expected. The page gives no measured performance numbers. Reviewed by an independent Opus pass (2026-11-19), which rebuilt both steps, checked make_change against a brute-force search on three million random cases with no mismatch, and whose findings were all applied.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How a few questions about money ("what does cancel give back?", "what
+  if the item gets stuck?") decide most of a vending machine's design.
+- Why the inserted coins are kept apart from the machine's own coins
+  until a sale, and why "credit" is not just a number.
+- Why paying exact change from a limited set of coins needs a search,
+  and the case where taking the largest coin first fails.
+- How to order the steps of a sale so that a jammed item costs the
+  customer nothing, with no undo code.
+- Why the machine's states are a `std::variant` here rather than an enum
+  with extra fields, or the State pattern, and when that would change.
+- How an exhaustive `std::visit` turns "a new state was added" into
+  compile errors at every place that must decide what it means.
+- How card payment fits as one more state, and why the card is reserved
+  before the item drops and charged only after.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[State](/patterns/state/) and
+[State machines and invalid-state prevention](/advanced/state-machines/).
+
+## The request
+
+> "Design a vending machine."
+
+That is the whole request. Everyone has used one, which is the danger:
+it is easy to start drawing classes for products, coins, and buttons
+before asking what the machine must get right. Most of what it must get
+right is about money.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                       | Answer (from the client)                                                                                  | What it changes                                                                     |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| How do customers pay?                                          | Coins. Cards "maybe next year".                                                                           | Coins now; card payment is a later change, so it should not need a rewrite.        |
+| Which coins?                                                   | 0.10, 0.20, 0.50, 1.00, and 2.00. No notes. The coin acceptor rejects fakes in hardware.                  | Five coin kinds; every price is a multiple of 0.10; coin checking is outside.      |
+| Does it give change?                                           | Yes, exact change. If it cannot, it must not sell.                                                        | A change-making step that can fail, and a result for "cannot give change".         |
+| What does cancel give back?                                    | The coins the customer put in.                                                                            | The inserted coins are kept apart, not just added to a total.                      |
+| How many items per sale?                                       | One.                                                                                                      | No basket.                                                                          |
+| What if an item gets stuck?                                    | A drop sensor sees whether an item fell. If none did, the customer must not pay.                          | The order of the steps in a sale; a "jammed" result; the slot stops selling.       |
+| Who restocks, and how?                                         | An operator opens the service door with a key; the control panel is behind it. Nothing is sold meanwhile. | A service state; operator functions only work with the door open.                  |
+| Can the door open while a customer has credit?                 | No. The operator must never be able to take a customer's coins.                                           | An invariant on the states (INV-3).                                                 |
+| How big? Do you need telemetry, discounts, or a phone app?     | One machine, up to about 60 slots, a few hundred sales a day. No telemetry, discounts, or app for now.    | No performance work; those features are out of scope.                              |
+
+## Scope
+
+**Confirmed:** coin sales of one item; exact change from the coins
+inside; cancel returning the inserted coins; jams; stocking, loading,
+and emptying coins with the door open.
+
+**Assumed** (said aloud, written down, and open to correction; see
+[Assumptions versus confirmed requirements](/requirements/assumptions/)):
+
+- One customer at a time: one keypad, one coin slot.
+- A coin the acceptor rejects never reaches the software.
+- The coin box holds as many coins as it is given. Real coin tubes fill
+  up; see the production limitations.
+- An abandoned credit stays until someone presses cancel. No timeouts.
+
+**Out of scope:** notes, telemetry, remote price changes, discounts,
+sales reports, and refunds after the customer has walked away.
+
+## Requirements
+
+**Functional**
+
+- **FR-1** With the door open, the operator stocks each slot with a
+  product, a price (a positive multiple of 0.10), and a count.
+- **FR-2** The machine accepts 0.10, 0.20, 0.50, 1.00, and 2.00 coins and
+  shows the credit.
+- **FR-3** Choosing a slot with enough credit releases one item and pays
+  the change.
+- **FR-4** Cancel returns the coins the customer inserted, the same
+  coins, not other coins of the same value.
+- **FR-5** Change is exact and is paid from the coins in the machine,
+  the customer's own included. If no combination of those coins adds up
+  to the change, the sale is refused and the credit kept.
+- **FR-6** If the item does not drop, the customer is not charged, keeps
+  their credit, and the slot is out of order until it is stocked again.
+- **FR-7** The door opens only when no customer has credit. While it is
+  open, coins are refused and nothing is sold.
+- **FR-8** With the door open, the operator can load coins for change
+  and take coins out.
+
+**Non-functional**
+
+- **NFR-1** Money is an exact whole number of cents, stored as a 64-bit
+  integer. No floating point.
+- **NFR-2** Every coin is accounted for: what is inside equals what was
+  loaded and inserted, minus what was paid out and taken (INV-1).
+- **NFR-3** The motors and the drop sensor are hardware. The logic sees
+  them through an interface, so it can be tested without a machine.
+- **NFR-4** Each action answers at once for a person at the keypad. (Not
+  measured; the largest search is over a few dozen coins.)
+
+## Use cases and acceptance criteria
+
+Each use case has numbered acceptance criteria; the tests are named
+after them. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Buy with coins.** The customer inserts coins and chooses a slot.
+
+- **AC-1.1** Each accepted coin raises the credit, and the display shows
+  it.
+- **AC-1.2** With enough credit, one item drops, exact change is paid,
+  and the coin box gains exactly the price.
+- **AC-1.3** With too little credit, the price is shown and the credit
+  is kept.
+- **AC-1.4** An unknown or sold-out slot is refused, and the credit is
+  kept.
+- **AC-1.5** If exact change cannot be paid, the sale is refused; the
+  credit, the coin box, and the stock are unchanged.
+- **AC-1.6** Change may use the coins the customer has just inserted.
+- **AC-1.7** Change is found even when taking the largest coin first
+  would leave an amount no coin pays.
+- **AC-1.8** A jam charges nothing and keeps the credit; the slot is out
+  of order and is not tried again.
+
+**UC-2 Cancel.**
+
+- **AC-2.1** Cancel returns the same coins that were inserted; the
+  credit is then zero.
+- **AC-2.2** Cancel with no credit returns nothing. Choosing a slot with
+  no credit shows its price.
+
+**UC-3 Service the machine.**
+
+- **AC-3.1** The door stays shut while there is credit.
+- **AC-3.2** With the door open, coins are refused and nothing is sold.
+- **AC-3.3** Stocking rejects a bad price, count, or slot, and clears a
+  jam.
+- **AC-3.4** Coins can be loaded and taken only with the door open;
+  taking more than is inside is refused.
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants and encapsulation](/modeling/invariants/).
+
+- **INV-1** The coins inside (the coin box plus the inserted coins)
+  equal the coins loaded and inserted, minus those paid out as change or
+  returned by cancel, minus those taken. _(VendingMachine: every
+  function that moves coins)_
+- **INV-2** A coin sale adds exactly its price to the coin box.
+  _(`VendingMachine::sell`)_
+- **INV-3** The door is never open while a customer has credit.
+  _(The state type: the service state has no inserted coins; and
+  `open_door`)_
+- **INV-4** A slot's count falls by one only when an item drops, and is
+  never negative. _(`sell`, and `stock`)_
+- **INV-5** In the "has credit" state there is at least one inserted
+  coin. _(`insert` creates that state with one coin; every way out of it
+  goes to another state)_
+
+## Entities and relationships
+
+The nouns in the requirements and answers: _machine, slot, product,
+price, count, coin, credit, change, coin box, customer, operator, door,
+keypad, display, motor, drop sensor, item_. Filtered:
+
+- **Machine** runs every use case and owns the slots and the coins. It
+  becomes the class `VendingMachine`.
+- **Coin** is one of five fixed values. It becomes the enum `Coin`.
+- **Credit**, **change**, and **coin box** are all "some coins of each
+  kind". One value type, `Coins`, serves all three. Credit is not a
+  separate number: it is the total of the inserted coins.
+- **Slot** holds a product name, a price, a count, and whether it is
+  jammed. That is data with no behaviour of its own, so it becomes a
+  plain struct, `Slot`, owned by the machine.
+- **Product** is only a name on a slot here. No class.
+- **Door** open or shut, and **credit** present or not, decide what
+  every button means. They become the machine's **state**.
+- **Motor** and **drop sensor** are hardware. Together they become one
+  interface, `Dispenser`: "turn this slot's motor; did an item fall?"
+- **Customer**, **operator**, **keypad**, and **display** are outside.
+  They are the callers of the machine's functions; the display shows the
+  string `display()` returns.
+
+<Diagram
+  id="vending-machine-entities"
+  kind="flowchart"
+  caption="Entity sketch of the vending machine (step 1). Solid arrows: owns, holds, or is one of. Dashed arrow: uses without owning"
+  code={`flowchart LR
+  VM[VendingMachine] -->|"owns 1..* slots, by code"| Slot
+  VM -->|owns the coin box| Box[Coins]
+  VM -->|holds exactly one| State
+  State -->|is one of| Idle
+  State -->|is one of| HasCredit
+  State -->|is one of| Maintenance
+  HasCredit -->|owns the inserted coins| Escrow[Coins]
+  VM -.->|uses, not owned| Dispenser`}
+>
+Nine boxes. Solid arrows mean "owns", "holds", or "is one of"; the
+dashed arrow means "uses without owning". VendingMachine owns one or
+more Slot objects, keyed by code, and owns a Coins value, the coin box.
+VendingMachine holds exactly one State. A State is one of Idle,
+HasCredit, or Maintenance. HasCredit owns a second Coins value, the
+inserted coins. VendingMachine uses a Dispenser but does not own it.
+</Diagram>
+
+The inserted coins are inside the `HasCredit` state, not beside it. That
+placement is the main decision in this design, and the class design
+explains why.
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1 …
+FR-8. Card payment is added in
+[When the requirements change](#when-the-requirements-change).
+
+### Small value types
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/coins.hpp" region="coin" />
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/coins.hpp" region="coins" />
+
+`Coins` is a <GlossaryTerm id="value-object">value object</GlossaryTerm>:
+five counts in a `std::array`, copied freely, compared with a defaulted
+`==`. Because the inserted coins, the change, and the coin box are the
+same type, "add the customer's coins to the box" and "does the box
+contain this change?" are one function call each, and a test can
+compare two handfuls of coins directly.
+
+`make_change` is a free function. It needs an amount and some coins, and
+nothing else about the machine, so it can be tested on its own with any
+coins.
+
+### The states
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.hpp" region="states" />
+
+There are three states. The data each one needs is inside it, and only
+there: the inserted coins exist in `HasCredit` and in no other state.
+The [architecture section](#states-an-enum-the-state-pattern-or-a-variant)
+compares this with the alternatives.
+
+### VendingMachine
+
+<ClassOutline
+  id="vending-machine-outline"
+  caption="The value types and the machine in step 1, with the owner of each member"
+  code={`struct Slot // plain data, owned by the machine
+- std::string product;
+- std::int64_t price_cents;
+- int count;
+- bool jammed; // out of order until stocked again
+class Coins // value type: how many of each coin
+- std::array<int, 5> counts_;
++ void add(Coin coin, int n);
++ void remove(const Coins& other); // throws std::logic_error if not contained
++ std::int64_t total_cents() const;
++ bool contains(const Coins& other) const;
+class VendingMachine // the orchestrator; one customer at a time
+- State state_; // Idle, HasCredit, or Maintenance; starts in Maintenance
+- std::map<std::string, Slot> slots_; // owned; keyed by code, such as A1
+- Coins box_; // owned; the machine's coins
+- Dispenser& dispenser_; // not owned; must outlive the machine
++ bool insert(Coin coin);
++ SaleResult choose(const std::string& slot);
++ Coins cancel();
++ bool open_door();
++ void close_door();
++ void stock(const std::string& slot, std::string product, std::int64_t price_cents, int count);
++ void load_coins(const Coins& coins);
++ Coins take_coins(const Coins& coins);
++ std::string display() const;`}
+/>
+
+The results of a sale are values:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.hpp" region="results" />
+
+And the hardware is an interface the machine is given:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/dispenser.hpp" region="dispenser" />
+
+### Where each rule lives
+
+| Rule                                                  | Where                                         | Why there                                                                              |
+| ----------------------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------- |
+| A price is a positive multiple of 0.10 (FR-1)         | `VendingMachine::stock`                       | The only way a price gets in. Any other price could never be paid exactly.             |
+| Change is exact, from the coins given (FR-5)          | `make_change`, a free function                | It needs nothing but coins and an amount, so it is tested alone.                       |
+| Cancel returns the same coins (FR-4)                  | `HasCredit::escrow`                           | The inserted coins are kept apart until a sale, so there is nothing to work out.       |
+| A jam costs nothing (FR-6)                            | `VendingMachine::sell`, by the order of steps | The motor runs before any coin moves; see [the sale](#the-sale).                       |
+| The door stays shut with credit (FR-7, INV-3)         | `open_door`, and the `State` type             | `Maintenance` has no inserted coins, so "open with credit" cannot be represented.      |
+| A jammed slot stops selling (FR-6)                    | `Slot::jammed`, set in `sell`, reset in `stock` | The slot's own data; only restocking (with the door open) clears it.                  |
+
+### Expected outcomes are values; mistakes are exceptions
+
+"Not enough credit", "sold out", "cannot give change", and "jammed" are
+normal events at a vending machine; the display must say something for
+each. They come back as a `SaleStatus` in a `SaleResult`, and a refused
+coin as `false` from `insert`. Exceptions are kept for mistakes in the
+code that calls the machine: stocking with the door shut (the control
+panel is behind the door, so that call means a bug), a price that is
+not a multiple of 0.10, taking coins that are not there. A
+`Dispenser` that throws, say because the motor controller stopped
+answering, is not caught: the exception reaches the caller, and the
+machine is left as it was. See
+[Errors and contracts](/cpp/errors-and-contracts/).
+
+### Verification trace
+
+Before writing the functions, trace one use case through the outline.
+The machine holds two 2.00 and two 0.50 coins in the box; the slot A1
+has one water at 1.00; the motor will jam.
+
+1. `insert(0.50)`: the state is `Idle`, so it becomes `HasCredit` with
+   one 0.50. Display "CREDIT 0.50".
+2. `insert(0.50)`: `HasCredit` gains a second 0.50. Credit 1.00.
+3. `choose("A1")`: the state is `HasCredit`, so `sell` runs. The slot
+   exists, is not jammed, and has one item; 1.00 covers 1.00. Change of
+   0 is found (no coins). `dispenser_.release("A1")` returns false.
+4. `sell` marks A1 jammed and returns the same `HasCredit`. Nothing else
+   changed: box still two 2.00 and two 0.50, count still 1, credit
+   1.00.
+5. `choose("A1")` again: out of order. The motor is not tried again.
+6. `cancel()`: returns the two 0.50 coins from `HasCredit`; state
+   `Idle`.
+
+Each step uses only the members in the outline, plus the private helper
+`sell`, so the outline is complete for this use case. The demo below
+runs this trace.
+
+## Architecture and patterns
+
+### States: an enum, the State pattern, or a variant?
+
+The machine behaves differently in each state: a coin is credit when
+idle, more credit with credit, and refused with the door open. Some
+representation of "which state are we in" is needed. Three are common.
+
+<Callout kind="bad-solution" title="An enum and fields that are sometimes meaningful">
+
+An `enum class Mode { idle, has_credit, maintenance }` beside a
+`Coins escrow_` member that only means something in `has_credit`. Every
+function must remember the pairing: `open_door` must check the coins,
+`cancel` must clear them, a sale must clear them. Nothing stops
+`mode_ == Mode::maintenance` with coins still in `escrow_`, which is
+exactly the state INV-3 forbids. The flawed version is shown in
+[step 1](#step-1-the-whole-coin-machine-fr-1--fr-8).
+
+</Callout>
+
+<Callout kind="good-solution" title="The State pattern: one class per state">
+
+An abstract `MachineState` with virtual `insert`, `choose`, `cancel`,
+and `open_door`, and three classes. The inserted coins live in the
+`HasCredit` object, so the bad state cannot be built. This is the
+classic answer, and it is right when states have a lot of behaviour
+each, or when new states are added by code that cannot edit a central
+list. Here it costs a heap object per transition, a pointer back to the
+machine from each state (to reach the slots, the box, and the motor),
+and four classes for what is a few lines each. See
+[State](/patterns/state/) and
+[Strategy vs State vs Template Method](/patterns/compare-strategy-state-template/).
+
+</Callout>
+
+<Callout kind="great-solution" title="A std::variant of small state structs">
+
+`std::variant<Idle, HasCredit, Maintenance>`. Each state carries its own
+data, so the inserted coins exist only in `HasCredit`, as with the State
+pattern, but without heap objects or back-pointers. The behaviour stays
+in `VendingMachine`, where the slots, the box, and the motor are. Each
+customer action is a `std::visit` with one branch per state, so adding a
+state stops the build at every action until each says what the new
+state means. That last property is used in the change section, where it
+finds five places to update. It holds only while every branch names its
+state: a catch-all `[](const auto&)` branch would accept a new state
+without a word, so this design has none.
+
+</Callout>
+
+<Callout kind="trade-off" title="When the variant would stop fitting">
+
+A variant puts every state in one list that one team edits. If states
+were supplied by plug-ins, or each had dozens of behaviours, the State
+pattern's open set of classes would be easier to grow. Three or four
+states with a few lines each is the variant's home ground. See
+[State machines and invalid-state prevention](/advanced/state-machines/).
+
+</Callout>
+
+A fourth design is also reasonable: drop `Idle` and treat "has credit
+with no coins" as idle, leaving two states. It is smaller, but the empty
+case then needs checks in `cancel`, `open_door`, and the display, and
+INV-5 becomes a convention. Three states keep those checks out.
+
+### Change: why largest-first is not enough
+
+The obvious way to pay 0.60 is to take the largest coin that fits, then
+the next, and so on. With an unlimited supply of each coin, that works
+for these five coins. A machine does not have an unlimited supply.
+
+<Callout kind="bad-solution" title="Largest coin first, never backing off">
+
+The box holds one 0.50 and three 0.20, and 0.60 is owed. Largest-first
+takes the 0.50 and needs 0.10 more; there is no 0.10, so it reports "no
+change". But three 0.20 coins make 0.60. The machine refuses a sale it
+could have made (AC-1.7).
+
+</Callout>
+
+<Callout kind="good-solution" title="Largest coin first, backing off one coin at a time">
+
+Try as many of the largest coin as fit; if the rest cannot be paid, try
+one fewer, and so on down to none, then move to the next coin. This
+finds change whenever any combination exists, and still prefers large
+coins (it does not promise the fewest coins). A branch stops early
+when the coins left are worth less than the amount left.
+
+</Callout>
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/coins.cpp" region="make-change" />
+
+<Walkthrough title="make_change and search">
+
+`make_change` does two things: it builds a small table, `below`, and then
+asks `search` for an answer, starting at the largest coin.
+
+1. **The table.** `below[i]` is the value of all the available coins
+   smaller than `all_coins[i]`. It is built from the smallest coin up:
+   each entry is the one before plus the value of one more kind of coin.
+2. **One call of `search` handles one kind of coin.** It is given the
+   amount still owed (`remaining`) and the position of the coin to decide
+   on (`index`). It decides how many of that coin to use, and leaves the
+   rest to a call for the next smaller coin (`index - 1`).
+3. **Two ways to stop.** If `remaining` is 0, the amount has been paid
+   exactly: success. If `index` is below 0, there are no kinds of coin
+   left but money is still owed: failure.
+4. **The early stop.** `below[i]` plus all the coins of this kind is
+   everything this call and the calls below it may use. If that is less
+   than `remaining`, no choice can work, so the call fails at once
+   without trying anything.
+5. **Back off one at a time.** `most` is the largest number of this coin
+   that is available and fits. The loop tries `most`, then one fewer, down
+   to none. For each number it works on a copy, `attempt`, and asks the
+   smaller coins to pay the rest. The first try that succeeds is kept
+   (`chosen = attempt`) and the call returns `true`. Because larger
+   numbers of larger coins are tried first, the first answer found is the
+   one that prefers large coins.
+6. **How the answer gets back.** Each call passes its own `attempt` to
+   the next call, where it is called `chosen`. When a call succeeds, it
+   copies its `attempt` into its `chosen`, which is the `attempt` of the
+   call above. That call then succeeds too and does the same, level by
+   level, until the top call fills the `chosen` in `make_change`. A call
+   that fails copies nothing, so its `chosen` is left as it was.
+
+**A worked example: 0.60 from one 0.50 and three 0.20 (AC-1.7).**
+The table is `below[0]` = 0, `below[1]` = 0 (no 0.10 coins), `below[2]`
+= 60 (three 0.20), `below[3]` = 110, `below[4]` = 110, `below[5]` = 110.
+
+| Call: coin, `remaining` | Early stop?          | `most`              | What happens                                       |
+| ----------------------- | -------------------- | ------------------- | -------------------------------------------------- |
+| 2.00, 60                | 60 > 110 + 0? no     | 0 (none available)  | try 0, go on to 1.00                               |
+| 1.00, 60                | 60 > 110 + 0? no     | 0 (none available)  | try 0, go on to 0.50                               |
+| 0.50, 60                | 60 > 60 + 50? no     | 1                   | try one 0.50, leaving 10 for 0.20                  |
+| 0.20, 10                | 10 > 0 + 60? no      | 0 (10 / 20 is 0)    | try 0, go on to 0.10                               |
+| 0.10, 10                | 10 > 0 + 0? **yes**  | (not reached)       | fail: back to 0.50                                 |
+| 0.50, 60                |                      |                     | try zero 0.50, leaving 60 for 0.20                 |
+| 0.20, 60                | 60 > 0 + 60? no      | 3                   | try three 0.20, leaving 0                          |
+| 0.10, 0                 |                      |                     | `remaining` is 0: success                          |
+
+The answer is three 0.20. Largest-first without backing off would have
+stopped at the fifth row and said "no change".
+
+</Walkthrough>
+
+In the worst case the search tries every combination of counts: the
+product of (count + 1) over the five coin kinds. That grows with the
+number of coins in the box, but it is bounded, and the early stop cuts
+most branches. It was not measured. A table-based method (dynamic
+programming over amounts in steps of 0.10) takes time proportional to
+the number of kinds times the amount. It could replace the search
+without changing any caller only if it kept the preference for large
+coins, which a test (`change_prefers_larger_coins_when_both_work`) and
+the last line of the demo depend on.
+
+### The sale
+
+A sale has four parts: check the slot and the credit, find the change,
+drop the item, move the money. The order matters.
+
+<Callout kind="bad-solution" title="Move the money, then drop the item">
+
+If the box takes the coins and pays the change, and then the item
+jams, the machine must undo the payment: put the change back, take the
+customer's coins out of the box, and restore the credit. That undo code
+is easy to get wrong and is only run when something already went wrong.
+
+</Callout>
+
+<Callout kind="good-solution" title="Plan, drop, then commit">
+
+First do everything that cannot change anything: check the slot, check
+the credit, and work out the change from a copy of the coins. Then run
+the one step that can fail, the motor. Only if an item dropped, move the
+money. A jam needs no undo, because nothing had moved, and the steps
+after the motor cannot fail, because the change was found in exactly
+those coins.
+
+</Callout>
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.cpp" region="sell" />
+
+<Walkthrough title="VendingMachine::sell">
+
+`sell` runs only while there is credit. It returns the next state, and
+writes the details into `result` for `choose` to hand back.
+
+1. **Checks.** Each `if` refuses the sale and returns `unchanged`, a
+   `HasCredit` with the very same coins, so the customer keeps their
+   credit. The order: no such slot, the slot is jammed, the slot is
+   empty, not enough credit. The price goes into `result` as soon as the
+   slot is known, so even a refusal can show it.
+2. **Plan the change.** `pool` is a _copy_ of the coin box with the
+   customer's coins added. `make_change` looks for the change in it. If
+   there is none, the sale is refused, and because only the copy was
+   touched, nothing has changed.
+3. **Drop the item.** `dispenser_.release(code)` is the only step that
+   can fail. On a jam, the slot is marked `jammed` and the credit is kept.
+   No coin had moved, so there is nothing to undo.
+4. **Commit.** The item is in the tray. The count goes down by one, the
+   change comes out of `pool`, and `pool` becomes the new coin box. These
+   steps cannot fail: the change was found in `pool`, so `remove` always
+   has the coins. The state becomes `Idle`, which drops the escrow: those
+   coins are now part of `box_`.
+
+**With the first sale of the demo:** the box holds one 0.50 and three
+0.20, the customer inserted one 2.00, and B1 costs 1.40.
+
+| Step    | Values                                                                                |
+| ------- | ------------------------------------------------------------------------------------- |
+| Checks  | B1 exists, not jammed, count 3; credit 200 is not less than 140                       |
+| Plan    | `pool` is 1 x 2.00 + 1 x 0.50 + 3 x 0.20; owed 200 - 140 = 60; change is 3 x 0.20     |
+| Drop    | the stand-in reports an item fell                                                     |
+| Commit  | B1's count becomes 2; `box_` becomes 1 x 2.00 + 1 x 0.50, which is 140 more than before |
+
+</Walkthrough>
+
+### What is not here, and why
+
+- **No `Product` class.** A product is a name on a slot. If products
+  gained barcodes, allergens, or prices shared across slots, a product
+  type would earn its place.
+- **No `Inventory` class.** The slots are a `std::map` inside the
+  machine, and the only rules about them (price, count, jam) are a few
+  lines each. A separate class would mostly forward calls.
+- **No Singleton.** There is one machine, but nothing gains from making
+  it global; the demo and every test build their own. See
+  [When patterns hurt](/patterns/when-patterns-hurt/).
+- **No Observer for the display.** The display reads `display()` after
+  each action. With one display and one caller, there is nothing to
+  notify.
+- **No class per coin.** Coins differ only by value, a row in a
+  `switch`.
+
+## Building it step by step
+
+The example is built in two steps. Each is a complete program with its
+own tests:
+
+- `step-1`: the coin machine, FR-1 … FR-8.
+- `step-2`: card payment, the change.
+
+### Step 1: the whole coin machine (FR-1 … FR-8)
+
+Start with the state type, because every function depends on it. The
+tempting first version is an enum with fields beside it:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// The state is only a name; the data that belongs to a state sits beside it.
+enum class Mode { idle, has_credit, maintenance };
+
+class VendingMachine {
+public:
+    // Where it goes wrong: this switches to maintenance in every mode. In
+    // has_credit the customer's coins are still in escrow_, so the door
+    // opens with them inside (INV-3 broken). Nothing in the types stops it:
+    // the rule lives only in the programmer's memory.
+    bool open_door() {
+        mode_ = Mode::maintenance;  // forgot: refuse if escrow_ is not empty
+        return true;
+    }
+    // ...
+private:
+    Mode mode_ = Mode::maintenance;
+    // Two fields that must agree, and nothing makes them: every function
+    // that changes mode_ must also remember to fill or empty escrow_.
+    Coins escrow_;  // meaningful only when mode_ == Mode::has_credit
+};
+```
+
+The compiler accepts this, and the door opens with a customer's coins
+inside. Every function that changes `mode_` must also remember
+`escrow_`. The corrected version puts the coins inside the state that
+has them, so a `Maintenance` state with coins cannot be written down:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.hpp" region="states" />
+
+Every customer action is then a visit. The visitor reads the current
+state and **returns the next one**; `state_` is assigned only after the
+visit has finished:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.cpp" region="insert" />
+
+<Walkthrough title="VendingMachine::insert, a visit">
+
+**The helper `Overloaded`.** It is defined at the top of `machine.cpp`
+(not shown): `template <typename... F> struct Overloaded : F...`, whose
+body is one line, `using F::operator()...;`, plus a deduction guide.
+`typename... F` means "any number of types". Each lambda is an object
+of its own unnamed class with a call operator, `operator()`.
+`Overloaded{a, b, c}` makes one object whose class inherits from all
+three lambda classes, and the `using` line brings their three call
+operators together as one overloaded set. Calling it with an `Idle`
+picks the lambda that takes an `Idle`, just as an ordinary overloaded
+function would. The deduction guide lets the compiler work out the
+lambda types from the braces.
+
+**What `std::visit` does.** `std::visit(f, state_)` checks which
+alternative `state_` holds and calls `f` with a reference to it. So
+exactly one of the three lambdas runs.
+
+**The three answers.**
+
+- `Idle`: the first coin. A new `Coins` with this one coin becomes a
+  `HasCredit`.
+- `HasCredit`: another coin. A copy of the current state with the coin
+  added is returned; `now` itself is not changed.
+- `Maintenance`: the door is open. `accepted` is set to `false`, which
+  the lambda can do because `[&]` captures the function's local variables
+  by reference, and the state stays `Maintenance`.
+
+Whichever lambda ran, its return value is a `State`, and
+`state_ = std::visit(...)` stores it once the visit is over.
+
+**The demo's first coins.** The machine is `Idle` and 2.00 is inserted:
+the `Idle` lambda runs and `state_` becomes `HasCredit` holding one 2.00,
+so the display reads `CREDIT 2.00`. Later, with the door open, 1.00 is
+inserted: the `Maintenance` lambda runs, `insert` returns `false`, and the
+demo prints `refused`.
+
+</Walkthrough>
+
+Why not assign `state_` inside the lambda? The lambda's parameter is a
+reference into `state_`. A variant keeps its value inside itself, so
+nothing is freed, but assigning a _different_ alternative destroys the
+object that reference names, and any use of it afterwards is undefined
+behaviour. Assigning the _same_ alternative changes it in place, so the
+reference quietly sees the new value. Here each branch returns a value
+instead, and `state_` is assigned once the visit is over, so no
+reference outlives its object. The cost is copying a `HasCredit` (five integers) when it does
+not change, which is nothing next to a coin dropping.
+
+The same reasoning covers `sell`, which `choose` calls with
+`now.escrow`, a reference into `state_`. `sell` changes the slots and
+the coin box, never `state_`, so the reference stays valid until the
+visit returns.
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.cpp" region="choose" />
+
+Cancel returns the coins held in `HasCredit`, not coins of the same
+value worked out from the box:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.cpp" region="cancel" />
+
+The door is a state change that can be refused:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/machine.cpp" region="door" />
+
+`stock`, `load_coins`, and `take_coins` check that the door is open with
+`std::holds_alternative<Maintenance>` and throw `std::logic_error`
+otherwise. They are not visits: they mean the same thing in every state
+that is not `Maintenance` (a bug in the caller).
+
+## Scenarios
+
+### The machine's states
+
+<Diagram
+  id="vending-machine-states"
+  kind="state"
+  caption="The states of the machine in step 1 and the calls that move it between them"
+  code={`stateDiagram-v2
+  [*] --> Maintenance : installed, door open
+  Maintenance --> Idle : close_door
+  Idle --> HasCredit : insert coin
+  HasCredit --> HasCredit : insert coin, or a sale refused
+  HasCredit --> Idle : choose [item dropped, change paid]
+  HasCredit --> Idle : cancel [coins returned]
+  Idle --> Maintenance : open_door
+  HasCredit --> HasCredit : open_door [refused]`}
+>
+Three states. A new machine starts in Maintenance with the door open.
+close_door moves it to Idle. In Idle, inserting a coin moves it to
+HasCredit. In HasCredit, inserting another coin, or a sale that is
+refused (not enough credit, sold out, no change, jammed), keeps it in
+HasCredit. A sale in which the item drops moves it to Idle, and so does
+cancel, which returns the coins. In Idle, open_door moves it to
+Maintenance. In HasCredit, open_door is refused and the state stays
+HasCredit. In Maintenance, coins are refused and nothing is sold.
+</Diagram>
+
+### A sale with change
+
+<Diagram
+  id="vending-machine-sale-sequence"
+  kind="sequence"
+  caption="The first sale in the step 1 demo: 2.00 for crisps at 1.40"
+  code={`sequenceDiagram
+  participant C as customer
+  participant M as VendingMachine
+  participant MC as make_change
+  participant D as Dispenser
+  C->>M: insert(2.00)
+  M-->>C: CREDIT 2.00
+  C->>M: choose(B1)
+  M->>M: B1 in stock, 1.40, credit 2.00, owe 0.60
+  M->>MC: make_change(60, box plus inserted coins)
+  MC-->>M: 3 x 0.20
+  M->>D: release(B1)
+  D-->>M: true, an item dropped
+  M->>M: count down by one, box takes 2.00, pays 3 x 0.20
+  M-->>C: sold, change 3 x 0.20`}
+>
+The customer inserts 2.00 and the machine shows CREDIT 2.00. The
+customer chooses B1. The machine checks that B1 is in stock and that
+the credit of 2.00 covers the price of 1.40, so 0.60 is owed. It asks
+make_change for 0.60 from the coin box plus the inserted coins, and gets
+three 0.20 coins. It asks the Dispenser to release B1, and the Dispenser
+reports that an item dropped. Only then does the machine reduce B1's
+count by one, put the 2.00 in the box, and take the three 0.20 coins out
+of it. It returns "sold" with the change.
+</Diagram>
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/vending-machine" file="step-1/expected_output.txt" />
+
+How to read it:
+
+1. The box starts with one 0.50 and three 0.20. The first sale owes
+   0.60, and the change is the three 0.20 coins, the case largest-first
+   misses (AC-1.7). The box then holds the customer's 2.00 and the 0.50.
+2. 1.00 is short of 1.50; the price is shown and the credit kept
+   (AC-1.3). Another 0.50, and the last juice is sold with no change.
+3. Cancel returns the 0.50 and the 0.20 that were inserted (AC-2.1).
+4. The box now has 2.00, 1.00, and two 0.50: no 0.20 or 0.10, so 0.60
+   cannot be paid and the crisps are refused (AC-1.5). The operator
+   cannot open the door (AC-3.1). The customer picks water instead and
+   gets the 1.00 coin as change.
+5. A jam: nothing is charged, the slot is then out of order, the juice
+   is sold out, and cancel returns the customer's two 0.50 coins
+   (AC-1.8, AC-1.4).
+6. The operator opens the door; a coin is refused (AC-3.2). The demo
+   restocks A1, which clears its jam (AC-3.3; the demo does not sell
+   from A1 again, the test `ac_3_3_stocking_a_slot_again_clears_the_jam`
+   shows it). The operator takes the two 2.00 coins and loads small
+   coins (AC-3.4), after which 0.60 change is 0.50 and 0.10.
+
+## Tests
+
+The tests are in `step-1/tests/test_step1.cpp`, named after the
+acceptance criteria. They use a stand-in `Dispenser` that jams on the
+slots it is told to and counts how often a motor ran. See
+[Test doubles and seams](/testing/test-doubles-and-seams/).
+
+**Change-making**, alone, with no machine:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/tests/test_step1.cpp" region="change-tests" />
+
+The last test checks every amount from 0 to 10.00, in steps of 0.10,
+against a box of forty each of 0.10, 0.20, 0.50, and 1.00: the change
+always adds up and is always taken from coins that are there.
+
+**Sales.** Each checks the answer and what did or did not move: the
+coin box, the count, the credit, and how often the motor ran.
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/tests/test_step1.cpp" region="sale-tests" />
+
+**Jams**, including that a jammed slot is not tried again and that
+restocking clears it:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/tests/test_step1.cpp" region="jam-tests" />
+
+**Cancel** and **the door** are in the `cancel-tests` and `door-tests`
+regions of the same file.
+
+**Invariants.** One test runs sixty rounds of coins, sales, jams,
+cancels, and the operator clearing jams, and after each round checks
+INV-1 coin by coin and INV-2 for each sale. It also checks that the
+rounds really sell and really jam (18 sales and 5 jams when written),
+because a mixed test that never reaches a jam checks nothing about
+jams:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-1/tests/test_step1.cpp" region="invariant-test" />
+
+**Did the tests check enough?** The step 1 code was changed by hand in
+ten small ways, one at a time, and the tests run after each: `<=` for
+`<` in the credit check, trying fewer coins first in the search, never
+backing off, leaving the inserted coins out of the change, not marking a
+jam, not taking the change out of the box, opening the door with credit,
+keeping the credit after cancel, and keeping a jam after restocking.
+Each of those nine made at least one test fail. The tenth made the
+search's early stop less strict; the tests still passed, which is right,
+since it changes only how long the search takes, not its answer.
+
+Run them with:
+
+```sh
+cd examples
+cmake --preset gcc-debug && cmake --build --preset gcc-debug
+ctest --preset gcc-debug -R cs_vending
+```
+
+## Concurrency and persistence
+
+The design is single-threaded, and for one machine with one keypad that
+is the right choice. Two things still need care on real hardware.
+
+1. **Events arrive from different places.** The coin acceptor, the
+   keypad, the door switch, and (after the change) the card reader each
+   signal on their own, often from interrupt handlers or driver threads.
+   Calling `insert` from one thread while `choose` runs on another would
+   race on `state_` and `box_`. The usual answer is not a lock in every
+   function but one queue: each source pushes an event, and one thread
+   takes events from the queue and calls the machine. The machine stays
+   as it is. See [Thread safety and synchronization](/advanced/thread-safety/).
+2. **Power can fail mid-sale.** The inserted coins are only a record in
+   memory; the coins themselves have fallen into the machine. If the
+   power fails, the credit is gone but the coins are inside, with no
+   record of whose they were. If the power fails after the item dropped
+   but before the sale was committed, the slot's count is one too high,
+   the customer's coins are inside but not in the box's record, and the
+   change was never paid. A real machine records the credit in
+   non-volatile memory as each coin arrives, and writes "selling B1,
+   change 3 x 0.20" before the motor runs, so that after a restart it
+   knows a sale may have happened. That is a write-ahead record, the
+   same idea a database uses.
+
+## When the requirements change
+
+A year later, the client adds a card reader.
+
+> "Customers should be able to pay by card, one item at a time. If the
+> item gets stuck, the card must not be charged."
+
+New requirements:
+
+- **FR-9** A customer can choose a slot to pay by card, then present a
+  card. The machine shows the price while it waits.
+- **FR-10** The card is charged only if the item drops. The machine
+  reserves the price on the card first, releases the item, and then
+  takes the reserved money, or cancels the reservation on a jam.
+- **FR-11** A sale is paid by coins or by card, not both. During a card
+  sale coins are refused and the door stays shut; with coins inside, a
+  card sale is refused.
+
+**UC-4 Buy with a card.**
+
+- **AC-4.1** For an available slot, the machine shows "PRESENT CARD" and
+  the price. When the card is presented it reserves the price, releases
+  the item, and then captures the reservation, in that order.
+- **AC-4.2** A declined card releases nothing, and the machine is idle.
+- **AC-4.3** A jam cancels the reservation, never captures it, and puts
+  the slot out of order.
+- **AC-4.4** Cancel during a card sale ends it with nothing reserved.
+- **AC-4.5** During a card sale, coins are refused and the door stays
+  shut. Pressing a slot button shows the card sale's price again.
+- **AC-4.6** With coins inside, a card sale is refused and the credit is
+  kept.
+- **AC-4.7** Choosing another slot replaces the card sale; an unknown or
+  unavailable slot leaves the current one in place.
+
+### Why reserve first and charge after?
+
+The card provider offers two calls: authorize (reserve an amount on the
+card) and capture (take the reserved amount). Charging in one call
+before the motor runs would mean a refund after a jam: a second call
+that can fail, and money the customer sees leave and come back days
+later. Charging after the motor runs would hand over an item before
+knowing the card is good. Reserving first answers "is the card good?"
+before the item drops, and capturing after means a jam needs only a
+cancel, which costs the customer nothing. It is the same "plan, drop,
+commit" order as the coin sale.
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/card_payments.hpp" region="card-payments" />
+
+`capture` and `cancel` are `noexcept`. That is a contract on whoever
+implements the interface: once the item is in the tray, the machine has
+no sensible way to handle "capture failed". The compiler holds
+implementers to part of it: an override of a `noexcept` virtual
+function must itself be `noexcept`, and an exception that escapes one
+ends the program through `std::terminate`. A real adapter stores the
+capture and sends it when the network is back, which card terminals do.
+`authorize` may throw, because nothing has happened yet when it does.
+
+### What moved
+
+One new state carries the chosen slot:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/machine.hpp" region="states" />
+
+<Diagram
+  id="vending-machine-states-card"
+  kind="state"
+  caption="The states of the machine in step 2: the card sale is one more state"
+  code={`stateDiagram-v2
+  [*] --> Maintenance : installed, door open
+  Maintenance --> Idle : close_door
+  Idle --> HasCredit : insert coin
+  HasCredit --> Idle : sale with change, or cancel
+  Idle --> AwaitingCard : choose_card [slot available]
+  AwaitingCard --> AwaitingCard : choose_card [another slot]
+  AwaitingCard --> Idle : present_card [sold, declined, or jammed]
+  AwaitingCard --> AwaitingCard : present_card [provider or motor fault]
+  AwaitingCard --> Idle : cancel
+  Idle --> Maintenance : open_door`}
+>
+Four states. Everything from step 1 is unchanged: Maintenance to Idle on
+close_door, Idle to HasCredit on a coin, HasCredit back to Idle on a
+sale or cancel, and Idle to Maintenance on open_door. New: in Idle,
+choose_card for an available slot moves to AwaitingCard. In
+AwaitingCard, choose_card for another available slot stays in
+AwaitingCard with the new slot. present_card moves back to Idle whether
+the item was sold, the card was declined, or the item jammed. If the
+provider or the motor controller throws, present_card leaves the
+machine in AwaitingCard. cancel also moves back to Idle. In AwaitingCard, coins are refused and
+open_door is refused. In HasCredit, choose_card is refused.
+</Diagram>
+
+**The compiler finds the places to update.** Adding `AwaitingCard` to
+`State` and building the step 1 `machine.cpp` against it fails at
+exactly five places, the five `std::visit` calls: `insert`, `choose`,
+`cancel`, `open_door`, and `display`. Each `Overloaded` set has no
+branch that accepts an `AwaitingCard`, so `std::visit` cannot be
+instantiated. (This was checked with GCC 11. The messages are long, but
+each points at the line of its visit.) The query `escrow()`, which uses
+`std::get_if<HasCredit>`, and the door check, which uses
+`std::holds_alternative<Maintenance>`, still compile, and are still
+right: an `AwaitingCard` has no inserted coins and is not the service
+state.
+
+That is the reason the actions were written as visits. Compare a
+version that tests one state at a time:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Tests the states one at a time instead of visiting them. Before step 2,
+// it is correct: the last part runs only in Idle.
+bool VendingMachine::insert(Coin coin) {
+    // holds_alternative asks "is the state a Maintenance right now?".
+    if (std::holds_alternative<Maintenance>(state_)) return false;
+    // get_if gives a pointer to the HasCredit inside state_, or nullptr if
+    // the state is something else; the `if` runs only for a HasCredit.
+    if (auto* credit = std::get_if<HasCredit>(&state_)) {
+        credit->escrow.add(coin);  // adds to the coins inside state_, through the pointer
+        return true;
+    }
+    // Meant for Idle. After the change, AwaitingCard also arrives here:
+    // the card sale is dropped without a word and the coin is accepted.
+    // The compiler cannot warn: "everything else" quietly includes any
+    // state added later, which is exactly where it goes wrong.
+    Coins escrow;
+    escrow.add(coin);
+    state_ = HasCredit{escrow};
+    return true;
+}
+```
+
+It compiles before and after the change, and after the change it is
+wrong. The corrected step 2 version answers every state, and the new
+branch is short:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/machine.cpp" region="insert" />
+
+The new actions:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/machine.cpp" region="choose-card" />
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/machine.cpp" region="present-card" />
+
+<Walkthrough title="choose_card, present_card, and pay_by_card">
+
+**Choosing.** `choose_card` is a visit like the others. From `Idle`, and
+from an `AwaitingCard`, it calls `start_card_sale`, which runs the slot
+checks and returns either a new `AwaitingCard` for the slot or
+`otherwise`, the state it was given. So from `Idle` a bad slot leaves the
+machine `Idle`, and during a card sale a bad slot keeps the current sale
+(AC-4.7). With coins inside it refuses (`coins_inserted`), and with the
+door open it answers `unavailable`. No card has been touched yet.
+
+**Paying.** `present_card` does something only in `AwaitingCard`; there
+it calls `pay_by_card`, which does three things in order:
+
+1. **Reserve.** `authorize` asks the provider to hold the price on the
+   card. An empty answer means declined: the sale ends, nothing dropped.
+2. **Release.** The motor runs. If it throws, the `catch (...)` block
+   cancels the reservation and `throw;` passes the same exception on.
+3. **Take or give back.** If the item dropped, the count goes down and
+   `capture` takes the reserved money. If it jammed, the slot is marked
+   jammed and `cancel` releases the reservation.
+
+**When something throws,** the exception leaves `pay_by_card`, the
+lambda, and `std::visit` before `state_ = ...` runs. So `state_` keeps
+the `AwaitingCard`, and the customer can present the card again or
+cancel.
+
+**Every outcome, with the values from the step 2 tests:**
+
+| Case                                    | Log of the fakes                                 | `present_card` gives     | State after                   |
+| --------------------------------------- | ------------------------------------------------ | ------------------------ | ----------------------------- |
+| A2 (1.50), the item drops               | `authorize 150`, `release A2`, `capture 1`       | `sold`                   | `Idle`, A2's count 1 to 0     |
+| A1, token `"declined"`                  | (nothing)                                        | `declined`               | `Idle`                        |
+| B1 (1.40), the item jams                | `authorize 140`, `release B1`, `cancel 1`        | `jammed`                 | `Idle`, B1 marked jammed      |
+| A1, token `"offline"` (provider throws) | (nothing)                                        | throws `std::runtime_error` | still `AwaitingCard`       |
+| A1 (1.00), the motor throws             | `authorize 100`, `cancel 1`                      | throws `std::runtime_error` | still `AwaitingCard`       |
+
+In every row, money is taken (`capture`) only after an item dropped, and
+a reservation never stays open after a jam or a motor fault.
+
+</Walkthrough>
+
+`pay_by_card` looks the slot up again with `slots_.at` rather than
+keeping a pointer in `AwaitingCard`. A pointer into the `std::map` would
+in fact stay valid (map nodes do not move), but the state would then
+depend on how the slots are stored, and copying the state would copy a
+pointer with no owner. The slot code is a plain value. The slot cannot
+have changed since it was chosen, because stocking needs the door open
+and the door stays shut during a card sale.
+
+If the motor controller throws after the reservation, the `catch`
+cancels the reservation and rethrows. The sale stays open, and the
+customer can present the card again or cancel.
+
+**What else moved, and what did not.** The constructor now also takes
+a `CardPayments&`, and `open_door` gained one branch (it is one of the
+five visits). `Coins`, `make_change`, `Dispenser`, `sell`, the coin
+box, `stock`, `load_coins`, and `take_coins` are unchanged. The step 1
+tests would not compile against step 2 as they are, because they build
+the machine without a `CardPayments`; two coin checks are repeated in
+`test_step2.cpp`, and the step 1 suite is not rerun against step 2.
+`SaleStatus` gained four values (`present_card`, `declined`,
+`coins_inserted`, `no_card_sale`). The demo's `switch` over it has no
+`default`, so under `-Wall` (which includes `-Wswitch`) and `-Werror` a
+status without a message would stop the build.
+
+### A card sale, step by step
+
+<Diagram
+  id="vending-machine-card-sequence"
+  kind="sequence"
+  caption="A card sale in step 2: reserve, release, then capture or cancel"
+  code={`sequenceDiagram
+  participant C as customer
+  participant M as VendingMachine
+  participant P as CardPayments
+  participant D as Dispenser
+  C->>M: choose_card(A2)
+  M-->>C: PRESENT CARD 1.50
+  C->>M: present_card(token)
+  M->>P: authorize(token, 150)
+  P-->>M: authorization 1
+  M->>D: release(A2)
+  alt an item dropped
+    D-->>M: true
+    M->>P: capture(1)
+    M-->>C: sold
+  else jammed
+    D-->>M: false
+    M->>P: cancel(1)
+    M-->>C: item stuck, not charged
+  end`}
+>
+The customer chooses A2 to pay by card, and the machine shows PRESENT
+CARD 1.50. The customer presents a card. The machine asks CardPayments
+to authorize 1.50 on the card and gets authorization 1. It then asks
+the Dispenser to release A2. If an item dropped, the machine captures
+authorization 1 and reports "sold". If the item jammed, the machine
+cancels authorization 1 and reports that the item is stuck and the
+customer was not charged. In both cases the machine returns to Idle.
+</Diagram>
+
+### Step 2 tests
+
+The stand-ins for the card provider and the motors write to one shared
+log, so a test can check the order of the calls:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/tests/test_step2.cpp" region="fakes" />
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/tests/test_step2.cpp" region="card-tests" />
+
+Two tests cover failures at the edges, a provider that cannot be
+reached and a motor controller that throws:
+
+<CodeFromExample example="case-studies/vending-machine" file="step-2/tests/test_step2.cpp" region="failure-tests" />
+
+The step 2 file also repeats two step 1 checks (a coin sale with
+change, and the cancel and door rules) to show that the coin behaviour
+is unchanged. The full step 1 suite is not copied.
+
+### The step 2 demo
+
+<ExampleOutput example="case-studies/vending-machine" file="step-2/expected_output.txt" />
+
+The provider's and the motor's lines appear before the result line of
+each action, because they happen while the action runs. In the jam,
+the reservation (#2) is cancelled and never captured (AC-4.3). In the
+last part, a card sale is refused while 2.00 of coins is inside
+(AC-4.6), and the coin sale that follows still pays 3 x 0.20 change.
+
+## Presenting it in an interview
+
+In a 45-minute interview you will not write all of this. A plan that
+fits the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                                         | What to say                                                                                     |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| About 5 min | Ask about coins, change, what cancel returns, jams, and the door. Write FR-1 … FR-8 and an out-of-scope list.                                       | "Cancel returning the same coins means the inserted coins are kept apart until a sale."         |
+| 3–5 min     | Sketch `VendingMachine`, `Coins`, `Slot`, `Dispenser`, and the three states. Say what is _not_ a class: product, coin, door.                       | "Credit, change, and the coin box are all the same thing: some coins of each kind."            |
+| 10–15 min   | Draw the state diagram; write the `State` variant; outline the machine with owners; state INV-1 and INV-3.                                         | "The inserted coins live inside `HasCredit`, so 'door open with credit' cannot be represented." |
+| 10–15 min   | Write `make_change` and `sell`; trace the 0.60 case and a jam.                                                                                     | "Plan, drop, then commit: a jam needs no undo because nothing moved."                          |
+| About 5 min | Take the card change: one new state, and reserve before the item drops.                                                                             | "Adding the state breaks the build at every visit, which is the list of places to decide."     |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                       |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | Asks about coins and change; draws the states; writes a working sale and cancel; handles not enough credit and sold out; uses integer cents.                                                                                           |
+| Mid-level | All of the above, plus: keeps the inserted coins apart for cancel; spots that largest-first change can fail with a limited box; orders the sale so a jam costs nothing; justifies the state representation; names tests by AC.          |
+| Senior    | All of the above, plus: makes the bad states unrepresentable and explains the visit's compile-time check; raises events from several hardware sources and power loss mid-sale; explains authorize and capture for the card change.       |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's rubric.
+
+## Production limitations
+
+- **Coin tubes fill up.** Real machines keep change in tubes of fixed
+  size and send extra coins to a cash box that cannot pay change. The
+  model has one box of unlimited size, so it never needs to say "exact
+  change only".
+- **The drop sensor is trusted.** If it misses a falling item, the
+  customer gets it free; if it sees one that did not fall, the customer
+  pays for nothing. Real machines add a "my item did not drop" refund
+  request and an audit log.
+- **Power loss** loses the credit; see
+  [concurrency and persistence](#concurrency-and-persistence).
+- **No timeouts.** An abandoned card sale waits until someone presses
+  cancel. The exercise adds one.
+- **Card payment is a stand-in.** Real providers add network timeouts,
+  reservations that expire, and partial approvals. `capture` and
+  `cancel` are assumed to be queued by the adapter.
+- **One thread, one keypad.** Hardware events need one queue in front of
+  the machine.
+- **The change search was not measured.** Its worst case grows with the
+  number of coins in the box; it is small for these coins and amounts.
+- **No reports or telemetry.** Sales, jams, and coin levels are not
+  recorded anywhere.
+
+## Traceability
+
+| Requirement                              | Design element                                   | Code                                          | Tests                                                                                                                      | Status       |
+| ---------------------------------------- | ------------------------------------------------ | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| FR-1 stocking                            | `VendingMachine::stock`, `Slot`                  | step 1 `machine.cpp`                          | `ac_3_3_stocking_rejects_bad_prices_counts_and_slots`, `ac_3_3_stocking_a_slot_again_clears_the_jam`                        | Tested       |
+| FR-2 coins and credit                    | `Coin`, `Coins`, `HasCredit`                     | `coins.hpp`, `insert`                         | `ac_1_1_and_1_2_coins_add_credit_and_a_sale_pays_exact_change`                                                             | Tested       |
+| FR-3 a sale                              | `choose`, `sell`                                 | step 1 `machine.cpp`                          | `ac_1_1_and_1_2_…`, `ac_1_3_…`, `ac_1_4_…`                                                                                  | Tested       |
+| FR-4 cancel returns the same coins       | `HasCredit::escrow`, `cancel`                    | step 1 `machine.cpp`                          | `ac_2_1_cancel_returns_the_same_coins_not_just_their_value`, `ac_2_2_…`                                                     | Tested       |
+| FR-5 exact change                        | `make_change`                                    | `coins.cpp`                                   | `change_…` tests, `ac_1_5_…`, `ac_1_6_…`, `ac_1_7_…`                                                                         | Tested       |
+| FR-6 a jam costs nothing                 | order of steps in `sell`; `Slot::jammed`         | step 1 `machine.cpp`                          | `ac_1_8_a_jam_charges_nothing_and_puts_the_slot_out_of_order`, `ac_3_3_stocking_a_slot_again_clears_the_jam`                | Tested       |
+| FR-7 the door                            | `Maintenance`, `open_door`                       | step 1 `machine.cpp`                          | `ac_3_1_…`, `ac_3_2_…`                                                                                                      | Tested       |
+| FR-8 loading and taking coins            | `load_coins`, `take_coins`                       | step 1 `machine.cpp`                          | `ac_3_4_the_operator_loads_and_takes_coins_only_with_the_door_open`                                                        | Tested       |
+| FR-9 card sale (change)                  | `AwaitingCard`, `choose_card`, `present_card`    | step 2 `machine.cpp`                          | `ac_4_1_…`, `ac_4_2_…`, `ac_4_4_…`, `ac_4_7_…` (step 2)                                                                     | Tested       |
+| FR-10 charged only if the item drops     | `CardPayments`, `pay_by_card`                    | `card_payments.hpp`, step 2 `machine.cpp`     | `ac_4_1_…`, `ac_4_3_…`, `an_unreachable_provider_…`, `a_motor_fault_after_authorizing_…` (step 2)                           | Tested       |
+| FR-11 coins or card, not both            | visits over `AwaitingCard` and `HasCredit`       | step 2 `machine.cpp`                          | `ac_4_5_…`, `ac_4_6_…`, `a_card_presented_when_none_was_asked_for_does_nothing` (step 2)                                   | Tested       |
+| NFR-1 whole cents                        | `std::int64_t` everywhere; prices checked        | `coins.hpp`, `stock`                          | none beyond the price checks in `ac_3_3_stocking_rejects_…`                                                                 | Reviewed     |
+| NFR-2 every coin accounted for           | INV-1                                            | step 1 `machine.cpp`                          | `inv_1_and_inv_2_every_coin_is_accounted_for`                                                                              | Tested       |
+| NFR-3 hardware behind interfaces         | `Dispenser`, `CardPayments`                      | `dispenser.hpp`, `card_payments.hpp`          | every test uses stand-ins                                                                                                  | Tested       |
+| NFR-4 answers at once                    | small search; no I/O but the hardware calls      | `coins.cpp`                                   | none                                                                                                                       | Not measured |
+| INV-1 coins balance                      | every coin-moving function                       | step 1 `machine.cpp`                          | `inv_1_and_inv_2_every_coin_is_accounted_for`                                                                              | Tested       |
+| INV-2 a sale adds its price              | `sell`                                           | step 1 `machine.cpp`                          | `inv_1_and_inv_2_…`, `ac_1_1_and_1_2_…`                                                                                     | Tested       |
+| INV-3 no open door with credit           | the `State` type; `open_door`                    | `machine.hpp`, `machine.cpp`                  | `ac_3_1_…`; `ac_4_5_…` (step 2)                                                                                             | Tested       |
+| INV-4 a count falls only on a drop       | `sell`, `pay_by_card`                            | both `machine.cpp`                            | `ac_1_4_…`, `ac_1_5_…`, `ac_1_8_…`; `ac_4_3_…`, `a_motor_fault_…` (step 2)                                                  | Tested       |
+| INV-5 credit means at least one coin     | `insert` creates `HasCredit` with one coin       | step 1 `machine.cpp`                          | none: no function can empty `HasCredit` in place                                                                           | Reviewed     |
+
+## Exercise
+
+<Exercise title="A timeout for an abandoned card sale" level={2}>
+
+A customer chooses "pay by card", then walks away. The machine shows
+"PRESENT CARD 1.50" until someone presses cancel. The client asks for
+the card sale to end by itself after 30 seconds.
+
+1. The machine has no clock. Who should tell it the time, and how? (See
+   how the parking lot study passes times in.)
+2. Which state gains data, and what data?
+3. Write a `tick(now)` function. What should it do in each of the four
+   states? Should an abandoned `HasCredit` time out too?
+4. Which existing functions must change, and how does the compiler help
+   you find them?
+5. Write the tests: just before 30 seconds, at 30 seconds, and a card
+   presented after the timeout.
+
+<Fragment slot="answer">
+
+1. The caller passes the time in, as the parking lot passes `Time now`:
+   `choose_card(slot, now)` and `tick(now)`, with a
+   `std::chrono::steady_clock::time_point` or a test-friendly `Time`
+   type. A test can then use any time, and the machine never reads a
+   clock itself.
+2. `AwaitingCard` gains a deadline: `struct AwaitingCard { std::string
+slot; Time deadline; };`, set to `now + 30s` by `choose_card`.
+3. A sketch, not part of the example:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // Called by the owner with the current time. Only a card sale can time
+   // out; every other state is returned as it is.
+   void VendingMachine::tick(Time now) {
+       state_ = std::visit(Overloaded{
+                               [](const Idle&) -> State { return Idle{}; },
+                               [](const HasCredit& s) -> State { return s; },
+                               [&](const AwaitingCard& s) -> State {
+                                   // At or past the deadline: end the sale.
+                                   // Nothing was reserved, so nothing to undo.
+                                   if (now >= s.deadline) return Idle{};
+                                   return s;
+                               },
+                               [](const Maintenance&) -> State { return Maintenance{}; },
+                           },
+                           state_);
+   }
+   ```
+
+   `HasCredit` should not time out silently: the customer's coins are
+   inside, and returning them to the tray with nobody there, or keeping
+   them, are both decisions for the client. Ask. Nothing is reserved on
+   a card while waiting, so ending an `AwaitingCard` costs nothing.
+
+4. `choose_card` must set the deadline. If `tick` is written as a
+   visit, the compiler insists on an answer for every state. Changing
+   `AwaitingCard` from one member to two does not by itself break
+   `AwaitingCard{code}`: aggregate initialization leaves the deadline
+   value-initialized, which is the clock's epoch, so the sale would time
+   out at once. GCC and Clang both warn about the missing initializer
+   under `-Wextra` (`-Wmissing-field-initializers`), and this project
+   builds with `-Werror`, so here each place that builds an
+   `AwaitingCard` is reported. Without those flags, give `AwaitingCard` a
+   constructor that takes both, so a missing deadline cannot compile.
+5. Choose at 10:00:00. `tick(10:00:29)` leaves "PRESENT CARD 1.50".
+   `tick(10:00:30)` shows "INSERT COINS". After that,
+   `present_card("card-1")` returns `no_card_sale` and the fake
+   provider's log is empty: nothing was reserved. Pick `>=` or `>` for
+   the boundary, write it in the requirement, and test exactly 30
+   seconds.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Most of a vending machine's design comes from questions about money:
+  what cancel returns, when change is impossible, and what a jam costs.
+- Credit is the inserted coins themselves, kept inside the `HasCredit`
+  state. Cancel returns them, and a door-open state with credit cannot
+  be written down.
+- Exact change from a limited box needs a search that can back off;
+  largest-first alone refuses sales it could make.
+- Order a sale as plan, drop, then commit: a jam needs no undo.
+- A `std::variant` of small state structs, with every action a visit
+  that returns the next state, fits a few states with a little behaviour
+  each. Adding a state turns every place that must decide into a
+  compile error.
+- Card payment is one more state and the same ordering: reserve, drop,
+  then capture or cancel.
+- Expected outcomes are values; mistakes and hardware failures are
+  exceptions that leave the machine as it was.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,706 @@
+---
+title: The Open/Closed Principle
+description: What "open for extension, closed for modification" means in practice, shown with a C++ sales-tax calculator. Find the change that keeps coming, decide whether it is a change in data or in behaviour, pick an extension mechanism to match, and avoid building extension points nobody needs.
+pageId: PRN-09
+section: principles
+difficulty: intermediate
+prerequisites: [PRN-04]
+concepts:
+  [
+    open/closed principle,
+    likely variation,
+    data-driven extension,
+    polymorphic extension,
+    choosing an extension mechanism,
+    premature extension points,
+  ]
+related: [PRN-04, PRN-05, PRN-08, PRN-10, PAT-21, ADV-14]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The open/closed principle is widely taught; it is explained here without quoting any source. The tax example is original (examples/principles/ocp/tax-rules) and its rates and rules are invented, not any real region's tax law. The data-only sketch and the exercise's MinimumPerLineRule were compiled and run with g++ and clang++ against the example's headers, but are not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the **Open/Closed Principle** (OCP) says, and what "closed" does and
+  does not mean.
+- How to find the **likely variation**: the kind of change that keeps
+  arriving.
+- How to tell a change in **data** (new numbers) from a change in
+  **behaviour** (a new calculation), and why they need different
+  extension mechanisms.
+- How to choose between a table of data, a virtual interface,
+  `std::function`, a template, and a plain `switch`.
+- Why an extension point nobody uses is a cost, not a safety net.
+
+<Callout kind="prerequisite">
+
+This page builds on
+[composition and interfaces](/principles/composition-and-interfaces/),
+where a <GlossaryTerm id="variation-point">variation point</GlossaryTerm>
+got its own interface. OCP asks the question that page left open: **which**
+places deserve one?
+
+</Callout>
+
+## The problem
+
+A small online shop started out selling to one region, **north**, and
+now sells to **south** as well. At checkout it must show the sales tax on the basket.
+
+1. **FR-1** Each product has a category: food, books, clothing, or
+   general goods. Each region taxes each category at its own rate.
+2. **FR-2** Tax is worked out per line (price times quantity), rounded to
+   the nearest cent, half a cent rounding up, and then added up.
+3. **FR-3** An unknown region is an error, never "no tax".
+
+The shop is growing. This is the tax code's change log so far this year,
+with one request still to come. The "before" design on this page is the
+code as it stood in April, just before east arrived:
+
+| When       | Request                                                           | Kind of change            |
+| ---------- | ----------------------------------------------------------------- | ------------------------- |
+| January    | Start selling in south                                            | new region, new numbers   |
+| March      | North raises its general rate from 18 % to 20 %                   | changed numbers           |
+| May        | Start selling in east: clothing under 100.00 an item is tax-free | new region, **new rule**  |
+| planned    | Start selling in west                                             | new region, new numbers   |
+
+<Callout kind="trade-off" title="All rates on this page are invented">
+
+The regions and rates are made up for the example. Real sales tax has
+many more rules (exemptions, thresholds, rounding laws); the shape of the
+design problem is what matters here.
+
+</Callout>
+
+## The principle
+
+The <GlossaryTerm id="open-closed">Open/Closed Principle</GlossaryTerm>
+says a module should be **open for extension** and **closed for
+modification**. In plain words:
+
+> When a **likely** kind of change arrives, you should be able to make it
+> by **adding** code or data, without **editing** code that already works
+> and is already tested.
+
+OCP is the "O" in <GlossaryTerm id="solid">SOLID</GlossaryTerm>.
+
+| It does **not** mean                                   | It **does** mean                                                                        |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| "Never edit a class once written"                      | For the changes you expect, adding beats editing                                        |
+| "Make everything extensible"                           | Choose **one or two** directions of change, from evidence, and make those cheap         |
+| "Always use inheritance"                               | Extension can be new data, a new class, a new function object, or a template argument |
+| "The design is closed against every change"            | It is closed against **some** changes; others will still need edits, and that is fine  |
+
+Why bother? Editing working code has a cost beyond typing: the change can
+break the cases that worked, so they must be re-reviewed and retested.
+Adding a new piece next to the old ones keeps that risk small: the old
+pieces are not touched, and their tests still mean what they meant.
+
+## Step 1: find the change that keeps coming
+
+OCP starts with **evidence**, not with interfaces. Read the change log
+above and sort the requests:
+
+- **New regions** arrived twice (south, east), a third is planned
+  (west), and the business plans more. This is the **likely variation**.
+- **Changed rates** arrived once. They are numbers, not code.
+- **New categories** never arrived. Adding one would touch everything,
+  but nobody has asked.
+- **A new kind of rule** arrived once (east's tax-free clothing). It
+  came with a new region.
+
+So the design should make "add a region" cheap, whether that region needs
+only new numbers or a new rule. It does not need to make "add a category"
+cheap yet.
+
+<Callout kind="warning" title="No change log yet? Then do not guess">
+
+On a brand-new program, you have no evidence. Write the simple version
+first. The second or third request of the same kind is the signal (see
+[DRY, KISS, and YAGNI](/principles/dry-kiss-yagni/)). Building extension
+points for changes that might come is the most common way to misuse OCP;
+see [the cost of premature extension points](#the-cost-of-premature-extension-points).
+
+</Callout>
+
+## Bad, good, great: adding a region
+
+<Callout kind="bad-solution" title="One function, one switch, every region inside">
+
+<CodeFromExample example="principles/ocp/tax-rules" file="before.hpp" region="before" />
+
+<CodeFromExample example="principles/ocp/tax-rules" file="before.cpp" region="before-impl" />
+
+With two regions, this is perfectly readable, and if the shop never grew
+it would be the right design. The trouble is the change log. To add east,
+you must:
+
+1. add `east` to `enum class Region`, which every file that includes
+   `before.hpp` sees, so they all recompile;
+2. add a `case` to `tax_cents`, inside the loop that north's and south's
+   tax also go through;
+3. add a `case` to `region_name`, and to every other `switch` on `Region`
+   anywhere in the program;
+4. re-review and retest north and south, because their function was
+   edited.
+
+None of that is hard. It is **repeated**: every new region is another edit
+to the same tested function, and the function grows a `case` each time.
+(Warnings such as `-Wswitch` will point at a `switch` that misses the new
+value, which helps with step 3. They do not help with step 4.)
+
+</Callout>
+
+<Callout kind="good-solution" title="Better: regions as data">
+
+Most regions differ only in **numbers**. Numbers belong in data, not in
+`case` labels:
+
+```cpp
+// Regions as data: one table of rates per region name.
+struct RegionRates {
+    Rates rates;
+    // Added for east. Every region now carries it; most leave it at 0.
+    long long clothing_exempt_below_cents = 0;
+};
+
+// One function for every region: the region's numbers come in as data.
+long long tax_cents(const RegionRates& region, const std::vector<Line>& basket) {
+    long long total = 0;
+    for (const Line& line : basket) {
+        const long long amount = amount_cents(line);  // throws for a bad line
+        // With the default threshold 0, no price is below it, so for most
+        // regions this test is always false. Only east sets it.
+        if (line.category == Category::clothing &&
+            line.unit_price_cents < region.clothing_exempt_below_cents) {
+            // `continue` skips the rest of this pass of the loop, so the
+            // line adds nothing, and moves on to the next line.
+            continue;  // east's rule, inside everyone's function
+        }
+        total += tax_at(amount, rate_for(region.rates, line.category));
+    }
+    return total;
+}
+```
+
+Adding west is now one new row in a `std::map<std::string, RegionRates>`
+(and the rows could come from a configuration file). For changes in data,
+this is closed: no code changes at all.
+
+But look at east. Its rule is a different **calculation**, not different
+numbers, so it had to go into the shared function as a field plus an `if`.
+The next region with its own rule (a minimum tax per line, say) adds
+another field that every region carries and another `if` that every
+region's tax passes through. The data struct slowly turns into a list of
+flags, and the one function is edited again for each new kind of rule.
+
+</Callout>
+
+<Callout kind="great-solution" title="Data for numbers, an interface for rules">
+
+Use each mechanism for the change it fits:
+
+- A region that differs only in **numbers** gets a new `Rates` value,
+  used by one common class, `RateRule`.
+- A region whose **calculation** differs gets a **new class** that
+  implements a small interface, `TaxRule`.
+- The calculator holds one rule per region name and never needs to know
+  which kind it is.
+
+Adding west is a new `Rates` value. Adding east is a new class,
+`ExemptBelowRule`. In both cases, no existing class is edited. (The
+wiring in `main` gains a line, which is the point: that is where new
+regions belong. The example keeps both rule classes in one file for
+brevity; a real project would give east's class its own file, so that not
+even an existing file changes.)
+
+</Callout>
+
+Before, every region lived in one namespace:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="tax-before-outline"
+  caption="Before: one enum and one function that know every region"
+  code={`enum class Region // every region, known everywhere
+north
+south
+namespace before // all regions' rules in one place
++ std::string_view region_name(Region region);
++ long long tax_cents(const std::vector<Line>& basket, Region region); // a switch per line`}
+/>
+
+After, the facts, the numbers, the rules, and the calculator are separate:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="tax-after-outline"
+  caption="After: facts in Line, numbers in Rates, each calculation in its own TaxRule, and a calculator that only maps names to rules"
+  code={`struct Line // one basket line: facts only
+- std::string item;
+- Category category;
+- long long unit_price_cents;
+- int quantity;
+struct Rates // numbers only: one rate per category, in basis points
+- int food_bp;
+- int books_bp;
+- int clothing_bp;
+- int general_bp;
+interface TaxRule // how one region taxes one line
++ virtual ~TaxRule() = default;
++ virtual long long tax_cents(const Line& line) const = 0;
++ TaxRule(const TaxRule&) = default; // protected, as is operator=: no slicing through TaxRule&
+class RateRule final // implements TaxRule; the common case
+- Rates rates_;
++ explicit RateRule(Rates rates); // throws if a rate is outside 0..10000
++ long long tax_cents(const Line& line) const override;
+class ExemptBelowRule final // implements TaxRule; east's calculation
+- Rates rates_;
+- Category category_; // the category that can be exempt
+- long long exempt_below_cents_; // unit prices below this pay no tax
++ ExemptBelowRule(Rates rates, Category category, long long exempt_below_cents); // throws on bad rates or a negative threshold
++ long long tax_cents(const Line& line) const override;
+class TaxCalculator // closed against new regions
+- std::map<std::string, std::unique_ptr<const TaxRule>, std::less<>> rules_; // owns one rule per region
++ void add_region(std::string region, std::unique_ptr<const TaxRule> rule); // throws on an empty name, null, or a duplicate
++ long long tax_cents(std::string_view region, const std::vector<Line>& basket) const; // throws std::out_of_range if unknown`}
+/>
+
+<Diagram
+  id="tax-after-relationships"
+  kind="flowchart"
+  caption="The calculator owns one rule per region; each rule implements TaxRule; rules use Rates and read Lines"
+  code={`flowchart TB
+  TC["TaxCalculator<br/>region name to rule"] -->|owns 1 per region| TR["TaxRule<br/>interface"]
+  RR["RateRule"] ==>|implements| TR
+  EB["ExemptBelowRule"] ==>|implements| TR
+  RR -.->|uses| RT["Rates<br/>numbers"]
+  EB -.->|uses| RT
+  TR -.->|reads| LN["Line<br/>facts"]
+  MN["main()<br/>wiring"] -.->|creates and adds| RR
+  MN -.->|creates and adds| EB
+  MN -.->|uses| TC`}
+>
+TaxCalculator, which maps region names to rules, has a solid arrow
+labelled "owns 1 per region" to the TaxRule interface. RateRule and
+ExemptBelowRule each have a thick arrow labelled "implements" to TaxRule,
+and a dashed "uses" arrow to Rates, which holds only numbers. TaxRule has
+a dashed arrow labelled "reads" to Line, which holds only facts. The main
+function has dashed arrows labelled "creates and adds" to RateRule and to
+ExemptBelowRule, and a dashed "uses" arrow to TaxCalculator. No arrow
+points from TaxCalculator to a concrete rule.
+</Diagram>
+
+## The new design
+
+**The facts and the arithmetic.** A `Line` is a plain struct: it has no
+rules, so it needs no invariants of its own beyond what `amount_cents`
+checks. Rates are stored in **basis points** (hundredths of a percent:
+2000 is 20 %), so every rate is a whole number and no floating point is
+needed.
+
+<CodeFromExample example="principles/ocp/tax-rules" file="line.hpp" region="line" />
+
+**The extension point.** `TaxRule` is the one place built to be extended.
+It is small on purpose: one question, "what is the tax on this line?". Its
+copy operations are `protected`, so code cannot assign one rule to another
+through a `TaxRule&` (which would copy only the `TaxRule` part), while each
+concrete rule can still be copied whole.
+
+<CodeFromExample example="principles/ocp/tax-rules" file="tax_rule.hpp" region="rule" />
+
+**The common case, as data.** Most regions are one `RateRule` with their
+own `Rates`. The struct uses named fields, so the wiring reads
+`.clothing_bp = 2000` rather than a row of bare numbers.
+
+<CodeFromExample example="principles/ocp/tax-rules" file="rate_rules.hpp" region="rates" />
+
+<CodeFromExample example="principles/ocp/tax-rules" file="rate_rules.cpp" region="rates-impl" />
+
+**A different calculation, as a class.** East's rule is not "different
+numbers"; it is an extra condition. It gets its own class. It reuses the
+shared helpers `amount_cents`, `tax_at`, and `rate_for`, so the rounding
+rule still lives in one place.
+
+<CodeFromExample example="principles/ocp/tax-rules" file="rate_rules.hpp" region="exempt" />
+
+<CodeFromExample example="principles/ocp/tax-rules" file="rate_rules.cpp" region="exempt-impl" />
+
+**The closed part.** `TaxCalculator` maps a region name to the rule it
+owns. Region names are strings, not an enum, so a new region does not edit
+a type that the whole program includes. The map's `std::less<>` lets
+`find` take a `std::string_view` without building a `std::string`.
+
+<CodeFromExample example="principles/ocp/tax-rules" file="tax_calculator.hpp" region="calculator" />
+
+<CodeFromExample example="principles/ocp/tax-rules" file="tax_calculator.cpp" region="calculator-impl" />
+
+<Walkthrough title="TaxCalculator::tax_cents">
+
+1. **Find the region's rule.** `rules_.find(region)` looks the name up in
+   the map. It returns an iterator, a position in the map. If the name is
+   not there, the position is `rules_.end()`, which means "not found".
+2. **No rule is an error, not zero tax.** For an unknown name the function
+   throws `std::out_of_range` straight away, so a typo such as `"nrth"`
+   can never produce a basket with no tax.
+3. **Borrow the rule.** Each map entry is a pair: `first` is the name and
+   `second` is the `std::unique_ptr` that owns the rule. `*found->second`
+   follows that pointer to the rule itself, and `const TaxRule& rule`
+   gives it a short name. Nothing is copied or moved: the map still owns
+   the rule, and the reference is used only while this call runs.
+4. **Add up the lines.** For each line, `rule.tax_cents(line)` is a
+   virtual call. For `"north"` it runs `RateRule::tax_cents`, for
+   `"east"` it runs `ExemptBelowRule::tax_cents`. The loop is the same for
+   both, and stays the same when a new kind of rule is added. That is the
+   "closed" part.
+5. **Return the total**, in cents.
+
+**A worked example: `"east"`**, with the basket from `main.cpp`
+(`ExemptBelowRule`, clothing exempt below 100.00, otherwise 8 %):
+
+| Line         | Amount (cents) | What the rule does                      | Tax (cents) | `total` |
+| ------------ | -------------- | --------------------------------------- | ----------- | ------- |
+| bread × 2    | 500            | food at 0 %                             | 0           | 0       |
+| novel        | 1200           | books at 0 %                            | 0           | 0       |
+| t-shirt × 2  | 3000           | clothing, 1500 an item, below 10000: 0  | 0           | 0       |
+| coat         | 12000          | clothing, 12000 an item, not below: 8 % | 960         | 960     |
+| lamp         | 3333           | general, (3333 × 800 + 5000) / 10000    | 267         | 1227    |
+
+The result, 1227, is the "east 1227" line in the output below.
+
+**Who owns what.** In `main.cpp` (next), `std::make_unique` creates each
+rule and hands back the only owning pointer. `add_region` takes it by
+value and moves it into the map. From then on the calculator owns every
+rule, and they are all deleted when the calculator is destroyed.
+
+</Walkthrough>
+
+**Where extension happens.** Regions are added in one place, where the
+program is put together (the
+[composition root](/principles/dependency-injection/)):
+
+<CodeFromExample example="principles/ocp/tax-rules" file="main.cpp" region="wiring" />
+
+### Why each choice
+
+| Choice                                                | Why                                                                                                                                      | What it costs                                                                                     |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `Rates` is a struct of numbers, not a class per region | Regions that differ only in numbers should not need code                                                                                 | A `Rates` value cannot express a new kind of rule; that is what `TaxRule` is for                  |
+| `TaxRule` takes one `Line`                            | Every rule so far is per line; a small interface is easy to implement and to test                                                        | A rule that needs the whole basket, or the date, does not fit (see below)                         |
+| The calculator owns rules as `unique_ptr<const TaxRule>` | One owner, clear lifetime; `const` because a rule never changes after it is added                                                         | A heap allocation per region, made once at start-up                                               |
+| Region names are strings                              | Adding a region edits no type                                                                                                            | A typo is a run-time error (`std::out_of_range`), not a compile error                              |
+| An unknown region throws                              | FR-3: "no rule" must never quietly mean "no tax"                                                                                         | Callers must handle the exception, or check the name first                                        |
+| `final` on the concrete rules                         | Nobody needs to derive from them; extension goes through `TaxRule`                                                                        | They cannot be derived from for reuse; wrap them instead (see the exercise) |
+
+<Callout kind="advanced" title="Closed for source, not yet closed for binaries">
+
+Here, "closed" means **the source of the existing classes does not
+change**. The program is still rebuilt and shipped as one piece. Going
+further, so that a new rule could be added **without rebuilding** the
+calculator (a plug-in loaded at run time, or a library with a stable
+binary interface), is a much bigger commitment. It is covered later, in
+[PImpl, ABI, versioning, and compatibility](/advanced/pimpl-abi-versioning/).
+
+</Callout>
+
+## Choosing an extension mechanism
+
+"Open for extension" does not say **how**. C++ gives you several ways,
+and the right one depends on what varies and when it is known.
+
+| Mechanism                                    | Fits when                                                                                | Watch out for                                                                                                     |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| **Data** (a struct, a table, a config file)  | The variants differ only in **numbers or names**                                         | Flags creeping into the data to switch behaviour on and off (the "good" design above)                             |
+| **Virtual interface** (`TaxRule`)            | The variants differ in **behaviour**, are chosen at run time, and may hold their own data | One small interface per variation point; heap ownership; a fixed signature (see the requirement changes below)      |
+| **`std::function`**                          | The behaviour is **one function** with little or no state, chosen at run time              | No name to show in an outline; harder to give it several operations or to test what it holds                       |
+| **Template or concept**                      | The variant is known at **compile time** and speed matters                               | Every user is compiled with it; errors are harder to read; a new variant means rebuilding the users                |
+| **`enum` and `switch`**                      | The set of variants is **small and stable**, and you want the compiler to check every case | Every new variant edits every `switch`; this is the "before" design                                               |
+
+The tax calculator uses two of these: **data** for the many regions that
+need only numbers, and a **virtual interface** for the few that need a new
+calculation. That mix is common. The virtual-interface row, a family of
+interchangeable calculations behind one interface, is the Strategy
+pattern, covered in the patterns section.
+
+A `switch` is not an OCP failure in itself. A `switch` over `Category`
+inside `rate_for` is fine: categories have never changed, and if one is
+added, the compiler's `-Wswitch` warning lists every `switch` to update.
+OCP is about the direction of change you **expect**.
+
+## Check
+
+The program taxes the same five-line basket (two loaves of bread at 2.50,
+a novel at 12.00, two t-shirts at 15.00, a coat at 120.00, and a lamp at
+33.33) with the old design, then with the new one:
+
+<ExampleOutput example="principles/ocp/tax-rules" />
+
+North and south give the same totals in both designs, and east and west
+were added without editing any class. Work through east by hand:
+
+| Line           | Amount | East's rule                                        | Tax  |
+| -------------- | ------ | -------------------------------------------------- | ---- |
+| bread × 2      | 5.00   | food at 0 %                                        | 0.00 |
+| novel          | 12.00  | books at 0 %                                       | 0.00 |
+| t-shirt × 2    | 30.00  | clothing, 15.00 an item, under 100.00: exempt      | 0.00 |
+| coat           | 120.00 | clothing, 120.00 an item, not exempt: 8 %          | 9.60 |
+| lamp           | 33.33  | general at 8 %: 2.6664, rounded to the nearest cent | 2.67 |
+| **Total**      |        |                                                    | **12.27** |
+
+<CodeFromExample example="principles/ocp/tax-rules" file="test_tax.cpp" region="tests" />
+
+The first test checks the new design against the old one. The second is
+the OCP test itself: it records north's result, adds a new region, and
+checks that north's result did not change. The rest check the exemption's
+edge (strictly below the threshold, and only for its category), the
+rounding of half a cent, and that bad input is refused rather than taxed
+as zero.
+
+### Limits of the example
+
+- Money is `long long` cents and tax is rounded per line, half up. Real
+  tax law says how to round (per line or per basket) and the two can
+  differ by a cent; a real program would also use a money type.
+- `tax_at` assumes `amount * 10000` fits in a `long long`, which holds for
+  any basket below about 9 × 10<sup>14</sup> cents, and `amount_cents`
+  does not check `price * quantity` for overflow either. Real money code
+  checks both.
+- Rules are registered once at start-up and never removed. The calculator
+  is not safe to modify while another thread reads it.
+- A region has one rule. A region that needs two special rules at once
+  needs a class that combines them (see the exercise).
+
+## What this design is not closed against
+
+Every design is closed against some changes and open to edits for others.
+Be honest about which is which:
+
+| Change                                                       | Closed? | What you would edit                                                                                       |
+| ------------------------------------------------------------ | ------- | --------------------------------------------------------------------------------------------------------- |
+| A new region with its own rates                              | Yes     | Nothing; add one `add_region` call                                                                        |
+| A new region with a new per-line rule                        | Yes     | Nothing; add a class and one `add_region` call                                                            |
+| A rate changes                                               | Yes     | One number in the wiring (or a config file)                                                              |
+| A new category, such as medicine                             | No      | `Category`, `Rates`, `check_rates`, `rate_for`, and every region's `Rates` value                                         |
+| A rule that needs the whole basket ("tax capped at 50.00 an order") | No | `TaxRule`'s signature, or `TaxCalculator`, and so every rule                                             |
+| A rule that depends on the date                              | No      | `TaxRule` would need the date, or a rule would need a clock (see the exercise)                           |
+
+The new category deserves a warning. If you add `int medicine_bp;` to
+`Rates`, a region written with named fields that does not mention it gets
+**0**, a legal rate, so `check_rates` cannot catch it. GCC 11 warns
+about a missing field in a designated initializer
+(`-Wmissing-field-initializers`, part of `-Wextra`; with `-Werror`, as in
+this site's examples, the build fails); Clang 14 says nothing. Do not rely on the warning: a test per region that pins one
+line of each category catches it on any compiler.
+
+## The cost of premature extension points
+
+Imagine the same shop on day one, with one region and no change log. A
+developer who has read about OCP writes:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="tax-premature"
+  caption="Too early: four extension points for a shop with one region and no history of change"
+  code={`interface TaxRule // one implementation
++ virtual long long tax_cents(const Line& line) const = 0;
+interface TaxRuleFactory // one implementation
++ virtual std::unique_ptr<TaxRule> make(std::string_view region) const = 0;
+interface RateSource // one implementation, which returns constants
++ virtual Rates rates_for(std::string_view region) const = 0;
+interface RoundingPolicy // one implementation
++ virtual long long round(long long amount, int basis_points) const = 0;`}
+/>
+
+Each of these is reasonable on its own, and each costs something:
+
+- a reader must follow four indirections to learn "north taxes clothing at
+  20 %";
+- every interface has exactly one implementation, so nothing is gained
+  yet;
+- guesses about the future are usually wrong in the details. Here, the
+  real new rule (east's exemption) needed only the first of the four,
+  and only once there was a second implementation; it needed no factory,
+  rate source, or rounding policy. And the thing that might come next (a
+  basket-level cap) does not fit a per-line `TaxRule` at all.
+
+The simple `switch` was the right day-one design. The time to open it up
+was **May**, when the second kind of change (a new rule, not new numbers)
+actually arrived. Refactoring then, with tests pinning north and south, is
+cheap: the first test on this page is exactly that safety net.
+
+## When not to apply it
+
+- **One or two variants, and no history of change.** A `switch` is clearer.
+- **The variants are closed by nature.** The days of the week, the four
+  suits of playing cards, the states of a TCP connection. A `switch` that
+  the compiler checks is safer than an open set.
+- **Throwaway or short-lived code.** A one-off migration script will not
+  get a second region.
+- **When adding is not cheaper than editing.** If every "extension" also
+  needs changes to the core, the extension point is in the wrong place.
+  Move it, or remove it.
+
+## Trade-offs
+
+| You gain                                                                 | You pay                                                                                 |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| New regions without touching tested code                                 | More types and files than one `switch`                                                  |
+| Each rule tested on its own, with small inputs                           | Behaviour is chosen at run time, so a reader follows the wiring to see what runs        |
+| Regions as data can come from configuration, without a rebuild           | A typo in a region name is found at run time, not compile time                           |
+| The extension point names the variation ("a region's tax rule")          | It fixes a signature; a change that does not fit it costs more than it would have before |
+
+## Common mistakes
+
+- **Opening everything.** An interface for every class, "just in case".
+  Each one is a guess and a cost; see the outline above.
+- **A class per data variant.** `NorthTax`, `SouthTax`, `WestTax`, each
+  with the same code and different numbers. That is data pretending to be
+  behaviour.
+- **Flags in the data.** The opposite mistake: a data struct that grows
+  `bool` fields and `if`s for each new kind of rule. When the data starts
+  switching behaviour, behaviour wants its own class.
+- **Treating OCP as a law.** Editing code is normal. OCP is about making
+  the **frequent** change cheap, not about forbidding edits.
+- **A silent default.** A `default: return 0;` or a missing map entry that
+  means "no tax" turns a forgotten region into a wrong answer instead of
+  an error. Here an unknown region throws.
+
+## When a requirement changes
+
+**South drops its book rate to 0 %.** One number in the wiring changes:
+`.books_bp = 0`. No class changes, and the tests of each rule class still
+pass. Tests that pin south's total change, because south's answer really
+did change; the test that compares south against the old design would
+fail and should be retired, together with the old design it compares
+against.
+
+**A new region, isles, charges at least 0.10 on every taxed line.** A new
+calculation, so a new class that implements `TaxRule` (one version is in
+the exercise's answer) and one `add_region` call. Nothing existing changes.
+
+**Finance asks for "tax is capped at 50.00 per order".** This is the
+change the design is **not** closed against: `TaxRule` sees one line at a
+time, and a cap needs the whole basket. You must edit something. The
+smallest honest edit is in `TaxCalculator`, if the cap applies to every
+region: cap the total after the loop. If only some regions have caps, the
+extension point itself is wrong, and `TaxRule` should change to see the
+basket, for example `tax_cents(const std::vector<Line>& basket)`, with
+`RateRule` and `ExemptBelowRule` summing per line as before. That edit
+touches every rule once. After it, basket-level rules are closed too.
+Make that change when the request arrives, not before.
+
+## Exercise
+
+<Exercise title="Choose an extension mechanism for a new rule" level={2}>
+
+The tax calculator on this page is in production. Three requests arrive.
+For each one, say whether it is a change in **data** or in **behaviour**,
+which mechanism you would use, and which existing classes, if any, you
+would edit.
+
+1. West joins: food 0 %, everything else 7 %.
+2. Isles joins: rates of 0 % for food and 5 % for everything else, and
+   every **taxed** line pays at least 0.10, however cheap the item.
+3. South announces a tax-free weekend for clothing on two dates next
+   month. The rest of the year, south's rules are unchanged.
+
+<Fragment slot="answer">
+
+**1. Data.** West needs only numbers: a new `Rates` value and one
+`add_region` call with a `RateRule`. No class is edited. (It is already in
+`main.cpp`: west's total is 13.67.)
+
+**2. Behaviour.** A minimum is a different calculation, so it is a new
+class that implements `TaxRule`. No existing class is edited:
+
+```cpp
+// Exercise answer: a minimum tax on every taxed line. A new class that
+// implements TaxRule; nothing that already exists is edited.
+class MinimumPerLineRule final : public TaxRule {
+public:
+    // Keeps copies of the rates and the minimum, then checks both, so a
+    // rule with bad settings never exists.
+    MinimumPerLineRule(Rates rates, long long minimum_cents)
+        : rates_{rates}, minimum_cents_{minimum_cents} {
+        check_rates(rates_);
+        if (minimum_cents_ < 0) throw std::invalid_argument{"minimum must not be negative"};
+    }
+    long long tax_cents(const Line& line) const override {
+        const int rate = rate_for(rates_, line.category);
+        const long long amount = amount_cents(line);  // validates the line first
+        if (rate == 0) return 0;  // untaxed categories stay untaxed
+        const long long tax = tax_at(amount, rate);
+        // `?:` picks the larger: the minimum if the tax is below it,
+        // otherwise the tax itself.
+        return tax < minimum_cents_ ? minimum_cents_ : tax;
+    }
+
+private:
+    Rates rates_;
+    long long minimum_cents_;
+};
+```
+
+With a 0.10 minimum and 5 %, a 0.50 pen pays 0.10 instead of 0.03, bread
+still pays nothing, and a 120.00 coat pays 6.00. Note the decision hidden
+in "taxed": a 0 % category stays at 0, which is what the request says.
+There is another: a free item (price 0) in a taxed category pays 0.10.
+Ask before assuming either.
+
+**3. Behaviour that needs something `TaxRule` does not have: the date.**
+There are two reasonable answers, and the choice is the point:
+
+- **Extend, with a wrapping rule.** A new class `ExemptOnDates` owns
+  south's normal rule, holds the two dates and a `const Clock&` (as in
+  [dependency injection](/principles/dependency-injection/)), and returns 0
+  for clothing on those dates, otherwise asks the rule it wraps. No
+  existing class is edited, and the wrapping shape is the one you met in
+  [composition and interfaces](/principles/composition-and-interfaces/).
+  The cost: a tax rule now reads the clock, so the same basket can be
+  taxed differently depending on when you ask, and the date a sale was
+  made is not the date it is re-calculated for a refund.
+- **Modify once, on purpose.** Change `TaxRule` to receive the sale's date,
+  for example `tax_cents(const Line& line, std::chrono::year_month_day
+  sold_on)` (a sketch, not compiled). Every rule changes once, and the date becomes an explicit
+  fact of the sale.
+
+If this is the first date-based rule and the dates are fixed, the wrapper
+is fine. If finance says "we will have these every quarter", dates are a
+new likely variation, and passing the sale's date is the better design.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- OCP: for the changes you **expect**, extend by adding code or data,
+  instead of editing code that works.
+- Start from **evidence**: the change log, the business plan, the second
+  request of the same kind. Not from guesses.
+- Separate **data** changes (new numbers: use a table or struct) from
+  **behaviour** changes (a new calculation: use a new class behind an
+  interface, or a function object).
+- Keep the extension point **small**: one question, one signature.
+- Every design is closed against some changes only. Say which, and accept
+  edits for the rest.
+- An extension point with one implementation and no history is a cost.
+  A `switch` the compiler checks is often the right first design.
+
+## Related pages
+
+<RelatedPages />

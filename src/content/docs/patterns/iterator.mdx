@@ -1,0 +1,705 @@
+---
+title: Iterator
+description: How the Iterator pattern lets code walk through a collection without knowing how the collection stores its elements, and how C++ builds its whole standard library on it. Shown with a C++ ring buffer of sensor readings whose storage order is not its reading order, with a standard-conforming forward iterator, ranges and algorithms, and the rules for when iterators stop being valid.
+pageId: PAT-16
+section: patterns
+difficulty: intermediate
+prerequisites: [CPP-12, CPP-13]
+concepts:
+  [
+    iterator pattern,
+    iterator categories,
+    ranges,
+    iterator invalidation,
+    begin and end,
+  ]
+related: [PAT-08, PAT-23, CPP-12, CPP-13, PAT-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Iterator is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The ring-buffer example is original (examples/patterns/iterator/ring-buffer). The before-version, RingBuffer and its const_iterator, the generic average(), and their tests are compiled, run, and tested; static_asserts check std::forward_iterator and std::ranges::forward_range. The claim that the invalidated iterator reads 22 was checked by a scratch program in /tmp, not kept in the repo, built with GCC 11.4 and AddressSanitizer and UndefinedBehaviorSanitizer (no reports). The exercise answers were compiled and run in a second scratch program with GCC 11.4 and the same sanitizers; Clang 14 with libstdc++ 12 rejected the std::views part inside the library's own headers, so that part is checked with GCC only.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Iterator pattern is for: walking through a collection's
+  elements **in a meaningful order**, without knowing how the
+  collection stores them.
+- How C++ turns the pattern into conventions that the whole standard
+  library relies on: `begin` and `end`, `*`, `++`, and `==`, iterator
+  categories, and C++20 ranges.
+- How to write a small, correct iterator for your own container, so
+  that range-`for`, standard algorithms, and generic code all work on
+  it.
+- When an iterator stops being valid, how to document it, and why
+  breaking the rule is dangerous even when nothing crashes.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read
+[containers and complexity](/cpp/containers-and-complexity/), which
+introduces iterators as positions in standard containers, and
+[runtime vs compile-time polymorphism](/cpp/templates-and-polymorphism/),
+which introduces templates and concepts.
+
+</Callout>
+
+## The problem
+
+A greenhouse controller records a temperature every minute. It must
+keep only the most recent readings, a fixed number of them, without
+allocating memory while it runs. The standard answer is a **ring
+buffer**: a fixed array where, once it is full, each new reading
+replaces the oldest.
+
+1. **FR-1** Keep the last _N_ readings; a new reading replaces the
+   oldest once _N_ are held.
+2. **FR-2** Code that uses the readings (the display, the alarms, the
+   statistics) sees them **oldest to newest**.
+3. **FR-3** That code can use ordinary C++: range-`for`, standard
+   algorithms such as `std::ranges::max_element`, and generic functions
+   that also accept a `std::vector`.
+4. **C-1** (constraint) No allocation after construction, and no copy
+   of the readings just to read them.
+
+The difficulty is that **storage order is not reading order**. With
+room for 4 and six readings pushed, the array holds the fifth and sixth
+readings where the first and second used to be.
+
+## The straightforward solution
+
+Expose the storage and where the oldest reading is, and let callers
+work out the order:
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="main.cpp" region="before-usage" />
+
+The first two lines of the output, under [Check](#check), show the
+problem: walking `storage()` in order gives `20.5 19.5 21.5 22`, which
+is not the order the readings were taken. The second loop is right, but
+only because its author knew the layout.
+
+- **Every caller repeats the arithmetic** `(oldest + i) % capacity`,
+  and each copy is a chance for a mistake. The first loop looks
+  correct, compiles, and is correct until the buffer first wraps
+  around, which may not happen in a short test.
+- **The layout is now part of the interface.** Changing it, for
+  example to store the newest first, breaks every caller.
+- **FR-3 fails.** Range-`for` and the standard algorithms see the
+  `std::vector` in storage order; nothing gives them reading order.
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="test_ring_buffer.cpp" region="before-tests" />
+
+A first improvement is an index function, `at(i)`, that does the
+arithmetic once inside the class. That hides the layout and is enough
+for many classes. It still does not give FR-3: the algorithms, the
+range-`for` loop, and generic code all speak iterators.
+
+## The pattern
+
+<GlossaryTerm id="iterator-pattern">Iterator</GlossaryTerm> moves the
+job of walking a collection into a separate small object, the
+**iterator**, which knows the current position and how to get to the
+next one. The collection hands out iterators; callers use only the
+iterator's operations and never see the storage.
+
+Its participants:
+
+- The **iterator**: an object for one position in one collection, with
+  operations to read the element there and move to the next. Here,
+  `RingBuffer<T>::const_iterator`.
+- The **collection** (the "aggregate"): hands out iterators to its
+  first element and to one past its last. Here, `RingBuffer<T>`, with
+  `begin()` and `end()`.
+- The **client**: walks from `begin()` to `end()`. Here, the loops in
+  `main`, the generic `average`, and the standard algorithms.
+
+### In C++, the pattern is a convention
+
+Classic descriptions give the iterator named functions, such as
+`first()`, `next()`, `is_done()`, and `current()`, behind an interface
+with virtual functions. C++ uses the same idea with a different
+spelling, and **without** virtual functions:
+
+| Classic iterator | C++ iterator          | Meaning                                   |
+| ---------------- | --------------------- | ----------------------------------------- |
+| `first()`        | `c.begin()`           | a position at the first element           |
+| `is_done()`      | `it == c.end()`       | past the last element                     |
+| `current()`      | `*it` (and `it->m`)   | the element at this position              |
+| `next()`         | `++it`                | move to the next position                 |
+
+Any type with these operations is an iterator, checked at compile time
+by templates and, since C++20, by **concepts** such as
+`std::forward_iterator`. That is why one `std::ranges::max_element`
+works on a `std::vector`, a `std::list`, an array, and the ring buffer
+below, with no common base class and no virtual call per step.
+
+### Iterator categories
+
+Not every collection can offer every operation cheaply. The standard
+library sorts iterators into categories; each adds operations to the
+one before:
+
+| Category                 | Adds                                    | Example                     |
+| ------------------------ | --------------------------------------- | --------------------------- |
+| input                    | read each element once, going forward   | reading from a stream       |
+| forward                  | can walk again; copies stay valid       | `std::forward_list`         |
+| bidirectional            | `--it`                                  | `std::list`, `std::map`     |
+| random access            | `it + n`, `it[n]`, `it2 - it1`, `<`     | `std::deque`                |
+| contiguous (C++20)       | elements are next to each other in memory | `std::vector`, arrays     |
+
+Algorithms ask for the category they need: `std::ranges::max_element`
+needs forward, `std::ranges::sort` needs random access. An iterator
+should offer the category its collection can support **cheaply**, and
+no more than its clients need.
+
+## The C++ implementation
+
+### The collection: RingBuffer
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="ring_buffer.hpp" region="ring-buffer" />
+
+<Walkthrough title="push and at_position, traced">
+
+`main.cpp` pushes six temperatures, 18.5, 19, 21.5, 22, 20.5, and 19.5,
+into a `RingBuffer<double>` with capacity 4.
+
+1. **The first four pushes** find `storage_.size() < capacity_`, so they
+   append and return early. `oldest_` stays 0.
+2. **From the fifth push on**, the buffer is full. Each push overwrites
+   slot `oldest_` and then moves `oldest_` on by one, wrapping with
+   `% capacity_`.
+
+| Push | Value | Branch    | `storage_` after       | `oldest_` after |
+| ---- | ----- | --------- | ---------------------- | --------------- |
+| 1    | 18.5  | append    | 18.5                   | 0               |
+| 2    | 19    | append    | 18.5, 19               | 0               |
+| 3    | 21.5  | append    | 18.5, 19, 21.5         | 0               |
+| 4    | 22    | append    | 18.5, 19, 21.5, 22     | 0               |
+| 5    | 20.5  | overwrite | 20.5, 19, 21.5, 22     | 1               |
+| 6    | 19.5  | overwrite | 20.5, 19.5, 21.5, 22   | 2               |
+
+3. **Reading in order.** `at_position(p)` reads slot
+   `(oldest_ + p) % capacity_`, which is `(2 + p) % 4` here:
+
+| Position `p` | Slot `(2 + p) % 4` | Value |
+| ------------ | ------------------ | ----- |
+| 0 (oldest)   | 2                  | 21.5  |
+| 1            | 3                  | 22    |
+| 2            | 0                  | 20.5  |
+| 3 (newest)   | 1                  | 19.5  |
+
+That is the `oldest to newest: 21.5 22 20.5 19.5` line of the output.
+The arithmetic is the same as the before-version's caller loop, but it
+is now written once, inside the class.
+
+</Walkthrough>
+
+- **The storage is private.** Nothing outside the class sees
+  `storage_` or `oldest_`, so the layout can change without breaking
+  callers.
+- **`at_position` does the arithmetic once.** Position 0 is the oldest
+  reading, position `size() - 1` the newest. It is private: only the
+  iterator calls it.
+- **`begin()` and `end()` are `const`** and return a `const_iterator`.
+  Readings are not edited once recorded, so there is no mutable
+  iterator (see [Design choices](#design-choices)).
+- **No allocation after construction** (C-1). The vector reserves its
+  capacity once; `push` either appends within that capacity or
+  overwrites in place.
+- **`push` documents what it does to iterators**, in the same way the
+  standard containers do.
+
+### The iterator
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="ring_buffer.hpp" region="iterator" />
+
+<Walkthrough title="What range-for does with the iterator">
+
+The loop `for (double t : readings) { ... }` in `main.cpp` is shorthand.
+The compiler turns it into roughly this:
+
+1. `auto it = readings.begin();` makes an iterator with position 0.
+2. `auto last = readings.end();` makes one with position `size()`, 4.
+3. While `it != last`: C++20 writes `!=` for you from the defaulted
+   `operator==`. Both iterators hold the same buffer pointer, so only
+   the positions decide.
+4. `double t = *it;` calls `operator*`, which calls `at_position`
+   with the iterator's position and gets the value back.
+5. The loop body runs with `t`.
+6. `++it;` calls the pre-increment, which adds 1 to the position. Back
+   to step 3.
+
+With the four values from the trace above, `it` takes positions 0, 1,
+2, and 3, reading 21.5, 22, 20.5, and 19.5. When its position reaches 4
+it equals `last` and the loop stops; position 4 is never read. The
+standard algorithms (`max_element`, `find_if`, ...) do the same three
+things, `*`, `++`, and `==`, so they work too.
+
+</Walkthrough>
+
+- **It stores a position, not an array index.** `position_` counts from
+  the oldest reading, so `++` is a plain increment, and `end()` is
+  simply position `size()`. The wrap-around is handled in one place,
+  `at_position`. An iterator that stored an array index would need to
+  wrap in `++`, and could not tell `begin()` from `end()` when the
+  buffer is full, since both would point at the same slot.
+- **The five type names** tell the standard library what kind of
+  iterator this is. `iterator_category` (or C++20's
+  `iterator_concept`) names the category, and C++20 concepts check it
+  along with `value_type` and `difference_type`; `pointer` and
+  `reference` are for older code.
+- **It is default-constructible, copyable, and comparable with `==`.**
+  `std::forward_iterator` requires all three. The defaulted
+  `operator==` compares the buffer pointer and the position, so two
+  iterators are equal only if they point at the same place in the same
+  buffer.
+- **`operator++()` and `operator++(int)`.** The first (pre-increment)
+  moves and returns the iterator; the second (post-increment) returns a
+  copy of where it was. Both are expected.
+- **`operator->`** lets callers write `it->size()` for buffers of
+  strings or structs.
+- **Only `RingBuffer` can make an iterator that points into a buffer.** The
+  two-argument constructor is private, and `RingBuffer` is a friend. A
+  nested class can already read the buffer's private members; the
+  friend is needed the other way round.
+- **It observes the buffer** through a plain `const RingBuffer*`. It
+  owns nothing, so copying an iterator is cheap, and **the buffer must
+  outlive it**.
+
+<Diagram
+  id="iterator-ring-buffer-classes"
+  kind="uml-class"
+  caption="RingBuffer hands out const_iterators; each iterator observes the buffer and holds only a position"
+  code={`classDiagram
+  class RingBuffer~T~ {
+    -vector~T~ storage_
+    -size_t capacity_
+    -size_t oldest_
+    +push(T value) void
+    +size() size_t
+    +capacity() size_t
+    +empty() bool
+    +begin() const_iterator
+    +end() const_iterator
+    -at_position(size_t) const T&
+  }
+  class const_iterator {
+    -const RingBuffer* buffer_
+    -size_t position_
+    +operator_star() const T&
+    +operator_arrow() const T*
+    +operator_plus_plus() const_iterator&
+    +operator_equals(other) bool
+  }
+  class Client {
+    range-for, algorithms, average()
+  }
+  RingBuffer~T~ ..> const_iterator : begin() and end() create
+  const_iterator --> RingBuffer~T~ : buffer_ (observes)
+  Client ..> const_iterator : uses
+  Client ..> RingBuffer~T~ : calls begin() and end()`}
+>
+A class diagram with three boxes. RingBuffer of T holds a vector of T
+called storage_, a capacity, and the index of the oldest value. Its
+public functions are push, size, capacity, empty, begin, and end, and it
+has a private at_position, which returns the value at a position counted
+from the oldest. const_iterator holds a pointer to a constant RingBuffer
+and a position; its functions are the operators star (read the value), arrow,
+plus-plus (pre- and post-increment), and equals, written out in words because the diagram
+cannot show operator symbols. A Client box stands for range-for loops,
+standard algorithms, and the average function. A dashed arrow from
+RingBuffer to const_iterator shows that begin and end create iterators.
+A solid arrow from const_iterator to RingBuffer shows that each
+iterator observes its buffer without owning it. Dashed arrows from the
+client show that it calls begin and end on the buffer and then uses only
+the iterators.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="iterator-ring-buffer-outline"
+  caption="The ring buffer and its iterator"
+  code={`class RingBuffer<T> // the collection: keeps the last capacity values
+- std::vector<T> storage_; // reserved once; reused in place when full
+- std::size_t capacity_;
+- std::size_t oldest_; // where the oldest value is, once full
++ explicit RingBuffer(std::size_t capacity); // throws if 0
++ void push(T value); // invalidates every iterator
++ std::size_t size() const;
++ std::size_t capacity() const;
++ bool empty() const;
++ const_iterator begin() const; // the oldest value
++ const_iterator end() const; // one past the newest
+- const T& at_position(std::size_t position) const; // private: used by the iterator
+class RingBuffer<T>::const_iterator // the iterator: a forward iterator
+- const RingBuffer* buffer_; // observes: the buffer must outlive it
+- std::size_t position_; // 0 is the oldest; size() is the end
++ const T& operator*() const;
++ const T* operator->() const;
++ const_iterator& operator++();
++ const_iterator operator++(int);
++ bool operator==(const const_iterator&) const; // defaulted`}
+/>
+
+The outline leaves out
+the iterator's type names and its private constructor.
+
+### Generic code: one function for every range
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="stats.hpp" region="stats" />
+
+`average` knows nothing about ring buffers. It asks only that its
+argument is a **forward range**: something with `begin` and `end`
+whose iterators are forward iterators. The C++20 concept
+`std::ranges::forward_range` checks that when the template is used, so a call with an argument that is not a forward range fails with an
+error that names the concept. (The element type is not constrained: a
+range of strings would fail inside the body instead.) This is the payoff of the pattern: the code that uses the
+readings is written once, for any collection.
+
+## Check
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/iterator/ring-buffer" />
+
+Read the output against the requirements:
+
+- **`oldest to newest: 21.5 22 20.5 19.5`** (FR-1, FR-2). The first two
+  of the six readings were replaced, and the loop sees the rest in the
+  order they were taken, with no arithmetic in the caller.
+- **`average: 20.875 (all six: 20.1667)`** (FR-3). The same `average`
+  ran on the ring buffer and on the `std::vector` of all six readings:
+  (21.5 + 22 + 20.5 + 19.5) / 4 = 20.875, and 121 / 6 is about 20.1667.
+- **`highest`, `above 20`, and `first below 22`** came from
+  `std::ranges::max_element`, `count_if`, and `find_if`, unchanged
+  standard algorithms. `find_if` returned the first match in reading order, 21.5; in storage
+  order it would have been 20.5.
+- No copy of the readings was made to read them (C-1).
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="test_ring_buffer.cpp" region="tests" />
+
+- The two `static_assert`s check at compile time that the iterator and
+  the buffer meet the C++20 concepts the algorithms rely on. If a
+  required operation were missing, the tests would not compile.
+- `iteration_goes_from_oldest_to_newest_before_and_after_a_wrap` checks
+  the case the before-version's first loop got wrong.
+- `iterators_follow_the_standard_conventions` checks `->`,
+  post-increment, reaching `end()`, and that default-constructed
+  iterators compare equal.
+
+## Invalidation
+
+An iterator stays valid only as long as its collection's rules say it
+does. Each standard container documents which
+operations **invalidate** which iterators: for example,
+`std::vector::push_back` invalidates all of them if the vector has to grow (and `end()` even if
+it does not), while `std::list::push_back` invalidates none. Using an
+invalidated iterator is a bug; for the standard containers it is
+undefined behaviour.
+
+`RingBuffer::push` documents the simplest rule: **it invalidates every
+iterator.** When the buffer is full, a push moves `oldest_`, so every
+position now names a different reading:
+
+<CodeFromExample example="patterns/iterator/ring-buffer" file="main.cpp" region="invalidation" />
+
+The last two lines of the output show the oldest reading changing from
+21.5 to 22. An iterator kept across the push would also read 22: a
+scratch program that did that, built with address and undefined
+behaviour sanitizers, printed 22 with no error reported. That is **the
+dangerous part**. Nothing crashes and no tool complains; the code reads the wrong
+reading. Here it is not even undefined behaviour, only a logic error
+(the pointer and the storage are still valid), so no sanitizer can catch
+it. A rule that is broken silently must be documented
+where it applies, as `push` does, and kept simple enough to remember.
+
+<Callout kind="trade-off">
+
+The buffer could **detect** use of an invalidated iterator: keep a
+counter that `push` increments, copy it into each iterator, and check
+it in `operator*`. Standard library implementations offer similar
+checks in debug builds. It costs a little space and a branch per step.
+Consider it for a container that many people will use; for this one,
+the documented rule and the tests are enough.
+
+</Callout>
+
+### Lifetime
+
+Every iterator observes its buffer, so the buffer must outlive it.
+Range-`for` is safe even on a temporary, because the loop keeps the
+range it was given alive until the loop ends:
+
+```cpp
+for (double t : make_readings()) { ... }   // fine: the buffer lives for the loop
+auto it = make_readings().begin();         // dangles: the buffer is destroyed at the ;
+```
+
+This holds only for the outermost temporary. Before C++23,
+`for (double t : make_station().readings())` dangles if `make_station()`
+returns a station by value and `readings()` returns a reference into
+it: the station is destroyed before the loop starts.
+
+## Design choices
+
+- **Why only `const_iterator`?** Readings are facts once recorded, and
+  no client needs to change one. A mutable `iterator` would be a second
+  class with `T&` instead of `const T&`, or one class template with a
+  `bool` parameter for constness. Add it when a client needs it.
+- **Why only forward?** The clients need one pass, oldest to newest.
+  Because the position is a number, bidirectional (`--`) and random
+  access (`+ n`, `[n]`, `-`, `<=>`) would be easy to add, together with the matching `iterator_category`
+  tag, and would let more algorithms run. Add them when needed, and test each.
+- **Why not return a copy?** A function `std::vector<T> in_order()
+  const` is simpler, has no invalidation rule, and is often the right
+  choice for small collections. It fails C-1 here: it allocates and
+  copies on every read.
+- **Why not a callback?** A member `for_each(f)` that calls `f` on each
+  reading hides the layout too, with less code. But callers cannot stop early without an extra convention such as
+  returning `bool`, cannot walk two collections side by side, and cannot use the
+  standard algorithms.
+
+## When to use it
+
+- You write a **collection whose storage order or structure differs
+  from the order callers want**: a ring buffer, a tree walked in order,
+  a sparse matrix, a container of containers, a file read in records.
+- Callers should use **range-`for`, standard algorithms, and generic
+  code** on it.
+- You want to be free to **change the storage later** without changing
+  callers.
+
+## When not to use it
+
+- **You wrap a standard container and the order is the same.** Forward
+  its iterators: `auto begin() const { return items_.begin(); }`. There
+  is nothing to write.
+- **A view says it already.** C++20 range adaptors such as
+  `std::views::filter` and `std::views::transform`, or a
+  `std::span` over contiguous storage, often give the order you need
+  without a new iterator class.
+- **Callers need only a few values.** A `newest()` or `at(i)` function
+  is simpler than an iterator.
+- **The collection is tiny and rarely read.** Returning a copy is
+  simpler and has no invalidation rule.
+
+## Costs
+
+- **An iterator is a small class with exact rules.** Getting `==`,
+  post-increment, default construction, and the type names right takes
+  care; the `static_assert`s above are how you know you have.
+- **Invalidation rules are a promise.** Once callers rely on "push
+  invalidates everything", changing the container to keep some
+  iterators valid is easy, but the reverse breaks callers.
+- **Iterators observe.** A stored iterator is a pointer in disguise,
+  with the same lifetime risks.
+
+## Common misuse
+
+- **Exposing the storage as well.** A class with a correct iterator
+  *and* a public `storage()` gives callers two ways to read, one of them
+  wrong.
+- **Storing iterators across changes.** Keeping an iterator in a member
+  variable "to resume later" breaks as soon as the collection changes.
+  Store a position or a key, and ask for an iterator again.
+- **Claiming a category you do not support.** Saying
+  `random_access_iterator_tag` without `it + n` that runs in constant
+  time makes algorithms that rely on it slow or wrong.
+- **Virtual iterators for speed-sensitive loops.** A classic iterator
+  interface with a virtual `next()` costs a call per element. In C++,
+  use the template conventions unless the collection really is chosen at
+  run time.
+
+## When the requirements change
+
+- **"Show the newest first."** Callers write
+  `std::views::reverse(readings)` once the iterator is bidirectional: add
+  prefix and postfix `operator--`, and change `iterator_category` to
+  `std::bidirectional_iterator_tag`. Without the new tag, the concepts
+  still see a forward iterator, and `views::reverse` does not compile.
+- **"Let the display jump to the reading _n_ minutes ago."** Make the iterator random access: `it + n`, `it - other`, `it[n]`, and
+  `<=>`, plus `std::random_access_iterator_tag`.
+- **"Calibrate: subtract 0.5 from every stored reading."** A mutable
+  `iterator`, or a `calibrate(offset)` member that does it inside the
+  class. The member is safer: it keeps the rule "readings are not edited
+  by callers".
+- **"Store readings as 16-bit integers to save memory."** Change
+  `storage_` and `at_position`; callers do not change, because none of
+  them sees the storage. (The iterator would return values instead of
+  references, which makes it an input iterator in the C++17 sense; in C++20 terms it
+  can still be a forward iterator. So set `iterator_category =
+  std::input_iterator_tag` and `iterator_concept =
+  std::forward_iterator_tag`, and drop `operator->`, which has no object
+  to point to.)
+
+## Exercise
+
+<Exercise title="Make the type usable in range-for">
+
+1. An `Inventory` keeps its items in a private `std::vector<Item>`.
+   Make `for (const Item& item : inventory)` work, with as little code
+   as possible.
+2. A `Playlist` keeps songs in a private `std::vector<Song>` and the
+   play order in a separate `std::vector<std::size_t>` of indexes into
+   it, so that "play this next" can move a song without moving the song
+   itself:
+
+   ```cpp
+   class Playlist {
+   public:
+       void add(Song song);
+       void play_next(std::size_t index);  // move song `index` to the front of the order
+   private:
+       std::vector<Song> songs_;
+       std::vector<std::size_t> order_;
+   };
+   ```
+
+   Make range-`for` visit the songs **in play order**. Give two
+   answers: one with a C++20 view, one with an iterator class.
+3. What does `add` do to iterators in your answer to part 2? Write the
+   comment you would put on it.
+
+<Fragment slot="answer">
+
+**1.** The order is the vector's own, so forward its iterators:
+
+```cpp
+class Inventory {
+public:
+    // Hand out the vector's own iterators. In a const function,
+    // items_.begin() gives a std::vector<Item>::const_iterator, so
+    // callers can read the items but not change them.
+    auto begin() const { return items_.begin(); }
+    auto end() const { return items_.end(); }
+private:
+    std::vector<Item> items_;
+};
+```
+
+No new iterator class is needed. The caller still cannot see or change
+the vector, because these are `const_iterator`s.
+
+**2.** With a view: a named function that maps each index in the order
+to its song.
+
+```cpp
+// A view: a lightweight range that refers to order_ and songs_ rather than
+// copying them. As the loop asks for each element, transform calls the
+// lambda on the next index in order_ and hands back that song. The
+// `-> const Song&` makes the lambda return a reference; without it, the
+// lambda would return a copy of each Song.
+auto in_play_order() const {
+    return order_ | std::views::transform(
+        [this](std::size_t i) -> const Song& { return songs_[i]; });
+}
+// for (const Song& song : playlist.in_play_order()) { ... }
+```
+
+Do not turn this into `begin()` and `end()` by returning
+`in_play_order().begin()`: the view would be a temporary, and its
+iterators refer back to it, so they would dangle. Named as a function, the range-`for` loop keeps the view alive for
+the loop, as long as the playlist itself is not a temporary (see
+[Lifetime](#lifetime)).
+
+With an iterator class, the same shape as `RingBuffer`'s:
+
+```cpp
+class Playlist {
+public:
+    class const_iterator {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = Song;
+        using difference_type = std::ptrdiff_t;
+
+        const_iterator() = default;
+        // Two steps: order_[position_] is the index of the song to play
+        // at this position, and songs_[that index] is the song itself.
+        const Song& operator*() const { return list_->songs_[list_->order_[position_]]; }
+        const_iterator& operator++() { ++position_; return *this; }
+        const_iterator operator++(int) { auto before = *this; ++*this; return before; }
+        bool operator==(const const_iterator&) const = default;
+
+    private:
+        friend class Playlist;
+        const_iterator(const Playlist* list, std::size_t position) : list_{list}, position_{position} {}
+        const Playlist* list_ = nullptr;
+        std::size_t position_ = 0;
+    };
+
+    // {this, 0} calls the private constructor; Playlist may, as a friend.
+    const_iterator begin() const { return {this, 0}; }
+    const_iterator end() const { return {this, order_.size()}; }
+    // add, play_next, and the members as before
+};
+static_assert(std::forward_iterator<Playlist::const_iterator>);
+```
+
+Both versions, after adding "one", "two", and "three" and calling
+`play_next(2)`, visit "three one two".
+
+**3.** In the iterator-class version, `add` appends to both vectors.
+The iterators hold a pointer to the playlist and a position, not
+pointers into the vectors, so existing iterators still read valid songs (though references
+obtained from `*it` before the `add` may dangle if `songs_` grows); but `end()` moves, so an `end()` taken earlier no longer marks
+the end. The simplest honest comment is the same as `push`'s:
+
+```cpp
+void add(Song song);  // invalidates every iterator
+```
+
+Promising more ("iterators other than end() stay valid") is true today,
+but would stop you changing the storage later. In the view version,
+`add` may reallocate `order_`, so its iterators really are invalid.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Composite** structures are often walked with an iterator, for
+  example a depth-first walk over a folder tree that hides the
+  recursion. See [Composite](/patterns/composite/).
+- **Visitor** separates an operation from the structure it runs on; an
+  iterator decides the order, and a visitor decides what to do with each element. See [Visitor](/patterns/visitor/).
+- **Chain of Responsibility**'s list form is a loop over a range of
+  handlers, which is an iterator at work. See
+  [Chain of Responsibility](/patterns/chain-of-responsibility/).
+
+## Summary
+
+- Iterator separates walking a collection from storing it: callers use
+  an iterator's operations, and never see the layout.
+- In C++, the pattern is a set of conventions (`begin`, `end`, `*`,
+  `++`, `==`) checked by templates and C++20 concepts, with categories
+  from input to contiguous. Following them makes range-`for`,
+  algorithms, ranges, and generic code work on your type.
+- Store a **logical position** in the iterator, offer only the
+  category your clients need, and check the concepts with
+  `static_assert`.
+- Every iterator observes its collection, and each change to the
+  collection may invalidate it. Document the rule on each function that
+  changes the collection; breaking it can fail silently.
+- Do not write an iterator you do not need: forward a standard
+  container's iterators, use a view, or return a copy when those are
+  enough.
+
+## Related pages
+
+<RelatedPages />

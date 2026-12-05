@@ -1,0 +1,870 @@
+---
+title: Cache policies and invalidation
+description: How to design a cache in C++ as a deliberate copy of data with a stated limit on how old it may be. Covers cache-aside, read-through, write-through, and write-behind; time to live with an injected clock; eviction policies such as oldest write, LRU, and LFU; invalidation strategies; and the stale-data risks that remain, including the race that keeps an old value cached after a write. Built around a bounded TTL cache and a caching proxy for a product catalogue.
+pageId: ADV-10
+section: advanced
+difficulty: advanced
+prerequisites: [CPP-12, PAT-12]
+concepts:
+  [
+    cache,
+    cache-aside,
+    read-through,
+    write-through,
+    write-behind,
+    time to live,
+    eviction policy,
+    LRU,
+    LFU,
+    cache invalidation,
+    stale data,
+    caching proxy,
+    injected clock,
+  ]
+related: [PAT-12, CPP-12, PAT-26, ADV-09, ADV-05, ADV-06, ADV-02, ADV-08]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Cache-aside, read-through, write-through, write-behind, time to live, LRU, and LFU are common terms; no text is reproduced. The shop, the catalogue, the requirements, and the exercise are invented for teaching. The example (examples/advanced/caching/ttl-cache) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The example is single threaded, and its race test calls back into the cache from inside a load to stand in for a second thread. The cache-aside snippet is illustrative and was not compiled. The timings in the first section are arithmetic on invented figures, not measurements. During review, TtlCache was made non-copyable after a copy that outlived its original was shown under AddressSanitizer to use freed list nodes, and the strong-guarantee test was extended after removing the rollback of a failed new key was shown to go unnoticed by the earlier test.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why a cache is a **copy that can be wrong**, and why the first design
+  question is how wrong it may be, and for how long.
+- Where a cache sits: **cache-aside** or **read-through**, and what
+  happens on a write: **write-through**, **invalidate on write**, or
+  **write-behind**.
+- How a **time to live** bounds the age of what the cache serves, and
+  why the clock should be injected.
+- What a full cache throws away: **oldest write**, **LRU**, **LFU**, and
+  when each one fits.
+- The ways a cache learns that its copy is old (**invalidation**), and
+  the **stale-data risks** that remain, including a race that keeps an
+  old value cached after a write.
+
+<Callout kind="prerequisite">
+  [Containers and complexity basics](/cpp/containers-and-complexity/)
+  covers `std::unordered_map`, `std::list`, and which operations
+  invalidate iterators, all used below. [Proxy](/patterns/proxy/)
+  introduces the caching proxy, an object with the same interface as
+  the real one that keeps results; this page decides what such a proxy
+  keeps, for how long, and how it finds out that a result is old.
+</Callout>
+
+## The problem: fast, and possibly wrong
+
+An online shop shows product pages. Each page needs the product's name
+and price from the catalogue database, and suppose a read takes about
+20 milliseconds. A category page lists 40 products, so reading them one
+after another takes 800 milliseconds before anything else happens. Yet
+most reads are for the same few hundred products, and a price changes
+a few times a day at most.
+
+Keeping recently read products in memory makes the repeat reads almost
+free. That is a cache. The catch is that a cache holds a **copy**, and a
+copy does not change when the original does. Every cache will, at some
+moment, answer with data that is no longer true. The design is about
+making that **deliberate and bounded**:
+
+- **What is kept**, and how much of it (memory is not free).
+- **How long** a copy may be served before it must be checked again.
+- **How the cache hears about changes**, if it hears at all.
+- **What a wrong answer costs** in each place that reads it.
+
+The last question matters most, and it is a question about
+requirements, not about code. A price on a product page that is 30
+seconds old is usually harmless. A price at checkout that is 30 seconds
+old means charging the customer a different amount than the shop
+intends.
+
+## Requirements
+
+The shop's team agreed on these:
+
+- **R1.** A product page may show a price **up to 30 seconds old**.
+- **R2.** Checkout must charge the **current** price. It never reads
+  from the cache.
+- **R3.** The cache holds **at most a fixed number** of products, set
+  by configuration.
+- **R4.** A change saved through the catalogue service is seen **at
+  once** by that service's next read.
+- **R5.** A nightly import also writes prices **straight into the
+  database**, without going through the catalogue service.
+- **R6.** Tests must check expiry exactly and must **not sleep**.
+
+R1 and R5 together decide a great deal. Because some writes bypass the
+service (R5), the cache cannot hear about every change, so something
+else must bound the age of a copy: the 30 seconds of R1.
+
+## Step 1: where the cache sits, and what a write does
+
+There are two common places for the code that fills a cache.
+
+**Cache-aside.** The caller looks in the cache, and on a miss loads from
+the source itself and stores the result:
+
+```cpp
+// Cache-aside: the caller itself manages the cache. `cache` and
+// `database` stand for objects the caller can reach.
+std::optional<Product> product_for_page(const std::string& sku) {
+    // `cached` is declared in the condition; the condition is true when
+    // the optional the cache returned holds a product.
+    if (auto cached = cache.get(sku)) {
+        return cached;  // a hit: the database is not asked
+    }
+    // A miss: go to the source of truth.
+    std::optional<Product> loaded = database.find(sku);
+    if (loaded) {
+        // *loaded is the Product inside the optional; keep a copy of it
+        // so the next caller gets a hit.
+        cache.put(sku, *loaded);
+    }
+    return loaded;  // may be empty: no such product
+}
+```
+
+This code is illustrative and was not compiled. It is simple and
+flexible, but every caller must repeat it, and every caller must get the
+write side right too.
+
+**Read-through.** The cache, or an object around it, loads on a miss.
+Callers ask one object and do not know whether the answer came from
+memory. In C++ the natural shape is a **caching proxy**: a class with
+the same interface as the source, holding the cache and a pointer to the
+real source. The rules live in one place.
+
+A write must also do something to the cached copy:
+
+| On a write          | What happens                                                                         | Risk                                                                                                      | Fits when                                                             |
+| ------------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Write-through       | Write to the source, then put the new value in the cache                             | Caches values that may never be read; if the cache update fails after the source write, the copy is stale; two writers can update the cache in the opposite order to the source, leaving the older value cached | The written value is likely to be read soon                           |
+| Invalidate on write | Write to the source, then remove the cached copy; the next read loads the new value  | One extra load after each write                                                                           | Most cases: simple, and the cache never holds a value it did not read |
+| Write-behind        | Write to the cache only; a background task writes to the source later, often batched | Writes accepted but not yet stored are lost if the program stops; other readers of the source see old data | Losing recent writes is acceptable, and the source is the bottleneck |
+
+The catalogue uses **read-through with invalidate on write**.
+Write-behind is ruled out: the source would lag behind the cache, and
+checkout (R2), which reads the source, would charge old prices. It
+would also lose saved price changes if the service stopped.
+
+<Callout kind="trade-off" title="Write-through or invalidate on write?">
+
+Write-through keeps a just-edited product warm, so the next page view
+is a hit. It costs one copy into the cache per write, whether or not
+anyone reads the product, and it has an awkward failure: the source has
+the new value, and if putting it in the cache throws, the cache still
+has the old one unless the code also removes it. Invalidating after the
+write has no such case: removing an entry does not throw here. For a
+catalogue where writes are rare, one extra load after a write is a
+small price.
+
+</Callout>
+
+## Step 2: how long a copy may live
+
+Every entry gets a <GlossaryTerm id="time-to-live">time to live</GlossaryTerm>
+(TTL): an age after which the cache will not serve it. When the cache
+cannot hear about every change (R5), the TTL is the **only** thing
+that bounds how old an answer can be, so it comes straight from the
+requirement: 30 seconds (R1).
+
+Two details decide whether the TTL is reliable:
+
+- **Measure age with a steady clock.** `std::chrono::system_clock` is
+  the wall clock, and it can jump when the computer's time is
+  corrected. A jump back would make entries live too long; a jump
+  forward would expire everything at once. `std::chrono::steady_clock`
+  never goes back, and an age is a difference, which is all a TTL
+  needs.
+- **Inject the clock.** If the cache calls `steady_clock::now()`
+  itself, a test of a 30-second TTL must wait 30 seconds, and a test of
+  "29.999 seconds is still fresh" cannot be written at all (R6). A
+  small `Clock` interface lets production pass the steady clock and
+  tests pass a clock they move by hand. This is the same seam as the
+  injected sleeper on [Idempotency and
+  retries](/advanced/idempotency-and-retries/).
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="clock.hpp" region="clock" />
+
+- `Clock` is an **interface**: one pure virtual function and a virtual
+  destructor, with copying protected so that a `Clock&` cannot be
+  sliced by accident.
+- `ManualClock::advance` refuses a negative step, so a test cannot
+  build a clock that goes back, which a steady clock never does.
+- `now()` is `const`: asking the time does not change the clock.
+
+## Step 3: what to throw away when the cache is full
+
+A bounded cache (R3) must sometimes remove an entry that has not
+expired. The rule it uses is its **eviction policy**:
+
+| Policy                     | Removes                                       | Cost                                                      | Fits when                                                     | Fails when                                                                               |
+| -------------------------- | --------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Oldest write (FIFO)        | The entry written longest ago                 | One list in write order                                   | Every entry has the same TTL, and age matters more than use   | A popular entry is removed even while it is being read all the time                    |
+| Least recently used (LRU)  | The entry not read for longest                | A list reordered on every read, plus a map into it         | Recent reads predict the next reads                           | One pass over many keys (a report that reads every product once) pushes out the hot set |
+| Least frequently used (LFU) | The entry read the fewest times               | A count per entry, and a way to find the smallest quickly | Popularity is stable over a long time                         | Old popularity lingers: last month's best seller keeps its place unless counts age      |
+| TTL only, no limit         | Nothing until it expires                      | None                                                      | The set of keys is small and known                            | The keys are unbounded, such as one per user or per search                              |
+
+There is no best policy. The choice depends on how the keys are read,
+and the honest way to choose between LRU and LFU for a real workload is
+to record which keys are read and replay that record against each
+policy, counting hits.
+
+The catalogue uses **oldest write**, for a reason specific to this
+cache: every entry has the **same** TTL, so the entry written longest
+ago is also the first to expire. One list in write order then serves
+both jobs. Expired entries are at its front, and so is the entry to
+evict. With a TTL that differs per entry, that stops being true, and
+the cache needs a structure ordered by expiry time instead, such as
+the map of deadlines in
+[the cache eviction case study](/case-studies/cache-eviction/#deadlines-in-time-order).
+
+<Callout kind="advanced" title="LRU and LFU in depth">
+  An LRU cache with O(1) reads and writes, made from a `std::list` and a
+  `std::unordered_map` into it, and the eviction policies as
+  interchangeable strategies, are the subject of
+  [Case study: cache with eviction policies](/case-studies/cache-eviction/),
+  which also builds LFU in O(1). This page keeps to the questions every
+  cache must answer first: how old, how invalidated, and how wrong.
+</Callout>
+
+## The design: a bounded cache with a time to live
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="ttl_cache.hpp" region="ttl-cache" />
+
+Classifying what is here:
+
+- **`TtlCache` owns copies.** Its values live in the map, and the
+  cache decides when they die. That is why `get` returns
+  `std::optional<V>` by value, not `const V&` or `const V*`: an entry
+  can be evicted or expire on the very next call, and a reference
+  into it would then dangle. For values that are expensive to copy,
+  store `std::shared_ptr<const V>`: the copy returned is then a cheap
+  pointer copy, and the value lives as long as anyone still holds it.
+- **`get` is not `const`.** Reading can remove an expired entry and
+  always updates the hit and miss counts. Pretending otherwise with
+  `mutable` would hide real changes to the cache's state.
+- **The two containers hold one invariant**: `by_age_` holds exactly
+  the keys of `entries_`, each once, and each entry's `place` points at
+  its own node. Every function that changes one container changes
+  the other before it returns. That is why a `std::list` is used for
+  the order: its iterators stay valid when other nodes are added,
+  removed, or moved, so `place` stays correct. It is also why `TtlCache` cannot be
+  copied: a member-wise copy would copy each `place`, still pointing
+  into the other cache's list, so the copy operations are deleted.
+- **The clock is a pointer, not owned.** The cache uses a clock that
+  someone else creates and keeps alive, as the header says.
+- **The requirements on `K` and `V` are written down**, because the
+  exception guarantees below depend on them.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="ttl_cache.hpp" region="get" />
+
+- An entry is expired when its age has **reached** the TTL: written at
+  0 seconds with a 30-second TTL, it is served at 29.999 seconds and
+  not at 30. The test below checks both sides of that edge.
+- An expired entry is **removed** when found, so that it does not take
+  a place. Entries that are never read again are removed later, by
+  eviction from the front of the list. `size()` can therefore count
+  expired entries, as its comment says.
+- The hit is counted **after** the copy is made. If copying throws, no
+  hit is recorded for an answer that was never given.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="ttl_cache.hpp" region="put" />
+
+- **Replacing a value restarts its TTL** and moves its key to the back
+  of the list with `splice`, which moves the node without copying the
+  key and cannot throw.
+- **Strong guarantee.** For an existing key, the new value is copied
+  first, into a local; only then is anything changed, and the move into
+  place cannot throw because `V`'s move assignment must not throw. For
+  a new key, the key is added to the list first; if adding the entry to
+  the map then throws, the key is taken back off the list. Either way,
+  a failed `put` leaves the cache as it was. [Exception
+  safety](/advanced/exception-safety/) covers this "do the risky part
+  first" shape.
+- **Eviction happens after the insert**, so the cache briefly holds one
+  more entry than its capacity. Evicting first would be simpler to
+  read, but if the insert then failed, an entry would have been lost
+  for nothing.
+
+<Walkthrough title="TtlCache::put">
+
+`put` first works out the new deadline, `now + ttl`, and then takes one
+of two paths.
+
+1. **The key is already there.** Copy the new value into a local `V`.
+   This is the only step that can throw, and nothing has changed yet.
+   Then move the copy into the entry, set the new deadline, and `splice`
+   the key's list node to the back, so it counts as the newest write.
+   None of these three steps can throw. The number of entries is the
+   same, so `put` returns without evicting.
+2. **The key is new.** Push a copy of the key onto the back of
+   `by_age_`. If that throws, the list is unchanged. Then build the
+   `Entry` (a copy of the value, the deadline, and the position of the
+   node just pushed) and add it to the map. If anything in that step
+   throws, the `catch` block pops the key back off the list and rethrows,
+   so the list and the map again hold the same keys.
+3. **Too full?** Only a new key can make the map one entry larger than
+   the capacity. Then the key at the front of the list, the oldest
+   write, is found in the map and removed from both containers. Finding
+   and removing cannot throw, so a `put` that got this far succeeds.
+
+**A worked example.** The test `rewriting_a_key_makes_it_the_newest`
+uses a capacity of 2:
+
+| Call           | Path                                | `by_age_` after (oldest first) | `entries_` after | Evicted |
+| -------------- | ----------------------------------- | ------------------------------ | ---------------- | ------- |
+| `put("a", 1)`  | new key | `a` | `a` = 1 | none |
+| `put("b", 2)`  | new key | `a`, `b` | `a` = 1, `b` = 2 | none |
+| `put("a", 10)` | existing key: copy, move, splice | `b`, `a` | `a` = 10, `b` = 2 | none |
+| `put("c", 3)`  | new key: 3 entries, more than 2 | `a`, `c` | `a` = 10, `c` = 3 | `b` |
+
+In the last row, the list is briefly `b`, `a`, `c` and the map holds three
+entries; eviction removes `b`, the front. Because `splice` moved `a`
+behind `b`, the rewrite saved `a`.
+
+**Which guarantee, and why.** `put` gives the **strong guarantee**: if
+it throws, the cache is exactly as it was. Path 1 does its only risky
+step before changing anything. Path 2 changes the list, then undoes that
+change if the map step fails. Step 3 cannot fail. This rests on the
+rules in the class comment: moving a `V` into place, and hashing or
+comparing a `K`, must not throw.
+
+</Walkthrough>
+
+## The caching proxy
+
+The catalogue reads products through an interface, so that the cache
+can stand in front of the database without callers changing:
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="products.hpp" region="source" />
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="cached_products.hpp" region="cached-products" />
+
+`CachedProducts` is a **caching proxy**, in the sense of
+[Proxy](/patterns/proxy/): it has the source's interface, holds a
+pointer to the real source, and decides when to call it. It is not a
+Decorator, even though the two look alike in code: it does not add
+behaviour to each call, it avoids calls. [Decorator vs
+Proxy](/patterns/compare-decorator-proxy/) draws that line.
+
+Its comment states the **stale-data contract**: what a reader may see,
+and for how long. That contract is the most important line in the
+class. A cache whose staleness is not written down will be used, sooner
+or later, by code that assumes it is never stale.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="cached_products.cpp" region="find" />
+
+- **A hit never reaches the source.** A miss loads and keeps the
+  result for the TTL.
+- **"Not found" is not cached.** Caching it, called negative caching,
+  would protect the database from repeated reads of a sku that does
+  not exist, but a product added a moment later would stay invisible
+  for a whole TTL. The catalogue reads missing products rarely, so it
+  does not need the protection.
+- **The `saves_` check** handles a save that happens while a load is
+  under way. It is explained in [Stale-data risks](#stale-data-risks)
+  below.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="cached_products.cpp" region="save" />
+
+- **The source is written first.** If that throws, nothing has changed:
+  the database still has the old product, and the cached copy, which
+  matches it, is still right.
+- **The copy is removed after the write, never before.** Removing it
+  first leaves a window in which a reader misses, loads the old product
+  from the database, and caches it again, just before the write lands.
+
+<Diagram
+  id="adv-read-through-sequence"
+  kind="sequence"
+  caption="Read-through with a 30-second time to live: a miss loads and keeps the product, a hit does not reach the store, and a save removes the cached copy"
+  code={`sequenceDiagram
+  participant U as Caller
+  participant P as CachedProducts
+  participant C as TtlCache, ttl 30 s
+  participant S as Store
+  U->>P: find(mug) at 0 s
+  P->>C: get(mug)
+  C-->>P: nothing
+  P->>S: find(mug)
+  S-->>P: Blue mug 12.00
+  P->>C: put(mug), fresh until 30 s
+  P-->>U: Blue mug 12.00
+  U->>P: find(mug) at 10 s
+  P->>C: get(mug)
+  C-->>P: Blue mug 12.00, a hit
+  P-->>U: Blue mug 12.00
+  U->>P: save(mug at 10.00)
+  P->>S: save(mug at 10.00)
+  P->>C: invalidate(mug)
+  U->>P: find(mug)
+  P->>C: get(mug)
+  C-->>P: nothing
+  P->>S: find(mug)
+  S-->>P: Blue mug 10.00
+  P->>C: put(mug)
+  P-->>U: Blue mug 10.00`}
+>
+At 0 seconds the caller asks `CachedProducts` for the mug. The cache
+has nothing, so the proxy reads the store, gets the mug at 12.00, puts
+it in the cache, fresh until 30 seconds, and returns it. At 10 seconds
+the caller asks again; the cache has it, so the store is not read. Then
+the caller saves the mug at 10.00. The proxy writes the store first and
+then invalidates the cached mug. The next find misses, reads 10.00 from
+the store, caches it, and returns it.
+</Diagram>
+
+## Invalidation: how a cache learns that its copy is old
+
+<GlossaryTerm id="cache-invalidation">Invalidation</GlossaryTerm> is
+whatever makes a cache stop serving a copy that no longer matches the
+source. The catalogue uses two kinds at once, and there are others:
+
+| Strategy                       | How the cache learns                                                              | Stale for at most                                            | Weak spot                                                                                                 |
+| ------------------------------ | --------------------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| Time to live                   | It does not; it stops trusting old copies                                         | The TTL                                                       | Serves old data for up to the TTL; a short TTL means more loads                                           |
+| Invalidate on write            | The code that writes also removes the copy                                        | Nothing, for writes that go through this code                | Writes that bypass it (R5) are missed; with several servers, each has its own cache to invalidate          |
+| Change notifications           | The source, or a message queue, announces each change, and the cache removes keys | The delivery delay                                           | A lost or delayed message leaves a copy stale indefinitely, so keep a TTL as well                        |
+| Versioned keys                 | The key includes a version or a hash of the content, so a change means a new key  | Nothing: an old key is never asked for again                  | The reader must know the current version; old entries stay until evicted                                  |
+| Do not cache                   | It never has a copy                                                               | Nothing                                                      | Every read pays the full cost                                                                             |
+
+The catalogue combines **invalidate on write** (R4: its own saves are
+seen at once) with a **TTL** (R5: the nightly import's changes are seen
+within 30 seconds). Checkout uses the last row: it reads the source
+(R2). Choosing "do not cache" for one reader and "cache for 30
+seconds" for another is normal; staleness is a property of a use, not
+of the data.
+
+## Stale-data risks
+
+Even with a TTL and invalidation, there are ways for a cache to serve
+data that is older than its contract allows, or to fail in other ways.
+
+### The write that lands during a load
+
+This is the subtle one. Suppose `CachedProducts` were shared by two
+threads. A thread that misses must call the slow source, and it must not
+hold the cache's lock while doing so: that would block every other
+reader for the whole load, and a source that calls back into the cache
+would deadlock, as [Deadlocks](/advanced/deadlocks/) explains. So there
+is a gap between the miss and the `put`, and a write can land in it:
+
+<Diagram
+  id="adv-stale-set-race"
+  kind="sequence"
+  caption="The stale-set race: a load reads the old price, a save lands and invalidates, then the load puts the old price in the cache"
+  code={`sequenceDiagram
+  participant R as Reader thread
+  participant C as Cache
+  participant S as Store
+  participant W as Writer thread
+  R->>C: get(mug)
+  C-->>R: nothing
+  R->>S: find(mug)
+  S-->>R: Blue mug 12.00, the old price
+  W->>S: save(mug at 10.00)
+  W->>C: invalidate(mug), nothing to remove
+  R->>C: put(mug at 12.00)
+  Note over C: 12.00 is served until it expires, though the store has 10.00`}
+>
+The reader thread misses in the cache and starts loading the mug from
+the store, which still has 12.00. While the reader is between the load
+and the put, the writer thread saves the mug at 10.00 and invalidates
+the cache, which has nothing to remove yet. Then the reader puts 12.00
+in the cache. Until the entry expires, every reader is served 12.00,
+although the store has 10.00 and the save went through the cache as it
+should.
+</Diagram>
+
+Invalidation ran, in the right order, and the cache is still stale for a
+whole TTL. The fix is for the load to notice that a save happened while
+it was running, and then not keep what it read. `CachedProducts` counts
+saves in `saves_`: `find` notes the count before loading and puts the
+result only if the count has not changed. In a thread-safe version,
+`find` would read the count and check it again under the cache's lock,
+with the put under the same lock, and `save` would increment the count
+and invalidate under that lock, after writing the source. A load that
+started before the save either puts its product before the save's
+invalidate, which then removes it, or after, when it sees a changed
+count and keeps nothing. A load that started after the save reads the
+new product. That last step assumes a read that starts after a write has
+finished sees it; a source that reads from a lagging replica breaks
+this, and then only the TTL bounds the staleness.
+
+The check is coarse: a save of **any** product stops the load of every
+product that overlaps it. A count per key would be finer, at the cost of
+memory for every key ever saved. For a catalogue where saves are rare,
+an occasional extra load is a fair trade.
+
+`CachedProducts` itself is single threaded, so in this example the
+race can only happen if the source calls back into the cache in the
+middle of a load. The race test below does exactly that, to stand in
+for the second thread. The check has the same job in both cases.
+
+### Other risks
+
+- **Readers that need the truth.** A cache that is fine for display can
+  be wrong for a decision. Checkout reads the source (R2); so should
+  anything that commits money, stock, or permissions.
+- **Many copies.** If the catalogue runs on four servers, each has its
+  own cache. A save through server 1 invalidates server 1's copy only;
+  the others serve the old price until their TTL ends. The TTL is then
+  the real bound for everyone, and the "seen at once" of R4 holds only
+  for the server that saved.
+- **A stampede.** When a popular entry expires, every reader that
+  arrives before the reload finishes misses and goes to the database at
+  once. A cache in front of a busy database can make that spike worse
+  than having no cache. Common fixes: let one reader load while the
+  others wait for its result, or refresh popular entries a little
+  before they expire.
+- **A count is not a memory bound.** A capacity of 1,000 products is a
+  bound on memory only if a product has a bounded size. If values vary
+  a lot in size, bound their total size as well, as with bounded
+  queues on [Backpressure](/advanced/backpressure/).
+
+<Callout kind="warning" title="A cache is not where the data lives">
+
+Nothing may exist only in a cache. A cache can lose any entry at any
+time, through eviction, expiry, or a restart, and code that reads it
+must always be able to go to the source. Write-behind breaks this rule
+on purpose, for a short time, and must be chosen with that loss in
+mind.
+
+</Callout>
+
+## Running it
+
+The demo uses a store with three products, a cache with room for two,
+and a 30-second TTL. It moves a `ManualClock` by hand and prints how
+many times the store has been read after each step.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/caching/ttl-cache" />
+
+- **Read-through**: the first read loads (1 store read); the read 10
+  seconds later is a hit (still 1).
+- **Expiry**: at exactly 30 seconds after loading, the copy is too old,
+  and the mug is loaded again (2).
+- **A save through the cache** is seen at once (R4): the cached copy
+  was removed, so the next read loads 10.00 (3).
+- **A direct change** to the store, as the nightly import makes (R5),
+  is **not** seen: the page still shows 10.00, while checkout, which
+  reads the store, sees 9.00. Thirty seconds later the copy expires and
+  the page shows 9.00 too. That is R1 in action: stale, but for no more
+  than 30 seconds.
+- **Capacity**: reading the pen and then the cap makes three products
+  in a cache with room for two, so the oldest write, the mug, is
+  evicted. Reading the mug again loads it and evicts the pen in turn.
+  The two evictions in the last line are these.
+- **Not found** is not cached: both reads of the hat reach the store.
+
+## Testing
+
+Every test uses a `ManualClock`, so no test sleeps and every edge is
+checked to the millisecond (R6).
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="tests/test_ttl_cache.cpp" region="ttl-tests" />
+
+- **The TTL edge**: fresh at 29.999 seconds, expired at exactly 30,
+  and removed when found.
+- **A rewrite restarts the TTL**: 40 seconds after the first write but
+  20 after the second, the entry is fresh.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="tests/test_ttl_cache.cpp" region="capacity-tests" />
+
+- **The oldest write goes first**, and a rewrite makes a key the
+  newest.
+- **Reading does not keep an entry.** This test documents the policy:
+  under LRU it would fail, because reading "a" would have made "b" the
+  one to evict. A test that pins down a deliberate choice stops someone
+  from "fixing" it by accident.
+- **A cache with no room, or with a TTL that is not positive, is
+  refused**, so a bad configuration fails at startup.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="tests/test_ttl_cache.cpp" region="strong-guarantee-test" />
+
+- **A failed `put` changes nothing**, for a new key and for an existing
+  one. `Fragile` is a value type whose copy can be made to throw, the
+  same idea as the fault-injection tests on [Exception
+  safety](/advanced/exception-safety/), which make allocations fail
+  instead. The three writes at the end check that the failed new key
+  left nothing in the write order: if `put` forgot to undo its
+  `push_back`, the list would hold a key with no entry, and the next
+  eviction would remove an entry that is not there. That is undefined
+  behaviour, not a clean failure: with that line removed, the GCC 11
+  test program crashed both with and without AddressSanitizer.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="tests/test_ttl_cache.cpp" region="proxy-tests" />
+
+- **Hits do not reach the source**, saves through the proxy are seen at
+  once, direct changes are seen after the TTL and not before, and "not
+  found" is not remembered.
+- **A failed save keeps the cached copy**, which is right, because the
+  database did not change either. The store's read count shows that the
+  next read was a hit.
+- The tests check prices through a small `price` helper that returns
+  an empty optional for a missing product. An earlier version used
+  checks such as `LLD_CHECK_EQ(cache.get("a")->number, 1)`, which bind
+  a reference to a member of a temporary `std::optional` that is
+  destroyed at the end of the statement. Both compilers accepted them;
+  AddressSanitizer stopped the test run at the first one with
+  `stack-use-after-scope`. It is the same mistake as the one described
+  on [Backpressure](/advanced/backpressure/), and dereferencing the
+  optional would also have been undefined if a product were missing.
+
+<CodeFromExample example="advanced/caching/ttl-cache" file="tests/test_ttl_cache.cpp" region="race-test" />
+
+- **The race, made deterministic.** `InterruptedSource` reads the old
+  product and then, before returning it, runs a save through the proxy:
+  exactly the interleaving in the race diagram. The load returns what it
+  read, 12.00, but does not keep it, and the next read loads 10.00.
+- When we removed the `saves_` check from `find` and ran the tests,
+  this test failed, and no other did. It is the only test that guards
+  that line.
+
+<Walkthrough title="The race test, step by step">
+
+The test makes one call to `price(products, "mug")` that runs a whole
+save in the middle of a load, and then reads again.
+
+| Step | What runs                                                                 | `saves_` | Store has | Cache has |
+| ---- | ------------------------------------------------------------------------- | -------- | --------- | --------- |
+| 1    | `find`: `cache_.get` misses; `saves_before` is set to 0                    | 0        | 12.00     | nothing   |
+| 2    | `InterruptedSource::find` reads the store and gets 12.00                  | 0        | 12.00     | nothing   |
+| 3    | The action runs `products.save` at 10.00: store written, `saves_` counted, `invalidate` finds nothing | 1        | 10.00     | nothing   |
+| 4    | Back in `find`: `saves_` (1) is not `saves_before` (0), so no `put`; 12.00 is returned | 1        | 10.00     | nothing   |
+| 5    | Second `price` call: a miss, the store gives 10.00, no save ran, so it is kept | 1        | 10.00     | 10.00     |
+
+Without the check, step 4 would put 12.00 in the cache, and step 5
+would be a hit returning 12.00, so the second `LLD_CHECK` would fail.
+The first read returning the old 12.00 is fine: that read started
+before the save.
+
+</Walkthrough>
+
+All 13 tests also run under the `asan-ubsan` and `tsan` presets. The
+example has no threads, so ThreadSanitizer has nothing to find here; the
+run shows only that the build works with it.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-ttl-cache-outline"
+  caption="A bounded TTL cache that owns copies, an injected clock, and a caching proxy that reads through it and invalidates after each write"
+  code={`class cache::TtlCache<K, V> // not thread safe; owns copies of its values
++ TtlCache(std::size_t capacity, std::chrono::milliseconds ttl, const Clock& clock); // throws std::invalid_argument for 0 or a ttl that is not positive
++ TtlCache(const TtlCache&) = delete; // entries hold iterators into by_age_
++ std::optional<V> get(const K& key); // nodiscard; a copy; removes an expired entry
++ void put(const K& key, const V& value); // strong guarantee; may evict the oldest write
++ bool invalidate(const K& key);
++ std::size_t size() const noexcept; // counts expired entries not yet removed
++ CacheStats stats() const noexcept;
+- const Clock* clock_; // not owned
+- std::chrono::milliseconds ttl_;
+- std::size_t capacity_;
+- std::unordered_map<K, Entry> entries_;
+- std::list<K> by_age_; // keys, oldest write first
+- CacheStats stats_;
+struct cache::TtlCache<K, V>::Entry // private to the cache
++ V value;
++ Clock::time_point expires;
++ std::list<K>::iterator place; // this key's node in by_age_
+interface cache::Clock
++ virtual time_point now() const = 0; // nodiscard
+class cache::SteadyClock // production; wraps std::chrono::steady_clock
++ time_point now() const override; // std::chrono::steady_clock::now()
+class cache::ManualClock // for the tests and the demo
++ void advance(std::chrono::milliseconds step); // throws std::invalid_argument if negative
+- time_point now_;
+interface shop::ProductSource
++ virtual std::optional<Product> find(const std::string& sku) = 0; // nodiscard
++ virtual void save(const Product& product) = 0;
+class shop::CachedProducts // a caching proxy; not thread safe
++ CachedProducts(ProductSource& source, std::size_t capacity, std::chrono::milliseconds ttl, const cache::Clock& clock);
++ std::optional<Product> find(const std::string& sku) override; // read-through
++ void save(const Product& product) override; // the source first, then invalidate
++ cache::CacheStats stats() const noexcept;
+- ProductSource* source_; // not owned
+- cache::TtlCache<std::string, Product> cache_;
+- std::uint64_t saves_; // to notice a save during a load
+struct cache::CacheStats // a value
++ std::size_t hits;
++ std::size_t misses; // absent or expired
++ std::size_t expired;
++ std::size_t evictions;`}
+/>
+
+## When a cache fits, and when it does not
+
+A cache fits when:
+
+- **Reads repeat.** The same keys are read many times between changes.
+  A cache of keys that are each read once only adds work.
+- **Reading the source is expensive** compared with a memory lookup:
+  a database, a remote service, or a long computation.
+- **Some staleness is acceptable**, and the acceptable amount can be
+  written down for each reader (R1, R2).
+
+Something else fits better when:
+
+- **Every read needs the current value.** Then a cache can only be
+  wrong. Make the source faster, or read it.
+- **The source is already fast enough.** A cache adds memory, code,
+  tests, and a new kind of bug. Measure before adding one; the cost of
+  a read in your system is a number to look up, not to guess.
+- **The data never changes and is small.** Load it once at startup into
+  a plain container. No TTL, no eviction, no invalidation.
+- **The expensive part is one slow query**, not repeated reads. Fix the
+  query.
+
+## Common mistakes
+
+- **No stated staleness.** A cache without a written "may be up to N
+  seconds old" will be read by code that assumes it is current.
+- **Returning references into the cache.** The next call may evict the
+  entry. Return a copy, or a `std::shared_ptr<const V>`.
+- **Invalidating before the write.** A reader can reload the old value
+  in the gap and cache it again.
+- **Ignoring writes that bypass the cache.** Imports, scripts, and other
+  services write too. Without a TTL, their changes are never seen.
+- **Measuring age with the wall clock.** A correction can expire everything
+  at once, or keep entries far longer than their TTL. Use `std::chrono::steady_clock`.
+- **Unbounded caches.** A cache keyed by user, search, or URL grows
+  without limit. Bound it, and count evictions so that a too-small
+  bound is visible.
+- **Caching decisions.** Checkout, stock reservation, and permission
+  checks that matter must read the source, or must be designed to
+  tolerate the stated staleness.
+- **Holding a lock while loading.** Every reader waits for one slow
+  load, and a source that calls back deadlocks.
+
+## When the requirements change
+
+- **"Each product type needs a different TTL."** The write-order list
+  is no longer expiry order. Keep entries in a structure ordered by
+  expiry time, such as a `std::multimap` from time to key, or a heap,
+  and expire from its front; keep the eviction order separately.
+- **"Evict the least recently used product instead."** Move a key to
+  the back of the list on every hit as well as on every write. `get`
+  then changes the order, and the "reading does not keep an entry" test
+  must be rewritten, on purpose.
+- **"Several threads read the catalogue."** Add one mutex for the cache
+  and the `saves_` count, release it while loading, and check the count
+  under it before the put, as described above. [Thread
+  safety](/advanced/thread-safety/) covers writing that contract.
+- **"When the database is down, show the last known price."** Keep
+  expired entries for a while longer, and let `find` return one,
+  marked as old, when the source throws. The stale-data contract then
+  has two numbers: normally 30 seconds, and during an outage longer,
+  with a limit.
+- **"The catalogue now runs on four servers."** Either accept a TTL of
+  staleness everywhere except the server that saved, or publish each
+  save as a change notification that every server applies, and keep
+  the TTL as the bound for lost notifications.
+
+## Exercise
+
+<Exercise title="Choose invalidation for a scenario" level={2}>
+
+For each scenario, choose how the cached data is kept current: a
+**TTL** (say roughly how long), **invalidate on write**, **change
+notifications**, **versioned keys**, **do not cache**, or a
+combination. Say why, and what a stale answer would cost.
+
+1. Product descriptions and photos, shown on product pages and edited a
+   few times a month in the catalogue's own admin screens.
+2. Currency exchange rates, which a feed updates every 60 seconds. They
+   are shown next to prices, and checkout converts the amount charged.
+3. A user's roles, checked on every request to decide what they may
+   do. An administrator can remove a role from someone at any time.
+4. Thumbnails made from uploaded images. An upload never changes; a new
+   image is a new upload.
+5. A stock count shown on product pages as "only 3 left". Orders change
+   it all day.
+
+<Fragment slot="answer">
+
+**1. Invalidate on write, with a long TTL as a safety net.** Every edit
+goes through the service that owns the cache, so it can remove the copy
+at once, and a reader sees the edit on the next read. A TTL of an hour
+or so catches anything that bypasses the service. A stale answer costs
+little: an old photo for a short time. **What would change it:** if
+several servers each have a cache, the edit must reach all of them, or
+the TTL must shrink to what the business accepts.
+
+**2. A TTL no longer than the feed period for display; no cache for
+checkout.** With a TTL equal to the feed period, a rate shown may lag the
+feed by up to a minute, so up to two minutes after that rate was
+published; if that is too much, shorten the TTL or invalidate when the
+feed delivers a new rate. Checkout must use a rate it can stand behind: read the
+current rate, or better, record the rate used with the order, so that
+the amount charged can be explained later. **What would change it:** if
+the shop promises "the price you saw is the price you pay", checkout
+must use the rate that was shown, so that rate is stored with the
+customer's basket, not looked up again.
+
+**3. A short TTL plus change notifications, or no cache for sensitive
+actions.** A role removed from someone who is misusing it must stop
+working quickly, and "quickly" must be written as a requirement, for
+example "within 10 seconds". A TTL of a few seconds bounds the delay
+even if a notification is lost; a notification makes the usual delay
+much shorter. For the most sensitive actions, such as deleting data or
+moving money, check the source every time. **What would change it:** a
+stated limit of zero; then this data is not cached at all.
+
+**4. Versioned keys, and no invalidation at all.** If the key is the
+image's upload ID or a hash of its content, a thumbnail for a key can
+never become wrong. Eviction alone decides what stays. **What would
+change it:** if the thumbnail size or format changes, add that to the
+key (`upload-77, 200 px, v2`), so the new thumbnails get new keys.
+
+**5. A short TTL for display; the source for any reservation.** "Only 3
+left" that is 10 seconds old is acceptable on a product page. Putting an
+item in a basket, or checking out, must reserve stock in the source,
+which refuses when none is left. **What would change it:** if the shop
+must never show "in stock" for a sold-out item, the page needs change
+notifications from the stock system, or no cache.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A cache is a **copy that can be wrong**. Decide, for each reader, how
+  wrong it may be and for how long, and write that **stale-data
+  contract** in the cache's header.
+- **Read-through** behind a **caching proxy** keeps the rules in one
+  place. On a write, **invalidate after writing the source**;
+  write-through keeps the value warm, and write-behind risks losing
+  writes.
+- A **time to live** is the only bound on staleness for changes the
+  cache does not hear about. Measure it with a **steady clock**, and
+  inject the clock so that tests do not sleep.
+- A full cache needs an **eviction policy**: oldest write, LRU, or LFU,
+  chosen by how the keys are read.
+- **Invalidation** can come from a TTL, from the writing code, from
+  change notifications, or from versioned keys; real systems combine
+  them.
+- A **load that overlaps a write** can put an old value back after
+  invalidation. Notice the write, and do not keep the result.
+- Code that needs the **truth**, such as checkout, reads the source.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,8 @@
+add_library(principles_invoice_lib STATIC before.cpp invoice.cpp)
+target_include_directories(principles_invoice_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_invoice SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_invoice PRIVATE principles_invoice_lib)
+
+lld_add_test(principles_invoice_tests SOURCES test_invoice.cpp)
+target_link_libraries(principles_invoice_tests PRIVATE principles_invoice_lib)

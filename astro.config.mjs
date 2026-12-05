@@ -1,0 +1,39 @@
+// @ts-check
+import { defineConfig } from 'astro/config';
+import starlight from '@astrojs/starlight';
+import { satteri } from '@astrojs/markdown-satteri';
+import { baseLinksPlugin } from './src/lib/markdown-base-links.ts';
+import { LAYOUT_INIT_SCRIPT } from './src/scripts/layout.ts';
+
+const base = process.env.SITE_BASE ?? '/';
+
+// SITE_URL / SITE_BASE allow hosting under a sub-path (e.g. GitHub Pages).
+export default defineConfig({
+  site: process.env.SITE_URL,
+  base,
+  // Root-relative Markdown links in pages get the base added at build time.
+  markdown: { processor: satteri({ mdastPlugins: [baseLinksPlugin(base)] }) },
+  integrations: [
+    starlight({
+      title: 'C++ Low-Level Design',
+      description:
+        'Learn to move from an ambiguous problem statement to a justified, testable C++ design.',
+      customCss: ['./src/styles/tokens.css', './src/styles/reader.css', './src/styles/layout.css'],
+      // Applies the reader's saved sidebar widths before the first paint.
+      head: [{ tag: 'script', content: LAYOUT_INIT_SCRIPT }],
+      // The sidebar and previous/next links are generated from page
+      // frontmatter by this middleware; no hand-maintained navigation list.
+      sidebar: [],
+      routeMiddleware: './src/route-data.ts',
+      components: {
+        Header: './src/components/Header.astro',
+        PageTitle: './src/components/PageTitle.astro',
+        Search: './src/components/Search.astro',
+      },
+      pagefind: {
+        // Keep C++ tokens such as `C++`, `unique_ptr`, and `operator==` searchable.
+        index: { includeCharacters: '+_=:<>' },
+      },
+    }),
+  ],
+});

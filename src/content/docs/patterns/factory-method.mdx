@@ -1,0 +1,739 @@
+---
+title: Factory Method
+description: When code must create an object whose concrete class is chosen at run time, put that choice in one place and hand the caller a std::unique_ptr. Shown with a C++ document exporter in three forms (a creation function, a registry of makers, and the classic virtual factory method), with guidance on which to use and when to use none.
+pageId: PAT-01
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, CPP-07]
+concepts:
+  [
+    factory method pattern,
+    factory function,
+    factory registry,
+    returning unique_ptr,
+    creation separated from use,
+    self-registration pitfalls,
+  ]
+related: [PAT-02, PAT-24, PAT-21, PAT-22, PRN-05, CPP-07, PRN-11]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Factory Method is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The document-export example is original (examples/patterns/factory-method/document-export); the drifted if-chains, the creation function, the registry, and the classic form are compiled, run, and tested. The AsciiDoc exporter in the exercise answer was compiled and run with GCC 11.4 under AddressSanitizer and UndefinedBehaviorSanitizer in a scratch directory; it is not part of the examples. The cautions about self-registering global objects describe general C++ rules (unspecified initialization order across translation units, and linkers leaving out unreferenced object files from static libraries); we did not build a demonstration of them.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem factories solve, shown before any pattern is named: the
+  same "which class do I create?" decision, copied into several places,
+  drifting apart.
+- Three ways to put that decision in **one** place: a creation
+  function, a registry of makers, and the classic **Factory Method**,
+  a virtual function that derived classes override.
+- Why a factory in modern C++ returns `std::unique_ptr`, and who owns
+  what afterwards.
+- How to choose among the three, and when you need no factory at all.
+
+<Callout kind="prerequisite">
+
+This page assumes you know `std::unique_ptr` from
+[smart pointers](/cpp/smart-pointers/), virtual functions from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/), and
+`std::function`. The exporters below are interchangeable
+implementations of one interface, as in [Strategy](/patterns/strategy/);
+this page is about **creating** them. The patterns overview,
+[how to study design patterns](/patterns/), explains how pattern pages
+are laid out.
+
+</Callout>
+
+## The problem
+
+A notes app exports a document (a title, then sections of paragraphs)
+to a file. Two parts of the app export: a command-line tool, and a
+"Save as" dialog in the desktop app.
+
+**Requirements:**
+
+1. **FR-1** Export a document as plain text (`txt`), Markdown (`md`),
+   or HTML (`html`).
+2. **FR-2** The format is chosen **while the app runs**: by name on the
+   command line (`export plan.doc md`), and from the file name in the
+   "Save as" dialog (`plan.md`). Both must accept exactly the same
+   formats and produce the same file for the same format.
+3. **FR-3** An unknown format is an error that names the supported
+   formats. The app never silently saves in a different format.
+4. **FR-4** Another team writes extra formats as plugins, compiled
+   separately. Adding one must not mean editing the export code.
+
+**Non-functional requirement:**
+
+- **NFR-1** Code that uses an exporter must not depend on the concrete
+  exporter classes, so tests can give it a fake.
+
+<Diagram
+  id="factory-export-context"
+  kind="component"
+  caption="Two callers, one decision: which exporter to create for a format"
+  code={`flowchart LR
+  CLI["command-line tool<br/>format name"] -->|"md"| CHOOSE["choose the exporter<br/>for a format"]
+  DIALOG["Save as dialog<br/>file name"] -->|"plan.md"| CHOOSE
+  PLUGIN["plugin<br/>extra formats"] -->|"adds formats"| CHOOSE
+  CHOOSE -->|creates| EXP["an exporter<br/>txt, md, html, ..."]`}
+>
+A solid arrow is a flow or "creates". The command-line tool passes a
+format name, such as md, and the Save as dialog passes a file name, such
+as plan.md, to one place that chooses the exporter for a format. A
+plugin adds extra formats to that same place. That place creates an
+exporter: txt, md, html, or a plugin's format.
+</Diagram>
+
+**Where factories show up in requirements.** Listen for "**depending
+on** the setting (file type, input, user's choice), **create** a…",
+"**support more** formats (drivers, providers) **later**", and
+"**plugins**". In code, the signal is the same `if`/`switch` on a name
+followed by `new` or `std::make_unique`, copied wherever objects of
+that family are made. Factories come up **sometimes**: wherever a
+running program picks one class out of a family.
+
+## The straightforward solution
+
+The exporters already exist, one class per format, behind one
+interface:
+
+<CodeFromExample example="patterns/factory-method/document-export" file="exporter.hpp" region="exporter" />
+
+Each part of the app that exports picks the class itself:
+
+<CodeFromExample example="patterns/factory-method/document-export" file="before.cpp" region="before" />
+
+Using the exporter is fine. **Choosing** it is the problem: the choice
+is written twice, and the two copies have already drifted. A test
+pins down what they do today:
+
+<CodeFromExample example="patterns/factory-method/document-export" file="test_export.cpp" region="before-tests" />
+
+It fails every requirement except FR-1:
+
+- **FR-2 fails.** HTML was added to the command line only, so the
+  dialog saves `plan.html` as plain text. The dialog accepts
+  `markdown`, and the command line refuses it.
+- **FR-3 fails.** The dialog's `else` saves any unknown file name as
+  text, silently, and the command line's error does not name the
+  supported formats.
+- **FR-4 fails.** A plugin format means editing both functions, and
+  remembering every other place that might choose an exporter.
+- **NFR-1 fails.** Each function constructs concrete exporters itself,
+  so a test has no way to give it a fake.
+
+<Callout kind="trade-off" title="When creating the object in place is the right design">
+
+If objects of the family are created in **one** place, and the set is
+small and fixed, an `if` chain at that place is the factory, and
+moving it into a separate function or class adds nothing. Likewise, if
+the caller already knows the exact class (`TextExporter exporter;`), a
+plain constructor call is clearest. A factory starts paying for itself
+when the **same** choice is made in a second place, or when code you do
+not control must add to the set.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+The before-version has four kinds of knowledge mixed into two
+functions. Give each one a single owner:
+
+| Knowledge or job                              | Who should own it                    | Why                                                            |
+| --------------------------------------------- | ------------------------------------ | -------------------------------------------------------------- |
+| how to turn a document into Markdown (and so on) | each exporter class               | it changes only when that format changes                       |
+| **which class serves which format name**      | one creation point                   | FR-2 says both callers must agree; one copy cannot drift       |
+| which part of a file name names the format    | one small function, `extension_of`   | the dialog needs it, and its edge cases deserve their own tests |
+| the exporter object, once created             | the **caller**, as `std::unique_ptr` | the caller decides how long it lives; the factory keeps nothing |
+
+The second row is the one this page is about. Notice what the creation
+point does **not** own: rendering (that stays in the exporters, so the
+factory does not grow with every formatting rule) and the created
+object (the factory hands it over and forgets it).
+
+## The pattern, and its relatives
+
+Separating "**which concrete class** to create" from "**using** the
+object" can be done in three ways in C++, and the names are often
+mixed up:
+
+- A **factory function** (often called a "simple factory"): a free
+  function that takes a name or a setting and returns a
+  `std::unique_ptr` to the base class. It is not one of the classic
+  patterns, but it is the form you will use most.
+- A **factory registry**: a table from names to makers, here
+  `std::function` objects that each create one kind. Code outside the
+  table can add rows to it at run time.
+- The classic
+  <GlossaryTerm id="factory-method-pattern">Factory Method</GlossaryTerm>:
+  a base class does its work with an object it does not create itself.
+  It calls a virtual function, **the factory method**, and each derived
+  class overrides it to create the right concrete type.
+
+The roles are the same in all three:
+
+- **Product:** `Exporter`, the interface the created object is used
+  through.
+- **Concrete products:** `TextExporter`, `MarkdownExporter`,
+  `HtmlExporter`, and any plugin format.
+- **Creator:** whatever makes the choice: `make_exporter`, the
+  `ExporterRegistry`, or, in the classic form, `ReportWriter`, whose
+  subclasses are the concrete creators.
+- **Client:** code that asks the creator for a product and uses it
+  through the interface, here `export_as`.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="factory-export-outline"
+  caption="The product interface, the three creators, and the function both callers use"
+  code={`interface Exporter // the product
++ virtual std::string render(const Document& document) const = 0;
+class TextExporter final // a concrete product; also MarkdownExporter, HtmlExporter
++ std::string render(const Document& document) const override;
+class ExporterRegistry final // a creator: names to makers
+- std::map<std::string, Maker, std::less<>> makers_; // Maker = std::function<std::unique_ptr<Exporter>()>
++ void add(std::string format, Maker make);
++ std::unique_ptr<Exporter> make(std::string_view format) const; // caller owns the result
++ std::vector<std::string> formats() const;
+class ReportWriter // a creator: the classic form
++ std::string write(const Document& document, const std::string& author) const;
++ virtual std::unique_ptr<Exporter> create_exporter() const = 0; // private; the factory method
+namespace global // not a real namespace: free functions at file scope
++ std::unique_ptr<Exporter> make_exporter(std::string_view format); // a creator: free function
++ std::string export_as(const ExporterRegistry& registry, const Document& document, std::string_view format); // the client`}
+/>
+
+<Diagram
+  id="factory-export-classes"
+  kind="flowchart"
+  caption="Creators create concrete exporters; the client uses only the interface"
+  code={`flowchart TB
+  CLIENT["export_as<br/>client"] -.->|"asks for a product"| REG["ExporterRegistry<br/>creator"]
+  CLIENT -.->|"uses render"| EXP["Exporter<br/>product interface"]
+  REG -->|"creates, via a maker"| HTML["HtmlExporter"]
+  FN["make_exporter<br/>creator"] -->|creates| HTML
+  WRITER["HtmlReportWriter<br/>creator"] -->|"creates, in<br/>create_exporter"| HTML
+  TEXT["TextExporter"] ==>|implements| EXP
+  MD["MarkdownExporter"] ==>|implements| EXP
+  HTML ==>|implements| EXP`}
+>
+A solid arrow means "creates", a dashed arrow means "uses", and a thick
+arrow means "implements". The client, export_as, asks the
+ExporterRegistry (a creator) for a product, and uses only the Exporter
+interface's render. Three creators can each create an HtmlExporter: the
+registry through a maker, the make_exporter function, and
+HtmlReportWriter in its create_exporter. TextExporter, MarkdownExporter,
+and HtmlExporter implement Exporter. (The other creators create the
+other exporters the same way; one is drawn to keep the diagram small.)
+</Diagram>
+
+## The C++ implementation
+
+### The product
+
+The `Exporter` interface above has one function, `render`, which is
+`const`: an exporter has no state of its own, so the same object could
+render many documents. Its copy operations are **protected**, so code
+holding an `Exporter&` cannot assign one exporter over another and
+slice it; the concrete classes are `final` and copy normally.
+
+<CodeFromExample example="patterns/factory-method/document-export" file="exporters.hpp" region="exporters" />
+
+### Form 1: a factory function
+
+<CodeFromExample example="patterns/factory-method/document-export" file="make_exporter.hpp" region="factory-function" />
+
+<CodeFromExample example="patterns/factory-method/document-export" file="make_exporter.cpp" region="factory-function-impl" />
+
+This alone fixes FR-2 and FR-3: both callers call `make_exporter`, so
+they cannot disagree, and the last line refuses anything unknown, by
+name. Three details matter in C++:
+
+- **It returns `std::unique_ptr<Exporter>`.** The caller owns the new
+  object, and the type says so. A raw `Exporter*` would leave the
+  reader guessing who deletes it. It cannot return an `Exporter` by
+  value: `Exporter` is abstract, and even a non-abstract base returned
+  by value would slice off the derived part. And it does not return
+  `std::shared_ptr`: a caller who needs shared ownership can convert a
+  `unique_ptr` into one, but the other direction is impossible.
+- **It takes `std::string_view`**, so callers can pass a string
+  literal, a `std::string`, or part of a file name without copying.
+- **It is a function, not a class.** It has no state, so an
+  `ExporterFactory` class with one static function would add only a
+  name.
+
+The limit: FR-4 still fails. A plugin format means editing this
+function.
+
+### Form 2: a registry of makers
+
+<CodeFromExample example="patterns/factory-method/document-export" file="registry.hpp" region="registry" />
+
+<CodeFromExample example="patterns/factory-method/document-export" file="registry.cpp" region="registry-impl" />
+
+<Walkthrough title="ExporterRegistry: add and make">
+
+The registry is a table with one row per format. Each row pairs a name
+with a **maker**: a small function, stored but not yet run, that
+creates one new exporter whenever it is called.
+
+**Filling the table.** `standard_exporters()` calls `add` three times.
+After those calls, the map holds these rows (a `std::map` keeps them in
+alphabetical order, whatever order they were added in):
+
+| Name   | Maker, when called, returns          |
+| ------ | ------------------------------------ |
+| `html` | a new `HtmlExporter`                 |
+| `md`   | a new `MarkdownExporter`             |
+| `txt`  | a new `TextExporter`                 |
+
+Each `add` checks before it changes anything: an empty name or an empty
+maker throws, and so does a name that is already a row. Only when every
+check has passed does `emplace` add the row. So a refused `add` leaves
+the table exactly as it was.
+
+**Using the table.** `make("html")` does three things:
+
+1. `makers_.find("html")` looks for the row. It returns an iterator,
+   which works like a pointer to the row, or `makers_.end()` if there
+   is no such row.
+2. If there is no row, `make` builds the list of names from
+   `formats()` and throws. For `make("pdf")` on the table above, the
+   message is `unknown format 'pdf'; supported: html, md, txt`. The list
+   is read from the table, so it is always up to date.
+3. Otherwise `found->second` is the maker, and `found->second()` calls
+   it. The `html` maker runs `std::make_unique<HtmlExporter>()`, and the
+   new exporter comes back in a `std::unique_ptr`. If a maker returned
+   an empty pointer instead, `make` throws, naming the format. Otherwise
+   it returns the pointer, and the caller now owns the exporter.
+
+**Adding a format later.** `registry.add("outline", ...)` in `main` adds
+a fourth row. After it, `make("outline")` finds that row and runs its
+maker, exactly as above. Nothing in `registry.cpp` changed: the new
+format is new data, not new code.
+
+</Walkthrough>
+
+The registry turns the `if` chain into **data**: a `std::map` from a
+format name to a `Maker`, a `std::function` that creates one kind of
+exporter each time it is called. That is what FR-4 needs: a plugin adds
+a row, and nothing in this file changes. Some details:
+
+- **`std::less<>`** makes the map's lookup accept a `std::string_view`
+  without first building a `std::string`.
+- **The registry checks its rows.** An empty name, an empty
+  `std::function`, or a duplicate is refused by `add`, when it is
+  registered. A maker that returns null is caught by `make`, which names
+  the format, instead of crashing later in `render`.
+- **The error message is built from the table.** `make` lists the
+  formats from `formats()`, so FR-3's list cannot drift. Form 1's
+  hard-coded `"supported: html, md, txt"` is a second copy of its `if`
+  chain, and can.
+- **Each `make` call creates a new exporter**, owned by the caller.
+  The registry owns only the makers.
+- **The registry is an ordinary object**, created by
+  `standard_exporters()` and owned by the app. There is no global
+  registry. A test builds its own and can add a fake (NFR-1).
+
+<Callout kind="warning" title="Self-registering globals">
+
+A common variation lets each plugin file register itself, with a
+global object whose constructor calls `global_registry().add(...)`. It
+looks like it needs no wiring, and that is the problem. The order in
+which global objects in **different** source files are initialized is
+not specified, so a registration can run before the registry it uses is
+ready unless the registry is a function-local static. And when the
+plugin is linked from a **static library**, the linker can leave out an
+object file that nothing refers to, together with its registration, so
+the format silently does not exist. Prefer an explicit call, such as
+`register_plugin_formats(registry)`, made from `main`.
+
+</Callout>
+
+### The client: one function for both callers
+
+<CodeFromExample example="patterns/factory-method/document-export" file="export_file.hpp" region="export-file" />
+
+<CodeFromExample example="patterns/factory-method/document-export" file="export_file.cpp" region="export-file-impl" />
+
+<Walkthrough title="extension_of">
+
+`extension_of` works in two steps, and both only **look** at the
+characters: every `substr` on a `std::string_view` is a smaller view of
+the same characters, so nothing is copied.
+
+1. **Drop the folders.** `find_last_of('/')` gives the position of the
+   last slash. If there is one, `base` is everything after it;
+   otherwise `base` is the whole name.
+2. **Take what follows the last dot in `base`.** `rfind('.')` gives the
+   position of the last dot. If there is none, or the last dot is the
+   very first character of `base` (as in `.profile`), the answer is
+   empty. Otherwise it is everything after that dot.
+
+The names from the tests and `main`, with positions counted from 0:
+
+| `file_name`       | last `/` | `base`       | last `.` in `base` | result   |
+| ----------------- | -------- | ------------ | ------------------ | -------- |
+| `notes/report.md` | 5        | `report.md`  | 6                  | `md`     |
+| `out/notes.html`  | 3        | `notes.html` | 5                  | `html`   |
+| `backup.tar.gz`   | none     | whole name   | 10                 | `gz`     |
+| `v1.2/README`     | 4        | `README`     | none               | empty    |
+| `.profile`        | none     | whole name   | 0                  | empty    |
+
+The `v1.2/README` row is why step 1 comes first: searching the whole
+name would find the dot in the folder `v1.2` and give `2/README`.
+
+`export_to_file_name` passes the result straight to `export_as`, while
+`file_name` is still alive, so the view is safe to use there. An empty
+result asks the registry for format `""`, and `add` never accepts an
+empty name, so that is always an unknown format.
+
+</Walkthrough>
+
+`export_as` is what the command line calls; `export_to_file_name` is
+what the dialog calls. Both go through the same registry, so FR-2 is
+now true by construction, and a test checks it for every registered
+format. `export_as` depends only on `Exporter` and the registry, never
+on a concrete exporter. `extension_of` looks only at the last part of
+the path, so `v1.2/README` has no extension, and it treats `.profile`
+as a name without one. Its limits are deliberate: it splits paths only
+on `/`, and it is case-sensitive, so `plan.MD` is an unknown format. It
+returns a view into its argument, so do not keep the result past a
+temporary argument.
+
+### Form 3: the classic Factory Method
+
+The classic form solves a slightly different problem. A **base class**
+does some shared work, needs an object to finish it, and leaves the
+choice of that object's class to its derived classes:
+
+<CodeFromExample example="patterns/factory-method/document-export" file="classic.hpp" region="classic" />
+
+<CodeFromExample example="patterns/factory-method/document-export" file="classic.cpp" region="classic-impl" />
+
+<Walkthrough title="ReportWriter::write and create_exporter">
+
+Follow `main`'s call `writer.write(notes, "Sam")`, where `writer` is a
+`MarkdownReportWriter`.
+
+1. `write` is defined only in `ReportWriter`, so that version runs. It
+   copies `notes` into `report`, so the caller's document is never
+   changed.
+2. It appends one section to the copy: heading `About this report`,
+   one paragraph, `Written by Sam.`.
+3. It calls `create_exporter()`. Inside `write`, the code only knows it
+   is a `ReportWriter`, but `create_exporter` is **virtual**, so C++
+   runs the version of the object's real class:
+   `MarkdownReportWriter::create_exporter`, which returns a new
+   `MarkdownExporter`. For an `HtmlReportWriter`, the same line would
+   produce an `HtmlExporter`.
+4. It renders the copy with that exporter and returns the text. When
+   `write` returns, the `unique_ptr` destroys the exporter and the copy
+   is destroyed too. The output ends with
+   `## About this report`, a blank line, and `Written by Sam.`, which is
+   the last block of the program's output below.
+
+`write` never names a concrete exporter: the subclass chooses, and the
+base class does the rest. Because `create_exporter` is private, nothing
+but `ReportWriter`'s own code (here, `write`) can call it.
+
+</Walkthrough>
+
+`write` is the shared work: it copies the document, adds an "About this
+report" section, and renders. It calls `create_exporter`, the factory
+method, to get the exporter. `MarkdownReportWriter` and
+`HtmlReportWriter` exist only to answer that call. This is
+[Template Method](/patterns/template-method/) with "create an object"
+as the step that varies, and the same two rules apply: the virtual
+function is private, because only `write` should call it, and it must
+never be called from `ReportWriter`'s constructor, where the derived
+part does not exist yet.
+
+Be honest about this example: one subclass per format is heavy. A
+`ReportWriter` that took a `Maker` (or an exporter) as a constructor
+parameter would do the same job with no subclasses. The classic form
+fits when the derived classes **exist anyway** for other reasons, as in
+a framework where you already derive from its `Document` or `Dialog`
+class and it asks your class to create the parts it needs.
+
+## Ownership and lifetime
+
+| Object                          | Owner                                    | Lives                                                       |
+| ------------------------------- | ---------------------------------------- | ----------------------------------------------------------- |
+| a created exporter              | the caller, through `std::unique_ptr`    | until the caller lets it go; in `export_as`, one call       |
+| the registry                    | the app (`main`), as a local object      | as long as anyone may export                                |
+| a maker in the registry         | the registry, inside its `std::map`      | as long as the registry                                     |
+| a `ReportWriter`                | whoever created it; not copyable         | its owner decides; it holds no exporter between calls       |
+
+No creator keeps a pointer to what it created, so there is nothing to
+dangle when the caller destroys its exporter. One caution for makers:
+a lambda that **captures** something (for example, a reference to a
+plugin's settings object) must not outlive it. The registry stores the
+lambda, so whatever it captures by reference must live at least as long
+as the registry.
+
+## One export, step by step
+
+<Diagram
+  id="factory-export-sequence"
+  kind="sequence"
+  caption="Saving out/notes.html: the format comes from the name, the registry creates the exporter, and the exporter is destroyed after one render"
+  code={`sequenceDiagram
+  participant D as Save as dialog
+  participant X as export_to_file_name
+  participant A as export_as
+  participant R as ExporterRegistry
+  participant H as HtmlExporter
+  D->>X: out/notes.html
+  X->>X: extension_of gives html
+  X->>A: export_as(registry, document, html)
+  A->>R: make(html)
+  R->>H: the html maker creates it
+  R-->>A: unique_ptr to the exporter
+  A->>H: render(document)
+  H-->>A: the HTML text
+  A->>A: unique_ptr destroyed, so is the exporter
+  A-->>X: the HTML text
+  X-->>D: the HTML text`}
+>
+The Save as dialog calls export_to_file_name with out/notes.html.
+extension_of gives html, and export_to_file_name calls export_as with
+the registry, the document, and html. export_as asks the
+ExporterRegistry to make html; the html maker creates an HtmlExporter,
+and the registry returns a unique_ptr to it. export_as calls render
+with the document and gets the HTML text back. The unique_ptr is
+destroyed, and so is the exporter. The HTML text is returned to
+export_to_file_name, and from there to the dialog.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/factory-method/document-export" file="main.cpp" region="plugin" />
+
+<CodeFromExample example="patterns/factory-method/document-export" file="main.cpp" region="usage" />
+
+<CodeFromExample example="patterns/factory-method/document-export" file="main.cpp" region="classic-usage" />
+
+<ExampleOutput example="patterns/factory-method/document-export" />
+
+Read the output against the requirements:
+
+- The first two blocks are Markdown, from the format name `md`, and
+  HTML, from the file name `out/notes.html` (FR-1, FR-2). The HTML
+  version escapes `<` and `&`.
+- `notes.pdf` is an error that names `html, md, txt` (FR-3).
+- After `main` adds `outline`, a file name ending in `.outline` works,
+  and no exporting code changed (FR-4).
+- The last block comes from the classic form: Markdown, with the
+  "About this report" section that `ReportWriter::write` adds.
+
+The tests check each requirement, including that both callers agree
+for every registered format:
+
+<CodeFromExample example="patterns/factory-method/document-export" file="test_export.cpp" region="tests" />
+
+## Choosing a form
+
+| Situation                                                                  | Use                                          |
+| -------------------------------------------------------------------------- | -------------------------------------------- |
+| The caller already knows the exact class                                   | a constructor call; no factory               |
+| The caller knows which object to use, and something else should create it  | pass the object in ([dependency injection](/principles/dependency-injection/)) |
+| A choice by name or setting, made in more than one place, from a fixed set | a factory function                           |
+| The set grows from outside (plugins, tests, configuration)                 | a registry of makers, owned by the app       |
+| A base class's shared work needs an object, and derived classes exist anyway | the classic Factory Method                 |
+| The object needs many settings checked before it exists                    | not a factory problem; see [Builder](/patterns/builder/) |
+
+A useful test: **who knows the concrete class?** If it is the caller,
+no factory is needed. If it is "whoever knows the format names", that
+knowledge deserves one home, and the forms above are ways to give it
+one.
+
+**Factory vs Strategy.** They often appear together, as here: the
+exporters are interchangeable strategies, and the factory chooses which
+one to create. Strategy is about **using** one of several algorithms;
+a factory is about **creating** one of several classes. If the code were
+handed an exporter and never chose its class, that would be Strategy
+alone.
+
+## When to use it
+
+Use a factory (in one of its forms) when:
+
+- the concrete class is chosen at run time, from a name, a setting, or
+  input;
+- the same choice would otherwise be made in more than one place;
+- code you do not control must be able to add classes to the family;
+- callers should depend only on an interface, so they can be tested
+  with fakes.
+
+## Costs
+
+- **An indirection.** A reader of `export_as` must look at the
+  registry to see which class runs. Good names and an error message
+  that lists the formats help.
+- **A registry moves errors to run time.** A misspelt format name is an
+  exception, not a compile error. That is fine for names that come from
+  users and files; for names fixed in code, an `enum` and a factory
+  function let the compiler check them.
+- **The classic form costs a class per product**, and a reader must
+  find which subclass is in use.
+
+## Common misuse
+
+- **A factory for one class.** `GreetingFormatterFactory::create()`
+  that can only ever return one type is a constructor with extra steps.
+  See [the cost of abstraction](/principles/cost-of-abstraction/).
+- **Owning raw pointers.** `Exporter* make_exporter(...)` hands the
+  caller a `delete` to remember. Return `std::unique_ptr`.
+- **`std::shared_ptr` by default.** It suggests the factory or someone
+  else keeps a share. Return `std::unique_ptr`, and let a caller that
+  needs sharing convert it.
+- **A global, self-registering registry**, with the problems in the
+  warning above, plus hidden global state that tests cannot replace.
+- **A factory that also configures everything.** When creation needs a
+  long list of optional settings and checks, the factory is turning
+  into a builder.
+
+## When the requirements change
+
+- **"Add AsciiDoc."** A new exporter class and one `add` line in
+  `standard_exporters()`. With the factory function, one more `if`;
+  with the classic form, a new `ReportWriter` subclass too. See the
+  exercise.
+- **"Formats need options (HTML with or without a style sheet)."**
+  Capture the options when the format is registered: `html` and
+  `html-styled` as two rows, or a lambda that captures a settings object
+  that outlives the registry. Callers do not change. If each export must
+  choose its own options, `make` has to take them, and then the callers
+  do change.
+- **"Let users pick from a list of formats."** `formats()` already
+  returns the registered names, sorted, so the dialog builds its list
+  from the same table that creates exporters.
+
+## Exercise
+
+<Exercise title="Add a format, and justify the approach">
+
+1. Add an AsciiDoc exporter, format `adoc` (a title line starting with
+   `= `, headings starting with `== `, and a blank line before each
+   paragraph). For each of the three forms, list what changes.
+2. A plugin team ships two formats in a separate library. Which form
+   should the app use, and how should the plugin's formats get into
+   it?
+3. A teammate suggests that the plugin register itself with
+   `[[maybe_unused]] static const bool registered = (global_registry().add(...), true);`
+   in its source file. Give two things that can go wrong.
+4. A 200-line command-line tool supports exactly `txt` and `md`, and
+   creates the exporter in one place. Which form should it use?
+
+<Fragment slot="answer">
+
+**1.**
+
+```cpp
+// One more concrete product. Like the other exporters it derives from
+// Exporter, overrides render, and holds no data.
+class AsciiDocExporter final : public Exporter {
+public:
+    std::string render(const Document& document) const override {
+        // The title line: "= " then the title.
+        std::string out = "= " + document.title + "\n";
+        for (const Section& section : document.sections) {
+            // A blank line, then "== " and the heading.
+            out += "\n== " + section.heading + "\n";
+            for (const std::string& paragraph : section.paragraphs) {
+                // A blank line before each paragraph.
+                out += "\n" + paragraph + "\n";
+            }
+        }
+        return out;
+    }
+};
+```
+
+With the **registry**: the class, plus
+`registry.add("adoc", [] { return std::make_unique<AsciiDocExporter>(); });`
+in `standard_exporters()`. Nothing else changes, and a file name ending
+in `.adoc` works in both callers at once. The tests that pin the
+standard list (its size and the error-message text) need the new name.
+And if the app also keeps `make_exporter`, it needs the new `if` too,
+or the test that the two agree fails: two creators for the same set is
+the drift this page started with, so a real app keeps only one. With
+the **factory function**:
+the class, plus one more `if` in `make_exporter`, and the list of
+supported formats in its error message. With the **classic form**: the
+class, plus an `AsciiDocReportWriter` subclass, and whoever chooses
+which writer to create must learn about it, which is the original
+problem again, one level up.
+
+**2.** The registry. The app owns it, and the plugin library provides
+one function, for example `void register_formats(ExporterRegistry&)`,
+which `main` calls after `standard_exporters()`. The app now names the
+plugin once, in `main`, and nothing else in the app knows its classes.
+A duplicate name is an error at start-up, not a silent override.
+
+**3.** First, the order of initialization of global objects in
+different source files is not specified, so `registered` may be
+initialized before the registry it adds to, unless the registry is a
+function-local static. Second, if the plugin is linked as a static
+library and nothing refers to its source file, the linker can leave
+that file out, so the registration never runs and the format is
+missing with no error. Also, this registry's `add` throws on a
+duplicate; thrown while globals are being initialized, that calls
+`std::terminate` before `main` starts, with no chance to report it. And
+the registry is now global state that every test shares.
+
+**4.** Neither a registry nor the classic form: one `if` (or a
+`switch` on an `enum`) where the exporter is created is enough, since
+the choice is made once and the set is fixed. If a second place starts
+choosing an exporter, move the `if` into a factory function then.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Abstract Factory:** creates a whole **family** of related objects
+  that must match, instead of one object. See
+  [Abstract Factory](/patterns/abstract-factory/).
+- **Strategy:** the products here are strategies; a factory chooses
+  which one to create. See [Strategy](/patterns/strategy/).
+- **Template Method:** the classic Factory Method is a template method
+  whose varying step creates an object. See
+  [Template Method](/patterns/template-method/).
+- **Builder:** for objects that need many settings before they exist.
+  See [Builder](/patterns/builder/), and [Factory Method vs Abstract Factory vs Builder](/patterns/compare-creational/).
+
+## Summary
+
+- When the same "which class?" choice is made in several places, the
+  copies drift. Give that choice one home.
+- In C++, a factory returns `std::unique_ptr` to the interface: the
+  caller owns the object, and the factory keeps nothing.
+- Use a **factory function** for a fixed set, a **registry of makers**
+  owned by the app when code outside must add to the set, and the
+  classic **Factory Method** when a base class's shared work needs an
+  object and its derived classes exist anyway.
+- Avoid global self-registration; register explicitly from `main`.
+- If the caller already knows the class, construct it. If it knows the
+  object, pass the object in. Neither needs a factory.
+
+## Related pages
+
+<RelatedPages />

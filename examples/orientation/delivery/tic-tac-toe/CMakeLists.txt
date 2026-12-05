@@ -1,0 +1,8 @@
+add_library(orientation_tic_tac_toe_lib STATIC board.cpp game.cpp)
+target_include_directories(orientation_tic_tac_toe_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(orientation_tic_tac_toe SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(orientation_tic_tac_toe PRIVATE orientation_tic_tac_toe_lib)
+
+lld_add_test(orientation_tic_tac_toe_tests SOURCES test_tic_tac_toe.cpp)
+target_link_libraries(orientation_tic_tac_toe_tests PRIVATE orientation_tic_tac_toe_lib)

@@ -1,0 +1,8 @@
+add_library(requirements_acceptance_lib STATIC jobs.cpp quota.cpp release_station.cpp)
+target_include_directories(requirements_acceptance_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(requirements_acceptance SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(requirements_acceptance PRIVATE requirements_acceptance_lib)
+
+lld_add_test(requirements_acceptance_tests SOURCES test_acceptance.cpp)
+target_link_libraries(requirements_acceptance_tests PRIVATE requirements_acceptance_lib)

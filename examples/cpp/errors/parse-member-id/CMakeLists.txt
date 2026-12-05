@@ -1,0 +1,8 @@
+add_library(errors_member_id_lib STATIC member_id.cpp)
+target_include_directories(errors_member_id_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(errors_member_id SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(errors_member_id PRIVATE errors_member_id_lib)
+
+lld_add_test(errors_member_id_tests SOURCES test_member_id.cpp)
+target_link_libraries(errors_member_id_tests PRIVATE errors_member_id_lib)

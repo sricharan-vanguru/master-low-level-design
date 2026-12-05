@@ -1,0 +1,432 @@
+---
+title: How different answers change the design
+description: Two working designs of the print-release quota, one for each answer to the same clarification question, compared on classes, outside systems, failure modes, new questions, and cost, to show why the answer has to come before the design.
+pageId: REQ-11
+section: requirements
+difficulty: intermediate
+prerequisites:
+  [REQ-01, REQ-02, REQ-03, REQ-04, REQ-05, REQ-06, REQ-07, REQ-08, REQ-09, REQ-10]
+concepts:
+  [
+    design alternatives,
+    cost of an answer,
+    outside dependency,
+    shared state,
+    speculative abstraction,
+    design impact,
+  ]
+related: [PRC-09, CS-00]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice; no external sources consulted. The two designs are the verified examples requirements/variants/print-release-a and requirements/variants/print-release-b in this repository, built for this page from the Q7 conflict recorded in the prioritization lesson.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How one clarification answer can change the classes, the outside systems,
+  the failure modes, and the tests of a design, not just a number.
+- How to compare two designs on what they cost, so that the person who
+  decides can choose with the cost in front of them.
+- Which parts of a design an answer does **not** reach, and why that is a
+  sign the earlier separation worked.
+- When it is worth hiding a choice behind an interface, and when that is
+  speculation.
+
+## One question, two answers
+
+Q7 asked how many pages each person may print. The prioritization lesson
+recorded a conflict:
+
+- **Answer A** (facilities): _"500 pages per person per month."_ The report
+  writer's quota is raised to 2,000 using FR-6.
+- **Answer B** (a department head): _"Our team shares one budget."_
+
+Facilities chose A for launch and asked what B would cost. This page answers
+that question by building both, so the comparison is between two designs that
+compile and pass their tests, not between two guesses.
+
+Building both is a teaching device. In practice you would usually sketch the
+second design (an entity sketch, class outlines, and a list of what changes) rather than build
+it; the list below is what such a sketch should contain.
+
+## The naive version
+
+> "B is the same design with `team` instead of `user` in the quota map."
+
+That reading treats the answer as a renaming. It misses that the service does
+not know anyone's team. That information belongs to HR, so B adds an outside
+system, a new way for a release to fail, a balance shared between people, and
+a handful of questions nobody has asked yet. The rest of the page finds each of
+these in the code.
+
+## Design A: a quota per person
+
+<CodeFromExample example="requirements/variants/print-release-a" file="quota.hpp" region="quota" />
+
+Each user has a `QuotaAccount`. `Quotas` creates one with the default (500)
+the first time a user needs it, so the service never needs to be told who its
+users are. `set_monthly_pages` is FR-6: it is how the report writer gets
+2,000. It keeps the pages already used, and `remaining()` never goes below 0
+if facilities lowers a quota under what was already used.
+
+<CodeFromExample example="requirements/variants/print-release-a" file="release_station.cpp" region="release" />
+
+The release asks nothing outside the service before charging. The only data it
+needs is the user, which the badge lookup already produced.
+
+<Diagram
+  id="variant-a-per-person-quota"
+  kind="flowchart"
+  caption="Answer A, as an entity sketch: the release station charges the user's own quota account"
+  code={`flowchart LR
+  ReleaseStation -.->|knows 1| HeldJobs
+  ReleaseStation -.->|knows 1| Quotas
+  ReleaseStation -.->|"knows 1 (outside system)"| PrintServer["PrintServer (interface)"]
+  HeldJobs -->|"owns 0..*"| PrintJob
+  Quotas -->|"owns 0..*, one per user"| QuotaAccount`}
+>
+Six boxes. Dashed "knows 1" arrows go from `ReleaseStation` to `HeldJobs`, to
+`Quotas`, and to `PrintServer`, an interface to an outside system: the station
+holds references to them and owns none. Solid arrows go from `HeldJobs` to
+`PrintJob`, labelled "owns 0..\*", and from `Quotas` to `QuotaAccount`,
+labelled "owns 0..\*, one per user". There is one outside system, the print
+server.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="variant-a-outline"
+  caption="Answer A, as a class outline of the parts the answer reaches: one account per user, created with the default on first use"
+  code={`
+class ReleaseStation // one per printer
+- PrinterId printer_;
+- HeldJobs& held_; // not owned
+- Quotas& quotas_; // not owned
+- PrintServer& server_; // not owned; the outside system
++ std::vector<JobResult> release(const UserId& user);
+
+class Quotas // one account per user
+- int default_pages_; // 500
+- std::map<UserId, QuotaAccount> accounts_;
++ explicit Quotas(int default_monthly_pages);
++ QuotaAccount& account_for(const UserId& user); // creates one if needed; valid while Quotas lives
+
+class QuotaAccount // one user's pages this month
+- int monthly_pages_;
+- int used_pages_ = 0;
++ explicit QuotaAccount(int monthly_pages); // throws if negative
++ int remaining() const; // never below 0
++ bool try_charge(int pages);
++ void set_monthly_pages(int monthly_pages); // FR-6
+`}
+/>
+
+<ExampleOutput example="requirements/variants/print-release-a" />
+
+All three jobs print. Robin has 500 of their 2,000 pages left; Kim and Lee
+each still have their own 500, less what they printed.
+
+## Design B: one budget per team
+
+B needs to know who is in which team. That is HR's information, so it arrives
+through an interface, like the badge system:
+
+<CodeFromExample example="requirements/variants/print-release-b" file="budget.hpp" region="teams" />
+
+The budget is per team, but facilities still needs to see who prints a lot
+(goal G3 from the prioritization lesson), so each budget also records usage
+per person:
+
+<CodeFromExample example="requirements/variants/print-release-b" file="budget.hpp" region="budget" />
+
+There is no default budget. A team nobody set up has none, and that raises a
+question the per-person design never had: _what happens to a user with no
+team, or whose team has no budget?_ The example takes the cautious answer and
+records it as an assumption to confirm with facilities:
+
+> **B1 (to confirm):** a user with no team, or whose team has no budget,
+> prints nothing, and their jobs stay held.
+
+<CodeFromExample example="requirements/variants/print-release-b" file="release_station.cpp" region="release" />
+
+<Walkthrough title="Design B's release">
+
+1. **Find the team.** `team_of` returns a `std::optional<TeamId>`, empty
+   for a user in no team.
+2. **Find the budget.** The `?:` line only calls `budget_for` when there is
+   a team. `budget_for` returns a pointer, `nullptr` when the team has no
+   budget. So `budget` is `nullptr` in two cases: no team, or a team with no
+   budget.
+3. **Refuse early.** If `budget` is `nullptr`, the release returns
+   `no_team_budget` before any job is looked at. Nothing is charged and every
+   job stays held (assumption B1).
+4. **The loop.** The same as A's, except that `try_charge` is called on the
+   shared team budget, through the pointer (`budget->`), and also records the
+   pages against the user.
+
+**A worked example.** The demonstration gives the "reports" team 1600
+pages, puts Robin and Kim in it, and leaves Lee in no team. Each user
+badges in once, in this order:
+
+| User  | `team_of`     | `budget`          | Job, pages                | `try_charge`            | Recorded as                |
+| ----- | ------------- | ----------------- | ------------------------- | ----------------------- | -------------------------- |
+| Robin | "reports"     | reports, 1600 left | monthly-report.pdf, 1500 | `true`, 100 left        | `printed`                  |
+| Kim   | "reports"     | the same budget, 100 left | slides.pdf, 200    | `false` (200 > 100)     | `over_team_budget`, held   |
+| Lee   | `std::nullopt` | `nullptr`        | not looked at             | not called              | `no_team_budget`           |
+
+Two jobs are left held, Kim's and Lee's. Had Kim badged in first, Kim's
+slides would have printed and Robin's report would have been refused: in B,
+the order matters.
+
+</Walkthrough>
+
+Compare it with A's release. Three things are new: the call to `team_of`, the
+early return with a new outcome, `no_team_budget`, and the comment about the
+shared balance. The return type changed from a list of job results to a
+`ReleaseResult` with an outcome, because a release can now fail before any
+job is looked at.
+
+<Diagram
+  id="variant-b-team-budget"
+  kind="flowchart"
+  caption="Answer B, as an entity sketch: the release station asks the team directory for the user's team, then charges the team's shared budget"
+  code={`flowchart LR
+  ReleaseStation -.->|knows 1| HeldJobs
+  ReleaseStation -.->|"knows 1 (outside system, new)"| TeamDirectory["TeamDirectory (interface)"]
+  ReleaseStation -.->|knows 1| TeamBudgets
+  ReleaseStation -.->|"knows 1 (outside system)"| PrintServer["PrintServer (interface)"]
+  HeldJobs -->|"owns 0..*"| PrintJob
+  TeamBudgets -->|"owns 0..*, one per team"| TeamBudget`}
+>
+Seven boxes. Dashed "knows 1" arrows go from `ReleaseStation` to `HeldJobs`, to
+`TeamBudgets`, to `PrintServer` (an interface to an outside system), and to
+`TeamDirectory`, a new interface to a second outside system, HR's team data.
+Solid arrows go from `HeldJobs` to `PrintJob`, labelled "owns 0..\*", and from
+`TeamBudgets` to `TeamBudget`, labelled "owns 0..\*, one per team". There are
+two outside systems: the team directory and the print server.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="variant-b-outline"
+  caption="Answer B, as a class outline of the parts the answer reaches: a new outside system, a new outcome, and a budget shared by a team"
+  code={`
+class ReleaseStation // one per printer
+- PrinterId printer_;
+- HeldJobs& held_; // not owned
+- const TeamDirectory& teams_; // not owned; new outside system
+- TeamBudgets& budgets_; // not owned
+- PrintServer& server_; // not owned
++ ReleaseResult release(const UserId& user); // can now fail before any job
+
+interface TeamDirectory // HR's data: who is in which team
++ virtual std::optional<TeamId> team_of(const UserId& user) const = 0;
+
+class TeamBudgets // one budget per team; no default
+- std::map<TeamId, TeamBudget> budgets_;
++ void set_budget(const TeamId& team, int monthly_pages);
++ TeamBudget* budget_for(const TeamId& team); // nullptr if none; non-owning, valid while TeamBudgets lives
+
+class TeamBudget // one team's pages this month, shared
+- int monthly_pages_;
+- int used_pages_ = 0;
+- std::map<UserId, int> used_by_; // per person, for goal G3
++ explicit TeamBudget(int monthly_pages); // throws if negative
++ int remaining() const;
++ bool try_charge(const UserId& user, int pages);
++ int used_by(const UserId& user) const;
++ void set_monthly_pages(int monthly_pages);
+`}
+/>
+
+<ExampleOutput example="requirements/variants/print-release-b" />
+
+The same three users and jobs, with the team "reports" given 1,600 pages.
+Robin's report uses 1,500, so Kim's 200-page slides no longer fit. Lee is in no
+team, so nothing prints for Lee. This is the situation facilities described:
+_one person can use up the whole team's pages._ The per-person record shows
+who did.
+
+## The comparison
+
+| Aspect                     | A: per person                                                 | B: per team                                                                                       |
+| -------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Quota classes              | `QuotaAccount`, `Quotas`                                      | `TeamBudget` (with per-person usage), `TeamBudgets`                                               |
+| Outside systems            | Badges, print server                                          | Badges, print server, **HR's team directory**                                                    |
+| New ways to fail           | None                                                          | No team; no budget; team directory unavailable (a new F-1, to be handled the same way: fail closed) |
+| Shared mutable state       | None between users                                            | One balance per team: **who releases first wins** (see the test below)                            |
+| Setup before anyone prints | None (a default for every user)                               | Every team needs a budget, and HR's data must be right                                            |
+| New questions              | None                                                          | B1 (no team); a user who changes team mid-month; a user in two teams; who grants extra pages (FR-5) |
+| Effect on other requirements | FR-6 is needed (and built)                                   | FR-4's panel text needs "team budget used up"; FR-5 and FR-6 apply to teams; NFR-4 must save team balances and usage |
+| Tests in the example       | 5                                                             | 8                                                                                                 |
+
+The order dependence in B is visible in a test:
+
+<CodeFromExample example="requirements/variants/print-release-b" file="test_variant_b.cpp" region="tests" />
+
+`teammates_share_one_balance_so_whoever_releases_first_wins` releases Kim's
+slides before Robin's report, and the report is refused. In A, the order in
+which two people release never matters. In B it does, so B also needs the
+concurrency rule from the quality lesson (one lock, or one owning thread,
+around the charge) to make "first" well defined when two people in one team
+badge in at the same moment at different printers.
+
+<Callout kind="trade-off" title="What the cost table says to facilities">
+B serves the department head without raising anyone's quota by hand, but it
+adds a dependency on HR's data, three new failure cases, and four questions
+that need answers before it can be built. A needs one administrative action
+per heavy printer. With one known case, A is cheaper. If many teams ask, the
+number of manual raises grows, and B (or option C from the prioritization lesson, per-person quotas plus a
+team pool) starts to pay.
+That is the comparison facilities asked for, and it is theirs to decide.
+</Callout>
+
+## What did not change
+
+`HeldJobs`, `PrintJob`, and `PrintServer` are the same in both designs, apart
+from the namespace. So are the badge lookup and expiry, which is why the
+examples leave them out. The answer to Q7 reached only the quota part and the
+few lines of the release that call it.
+
+That is not luck. The earlier lessons kept the quota behind its own small
+classes and kept outside systems behind interfaces. When a requirement is
+uncertain, keeping it in one place limits how far a different answer can
+spread. Look for this when you compare designs: _how much of each design
+would a different answer touch?_
+
+## Should the choice be hidden behind an interface?
+
+It is tempting to write an interface (say, `PageBudget`, with
+`try_charge(user, pages)`) and give it two implementations, one per answer.
+Do it only if the program must support **both answers at once**, for example
+if some departments share a budget and others do not. Then the interface
+earns its place.
+
+If only one answer will be used, the interface is speculation: it has one
+implementation, it fixes a shape before the second answer's questions (B1, the
+mid-month team change) have been answered, and B's real differences (an outside
+lookup, a new failure outcome) do not fit inside `try_charge` anyway. Build
+the design for the answer you have, keep it contained, and change it when the
+other answer arrives. The principles section returns to this trade-off.
+
+## When not to
+
+- **Do not build both designs** unless the decision is large and the cost is
+  genuinely unclear. A sketch with the comparison table is usually enough.
+- **Do not design for every possible answer.** Ask the question first. A
+  design that supports per-person, per-team, and per-project budgets, before
+  anyone has asked for the second, is three times the code and tests.
+- **Do not let a design choice settle a stakeholder question silently.**
+  Choosing B because it is "more flexible" answers Q7 without asking
+  facilities, who own it.
+
+## Trade-offs
+
+Comparing designs early costs a sketch and an hour. It pays back when the
+answer is close: the person deciding sees the cost and the new questions,
+and the design that is built is the one that was chosen. When the answer is
+clear, the comparison is wasted effort, so do it for the questions whose
+answers change classes, outside systems, or failure modes, not for the ones
+that change a constant.
+
+## Common mistakes
+
+- **Treating an answer as a renaming** ("team instead of user") and missing
+  the new outside system and shared state.
+- **Comparing only the happy path.** B's costs are mostly in its failure
+  cases and its new questions.
+- **Building an abstraction for both answers** when only one is needed.
+- **Choosing the more general design by default.** Generality is a cost
+  unless someone needs it.
+- **Forgetting what the answer does to other requirements**, such as FR-5,
+  FR-6, and NFR-4 under B.
+
+## When a requirement changes
+
+Six months after launch with A, facilities decides to adopt team budgets for
+the finance department only, keeping per-person quotas elsewhere.
+
+Now both answers are needed at once, which is the case where an interface over
+the two quota designs earns its place. The comparison table already lists what
+B adds: the team directory, budgets per team, the new failure outcome, and
+answers to B1 and the other open questions. The new work is the rule for
+choosing between A and B for each user (by department, from HR), and a test for
+each side of that rule. `HeldJobs` and `PrintServer` still do not change.
+
+<Exercise title="Predict the design impact of a new answer" level={2}>
+
+Facilities answers a new question, Q23: _"A person can belong to more than one
+team, and chooses which team pays when they release."_
+
+1. What changes in design A? In design B? Name the classes and functions.
+2. What new questions does the answer raise, and who should answer them?
+3. Which existing tests change, and which new tests would you add?
+
+<Fragment slot="answer">
+
+**1. Design impact.**
+
+- **A: nothing.** Teams do not exist in A, so the answer does not reach it.
+  This is worth saying to facilities: the question only matters if they
+  choose B.
+- **B: several places.**
+  - `TeamDirectory::team_of` returns one optional team; it must return all of
+    the user's teams (for example, `std::vector<TeamId>`).
+  - `ReleaseStation::release` needs to know which team the user chose, so it
+    takes a `TeamId` as well as the user, and must check that the user really
+    is in that team. Otherwise anyone could charge any team, which is a
+    security problem (compare NFR-3).
+  - The printer's panel must offer the choice. That is a new user interaction,
+    so UC-2 gains a step and an alternative flow.
+  - `TeamBudget`'s per-person record is unchanged: usage is still recorded
+    against the user, in whichever team paid.
+
+**2. New questions.**
+
+- If the user does not choose (walks away, or the panel times out), which team
+  pays, or does nothing print? (Facilities.)
+- Can different jobs in one release be charged to different teams? (Facilities
+  and the department heads.)
+- Does every printer's panel support a choice at all? (The printer vendor;
+  this may be a constraint that rules out the answer.)
+- Who may add a person to a second team? (HR.)
+
+**3. Tests.**
+
+- Tests that build a `FakeTeams` with one team per user change to the new
+  `team_of` return type, and every call to `release` gains the team.
+- New tests: _the chosen team is charged, not the other_; _a user cannot
+  charge a team they are not in_; _a user in two teams with no choice made_
+  (whatever facilities decides).
+- In A, no test changes.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- An answer can change much more than a number: B added an outside system, a
+  new failure outcome, shared state, and new questions.
+- Compare designs on classes, outside systems, failure modes, shared state,
+  setup, new questions, and effects on other requirements, and give the
+  comparison to the person who decides.
+- Keeping uncertain requirements in one place limits how far a different
+  answer spreads. Here, Q7 reached only the quota classes and a few lines of
+  the release.
+- Hide a choice behind an interface only when both answers must work at once.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,437 @@
+---
+// Concept quiz (Phase 9) driven by typed data in src/data/quizzes/. Native
+// radio buttons and checkboxes in a fieldset per question; "Check answer"
+// gives feedback in words and an icon in a live region, then shows why each
+// option is right or wrong. Without JavaScript, each question offers its
+// explained answers in a <details> element. Answers are kept only in this
+// browser (D-007), under a versioned key, with a reset button.
+import {
+  hasSeveralDefensible,
+  inlineMarkup,
+  optionVerdict,
+  validateQuiz,
+  type Quiz,
+} from '../lib/quiz.ts';
+import { withBase } from '../lib/url.ts';
+
+interface Props {
+  quiz: Quiz;
+}
+const { quiz } = Astro.props;
+const errors = validateQuiz(quiz);
+if (errors.length > 0) throw new Error(`Invalid quiz data:\n${errors.join('\n')}`);
+
+const total = quiz.questions.length;
+const lessonHref = (route: string) => withBase(route);
+// Client data: question order, answer key, and lesson links for the summary.
+const clientData = quiz.questions.map((q) => ({
+  id: q.id,
+  kind: q.kind,
+  select: q.select,
+  options: q.options.map((o) => ({ id: o.id, correct: o.correct })),
+  lesson: { label: q.lesson.label, route: lessonHref(q.lesson.route) },
+}));
+---
+
+<lld-quiz class="lld-quiz" data-quiz={quiz.id} data-questions={JSON.stringify(clientData)}>
+  <div class="lld-quiz__notice">
+    <p>
+      <strong>About this quiz.</strong>
+      {total} questions. Each one links to the lesson it comes from. <strong>Fact</strong> questions
+      have one answer that follows from the lesson. <strong>Judgement</strong> questions depend on
+      trade-offs stated in the question; where more than one answer can be defended, the question
+      says so. This is a self-check for your own study, not a test or a certification.
+    </p>
+    <p class="lld-quiz__js-only" hidden>
+      Your answers are saved only in this browser’s local storage, so you can come back to them.
+      Nothing is sent to a server, and nothing is shared between devices or browsers. “Reset this
+      quiz” below removes them, and so does the reset on the “My progress” page.
+    </p>
+    <noscript>
+      <p>
+        JavaScript is off, so answers cannot be checked or saved. Under each question, open “Show
+        the explained answers” to see why each option is right or wrong.
+      </p>
+    </noscript>
+  </div>
+
+  {quiz.questions.map((q, index) => {
+    const several = hasSeveralDefensible(q);
+    const name = `${quiz.id}-${q.id}`;
+    const type = q.select === 'one' ? 'radio' : 'checkbox';
+    return (
+      <section class="lld-quiz__question" id={name} data-question={q.id}>
+        <fieldset>
+          <legend>
+            <span class="lld-quiz__number">
+              Question {index + 1} of {total}
+              <span class="lld-quiz__kind">{q.kind === 'fact' ? 'Fact' : 'Judgement'}</span>
+            </span>
+            <span class="lld-quiz__prompt" set:html={inlineMarkup(q.prompt)} />
+          </legend>
+          <p class="lld-quiz__hint" id={`${name}-hint`}>
+            {q.select === 'one' ? 'Choose one answer.' : 'Choose all that apply.'}
+            {q.kind === 'judgement' &&
+              (several
+                ? ' This is a judgement question: more than one answer can be defended.'
+                : ' This is a judgement question: the answer depends on the trade-offs stated.')}
+          </p>
+          <ul class="lld-quiz__options" role="list">
+            {q.options.map((o) => (
+              <li class="lld-quiz__option" data-option={o.id}>
+                <input
+                  type={type}
+                  name={name}
+                  id={`${name}-${o.id}`}
+                  value={o.id}
+                  aria-describedby={`${name}-hint`}
+                />
+                <label for={`${name}-${o.id}`} set:html={inlineMarkup(o.text)} />
+                <p class="lld-quiz__explanation" data-explanation hidden>
+                  <span class="lld-quiz__verdict" data-verdict />
+                  <span set:html={inlineMarkup(o.explanation)} />
+                </p>
+              </li>
+            ))}
+          </ul>
+        </fieldset>
+        <div class="lld-quiz__js-only" hidden>
+          <button type="button" class="lld-quiz__check" data-check>
+            Check answer
+          </button>
+        </div>
+        <div class="lld-quiz__feedback" role="status" aria-live="polite" data-feedback />
+        <div class="lld-quiz__after" data-after hidden>
+          <p data-saved hidden />
+          {q.note && <p set:html={inlineMarkup(q.note)} />}
+          <p>
+            Lesson: <a href={lessonHref(q.lesson.route)}>{q.lesson.label}</a>
+          </p>
+        </div>
+        <details class="lld-quiz__fallback" data-fallback data-pagefind-ignore>
+          <summary>Show the explained answers</summary>
+          <ul>
+            {q.options.map((o) => (
+              <li>
+                <strong>{optionVerdict(q, o.correct)}:</strong>{' '}
+                <span set:html={inlineMarkup(o.text)} />
+                <br />
+                <span set:html={inlineMarkup(o.explanation)} />
+              </li>
+            ))}
+          </ul>
+          {q.note && <p set:html={inlineMarkup(q.note)} />}
+          <p>
+            Lesson: <a href={lessonHref(q.lesson.route)}>{q.lesson.label}</a>
+          </p>
+        </details>
+      </section>
+    );
+  })}
+
+  <section
+    class="lld-quiz__summary lld-quiz__js-only"
+    aria-labelledby={`${quiz.id}-summary`}
+    hidden
+  >
+    <h2 id={`${quiz.id}-summary`}>Your results</h2>
+    <p data-summary-count></p>
+    <div data-summary-guidance></div>
+    <p>
+      This summary helps you decide what to reread. It is not a certification and does not measure
+      professional skill: a quiz checks that you remember and can apply the lessons’ rules, not that
+      you can design a system.
+    </p>
+    <h3>Reset</h3>
+    <p>Removes your saved answers for this quiz from this browser.</p>
+    <button type="button" class="lld-quiz__reset" data-reset>
+      Reset this quiz
+    </button>
+    <p role="status" aria-live="polite" data-reset-status></p>
+  </section>
+</lld-quiz>
+
+<script>
+  import { getStorage } from '../scripts/storage.ts';
+  import {
+    answersFor,
+    loadQuizState,
+    recordAnswer,
+    resetQuiz,
+    saveQuizState,
+    withQuizAnswers,
+  } from '../scripts/quiz-storage.ts';
+  import {
+    optionVerdict,
+    reconcileAnswers,
+    scoreQuestion,
+    summarize,
+    type ScorableQuestion,
+    type StoredAnswer,
+    type SummaryQuestion,
+  } from '../lib/quiz.ts';
+
+  type ClientQuestion = ScorableQuestion & SummaryQuestion;
+
+  function lessonList(lessons: { label: string; route: string }[]): HTMLUListElement {
+    const ul = document.createElement('ul');
+    for (const l of lessons) {
+      const li = document.createElement('li');
+      const a = document.createElement('a');
+      a.href = l.route;
+      a.textContent = l.label;
+      li.append(a);
+      ul.append(li);
+    }
+    return ul;
+  }
+
+  class QuizElement extends HTMLElement {
+    connectedCallback() {
+      const quizId = this.dataset.quiz ?? '';
+      const questions = JSON.parse(this.dataset.questions ?? '[]') as ClientQuestion[];
+      const storage = getStorage();
+      // Saved answers are rechecked against the current answer key, so a
+      // changed or removed question or option never shows a stale verdict.
+      let state = loadQuizState(storage);
+      state = withQuizAnswers(
+        state,
+        quizId,
+        reconcileAnswers(questions, answersFor(state, quizId)),
+      );
+
+      // JavaScript is running: show the interactive parts, hide the fallback.
+      for (const el of this.querySelectorAll<HTMLElement>('.lld-quiz__js-only')) el.hidden = false;
+      for (const el of this.querySelectorAll<HTMLElement>('[data-fallback]')) el.hidden = true;
+      if (!storage) {
+        this.querySelector('.lld-quiz__notice .lld-quiz__js-only')!.textContent =
+          'This browser blocks local storage, so your answers will not be saved when you leave the page.';
+      }
+
+      const sectionOf = (id: string) =>
+        this.querySelector<HTMLElement>(`[data-question="${CSS.escape(id)}"]`)!;
+
+      // Shows (or, with no answer, hides) the verdict and explanation of every
+      // option. `live` writes the result to the live region; restored answers
+      // go to a plain paragraph so that loading the page announces nothing.
+      const show = (q: ClientQuestion, answer: StoredAnswer | undefined, live: boolean) => {
+        const section = sectionOf(q.id);
+        const feedback = section.querySelector<HTMLElement>('[data-feedback]')!;
+        const saved = section.querySelector<HTMLElement>('[data-saved]')!;
+        section.querySelector<HTMLElement>('[data-after]')!.hidden = !answer;
+        section.classList.toggle('is-correct', answer?.correct === true);
+        section.classList.toggle('is-incorrect', answer?.correct === false);
+        for (const o of q.options) {
+          const li = section.querySelector<HTMLElement>(`[data-option="${CSS.escape(o.id)}"]`)!;
+          li.querySelector<HTMLElement>('[data-explanation]')!.hidden = !answer;
+          const chosen = answer?.selected.includes(o.id) ?? false;
+          li.classList.toggle('is-chosen', chosen);
+          li.querySelector('[data-verdict]')!.textContent = answer
+            ? `${o.correct ? '✓' : '✗'} ${optionVerdict(q, o.correct)}${chosen ? ' (your choice)' : ''}: `
+            : '';
+        }
+        feedback.replaceChildren();
+        saved.replaceChildren();
+        saved.hidden = true;
+        if (!answer) return;
+        const result = scoreQuestion(q, answer.selected);
+        const strong = document.createElement('strong');
+        strong.textContent = result.correct ? '✓ Correct.' : '✗ Not quite.';
+        if (live) {
+          feedback.append(strong, ` ${result.message}`);
+        } else {
+          saved.hidden = false;
+          saved.append('Your saved answer: ', strong, ` ${result.message}`);
+        }
+      };
+
+      const renderSummary = () => {
+        const answers = answersFor(state, quizId);
+        const summary = summarize(questions, answers);
+        const count = this.querySelector('[data-summary-count]')!;
+        const guidance = this.querySelector('[data-summary-guidance]')!;
+        guidance.replaceChildren();
+        if (summary.answered === 0) {
+          count.textContent = `You have not checked any of the ${summary.total} answers yet.`;
+          return;
+        }
+        count.textContent =
+          `You have checked ${summary.answered} of ${summary.total} questions; ` +
+          `${summary.correct} matched the lessons.`;
+        const p = document.createElement('p');
+        if (summary.revisit.length === 0) {
+          p.textContent =
+            summary.answered === summary.total
+              ? 'Every answer matched the lessons. To go further, try the exercises at the end of each lesson, which ask you to design and write code rather than choose.'
+              : 'So far every answer matched the lessons.';
+          guidance.append(p);
+          return;
+        }
+        p.textContent = 'Reread these lesson sections, then check those questions again:';
+        guidance.append(p, lessonList(summary.revisit));
+      };
+
+      for (const q of questions) {
+        const section = sectionOf(q.id);
+        const saved = answersFor(state, quizId)[q.id];
+        if (saved) {
+          for (const input of section.querySelectorAll<HTMLInputElement>('input')) {
+            input.checked = saved.selected.includes(input.value);
+          }
+          show(q, saved, false);
+        }
+        section.querySelector('[data-check]')!.addEventListener('click', () => {
+          const selected = [...section.querySelectorAll<HTMLInputElement>('input:checked')].map(
+            (i) => i.value,
+          );
+          if (selected.length === 0) {
+            // Nothing chosen: keep showing the saved answer, if any, so the
+            // page agrees with the summary, and say what to do.
+            show(q, answersFor(state, quizId)[q.id], false);
+            section.querySelector('[data-feedback]')!.textContent = scoreQuestion(q, []).message;
+            return;
+          }
+          const answer = { selected, correct: scoreQuestion(q, selected).correct };
+          // Start from what is stored now, so that saving does not overwrite
+          // another quiz's answers (or bring back ones it reset) when two
+          // quizzes share a page; this quiz's own answers come from memory.
+          const current = withQuizAnswers(
+            loadQuizState(storage),
+            quizId,
+            answersFor(state, quizId),
+          );
+          state = recordAnswer(current, quizId, q.id, answer);
+          saveQuizState(storage, state);
+          show(q, answer, true);
+          renderSummary();
+        });
+      }
+
+      const resetStatus = this.querySelector('[data-reset-status]')!;
+      this.querySelector('[data-reset]')!.addEventListener('click', () => {
+        if (!window.confirm('Remove your saved answers for this quiz from this browser?')) return;
+        const ok = !storage || resetQuiz(storage, quizId);
+        state = loadQuizState(storage);
+        for (const input of this.querySelectorAll<HTMLInputElement>('input')) input.checked = false;
+        for (const q of questions) show(q, undefined, false);
+        renderSummary();
+        resetStatus.textContent = ok
+          ? 'Your answers for this quiz were removed.'
+          : 'Could not reset. Browser storage may be blocked.';
+      });
+      renderSummary();
+    }
+  }
+  customElements.define('lld-quiz', QuizElement);
+</script>
+
+<style>
+  .lld-quiz__notice {
+    padding: var(--lld-space-4);
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.5rem;
+  }
+  .lld-quiz__question {
+    margin-top: var(--lld-space-6);
+    padding: var(--lld-space-4);
+    border: 1px solid var(--sl-color-gray-5);
+    border-left-width: 0.375rem;
+    border-radius: 0.5rem;
+  }
+  .lld-quiz__question.is-correct {
+    border-left-color: var(--sl-color-green);
+  }
+  .lld-quiz__question.is-incorrect {
+    border-left-color: var(--sl-color-orange);
+  }
+  fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+  }
+  legend {
+    padding: 0;
+  }
+  .lld-quiz__number {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--lld-space-2);
+    align-items: center;
+    font-size: var(--sl-text-sm);
+    color: var(--sl-color-gray-2);
+  }
+  .lld-quiz__kind {
+    padding: 0 var(--lld-space-2);
+    border: 1px solid var(--sl-color-gray-4);
+    border-radius: 1rem;
+  }
+  .lld-quiz__prompt {
+    display: block;
+    margin-top: var(--lld-space-2);
+    font-weight: 600;
+    color: var(--sl-color-white);
+  }
+  .lld-quiz__hint {
+    font-size: var(--sl-text-sm);
+    color: var(--sl-color-gray-2);
+  }
+  .lld-quiz__options {
+    list-style: none;
+    padding: 0;
+  }
+  .lld-quiz__option {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0 var(--lld-space-2);
+    align-items: start;
+    margin-top: var(--lld-space-2);
+    padding: var(--lld-space-2);
+    border: 1px solid transparent;
+    border-radius: 0.25rem;
+  }
+  .lld-quiz__option.is-chosen {
+    border-color: var(--sl-color-gray-4);
+  }
+  .lld-quiz__option input {
+    width: 1.25rem;
+    height: 1.25rem;
+    margin: 0.15rem 0 0;
+  }
+  .lld-quiz__option label {
+    cursor: pointer;
+  }
+  .lld-quiz__explanation {
+    grid-column: 2;
+    margin: var(--lld-space-1, 0.25rem) 0 0;
+    font-size: var(--sl-text-sm);
+  }
+  .lld-quiz__verdict {
+    font-weight: 700;
+  }
+  .lld-quiz button {
+    min-height: 2.5rem;
+    margin-top: var(--lld-space-2);
+    padding: 0 var(--lld-space-4);
+    border: 1px solid var(--sl-color-accent);
+    border-radius: 0.25rem;
+    background: transparent;
+    color: var(--sl-color-white);
+    font: inherit;
+    cursor: pointer;
+  }
+  .lld-quiz button.lld-quiz__reset {
+    border-color: var(--sl-color-red);
+  }
+  .lld-quiz__feedback:not(:empty) {
+    margin-top: var(--lld-space-2);
+  }
+  .lld-quiz__fallback summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--sl-color-text-accent);
+  }
+  .lld-quiz__summary {
+    margin-top: var(--lld-space-6);
+  }
+</style>

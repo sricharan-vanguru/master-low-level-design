@@ -1,0 +1,8 @@
+add_library(principles_alarm_lib STATIC alarm_clock.cpp devices.cpp before.cpp)
+target_include_directories(principles_alarm_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_alarm SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_alarm PRIVATE principles_alarm_lib)
+
+lld_add_test(principles_alarm_tests SOURCES test_alarm.cpp)
+target_link_libraries(principles_alarm_tests PRIVATE principles_alarm_lib)

@@ -1,0 +1,395 @@
+---
+title: Relationships between classes
+description: The five common relationships between classes (dependency, association, aggregation, composition, and inheritance), what each one says about lifetime and ownership, and how each is written in C++, using a small course catalog.
+pageId: MOD-04
+section: modeling
+difficulty: beginner
+prerequisites: [MOD-01, CPP-07]
+concepts:
+  [
+    dependency,
+    association,
+    aggregation,
+    composition,
+    inheritance,
+    non-owning pointer,
+    reference member,
+  ]
+related: [MOD-05, MOD-08]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The relationship kinds are the ones commonly drawn in UML class diagrams; they are described here from general knowledge, without quoting any source or the UML specification. The note that std::vector<std::unique_ptr<T>> satisfies std::is_copy_constructible was observed on this site's build machine (GCC 11.4 and Clang 14 both failed a static_assert until Course deleted its copy operations). Examples are original (examples/modeling/relationships/course-catalog). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- The five common relationships between classes, from weakest to strongest.
+- What each relationship says about **lifetime**: who creates the other
+  object, and who destroys it.
+- How each relationship is written in C++: a parameter, a pointer or reference
+  member, a container, a value member, or a base class.
+- Why the same C++ code can express different relationships, and how to make
+  the intent visible.
+
+## Why relationships matter
+
+The responsibilities lesson asked what each object knows and does. The next
+question is how objects are **connected**. Every connection answers questions
+that C++ makes you decide:
+
+- Does one object **own** the other, or only refer to it?
+- Can the other object be destroyed first? If so, what happens to the
+  reference?
+- Is the connection for one function call, or for as long as both objects
+  exist?
+
+Getting these wrong produces the bugs the C++ lessons warned about: a
+
+<GlossaryTerm id="dangling-reference">dangling reference</GlossaryTerm> to an object that was
+destroyed, two objects that both think they own a third, or an object that is destroyed too early.
+Naming the relationship first makes the right C++ type much easier to choose.
+
+## The five relationships
+
+From weakest to strongest:
+
+| Relationship    | In words                                    | Lifetime                                       | Typical C++                                                    |
+| --------------- | ------------------------------------------- | ---------------------------------------------- | -------------------------------------------------------------- |
+| **Dependency**  | A _uses_ B, briefly.                        | Not connected. A keeps nothing.                | A function parameter or local variable.                        |
+| **Association** | A _knows_ B, for as long as A exists.       | Independent. B must outlive A, or A must cope. | A non-owning pointer or reference member, or B's ID.           |
+| **Aggregation** | A _groups_ B's. The B's exist without A.    | Independent. B's are owned elsewhere.          | A container of non-owning pointers, or of IDs.                 |
+| **Composition** | A _is made of_ B's. They belong to A alone. | B's are created with or by A and die with A.   | A value member, a container of values, or a `std::unique_ptr`. |
+| **Inheritance** | B _is a kind of_ A.                         | Not a link between objects, but between types. | A public base class, usually with virtual functions.           |
+
+The example below shows all five in one small course catalog.
+
+## The example: a course catalog
+
+A university department runs courses. Each course has a lead instructor, weekly
+sessions, and assessments (exams and projects). The department publishes a
+timetable of its courses.
+
+### Composition: a course and its sessions
+
+<CodeFromExample
+  example="modeling/relationships/course-catalog"
+  file="course.hpp"
+  region="session"
+/>
+
+A `Session` ("Monday at 9, room B12") is part of one course. It means nothing
+without the course, it is created when the course's timetable is set, and it is
+destroyed with the course. That is **composition**, and the C++ is the simplest
+possible: the course stores its sessions **by value**, in a
+`std::vector<Session>`. No pointer is involved, so nothing can dangle, and the
+course's destructor cleans up the sessions with no code at all.
+
+### Inheritance and composition: assessments
+
+<CodeFromExample
+  example="modeling/relationships/course-catalog"
+  file="course.hpp"
+  region="assessment"
+/>
+
+An exam and a project are both **kinds of** assessment: each has a weight, and
+each can describe itself, but each stores different data. That is
+**inheritance**: `Exam` and `Project` derive publicly from `Assessment`, whose
+virtual functions let the course treat them alike. The base class has a public
+
+<GlossaryTerm id="virtual-destructor">virtual destructor</GlossaryTerm>, because assessments will be
+destroyed through a pointer to the base. Its copy operations are `protected`, so that code outside
+the hierarchy cannot copy or assign through an `Assessment&`, which would copy only the base part of
+an `Exam` or a `Project` (<GlossaryTerm id="object-slicing">object slicing</GlossaryTerm>).
+
+Assessments are still **composed** into a course: each belongs to one course and
+dies with it. Because they are of different types, the course cannot store them
+by value in one vector. It stores `std::unique_ptr<Assessment>`, which keeps
+the composition (one owner, destroyed with the course) and allows each element
+to be a different derived type.
+
+### The course: composition and association
+
+<CodeFromExample
+  example="modeling/relationships/course-catalog"
+  file="course.hpp"
+  region="course"
+/>
+
+<CodeFromExample
+  example="modeling/relationships/course-catalog"
+  file="catalog.cpp"
+  region="course-impl"
+/>
+
+The course **owns** its sessions and assessments. It does **not** own its lead
+instructor. An instructor is hired before any course exists, may lead several
+courses, and stays employed when a course ends. That is an **association**: the
+course knows its instructor for as long as the course exists, but their
+lifetimes are independent.
+
+In C++, the course holds a `const Instructor*`, a non-owning pointer:
+
+- **Non-owning** means the course never deletes the instructor. The header
+  comment states the rule that makes the pointer safe: the instructor must
+  outlive the course.
+- The constructor takes a **reference** (`const Instructor&`), so a caller
+  cannot pass a null pointer, and stores its address. The pointer is never null,
+  which the member's comment records.
+- It is a pointer rather than a **reference member** because a reference cannot
+  be changed to refer to something else. `change_lead` needs to point the course
+  at a different instructor. A reference member would also stop the course from
+  being assigned to.
+
+### Copying a composition
+
+Composition through `std::unique_ptr` has a consequence: a course cannot be
+copied, because two courses would then own the same assessments. The course
+says so by deleting its copy operations and defaulting its moves. A move hands
+the sessions and assessments to the new course. The old course is left valid,
+but should not be used again except to assign it a new value or destroy it.
+
+<Callout kind="warning" title="Delete the copy operations yourself">
+You might expect a class with a `std::vector<std::unique_ptr<Assessment>>`
+member to become uncopyable automatically. It does, in the sense that copying it
+fails to compile. But `std::is_copy_constructible_v<Course>` still reported
+`true` until `Course` deleted its copy constructor, on both of this site's
+compilers, because `std::vector` declares a copy constructor for every element
+type. Generic code that asks "can I copy this?" would then get the wrong answer.
+Deleting the copy operations makes the answer honest, and the error message for
+an accidental copy clearer.
+</Callout>
+
+### Aggregation and dependency: the department
+
+<CodeFromExample
+  example="modeling/relationships/course-catalog"
+  file="department.hpp"
+  region="department"
+/>
+
+A department **groups** courses, but it does not create or destroy them. The
+same course could be listed by two departments (a joint course), or by none for
+a while. That is **aggregation**: a whole made of parts that exist without it.
+In C++, the department holds a `std::vector<const Course*>`. It looks exactly
+like association, with many objects instead of one, and the same rule applies:
+every listed course must outlive the department.
+
+`print_timetable` takes a `std::ostream&` for the length of one call, writes to
+it, and keeps nothing. That is a **dependency**, the weakest relationship. The
+department needs `std::ostream` to compile, but no `Department` object is ever
+connected to a stream.
+
+### Putting it together
+
+<CodeFromExample example="modeling/relationships/course-catalog" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/relationships/course-catalog" />
+
+`main` owns everything, as local variables. The order of declaration is the
+ownership plan: instructors first, because courses refer to them; courses next,
+because the department refers to them; the department last. Local variables are
+destroyed in reverse order, so each object is destroyed before anything it
+refers to.
+
+## The relationships in one diagram
+
+<Diagram
+  id="course-catalog-relationships"
+  kind="flowchart"
+  caption="Each relationship kind in the course catalog, as an entity sketch"
+  code={`flowchart LR
+  Department -.->|"lists 0..* (aggregation)"| Course
+  Course -.->|"knows 1 lead (association)"| Instructor
+  Course -->|"owns 0..* (composition)"| Session
+  Course -->|"owns 0..* (composition)"| Assessment
+  Exam ==>|"is a (inheritance)"| Assessment
+  Project ==>|"is a (inheritance)"| Assessment
+  Department -.->|"uses while printing (dependency)"| ostream`}
+>
+  Eight boxes. A dashed arrow from Department to Course, labelled "lists 0..\* (aggregation)": a
+  department lists courses it does not own. A dashed arrow from Course to Instructor, labelled
+  "knows 1 lead (association)": a course refers to its lead. Solid arrows from Course to Session and
+  from Course to Assessment, each labelled "owns 0..\* (composition)": a course owns them, and they
+  die with it. Thick arrows from Exam and from Project to Assessment, labelled "is a (inheritance)".
+  A dashed arrow from Department to ostream, labelled "uses while printing (dependency)": a
+  department uses a stream only during `print_timetable`.
+</Diagram>
+
+How to read the sketch: a **solid arrow** means the class at the tail owns
+the one at the head (composition); a **dashed arrow** means it refers to or
+uses the other without owning it (aggregation, association, or dependency,
+named in the label); a **thick arrow** means "is a kind of" (inheritance).
+The `ostream` box is drawn here only to show what a dependency looks like:
+entity sketches usually leave out standard-library types.
+The lesson on drawing class designs covers this notation fully, and shows the
+same catalog as a class outline and in UML.
+
+## Testing relationships
+
+<CodeFromExample
+  example="modeling/relationships/course-catalog"
+  file="test_course_catalog.cpp"
+  region="tests"
+/>
+
+Each test checks a promise that one relationship makes. The `static_assert`s
+check composition: a course cannot be copied but can be moved, without throwing.
+The assessment test checks inheritance: the course uses exams and projects
+through the base class. The lead test checks that changing an association
+destroys nothing. The department test checks aggregation: one course listed by
+two departments.
+
+## One C++ shape, several meanings
+
+A `const Course*` member can mean association or aggregation; a
+`std::unique_ptr` member is usually composition; a value member is usually
+composition. The C++ type shows **ownership**. It does not always show
+**intent**. Two things make the intent visible:
+
+- **A comment on the member** that names the relationship and the lifetime rule,
+  as in `// never null; not owned`, and in the header comments of this example.
+- **The operations offered.** `Course::change_lead` says the association can
+  change. A course with no such function, and an instructor passed only to the
+  constructor, would say "fixed for life".
+
+Many teams do not distinguish aggregation from association at all, and draw
+both as plain associations. That is a reasonable simplification. The question
+that matters in C++ is the same for both: **who owns the other object, and what
+keeps it alive?**
+
+## Other designs
+
+**IDs instead of pointers.** The course could store an `InstructorId`, and look
+the instructor up in a directory when needed. Nothing can dangle: if the
+instructor leaves, the lookup fails and the code must handle that. That is the
+better choice when lifetimes are long or unclear, when objects are stored in a
+database, or when objects are moved around in containers. The cost is a lookup,
+and a directory that every user of the course must reach. This example uses
+pointers because every object lives in `main` and the lifetimes are obvious.
+
+**`std::shared_ptr` everywhere.** Holding the instructor in a
+
+<GlossaryTerm id="shared-ptr">`std::shared_ptr`</GlossaryTerm> would keep the instructor alive as
+long as any course refers to it. That changes the meaning: the course now **shares ownership** of
+the instructor, and an instructor who leaves the university stays in memory while a course still
+points at them. Shared ownership is right when no single owner exists. It is rarely right for "knows
+about".
+
+**A `std::variant` instead of inheritance.** The assessments could be
+`std::variant<Exam, Project>`, stored by value with no `unique_ptr` and no
+virtual functions. That fits a closed set of kinds that rarely changes. A base
+class fits better when new kinds of assessment are expected, or when code
+outside the course must add them. The composition-vs-inheritance lesson
+compares the two.
+
+<Callout kind="warning" title="Pointers into a vector">
+A non-owning pointer is safe only while the object it points at stays where it
+is. If the courses were stored in a `std::vector<Course>`, adding one more
+course could reallocate the vector and move every course, leaving each
+department's `const Course*` dangling. Either store the courses where they do
+not move (separate variables, a `std::deque` that only grows at its ends, a
+`std::map`, or `std::unique_ptr<Course>` elements), or refer to them by ID.
+</Callout>
+
+## Common mistakes
+
+- **Owning what should only be known.** A course that holds its instructor by
+  value has a private copy, which does not change when the real instructor's
+  details change.
+- **`std::shared_ptr` as a way to avoid thinking about lifetime.** It hides the
+  question instead of answering it, and can keep objects alive in cycles.
+- **A raw owning pointer** (`Assessment*` created with `new`) for composition.
+  Use a value or `std::unique_ptr`; then the destructor needs no code.
+- **Inheritance for code reuse** where there is no "is a kind of". A `Course`
+  that inherited from `std::vector<Session>` to reuse `push_back` would expose
+  every vector operation as part of the course.
+- **Unstated lifetime rules.** A non-owning pointer or reference member with no
+  comment saying what must outlive what.
+
+## When a requirement changes
+
+New requirement: _"A course may be co-taught by several instructors, one of whom
+is the lead."_
+
+The relationship kind does not change; it is still an association. Its
+**multiplicity** changes, from exactly one instructor to one or more. The member
+becomes a `std::vector<const Instructor*>`, the lead stays a separate pointer,
+and the course gains a rule to protect: the lead must be one of the course's
+instructors. Removing an instructor who is the lead must be refused, or must
+choose a new lead. The next lesson is about exactly this: how multiplicity
+chooses the C++ type, and which rules come with it.
+
+<Exercise title="Map relationships to C++ members" level={2}>
+
+For each statement, name the relationship and write the member (or parameter) in
+C++. Say what must outlive what, if anything.
+
+1. A library branch has opening hours for each day of the week. The hours mean
+   nothing without the branch.
+2. A loan records the member who borrowed the item. Members exist before the
+   loan and long after it.
+3. A reading list collects titles from the catalog. Deleting the list does not
+   delete any titles.
+4. A monthly report is produced from the loan ledger, and keeps no link to it.
+5. A notice is sent either by e-mail or by text message. The library expects to
+   add other channels.
+6. A child's membership may name one guardian, who is also a member.
+
+<Fragment slot="answer">
+
+1. **Composition.** `std::array<OpeningHours, 7> hours_;` as a value member,
+   where `OpeningHours` is a small value type. The hours are created and
+   destroyed with the branch. No lifetime rule is needed.
+2. **Association.** A loan lasts weeks and is stored, so `MemberId member_;` is
+   the safest choice: nothing dangles if the member object is moved or reloaded.
+   A `const Member*` would work only if every member object provably outlives
+   every loan.
+3. **Aggregation.** `std::vector<TitleId> titles_;`, or
+   `std::vector<const Title*>` if the catalog's titles stay in place for as long
+   as the list exists.
+4. **Dependency.** A function parameter:
+   `MonthlyReport make_report(const LoanLedger& ledger, Month month);`. The
+   report needs the ledger only while it is being made.
+5. **Inheritance**, with composition in whatever sends notices: a `Channel` base
+   class with a virtual `send`, derived `EmailChannel` and `SmsChannel`, and
+   `std::unique_ptr<Channel> channel_;` in the sender. A base class fits because
+   new channels are expected. (With a fixed set, a `std::variant` would do.)
+6. **Association, zero or one.** `std::optional<MemberId> guardian_;`. "May
+   name" means the guardian can be absent; `std::optional` says so in the type.
+   A nullable `const Member*` would also express "zero or one", but would need
+   the guardian's object to outlive the child's.
+
+Notice how often the answer is an ID, not a pointer. Pointers are a good fit
+for objects that live together in one place, as in this page's example. Stored,
+long-lived links between entities are usually IDs.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Dependency: uses briefly (a parameter). Association: knows (a non-owning
+  pointer, reference, or ID). Aggregation: groups parts that exist without it (a
+  container of pointers or IDs). Composition: is made of parts that die with it
+  (values or `std::unique_ptr`). Inheritance: is a kind of (a base class).
+- Every relationship is a decision about ownership and lifetime. Choose the
+  relationship first, then the C++ type.
+- Write the lifetime rule next to every non-owning pointer or reference member.
+- Prefer values for composition, `std::unique_ptr` when the parts are
+  polymorphic, and IDs for long-lived links between entities.
+
+## Related pages
+
+<RelatedPages />

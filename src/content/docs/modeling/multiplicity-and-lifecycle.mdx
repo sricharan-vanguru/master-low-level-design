@@ -1,0 +1,446 @@
+---
+title: Multiplicity and lifecycle
+description: How to state how many objects take part in a relationship (exactly one, zero or one, zero or more, one or more), how each multiplicity chooses a C++ type, and how to decide who creates and destroys each object as it moves through its lifecycle, using an online order.
+pageId: MOD-05
+section: modeling
+difficulty: intermediate
+prerequisites: [MOD-04]
+concepts:
+  [
+    multiplicity,
+    optional,
+    container choice,
+    lifecycle,
+    state machine,
+    state-dependent invariant,
+    creation and destruction,
+  ]
+related: [ADV-01, CPP-12]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Multiplicity notation (1, 0..1, 0..*, 1..*) is the one commonly used in UML class diagrams; it is described here from general knowledge, without quoting any source. Examples are original (examples/modeling/lifecycle/order-lines). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to state a relationship's **multiplicity**: how many objects can be at
+  each end.
+- How each multiplicity chooses a C++ type: a plain member, `std::optional`, a
+  container, or a container with a rule.
+- How to describe an object's **lifecycle** as a small set of states, and which
+  operations are allowed in each.
+- How to decide who creates and who destroys each object.
+
+## Multiplicity: how many?
+
+The relationships lesson asked **what kind** of connection two classes have.
+Multiplicity asks **how many**: for one order, how many customers, lines,
+coupons? The common answers have short names:
+
+| Multiplicity | Read as         | Example (for one order)                       |
+| ------------ | --------------- | --------------------------------------------- |
+| `1`          | exactly one     | the customer who placed it                    |
+| `0..1`       | zero or one     | a discount coupon                             |
+| `0..*`       | zero or more    | lines, while the order is still being written |
+| `1..*`       | one or more     | lines, once the order is placed               |
+| `n..m`       | between n and m | (rare) "up to 3 delivery addresses"           |
+
+Each multiplicity is a **rule**. "Exactly one customer" means an order with no
+customer is invalid, and so is one with two. Getting the multiplicity right is
+the first step to choosing a C++ type that makes the wrong number impossible, or
+at least hard.
+
+## From multiplicity to C++ type
+
+| Multiplicity | Owned (composition)                                   | Referred to (association)                                  |
+| ------------ | ----------------------------------------------------- | ---------------------------------------------------------- |
+| `1`          | a value member, set by the constructor                | an ID member, or a reference/pointer that is never null    |
+| `0..1`       | `std::optional<T>`                                    | `std::optional<Id>`, or a pointer that may be null         |
+| `0..*`       | `std::vector<T>`, `std::map<K, T>`, …                 | a container of IDs or non-owning pointers                  |
+| `1..*`       | a container, **plus** a rule that it is never empty  | the same, plus the rule                                    |
+| `n..m`       | `std::array<T, n>` if fixed, otherwise a container and a rule | the same                                           |
+
+Three things stand out:
+
+- **`1` and `0..1` are different types.** A plain member cannot be "missing", so
+  it fits `1`. `std::optional` says in the type that the value may be absent,
+  and every reader must check. Using a plain member with a special "no value"
+  (an empty string, a `-1`) for `0..1` hides the check.
+- **`0..*` and `1..*` are the same type.** No standard container means "never
+  empty". The difference is a rule that the class must protect in every function
+  that adds or removes elements. That rule is an
+  <GlossaryTerm id="invariant">invariant</GlossaryTerm>, which the next lesson
+  is about.
+- **Choose the container by how it is used.** `std::vector` for a list in
+  order; `std::map` or `std::unordered_map` for lookup by key; the containers
+  lesson compares their costs.
+
+## The example: an online order
+
+An online shop's order belongs to one customer. While the customer is still
+choosing, the order is a **draft**: lines can be added and removed, and one
+coupon applied. When the customer checks out, the order is **placed**, and can no
+longer be changed. The warehouse **ships** it, with a tracking number. Until it
+ships, it can be **cancelled**.
+
+### The parts
+
+<CodeFromExample example="modeling/lifecycle/order-lines" file="order.hpp" region="parts" />
+
+`OrderLine` and `Coupon` are small values. `OrderState` lists the four states
+of an order's lifecycle.
+
+### The order
+
+<CodeFromExample example="modeling/lifecycle/order-lines" file="order.hpp" region="order" />
+
+Each member's type comes from its multiplicity, and its comment says which:
+
+- **Customer, exactly 1.** A `CustomerId`, set by the constructor, with no
+  setter. An order cannot be created without one, and it never changes. It is an
+  ID, not a pointer, because orders are stored for years, long after any
+  `Customer` object in memory is gone.
+- **Lines, 0..\* then 1..\*.** A `std::vector<OrderLine>`, owned by value. While
+  the order is a draft, zero lines is fine: the customer has not chosen yet.
+  `place` refuses an empty order, so a placed order always has at least one.
+  The multiplicity **depends on the state**.
+- **Coupon, 0..1.** `std::optional<Coupon>`. `apply_coupon` replaces any
+  earlier one, so there can never be two.
+- **Tracking number, 0..1, present exactly when shipped.** Another
+  `std::optional`, set only by `ship`.
+
+### Who creates, who destroys
+
+<CodeFromExample example="modeling/lifecycle/order-lines" file="order.cpp" region="lines-impl" />
+
+<Walkthrough title="Order::add_line and remove_line">
+
+`add_line` runs in three stages.
+
+1. **Is a change allowed at all?** `require(OrderState::draft, "change")`
+   throws `std::logic_error` unless the order is a draft.
+2. **Are the numbers sensible?** A quantity of zero or less, or a negative
+   price, throws `std::invalid_argument`. Both checks come before any change,
+   so a refused call leaves the order as it was.
+3. **Merge or create.** `std::find_if` looks for a line with the same `sku`.
+   If it finds one, `same` points at it and its quantity grows. If not,
+   `same` equals `lines_.end()`, and a new `OrderLine` is added at the back.
+
+**A worked example: the three calls in `main` below.**
+
+| Call                           | Line found by `find_if`? | What happens                  | Lines afterwards                     |
+| ------------------------------ | ------------------------ | ----------------------------- | ------------------------------------ |
+| `add_line("PEN-01", 3, 150)`   | no (no lines yet)        | new line                      | PEN-01 × 3                           |
+| `add_line("PAD-A4", 1, 400)`   | no                       | new line                      | PEN-01 × 3, PAD-A4 × 1               |
+| `add_line("PEN-01", 2, 150)`   | yes, the first line      | its quantity goes from 3 to 5 | PEN-01 × 5, PAD-A4 × 1               |
+
+When a line is found, the price passed in is not used: the line keeps the price
+it was first added with. Here both prices are 150, so it makes no difference.
+
+`remove_line` uses `std::erase_if`, which removes every line whose `sku`
+matches and returns how many it removed. Because `add_line` merges, that count
+is 0 or 1, and `> 0` turns it into the `bool` result.
+
+</Walkthrough>
+
+The **order creates its own lines**: callers pass the item, quantity, and price,
+and `add_line` builds the `OrderLine`. Callers never hold a line of their own.
+That gives the order control over its parts. It can merge two additions of the
+same item into one line, and check the quantity and price before a line exists.
+The lines are destroyed with the order, or when `remove_line` erases them.
+
+The order itself is created by whoever starts a purchase (here, `main`), and
+destroyed by whoever owns it. In a real shop that would be a store of orders,
+such as a `std::unordered_map<OrderId, Order>` or a database. The **customer**
+is never created or destroyed by the order: the order only knows the ID.
+
+A useful way to settle these questions for each class:
+
+1. **Who creates it?** Usually the object that owns it, or a factory function
+   that returns it.
+2. **Who owns it?** Exactly one owner for composition. If you cannot name one,
+   reconsider the relationship before reaching for
+   <GlossaryTerm id="shared-ptr">`std::shared_ptr`</GlossaryTerm>.
+3. **Who destroys it, and when?** With
+   <GlossaryTerm id="raii">RAII</GlossaryTerm>, "when its owner is destroyed",
+   or when the owner removes it.
+4. **Who refers to it, and what happens to them when it is destroyed?** IDs
+   survive; pointers and references dangle.
+
+## Lifecycle: states and transitions
+
+<CodeFromExample example="modeling/lifecycle/order-lines" file="order.cpp" region="transitions" />
+
+<Diagram
+  id="order-lifecycle"
+  kind="state"
+  caption="The lifecycle of an order: which operation moves it to which state"
+  code={`stateDiagram-v2
+  [*] --> Draft : Order(customer)
+  Draft --> Draft : add_line, remove_line, apply_coupon
+  Draft --> Placed : place [at least one line]
+  Draft --> Cancelled : cancel
+  Placed --> Shipped : ship(tracking)
+  Placed --> Cancelled : cancel
+  Shipped --> [*]
+  Cancelled --> [*]`}
+>
+An order starts as a draft when it is constructed for a customer. While it is a
+draft, `add_line`, `remove_line`, and `apply_coupon` change it, and it stays a
+draft. `place` moves a draft to placed, but only if it has at least one line.
+`cancel` moves a draft to cancelled. From placed, `ship` with a tracking number
+moves it to shipped, and `cancel` moves it to cancelled. Shipped and cancelled
+are final: no operation leaves them. Any operation not listed for a state is
+refused.
+</Diagram>
+
+A **lifecycle** is the set of states an object goes through, and the operations
+that move it between them. Writing it down, as a diagram or a table, answers
+questions that are easy to leave vague:
+
+- **Which operations are allowed in each state?** Lines change only in draft.
+- **Which operations change the state?** Only `place`, `ship`, and `cancel`.
+- **Which states are final?** Shipped and cancelled.
+- **What happens to a call in the wrong state?** Here: `std::logic_error`, and
+  nothing changes. The caller asked for something the order's rules forbid,
+  which the errors lesson classes as a caller mistake. Callers that might be in
+  doubt can check `state()` first.
+
+Each rule about the parts is tied to a state: "at least one line" applies while the
+order is placed or shipped (a draft cancelled with no lines stays empty, and
+that is fine); "has a tracking number" applies exactly in shipped. The class
+checks the rule at the one transition that enters the state (`place` checks the
+lines; `ship` sets the tracking number) and refuses every change that could
+break it later (no line changes after draft).
+
+<CodeFromExample example="modeling/lifecycle/order-lines" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/lifecycle/order-lines" />
+
+The total is 5 × $1.50 + $4.00 = $11.50, less 10% ($1.15): $10.35.
+
+## The order and its parts in one drawing
+
+First the entity sketch: what an order is connected to, and how many of each.
+
+<Diagram
+  id="order-multiplicities"
+  kind="flowchart"
+  caption="Entity sketch of an order, with the multiplicity of each connection"
+  code={`flowchart LR
+  Order -.->|knows 1 customer, by ID| Customer
+  Order -->|"owns 0..* lines"| OrderLine
+  Order -->|owns 0..1| Coupon`}
+>
+Four boxes. A dashed arrow from Order to Customer, labelled "knows 1 customer,
+by ID": each order refers to exactly one customer, by ID, without owning it.
+A solid arrow from Order to OrderLine, labelled "owns 0..\* lines": an order
+holds any number of lines (one or more once placed, a rule the sketch cannot
+show). A solid arrow from Order to Coupon, labelled "owns 0..1": an order holds
+at most one coupon. Lines and coupons belong to one order each. A customer can
+have any number of orders; the sketch shows that in the text, not as an arrow,
+because `Customer` has no member for its orders.
+</Diagram>
+
+Then the class outline. Each multiplicity in the sketch becomes a C++ type:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="order-outline"
+  caption="Class outline of the order: each multiplicity is visible in a data member's type"
+  code={`
+class Order // one customer's order, from draft to shipped or cancelled
+- CustomerId customer_; // exactly 1, fixed for life
+- OrderState state_; // draft at the start
+- std::vector<OrderLine> lines_; // 0..* while draft, 1..* after place()
+- std::optional<Coupon> coupon_; // 0..1
+- std::optional<std::string> tracking_; // present exactly when shipped
++ explicit Order(CustomerId customer);
++ OrderState state() const;
++ std::int64_t total_cents() const;
++ void add_line(std::string sku, int quantity, std::int64_t unit_price_cents);
++ bool remove_line(std::string_view sku);
++ void apply_coupon(Coupon coupon);
++ void place(); // draft to placed; needs at least one line
++ void ship(std::string tracking); // placed to shipped
++ void cancel(); // draft or placed to cancelled
+
+struct OrderLine
+- std::string sku;
+- int quantity = 1;
+- std::int64_t unit_price_cents = 0;
++ std::int64_t total_cents() const;
+
+struct Coupon
+- std::string code;
+- int percent_off = 0; // 1 to 100
+
+enum class OrderState
+draft
+placed
+shipped
+cancelled
+`}
+/>
+
+| Multiplicity | C++ type in the outline                  | What the type guarantees                                 |
+| ------------ | ---------------------------------------- | -------------------------------------------------------- |
+| exactly 1    | `CustomerId customer_` (a plain member)  | always present; set by the constructor                   |
+| 0..1         | `std::optional<Coupon> coupon_`          | present or absent, never two                             |
+| 0..\*        | `std::vector<OrderLine> lines_`          | any number; a lower bound such as 1..\* needs a rule in code |
+
+The type carries as much of the multiplicity as it can. The rule "one or more
+lines once placed" does not fit in a type, so `place()` checks it and the
+outline's note records it.
+
+Read the sketch's arrow to `Customer` from both sides: one order has exactly
+one customer; one customer has zero or more orders. The `Customer` class has no
+member for its orders. Finding all orders for a customer is a separate
+question, usually answered by the order store, with a lookup by customer ID.
+
+## Testing multiplicity and lifecycle
+
+<CodeFromExample example="modeling/lifecycle/order-lines" file="test_order.cpp" region="tests" />
+
+Two kinds of test matter here:
+
+- **Each multiplicity rule, at its edges.** Zero lines (allowed while draft,
+  refused when placing), one line, the same item twice (still one line), a second
+  coupon (still one coupon).
+- **Each transition, allowed and refused.** Each transition from draft and
+  placed, the changes a placed order refuses, and the final states refusing
+  `cancel` and `ship`. A refused call must leave the order unchanged, so the
+  tests check the state or data after the refusals.
+
+## Other designs
+
+**One class per state.** Instead of one `Order` with a state field, there could
+be `DraftOrder`, `PlacedOrder`, and `ShippedOrder`, where `place()` on a draft
+returns a new `PlacedOrder`. Then a placed order has no `add_line` function at
+all, and calling one in the wrong state does not compile. That is attractive
+when the states have very different data and operations. It is awkward when the
+states share most of their data, or when orders of every state must be stored
+together, as an order store would. This page uses one class because every state
+has the same data.
+
+**A `std::variant` of states.** The order could hold
+`std::variant<Draft, Placed, Shipped, Cancelled>`, where `Shipped` holds the
+tracking number. Then "tracking number present exactly when shipped" is true by
+construction. It costs more code to read and change the data in each state. The
+state pattern lesson returns to these choices.
+
+**A non-empty container type.** A small class that holds a first element plus a
+`std::vector` of the rest can never be empty, so `1..*` is enforced by the type.
+Here it would not help: a draft may be empty, and the rule starts only when the
+order is placed.
+
+<Callout kind="trade-off" title="Where to check a state-dependent rule">
+A rule that holds only in some states ("at least one line once placed") can be
+checked when the object enters the state, or every time anything changes. This
+example checks it at the transition and then forbids the changes that could
+break it. That is cheap and simple, and it works because placed orders cannot
+change. If placed orders could still be edited, every edit would need to check
+the rule again.
+</Callout>
+
+## Common mistakes
+
+- **`0..1` written as a plain member with a magic value**, such as an empty
+  string for "no tracking number yet". Readers cannot see that the value may be
+  missing.
+- **`1` written as a nullable pointer.** Every reader then asks "can this be
+  null?", and some will forget to check.
+- **A `1..*` rule that only the constructor checks.** A later `remove_line`
+  empties the container. Every function that removes elements must keep the
+  rule.
+- **A state field that any code can set**, such as a public `state` member or a
+  `set_state` function. Then a shipped order can become a draft, and every
+  state-dependent rule is broken.
+- **Lifecycle rules scattered** across the callers, as checks of the form
+  `if (order.state() == …)` before each call. The order should refuse; callers
+  may ask first.
+
+## When a requirement changes
+
+New requirement: _"An order may be split into several shipments, each with its
+own tracking number. It is shipped when every line has been sent."_
+
+The tracking number's multiplicity changes from `0..1` to `0..*`, and it moves:
+a tracking number now belongs to a **shipment**, not to the order. So
+`std::optional<std::string> tracking_` becomes
+`std::vector<Shipment> shipments_`, where each `Shipment` holds a tracking
+number and the lines it contains. The lifecycle gains a state, partly shipped,
+between placed and shipped. And a new rule appears: a line belongs to at most
+one shipment. Drawing the state diagram again, before changing the code, shows
+the new questions: can a partly shipped order be cancelled? Can its unshipped
+lines?
+
+<Exercise title="Derive member types from multiplicities" level={3}>
+
+A library's model has these facts. For each one, write the member (type and
+name) in the class it belongs to, and say whether a rule beyond the type is
+needed.
+
+1. A loan is for exactly one copy, and one member.
+2. A member may have one default branch for collecting holds, or none.
+3. A title has one or more authors, in the order printed on the cover.
+4. A branch has many copies. Copies are looked up by barcode.
+5. A hold is for one title. When a copy is kept for it, the hold records which
+   copy; before that, no copy.
+6. A member may list at most 3 favourite branches.
+
+<Fragment slot="answer">
+
+1. In `Loan`: `CopyId copy_;` and `MemberId member_;`, both set by the
+   constructor, with no setters. IDs, because loans are stored long after the
+   objects in memory are gone. No extra rule.
+2. In `Member`: `std::optional<BranchId> default_branch_;`. The type says
+   "zero or one". No extra rule.
+3. In `Title`: `std::vector<AuthorName> authors_;`, a vector because order
+   matters. **Rule:** never empty. Enforce it in the constructor (take the
+   authors as an argument and refuse an empty list) and in any function that
+   removes an author.
+4. In `Branch`, if the branch owns the copies:
+   `std::unordered_map<Barcode, Copy> copies_;` (or `std::map` if they must be
+   listed in barcode order). The key gives lookup by barcode. If copies are
+   owned elsewhere, `std::unordered_set<Barcode>`. Either way, `Barcode` needs
+   a `std::hash` specialization, as in the identity lesson.
+5. In `Hold`: `TitleId title_;` and `std::optional<CopyId> kept_copy_;`. As
+   with the order's tracking number, the optional's presence follows the hold's
+   lifecycle (waiting, then kept). **Rule:** a copy is set exactly when the hold
+   is kept, and the copy is of this title.
+6. In `Member`: `std::vector<BranchId> favourite_branches_;`. **Rules:** at most
+   3, and no branch twice. `std::array<BranchId, 3>` is not a good fit: it always
+   holds exactly 3. A container plus a check in `add_favourite` is simpler.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Multiplicity says how many objects take part at each end of a relationship:
+  `1`, `0..1`, `0..*`, `1..*`.
+- `1` is a plain member or ID set by the constructor; `0..1` is `std::optional`
+  or a nullable pointer; `0..*` is a container; `1..*` is a container plus a rule
+  the class must keep.
+- Multiplicity can depend on the state: describe the lifecycle, and tie each
+  rule to the states where it holds.
+- For each class, decide who creates it, who owns it, who destroys it, and what
+  happens to the objects that refer to it.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,921 @@
+---
+title: Event-driven application components
+description: How components inside one C++ program react to each other's events instead of calling each other, built on the enrollment example. Covers which work belongs in a use case and which is a reaction, a closed set of typed events, named subscribers wired at start-up, synchronous and queued dispatch side by side, the ordering and failure behaviour of each, retrying a failed subscriber without repeating the others, tracing causes for debugging, and when direct calls are better.
+pageId: ARC-07
+section: architecture
+difficulty: advanced
+prerequisites: [PAT-19, PAT-28]
+concepts:
+  [
+    domain events,
+    event dispatch,
+    synchronous dispatch,
+    queued dispatch,
+    event ordering,
+    failure isolation,
+    retry,
+    tracing,
+  ]
+related: [PAT-19, PAT-28, ARC-09, ARC-14, ARC-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Domain events, publish-subscribe, dispatch, retries, dead-letter queues, idempotent handlers, and correlation ids are common terms; no text is reproduced and no product's API is shown. The example is original (examples/architecture/enrollment/events), reuses domain::Course and its events from examples/architecture/enrollment/aggregate unchanged, and is compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. Sending mail is simulated. The "use case calls everyone" code is illustrative and was not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to decide which work **belongs in a use case** and which is a
+  **reaction** that can follow from an event.
+- How to give a program a **closed, typed set of events**, and
+  **named subscribers** wired once at start-up, in C++.
+- What changes between **synchronous** dispatch, where handlers run
+  inside `publish`, and **queued** dispatch, where they run later:
+  ordering, failures, and what the caller can assume.
+- How to **retry a failed subscriber** without repeating the ones
+  that succeeded.
+- What events cost in **debugging**, and how a trace of causes helps.
+- When calling the other component directly is the better design.
+
+<Callout kind="prerequisite">
+  This page uses [Observer](/patterns/observer/) and the event bus
+  pitfalls from [Observer vs Mediator](/patterns/compare-observer-mediator/).
+  The events are the ones the course records on [DDD building
+  blocks](/architecture/ddd-building-blocks/), and [Transaction and
+  persistence boundaries](/architecture/transaction-boundaries/) shows
+  how to keep events from being lost when the program stops.
+</Callout>
+
+## The problem: a use case that calls everyone
+
+The registrar's program enrolls students. Then billing wants to
+charge a fee for each seat, and students want a message when they get
+a seat, join the waitlist, or are charged. The first version adds each
+reaction to the use case.
+
+<Callout kind="flawed-example" title="Flawed: the use case knows every reaction">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// The use case does its own job and then every reaction, one call after
+// another. billing_ and mailer_ are pointers this class must hold, so it
+// depends on both components and on what each one needs to be told.
+std::string Enrollment::enroll(const domain::StudentId& student) {
+    const domain::JoinResult result = course_.enroll(student);  // the seat is taken here
+    if (result == domain::JoinResult::seated) {
+        // Billing's rule, written in the enrollment use case.
+        billing_->charge(student, course_.code(), fee_);
+        // If either send throws, enroll throws: the caller hears "failed"
+        // although the seat and the charge have already been made.
+        mailer_->send(student, "you have a seat in " + course_.code().text());
+        mailer_->send(student, "you were charged " + std::to_string(fee_));
+    } else if (result == domain::JoinResult::waitlisted) {
+        mailer_->send(student, "you are on the waitlist");
+    }
+    // drop, which promotes a student, would need the same calls again.
+    return reply(student, result);
+}
+```
+
+</Callout>
+
+Its problems show as the reactions grow:
+
+- **Every new reaction changes the use case.** An SMS, a statistics
+  board, or an audit log each adds a dependency and a few lines to
+  `enroll`, and the same lines to `drop`, which promotes students too.
+- **A failure in a reaction fails the command.** If the mail server is
+  down, `send` throws, and the student, who did get a seat, is told
+  the enrollment failed.
+- **The use case knows what billing does.** The charge message is
+  billing's business, but it is written here, so a change to how fees
+  work changes enrollment.
+
+Events turn this around: the use case announces what happened, and
+each reaction subscribes to it. The rest of this page is about what
+that costs.
+
+## Step 1: classify the work
+
+Ask of each piece of work: **must it succeed for the command to
+succeed**, and **does the caller need its result in the reply**?
+
+| Work                               | Must succeed with the command? | Reply needs it? | Where                     |
+| ---------------------------------- | ------------------------------ | --------------- | ------------------------- |
+| Seat the student or add to waitlist | yes, it is the command        | yes             | the use case and the course |
+| Charge the fee                     | it must happen, but can follow | no              | a reaction to a seat      |
+| Tell the student                   | no; it can be retried          | no              | a reaction to each event  |
+| Tell the student about the charge  | no                             | no              | a reaction to billing's event |
+
+- Work that **is** the command, or whose result goes in the reply,
+  stays in the use case. If the rule "a student may not have unpaid
+  fees" decided whether to seat them, billing would be called directly,
+  before the seat.
+- Work that **follows** from what happened, and that the command
+  should not wait for or fail because of, is a reaction.
+- A reaction can **publish its own event**. Billing announces
+  `FeeCharged`, and the notifier reacts to that, so the use case does
+  not know that a charge exists.
+
+The components, and what each knows:
+
+- **`app::Enrollment`**, the use case: knows the course and a
+  `Publisher`, not who listens.
+- **`billing::Billing`**: knows the course's events and publishes its
+  own.
+- **`notify::Notifier`**: knows the events it words. It does not call
+  or include billing's class, but it does name `billing::FeeCharged`,
+  so it knows that billing exists.
+- **A dispatcher**: knows who subscribed to what, and decides when
+  handlers run. The example has two.
+
+## The events: a closed list of types
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="events/event.hpp"
+  region="event"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="billing/fee_charged.hpp"
+  region="fee-charged"
+/>
+
+- **`Event` is a `std::variant`**, so every event the program passes
+  is listed in one place. The event bus on the Observer vs Mediator
+  page warned about payloads stored as `std::any` and cast back at run
+  time; here, subscribing to a type that is not in the list does not
+  compile.
+- **Events are values that own their data**: ids and numbers, not
+  references to the course. That matters as soon as an event is
+  queued, because the publisher's objects may have changed or gone by
+  the time it is handled.
+- **Events are facts in the past tense**, `StudentSeated`, not
+  instructions like `ChargeFee`. The publisher says what happened; each
+  subscriber decides what that means for it.
+- **`Publisher` is all a handler gets.** It can publish a follow-up
+  event, but it cannot subscribe, or run the queue from inside a
+  handler.
+
+The cost of a closed list is that every component that names `Event`
+is rebuilt when an event type is added. Between separately built
+parts, such as plug-ins, an open set of events behind a base class can
+be the better trade; [Plugin architecture](/architecture/plugins/)
+covers that boundary.
+
+## Subscribers: named, typed, wired once
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="events/event.hpp"
+  region="subscribers"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="app/wiring.cpp"
+  region="wiring"
+/>
+
+<Walkthrough title="The list that wire builds, and one event through it">
+
+`wire` makes six calls to `on`, so `entries()` holds six entries, in
+this order. The index is the position in the vector; a queued failure
+records it.
+
+| Index | Name       | Type the entry accepts | What it calls                  |
+| ----- | ---------- | ---------------------- | ------------------------------ |
+| 0     | `billing`  | `StudentSeated`        | `billing.seated(event, out)`   |
+| 1     | `billing`  | `StudentPromoted`      | `billing.promoted(event, out)` |
+| 2     | `notifier` | `StudentSeated`        | `notifier.handle(event)`       |
+| 3     | `notifier` | `StudentWaitlisted`    | `notifier.handle(event)`       |
+| 4     | `notifier` | `StudentPromoted`      | `notifier.handle(event)`       |
+| 5     | `notifier` | `FeeCharged`           | `notifier.handle(event)`       |
+
+What one call, `on<domain::StudentSeated>("billing", …)`, does:
+
+1. **The type is written out.** A lambda is not a `std::function`, so
+   the compiler cannot deduce `E` from it; `on<domain::StudentSeated>`
+   names it. The lambda is then converted to
+   the parameter `handle`, a
+   `std::function<void(const domain::StudentSeated&, Publisher&)>`.
+2. **A wrapper is made around it.** The wrapper takes any `Event`, and
+   `handle` is moved into the wrapper's capture. The wrapper becomes the
+   entry's `call`, a `std::function` that takes an `Event` and returns
+   `bool`, and the entry is appended with the name `"billing"`.
+3. **Later, a dispatcher calls every entry with every event.** For an
+   `Event` that holds `StudentSeated` for S1, `std::get_if` finds it in
+   entries 0 and 2, which call their handlers and return `true`; the
+   other four get a null pointer and return `false` without calling
+   anything. A `FeeCharged` event reaches only entry 5.
+
+Who owns what: the `Subscribers` object owns the vector, each entry owns
+its `std::function`, and that owns a copy of the lambda. The lambdas
+hold only references to `billing` and `notifier`; `tell` is copied into
+four entries, and all four copies refer to the same notifier. Nothing
+here keeps billing or the notifier alive, which is why `main` declares
+them before the subscribers and the dispatcher.
+
+</Walkthrough>
+
+
+- **Each handler is registered for one event type** and is only called
+  with that type. `std::get_if<E>` is what checks it, and it does not
+  compile if `E` is not one of `Event`'s types.
+- **Each handler has a name**, so a trace and a failure record can say
+  which reaction ran or failed. Without names, a failure in a queue is
+  "something threw".
+- **All the wiring is in one function**, called from the composition
+  root, as on the [composition root](/architecture/composition-root/)
+  page. This is the answer to "what happens when a student gets a
+  seat?": read `wire`, rather than searching the program for
+  subscribers.
+- **The order of subscription is the order handlers run** for one
+  event. Billing is subscribed first, and the next section shows that
+  this order can be visible to users.
+
+**Lifetimes are simpler than for screens.** On the [MVC, MVP, and
+MVVM](/architecture/mvc-mvp-mvvm/) page, views came and went, so every
+subscription was an object that disconnected on destruction. Here,
+billing and the notifier live as long as the program. They are created
+first, the subscriptions are made once, and nothing unsubscribes. The
+lambdas capture `billing` and `notifier` by reference. Inside `wire`
+those names are themselves references, and capturing a reference by
+reference refers to the object it is bound to, so the lambdas still
+work after `wire` returns. Both objects must outlive every dispatcher
+that uses the subscriptions; `main` declares them first for that
+reason. A component that can be removed while the
+program runs needs a subscription handle again.
+
+## The publisher and the reactions
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="app/enrollment.hpp"
+  region="enrollment"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="app/enrollment.cpp"
+  region="enroll"
+/>
+
+The use case changes the course **first**, then publishes what the
+course recorded. An event therefore describes a change that has
+already happened, and a handler that asked the course would see the
+new state. An event is never published for a change that did not
+happen. The comment in
+`publish_recorded` is a real limit of the synchronous case, shown
+below.
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="billing/billing.hpp"
+  region="billing"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="billing/billing.cpp"
+  region="charge"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="notify/notifier.hpp"
+  region="notifier"
+/>
+
+Neither component includes the other's class, or the use case.
+Adding an SMS sender is a new class, a new parameter and a few lines
+in `wire`, and one more object in `main`; billing, the notifier, and
+the use case do not change.
+
+The closed `Event` list has a cost here too: `events/event.hpp`
+includes billing's `fee_charged.hpp`, so every component that names
+`Event` depends on billing's event type, and the notifier names
+`billing::FeeCharged`. That is usually acceptable inside one program;
+it is what an open set of events would avoid.
+
+## Synchronous dispatch
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="events/sync_dispatcher.hpp"
+  region="sync-dispatcher"
+/>
+
+This is Observer with a type filter: `publish` calls each matching
+handler, in subscription order, and returns when they have all
+returned. One enrollment, with billing subscribed before the notifier:
+
+<Diagram
+  id="arc-events-sync-sequence"
+  kind="sequence"
+  caption="Synchronous dispatch: billing's FeeCharged event is handled inside billing's call, so the notifier sends the charge notice before the seat notice"
+  code={`sequenceDiagram
+  participant E as Enrollment
+  participant D as SyncDispatcher
+  participant B as Billing
+  participant N as Notifier
+  E->>D: publish StudentSeated S1
+  D->>B: seated
+  B->>D: publish FeeCharged S1
+  D->>N: handle FeeCharged
+  N-->>D: sends the charge notice
+  D-->>B: returns
+  B-->>D: returns
+  D->>N: handle StudentSeated
+  N-->>D: sends the seat notice
+  D-->>E: returns, all handlers done
+  Note over E,N: the student is told about the charge before the seat`}
+>
+A sequence diagram with four participants: Enrollment,
+SyncDispatcher, Billing, and Notifier. Enrollment publishes
+StudentSeated for S1 to the dispatcher. The dispatcher calls Billing's
+seated. Billing publishes FeeCharged for S1 to the dispatcher, which,
+still inside Billing's call, calls the Notifier's handle for
+FeeCharged; the Notifier sends the charge notice and returns. The
+dispatcher returns to Billing, and Billing returns to the dispatcher.
+Only then does the dispatcher call the Notifier's handle for
+StudentSeated, which sends the seat notice. The dispatcher returns to
+Enrollment with all handlers done. A note says the student is told
+about the charge before the seat.
+</Diagram>
+
+What synchronous dispatch gives you:
+
+- **When `publish` returns, every reaction has happened.** The caller
+  can rely on it, and a test can check the results straight away.
+- **A debugger shows the cause.** Stopped in the notifier, the call
+  stack shows billing, the dispatcher, and the use case above it.
+- **No queue, so no lifetime question** about events waiting to be
+  handled, and no second step that someone must remember to run.
+
+And what it costs, all visible in the example's output below:
+
+- **Ordering is depth-first.** An event published by a handler is
+  handled before the remaining handlers of the event that caused it.
+  Here, that means the charge notice arrives first. Swapping the order
+  in `wire` would fix this case, which is the problem: correctness
+  depends on the order of lines in a wiring function, and on which
+  handlers publish.
+- **A failing handler fails the command, after the change was kept.**
+  With no address for S2, `enroll S2` throws, although S2 is on the
+  waitlist. The caller cannot tell "not enrolled" from "enrolled, but
+  the message failed".
+- **The rest is skipped.** When `drop S1` promotes S2, billing charges
+  S2, and the notifier fails on `FeeCharged`. The exception leaves
+  billing, the dispatcher, and the use case, so the notifier never
+  tells S2 about the promotion, and any later events the course
+  recorded are never published.
+- **A slow handler slows the command**, because the use case waits for
+  all of them.
+
+<Walkthrough title="Synchronous dispatch: the program's three commands, and where each failure stops">
+
+Each command goes through the same layers: `attempt` in `main` calls
+`Enrollment::enroll` or `drop`, which changes the `Course` (the change
+is made and an event recorded), then `publish_recorded` takes the
+recorded events out of the course, turns each into an `Event`, and
+calls `SyncDispatcher::publish`. That calls entries 0 to 5 in order, and
+a handler that publishes makes a nested call to the same `publish`.
+The course has one seat; S1 has a mail address and S2 does not.
+
+| Command     | Course after                | Handler calls, in order                                                                                  | How it ends                                                                    |
+| ----------- | --------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `enroll S1` | S1 seated                   | entry 0 charges S1 and publishes `FeeCharged`; inside that call, entry 5 sends the charge notice; then entry 2 sends the seat notice | returns `ok: S1 has a seat in CS101`                                           |
+| `enroll S2` | S2 waiting, position 1      | entry 3 throws `no mail address for S2`                                                                  | the exception leaves `publish`, `publish_recorded` and `enroll`; `attempt` prints `threw` |
+| `drop S1`   | S2 seated, nobody waiting   | entry 1 charges S2 and publishes `FeeCharged`; inside that call, entry 5 throws                          | the exception leaves both `publish` calls and `drop`; entry 4 never runs       |
+
+What exists after each failure:
+
+1. **After `enroll S2` throws:** the course has S2 on its waitlist, and
+   its list of recorded events is empty, because `take_events` moved
+   the event out before it was published. The vector that held it was
+   destroyed as the exception left `publish_recorded`, so no object
+   holds the event any more, and nothing records that the notice was
+   not sent. Running `enroll S2` again would only get "already in the
+   course", which records no event.
+2. **After `drop S1` throws:** S2 is seated, and billing's `charges_`
+   holds S2's charge, because `charge` appends it before it publishes.
+   The `FeeCharged` event was a copy made for the nested `publish` and
+   is gone. The notifier's entry 4 for the promotion was never called,
+   so S2 is never told, and had the course recorded more events, the
+   rest of the loop in `publish_recorded` would have been skipped too.
+3. **In both cases the caller sees only an exception**, with nothing to
+   say that the change was kept, so it cannot tell "not enrolled" from
+   "enrolled, and the message failed".
+
+</Walkthrough>
+
+## Queued dispatch
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="events/queued_dispatcher.hpp"
+  region="queued-dispatcher"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="events/queued_dispatcher.cpp"
+  region="queued-rules"
+/>
+
+- **`publish` only appends**, so the use case returns as soon as the
+  course has changed. Nothing has reacted yet; `run` handles the
+  queue later. In a server, `run` would be called after each request,
+  or by a loop of its own on the same thread.
+- **Ordering is first in, first out.** An event a handler publishes
+  goes to the back of the queue, so the seat notice is handled before
+  the charge it caused.
+- **Each handler is isolated.** A handler that throws anything is
+  recorded as a failure, with the event's number, which subscription
+  failed, the handler's name, and the reason; the other handlers for
+  that event, and later events, still run. `catch (...)` is used so
+  that even an exception not derived from `std::exception` is
+  recorded. Catching everything is only safe because it **records**
+  the failure; the bad solution below catches and forgets.
+- **`run` takes the event out of the queue before any handler runs**,
+  so each event is handled once, however its handlers end. (Handlers
+  may publish, which grows the queue. `std::deque::push_back` keeps
+  references to existing elements valid, so a reference to the front
+  would survive here, but not with a `std::vector`; moving the event
+  out does not depend on which container is used.)
+- **Every event has a number and a cause.** An event published during
+  `run` records the number of the event being handled, so the trace
+  can say "#3 … (from #1)".
+
+<Diagram
+  id="arc-events-queued-sequence"
+  kind="sequence"
+  caption="Queued dispatch: the use case returns before any handler runs; FeeCharged waits behind StudentSeated, and a failing handler is recorded rather than thrown to the use case"
+  code={`sequenceDiagram
+  participant E as Enrollment
+  participant Q as QueuedDispatcher
+  participant B as Billing
+  participant N as Notifier
+  E->>Q: publish StudentSeated S1
+  Q-->>E: queued as event 1
+  Note over E,Q: enroll returns, later run is called
+  Q->>B: seated, event 1
+  B->>Q: publish FeeCharged S1
+  Q-->>B: queued as event 2
+  alt S1 has an address
+    Q->>N: handle StudentSeated, event 1
+    N-->>Q: sends the seat notice
+    Q->>N: handle FeeCharged, event 2
+    N-->>Q: sends the charge notice
+  else no address
+    Q->>N: handle StudentSeated, event 1
+    N-->>Q: throws, recorded as a failure
+    Q->>N: handle FeeCharged, event 2
+    N-->>Q: throws, recorded as a failure
+  end`}
+>
+A sequence diagram with four participants: Enrollment,
+QueuedDispatcher, Billing, and Notifier. Enrollment publishes
+StudentSeated for S1, and the dispatcher only queues it as event 1. A
+note says enroll returns, and run is called later. During run, the
+dispatcher calls Billing's seated for event 1. Billing publishes
+FeeCharged for S1, which is queued as event 2. The dispatcher then
+calls the Notifier for StudentSeated, event 1, and next for
+FeeCharged, event 2. If S1 has an address, the Notifier sends the seat
+notice and then the charge notice. If not, both calls throw, and the
+dispatcher records each as a failure instead of letting the exception
+reach Enrollment. The diagram shows one enrollment on its own; in the
+program's run below, S2's enrollment is queued in between, so the
+numbers differ.
+</Diagram>
+
+What it costs:
+
+- **When the command returns, nothing has reacted.** A test, or a
+  caller, that checks billing straight after `enroll` sees no charge.
+  Anyone who reads `charges()` must know that it lags behind.
+- **The queue is in memory**, and so is the list of failures. In a
+  program that saves the course but not the queue, stopping between
+  `enroll` and `run` keeps the change and loses the events. Where
+  that matters, the events are stored with the change in one
+  transaction and sent from there: the outbox on [Transaction and
+  persistence boundaries](/architecture/transaction-boundaries/).
+- **The cause is no longer on the call stack.** When the notifier
+  runs, the use case has returned. The trace replaces the debugger's
+  stack, and is only as good as what it records.
+- **Failures must be looked at.** A list of failures that nobody
+  reads is a silent loss of messages.
+
+<Walkthrough title="QueuedDispatcher in the program's run, event by event">
+
+The same wiring and commands as the synchronous run. "Queue" is what
+`queue_` holds after the step, with each event's number and cause;
+`handling_` is the number `publish` would record as the cause.
+
+| Step                | Queue after        | `handling_` | Entries that run                                            | Recorded                                 |
+| ------------------- | ------------------ | ----------- | ----------------------------------------------------------- | ---------------------------------------- |
+| `enroll S1`         | #1 (no cause)      | 0           | none; `enroll` returns `ok`                                 |                                          |
+| `enroll S2`         | #1, #2             | 0           | none; `enroll` returns `ok`                                 | `pending()` is 2                         |
+| `run` takes #1      | #2, #3 (from #1)   | 1           | 0 charges S1 and publishes #3; 2 sends the seat notice      | `#1 S1 seated in CS101: billing, notifier`               |
+| `run` takes #2      | #3                 | 2           | 3 throws                                                    | failure: #2, entry 3, 1 attempt          |
+| `run` takes #3      | empty              | 3           | 5 sends the charge notice                                   | `#3 S1 charged 100 for CS101 (from #1): notifier`               |
+| `run` ends          | empty              | 0           |                                                             |                                          |
+| `drop S1`           | #4 (no cause)      | 0           | none; `drop` returns `ok`                                   |                                          |
+| `run` takes #4      | #5 (from #4)       | 4           | 1 charges S2 and publishes #5; 4 throws                     | failure: #4, entry 4, 1 attempt          |
+| `run` takes #5      | empty              | 5           | 5 throws                                                    | failure: #5, entry 5, 1 attempt          |
+
+What to notice:
+
+1. **Every command returns `ok`.** The course changed before anything
+   was published, and no handler runs inside the command, so a failing
+   handler cannot reach the caller.
+2. **The charge notice for S1 now comes after the seat notice**, because
+   #3 joins the back of the queue and #1's remaining handler, entry 2,
+   runs first.
+3. **After each failure, the state is complete and recorded.** When
+   entry 3 throws for #2, the `catch (...)` adds a `Failure` holding a
+   copy of the event (`current` is `const`, so it is copied, not
+   moved), the entry index, the name, and the reason, and the loop goes
+   on to the next entry and the next event. At the end of the second
+   `run`, the course has S2 seated, billing has charged S1 and S2 once
+   each, S1 has both messages, and `failures()` holds #2, #4 and #5,
+   all for the notifier.
+4. **`handling_` goes back to 0** when `run` ends, so the event `drop S1`
+   publishes has no cause, and the trace line for #4 has no "(from …)".
+
+</Walkthrough>
+
+## Retrying a failed subscriber
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="events/queued_dispatcher.cpp"
+  region="retry"
+/>
+
+- **Only the subscription that failed is run again**, with the same
+  event. It is found by its index, not its name, so a name used twice
+  cannot rerun the wrong handler. Running every handler for the event
+  would charge the student twice.
+- **That is not enough on its own.** A handler that did part of its
+  work and then threw, for example published a follow-up event, or
+  charged and then failed, repeats that part when retried. A retried
+  handler must be **idempotent**, or do its side effects last and all
+  at once. Billing here publishes as its last step, and the notifier
+  throws before it sends.
+- **Failures are retried oldest first**, so among the retried
+  handlings, one student's messages arrive in the order the events
+  happened. Events that retried handlers publish are queued, and
+  handled by `run` after all the retries.
+- **A failure that fails again is kept**, with one more attempt
+  counted. Once a failure has had `max_attempts` attempts, it is not
+  tried again: it moves to `given_up()`, for a person to look at.
+
+<Walkthrough title="retry_failures(3) after S2's address is added">
+
+At the start, `failures()` holds the three failures from the run above,
+each with 1 attempt, and the queue is empty.
+
+1. **The list is taken.** `std::exchange(failures_, {})` moves the
+   three failures into a temporary vector that the loop walks, and
+   leaves `failures_` empty. A failure that fails again goes to a
+   separate vector, `again`, not to the list being walked.
+2. **None has run out of attempts.** Each has 1 attempt, less than 3,
+   so none moves to `given_up()`.
+3. **#2: entry 3 is called again** with the stored `StudentWaitlisted`
+   event, and `handling_` is set to 2. S2 now has an address, so the
+   notifier sends "you are number 1 on the waitlist for CS101", and the
+   trace gets `retry #2 notifier: ok`. The failure is not copied
+   anywhere, so it is destroyed with the temporary vector.
+4. **#4 and #5 the same way:** entry 4 sends the promotion notice and
+   entry 5 the charge notice. Entry 1, billing's handler for #4, ran
+   without failing the first time, so it is not called again, and S2
+   is still charged once.
+5. **The end.** `again` is empty, so `failures_` stays empty; `run()`
+   finds an empty queue, because the retried handlers published
+   nothing. The output shows `failures left: 0`.
+
+If S2 still had no address, each retry would throw again: the `catch`
+would store the new reason, raise the attempts to 2, and keep the
+failure. A second call would raise them to 3. A third call would move
+all three to `given_up()` without calling them, so with a limit of 3 a
+handler is tried three times in all: once by `run` and twice by
+`retry_failures`.
+
+</Walkthrough>
+
+<Callout kind="bad-solution" title="Bad: catch and ignore in the synchronous dispatcher">
+
+Wrapping each handler call in `try { … } catch (...) {}`, with an
+empty handler, stops the command from failing, but the message is
+lost, and nothing records that it was. It also hides real bugs: a handler that throws because it
+has a defect looks exactly like one whose mail server was down.
+
+</Callout>
+
+<Callout kind="good-solution" title="Good: queue, record each failure by handler, retry only that handler">
+
+This is the example's design. The command succeeds once its own work
+is done; each reaction succeeds or fails on its own; a failure names
+the event and the handler; and a retry runs only what failed.
+
+</Callout>
+
+<Callout kind="great-solution" title="Great: also survive restarts, and make handlers safe to repeat">
+
+Store the events with the change, as an outbox, so that a crash
+between the command and the reactions loses nothing. Make each
+handler **idempotent**: billing would remember a stable key for each
+charge, such as an event id stored with the event in the outbox, or
+the student and course together, so a retry after a crash, which may
+repeat a handler that had in fact finished, charges once. (The
+example's event numbers start again at 1 when the program starts, so
+they cannot be that key, and `Billing::seated` is not given them.)
+Keep the failures that ran out of attempts in a stored list that a
+person reviews, often called a **dead-letter queue**.
+
+</Callout>
+
+<Callout kind="advanced" title="Retries and ordering">
+
+Retrying oldest first keeps order **among the failures**, but a
+retried message is still delivered after newer messages that worked
+the first time. If S2 had an address for the promotion notice but not
+for the waitlist notice, a retry would deliver "you are on the
+waitlist" after "you are enrolled". Two common answers: handlers that
+tolerate out-of-order events, for example by ignoring a waitlist
+notice once the student is seated; or a dispatcher that, after a
+failure for one student, holds that student's later events until the
+failure is resolved, which keeps order per student at the cost of
+delay.
+
+</Callout>
+
+## Running it
+
+The same script and wiring run through both dispatchers. S1 has a
+mail address; S2's is added only near the end.
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="main.cpp"
+  region="run-sync"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="main.cpp"
+  region="run-queued"
+/>
+
+<ExampleOutput example="architecture/enrollment/events" />
+
+Reading the output:
+
+- **Synchronous**: S1's two messages are in the wrong order.
+  `enroll S2` and `drop S1` both throw, although each change was kept:
+  the course shows S2 seated, and billing charged S2. S2 is never told
+  anything.
+- **Queued**: both enrollments return `ok`, with two events pending
+  and nothing yet done. After both runs, S1's messages are in the right
+  order, and three handlings failed, all for the notifier, all for S2.
+- **After the retry**, S2 gets the three messages, in order, and each
+  student is still charged once.
+- **The trace** answers "why did this happen?": event 3 is S1's charge,
+  caused by event 1, S1's seat; event 4, S2's promotion, was handled by
+  billing and failed in the notifier.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-events-outline"
+  caption="The components and both dispatchers; members summarized"
+  code={`class app::Enrollment // the use case, publishes
++ std::string enroll(const domain::StudentId& student); // and drop
++ const domain::Course& course() const;
+- domain::Course course_;
+- events::Publisher* publisher_; // non-owning
+interface events::Publisher // all a handler may do
++ virtual void publish(Event event) = 0;
+class events::Subscribers // filled at start-up, then read
++ void on<E>(std::string handler, std::function<void(const E&, Publisher&)> handle);
++ const std::vector<Entry>& entries() const; // in subscription order
+class events::SyncDispatcher // final, implements Publisher
++ void publish(Event event) override; // handlers run now, exceptions escape
+- const Subscribers* subscribers_; // non-owning
+class events::QueuedDispatcher // final, implements Publisher
++ void publish(Event event) override; // only queues
++ void run();
++ void retry_failures(int max_attempts);
++ std::size_t pending() const;
++ const std::vector<Failure>& failures() const; // and given_up
++ const std::vector<std::string>& trace() const;
+- const Subscribers* subscribers_; // non-owning
+- std::deque<Queued> queue_; // events own their data
+class billing::Billing // reacts to seats, publishes FeeCharged
++ void seated(const domain::StudentSeated& event, events::Publisher& out); // and promoted
++ const std::vector<FeeCharged>& charges() const;
+class notify::Notifier // reacts to all four events
++ void add_address(const domain::StudentId& student);
++ void handle(const domain::StudentSeated& event); // one overload per event
++ const std::vector<std::string>& sent() const;`}
+/>
+
+## Testing each part
+
+Each dispatcher is tested through what the components did. The
+synchronous tests pin down its order and its failure behaviour, so a
+change to either is noticed:
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="tests/test_sync.cpp"
+  region="sync-tests"
+/>
+
+The queued tests check that nothing runs before `run`, the order of
+follow-up events, failure isolation, and the exact trace:
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="tests/test_queued.cpp"
+  region="queued-tests"
+/>
+
+Billing and the notifier could also be tested alone, with no
+dispatcher: billing by calling `seated` with an event and a fake
+`Publisher` that records what was published, and the notifier by
+calling `handle` with an event. The example does not include those
+tests; that they need no dispatcher is one benefit of a handler that
+only knows its events.
+
+## Comparing the two
+
+| Question                              | Synchronous                       | Queued                                   |
+| ------------------------------------- | --------------------------------- | ---------------------------------------- |
+| Have the reactions run when the command returns? | yes                    | no; after `run`                          |
+| Order of follow-up events             | depth-first, inside the handler   | first in, first out                      |
+| A handler throws                      | the command throws, after its change was kept; later handlers skipped | recorded; the others run   |
+| Finding the cause                     | the debugger's call stack         | a trace with event numbers and causes    |
+| Lost if the program stops             | nothing pending                   | everything still queued, unless stored   |
+| A slow handler                        | slows the command                 | slows the queue, not the command         |
+
+## When it fits
+
+- **Several independent reactions** to the same fact, owned by
+  different parts of the program, that keep growing: notifications,
+  billing, audit logs, statistics.
+- **Reactions that must not fail the command**, or that can be retried
+  later: messages, calls to other systems.
+- **Modules that should not depend on each other.** On the [modular
+  monolith](/architecture/modular-monolith/) page, a module's public
+  events let another module react without including its classes.
+
+<Callout kind="trade-off" title="When a direct call is better">
+
+If the use case **needs the answer**, such as "is this student
+allowed to enroll?", call the component and wait for it; an event has
+no reply. If there is **one reaction that will stay one**, a direct
+call through an interface is easier to read and debug. If two steps
+**must happen in a fixed order**, or **together or not at all**, write
+them in that order in one place, or in one transaction; do not rely
+on the order of subscriptions. And if the "event" is really an
+instruction to one known receiver, such as `SendWelcomeEmail`, it is a
+command in disguise: call it.
+
+</Callout>
+
+## Common mistakes
+
+- **Putting the command's own rules in a handler.** If seating a
+  student depends on billing's answer, that check is part of the
+  command. A handler cannot refuse an enrollment that has already
+  happened.
+- **Publishing before the change is kept.** A handler then sees the
+  old state, and if the change fails, the event announced something
+  that never happened.
+- **Events that hold references or pointers** to the publisher's
+  objects. With a queue, they dangle; with a synchronous dispatcher,
+  they break as soon as someone switches to a queue.
+- **Depending on subscription order.** If billing must run before the
+  notifier, that is a hidden rule in the wiring; the order bug above
+  is an example.
+- **Swallowing failures** without recording which handler failed for
+  which event.
+- **Event cycles.** A handler whose event leads, through other
+  handlers, back to itself recurses until the stack overflows with a
+  synchronous dispatcher, and loops for ever with a queue. Keep the
+  chains short and visible in `wire`, and follow-up events of a
+  different type from their cause.
+- **Retrying all handlers for an event**, which repeats the ones that
+  worked, such as charging twice.
+- **An event for everything.** If every call becomes an event, nobody
+  can follow what one command does, which is the event bus problem
+  from Observer vs Mediator.
+
+## When the requirements change
+
+- **Students also get an SMS.** A new class, a parameter and a few
+  lines in `wire`, and one more object in `main`; the use case,
+  billing, and the notifier do not change.
+- **Messages must not be lost when the program restarts.** Store the
+  events with the change (the outbox), have `run` read from there, and
+  make handlers idempotent, since a restart can repeat a handler that
+  had finished.
+- **The notifier is slow, and should run on another thread.** Neither
+  dispatcher is thread-safe. The queue would need a lock, or a
+  thread-safe queue. So would everything that both threads touch: the
+  notifier's addresses, which `add_address` changes from the main
+  thread; billing's charges, the sent messages, the failures, and the
+  trace, which are read while `run` writes them. And the cause, kept
+  in the member `handling_`, would be wrong for an event the use case
+  publishes on one thread while another runs the queue: it would have
+  to be passed with each call instead. A planned page on concurrency
+  covers that hand-off. Keeping events as values that own their data
+  is what makes moving them to another thread possible at all.
+- **Billing must refuse students with unpaid fees.** That is now a
+  rule of the command: the use case asks billing before seating, by a
+  direct call. The `FeeCharged` reaction can stay an event.
+
+## Exercise
+
+<Exercise title="Handle a failing subscriber" level={3}>
+
+The notifier fails for every student without a known address. Using
+the example's components:
+
+1. With the **synchronous** dispatcher and no address for S1, what
+   does `enroll S1` do to the caller, the course, billing, and the
+   messages sent? Write a test that pins it down.
+2. With the **queued** dispatcher, write a test showing that after
+   S1's address is added, `retry_failures` delivers both of S1's
+   messages in order, leaves no failures, and **does not charge S1
+   twice**.
+3. Write a test for a retry that fails again: what should the
+   dispatcher keep, and how does it stop retrying?
+
+<Fragment slot="answer">
+
+1. `enroll` throws `std::runtime_error`, but the course has S1 seated
+   and billing has charged S1, because billing ran before the notifier
+   failed on billing's own `FeeCharged` event. No message was sent.
+   This is the test `a_throwing_handler_reaches_the_caller_after_the_change_is_kept`
+   in the synchronous tests above.
+
+2. and 3. These tests are in the example and pass:
+
+<CodeFromExample
+  example="architecture/enrollment/events"
+  file="tests/test_queued.cpp"
+  region="exercise-answer"
+/>
+
+The retry runs only the failed subscription, the notifier's, so
+billing is not called again. The dispatcher keeps each failure that
+fails again with its `attempts` count, and `retry_failures` takes the
+limit: a failure that has reached it is moved to `given_up()` instead
+of being tried again, so it can be reported to a person. The limit is
+a policy for the program to choose; `main` uses 3, and the test uses
+2 to reach it quickly. The last test checks that even an exception
+not derived from `std::exception` is recorded, not lost.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Keep work that **is** the command, or that the reply needs, in the
+  use case. Work that **follows** and must not fail the command can
+  be a **reaction** to an event.
+- Make events **values that own their data**, named as **facts**, in
+  a **closed** `std::variant` so a handler for the wrong type does not
+  compile.
+- Give handlers **names**, and wire them in **one place** at start-up.
+- **Synchronous** dispatch is simple and easy to debug, but ordering
+  is depth-first, and one failing handler fails the command after its
+  change was kept.
+- **Queued** dispatch isolates failures and keeps first-in, first-out
+  order, but the command returns before anything has reacted, and an
+  in-memory queue is lost when the program stops.
+- **Retry only the handler that failed**, record attempts, and make
+  handlers idempotent where a repeat is possible.
+- When the caller needs an answer, or the steps must happen in order
+  or together, **call directly** instead.
+
+## Related pages
+
+<RelatedPages />

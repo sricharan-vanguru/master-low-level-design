@@ -1,0 +1,678 @@
+---
+title: Flyweight
+description: How the Flyweight pattern saves memory when a program holds very many similar objects, by sharing the part that is the same (intrinsic state) and keeping the part that differs (extrinsic state) outside the shared object. Shown with a C++ text layout whose glyphs are immutable, made once by a cache, and referred to by every place they appear - and with an honest look at when the savings are not worth it.
+pageId: PAT-11
+section: patterns
+difficulty: advanced
+prerequisites: [PAT-00, CPP-12]
+concepts:
+  [
+    flyweight pattern,
+    intrinsic state,
+    extrinsic state,
+    flyweight factory,
+    lifetime of a shared pool,
+  ]
+related: [ADV-11, PAT-32, PAT-12, PAT-08, CPP-12]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Flyweight is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The glyph-cache example is original (examples/patterns/flyweight/glyph-cache); rasterise() is a stand-in for a font library and makes no real shapes. The before-version, the Glyph, GlyphCache, and Document classes, and their tests are compiled, run, and tested. The example counts the bytes of glyph masks held; it does not measure total memory use or speed, and the page makes no claim about either. The struct sizes (88 bytes for before::Character, 24 for PlacedGlyph) were printed by a scratch program in /tmp that is not kept in the repo, with GCC 11.4 and Clang 14 on x86-64 Linux with libstdc++; other platforms may differ.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Flyweight pattern is for: holding **very many** objects
+  that are mostly the same, without paying for the same data again and
+  again.
+- How to split an object's state into **intrinsic** state, which is the
+  same wherever the object appears and can be shared, and **extrinsic**
+  state, which belongs to one place and must stay outside the shared
+  object.
+- How to write the shared objects and the cache that makes them in
+  C++: immutable objects, a container whose elements never move, and
+  observer pointers whose lifetime depends on the cache.
+- When the savings are real, how to tell, and when the pattern is not
+  worth its cost.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read
+[how to study design patterns](/patterns/) and
+[containers and complexity](/cpp/containers-and-complexity/): it
+relies on knowing which containers move their elements when they grow
+(`std::vector`) and which do not (`std::map`).
+
+</Callout>
+
+## The problem
+
+A text editor lays out documents for display. Each character on the
+page is drawn from a **glyph**: the shape of that character in one font
+at one size. Making a glyph is slow (a font library draws it) and it is
+large: here, one byte per pixel of a square as tall as the font size.
+
+1. **FR-1** Lay out lines of text in a given style (font, size,
+   colour), placing each character after the previous one.
+2. **FR-2** Every character on the page has its own position and
+   colour; one character can be highlighted without changing any other.
+3. **FR-3** Documents of hundreds of thousands of characters must fit in
+   memory.
+4. **C-1** (constraint) A font library is slow to call; ask it for each
+   shape as few times as possible.
+
+Most documents use a few dozen different characters, in one or two
+fonts and sizes.
+
+## The straightforward solution
+
+Each character carries everything needed to draw it:
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="before.cpp" region="before-impl" />
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="main.cpp" region="before-usage" />
+
+This is simple and correct. Each character is a plain value, and
+highlighting one changes only that one. For a short label, it is the
+right design. For a document, it strains FR-3 (roughly 340 bytes per character
+before heap overhead, so a few hundred thousand characters need around
+100 MB just for layout) and fails C-1:
+
+- **Every character holds its own mask.** The fifty lines of "the cat
+  sat on the mat" contain 1100 characters but only 10 different ones,
+  and each of the 1100 has its own 256-byte mask.
+- **The font library is called for every character**, 1107 times,
+  where 16 calls would do.
+- **Each character also repeats its font name and size**, which are the
+  same along the whole line.
+
+<CodeFromExample
+  example="patterns/flyweight/glyph-cache"
+  file="test_glyph.cpp"
+  region="before-tests"
+/>
+
+## Step 1: sort the data
+
+The pattern starts with one question for each piece of data: **is it
+the same wherever this character appears, or does it belong to one
+place on the page?**
+
+| Data                                 | Same for every `t` in this font and size?   | Kind                         |
+| ------------------------------------ | ------------------------------------------- | ---------------------------- |
+| the character                        | yes                                         | intrinsic: share it          |
+| the font and size                    | yes (they are part of what makes the shape) | intrinsic: share it          |
+| the mask (the shape)                 | yes                                         | intrinsic: share it          |
+| the width (how far to move after it) | yes                                         | intrinsic: share it          |
+| the position, x and y                | no: every `t` is somewhere else             | extrinsic: keep it per place |
+| the colour                           | no: FR-2 lets one `t` be highlighted        | extrinsic: keep it per place |
+
+**Intrinsic** state is the same wherever the object is used, so one
+copy can serve every use. **Extrinsic** state depends on where it is
+used, so it must stay with each use, or be passed in when needed.
+
+The colour row is the one to get right. Colour looks like part of how a
+character is drawn, but FR-2 says it differs from one place to the next.
+If it went into the shared glyph, highlighting one `t` would colour
+every `t` in the document.
+
+## The pattern
+
+<GlossaryTerm id="flyweight-pattern">Flyweight</GlossaryTerm> shares one object among all the places
+that need the same intrinsic state, and keeps the extrinsic state outside it. A **factory** makes
+each shared object once and hands it out to everyone who asks for the same key.
+
+Its participants:
+
+- The **flyweight**: the shared object, holding only intrinsic state.
+  It must not change once made. Here, `Glyph`.
+- The **flyweight factory**: makes flyweights on first request, keeps
+  them, and returns the same one for the same key. Here, `GlyphCache`.
+- The **client**: keeps the extrinsic state, and a reference to the
+  flyweight, for each use. Here, `Document`, through `PlacedGlyph`.
+
+<Diagram
+  id="flyweight-glyph-classes"
+  kind="uml-class"
+  caption="The cache owns one immutable Glyph per key; each PlacedGlyph points at a shared glyph and holds its own position and colour"
+  code={`classDiagram
+  class Glyph {
+    -GlyphKey key_
+    -int width_
+    -vector~uint8_t~ mask_
+    +key() const GlyphKey&
+    +width() int
+    +mask() span~const uint8_t~
+  }
+  class GlyphCache {
+    -map~GlyphKey, Glyph~ glyphs_
+    +get(character, font, size) const Glyph&
+    +size() size_t
+    +mask_bytes() size_t
+  }
+  class PlacedGlyph {
+    +const Glyph* glyph
+    +int x
+    +int y
+    +Colour colour
+  }
+  class Document {
+    -GlyphCache* cache_
+    -vector~vector~PlacedGlyph~~ lines_
+    +add_line(text, style) void
+    +highlight(line, column, colour) void
+    +at(line, column) const PlacedGlyph&
+    +characters() size_t
+  }
+  GlyphCache *-- "0..*" Glyph : glyphs_ (owns)
+  Document *-- "0..*" PlacedGlyph : lines_ (owns)
+  PlacedGlyph --> Glyph : glyph (observes)
+  Document --> GlyphCache : cache_ (borrows)`}
+>
+  A class diagram with four classes. Glyph holds a key, a width, and a vector of bytes for its mask,
+  and has functions to read each of them; it has no functions that change it. GlyphCache holds a map
+  from glyph keys to glyphs, and has get, which takes a character, a font, and a size and returns a
+  constant reference to a glyph, plus size and mask_bytes. PlacedGlyph is a struct with a pointer to
+  a constant Glyph, x and y positions, and a colour. Document holds a pointer to a GlyphCache and a
+  vector of lines, each a vector of PlacedGlyph, and has add_line, highlight, at, and characters.
+  Filled-diamond composition lines show that the cache owns any number of glyphs and that the
+  document owns its placed glyphs. A plain arrow from PlacedGlyph to Glyph shows that each placed
+  glyph observes a shared glyph without owning it, and a plain arrow from Document to GlyphCache
+  shows that the document borrows the cache.
+</Diagram>
+
+For "the cat", the objects look like this: two `PlacedGlyph`s for the
+two `t`s, each with its own position, pointing at one `Glyph`.
+
+<Diagram
+  id="flyweight-glyph-objects"
+  kind="flowchart"
+  caption='Six placed characters of "the cat" (the space is left out) share five glyphs; both t&apos;s point at the same one'
+  code={`flowchart LR
+  subgraph Document
+    P1["t at x 0"]
+    P2["h at x 8"]
+    P3["e at x 16"]
+    P5["c at x 28"]
+    P6["a at x 36"]
+    P7["t at x 44"]
+  end
+  subgraph GlyphCache
+    T["Glyph t, Mono 16"]
+    H["Glyph h, Mono 16"]
+    E["Glyph e, Mono 16"]
+    C["Glyph c, Mono 16"]
+    A["Glyph a, Mono 16"]
+  end
+  P1 -->|points at| T
+  P7 -->|points at| T
+  P2 --> H
+  P3 --> E
+  P5 --> C
+  P6 --> A`}
+>
+  A diagram of objects in two groups. The Document group holds six placed characters from the words
+  "the cat", leaving out the space: t at x 0, h at x 8, e at x 16, c at x 28, a at x 36, and t at x
+  44. The GlyphCache group holds five glyphs, all in font Mono at size 16: t, h, e, c, and a. Each
+  placed character has an arrow to the glyph for its letter. The two t's, at x 0 and x 44, both
+  point at the same t glyph, which is held once.
+</Diagram>
+
+## The C++ implementation
+
+### The flyweight: Glyph
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="glyph.hpp" region="glyph" />
+
+- **The key says what makes two glyphs the same**: character, font,
+  and size. The defaulted `operator<=>` (C++20) compares the three in
+  order, which is what `std::map` needs to sort keys.
+- **A `Glyph` cannot change after it is made.** Every accessor is `const`, and there are no setters. This is what makes sharing safe:
+  no user of a glyph can change what another user sees. It also makes
+  sharing between threads safe for reading, once a glyph exists.
+- **Copying is deleted.** A copy would be a second glyph with the same
+  key, which is the waste the pattern exists to avoid. It also stops a
+  caller from writing `Glyph g = cache.get(...)` by mistake, copying a
+  mask into every character.
+
+### The flyweight factory: GlyphCache
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="glyph.hpp" region="cache" />
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="glyph.cpp" region="cache-impl" />
+
+- **`get` makes a glyph only on the first request** (C-1). Later
+  requests for the same key find it and return the same object.
+- **`try_emplace(key, key)` builds the `Glyph` in place, inside the
+  map.** A `Glyph` cannot be copied, and since it declares copy operations, the compiler does not generate move
+  operations, and a move would fall back to the deleted copy. So it must be constructed
+  where it will live. If rasterising throws, nothing is added.
+- **The container choice is part of the design.** The cache hands out
+  references, so the glyphs must never move. `std::map` is node-based:
+  adding an element never moves the others, so a reference stays valid
+  as long as the element stays in the map. (`std::unordered_map` also
+  keeps references to its elements valid when it grows, though not its
+  iterators.) A `std::vector<Glyph>` would not even compile here, because growing it
+  must move or copy elements; for a movable type, growing it relocates
+  them, and every reference handed out before would dangle.
+- **The cache cannot be copied.** Documents point into one particular
+  cache; a copy would hold different glyph objects with the same keys.
+
+### The client: Document and PlacedGlyph
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="document.hpp" region="document" />
+
+<CodeFromExample
+  example="patterns/flyweight/glyph-cache"
+  file="document.cpp"
+  region="document-impl"
+/>
+
+<Walkthrough title="Laying out a line with shared glyphs">
+
+`Document::add_line` and `GlyphCache::get` work together. For each
+character of the text:
+
+1. **Ask the cache.** `get` builds a `GlyphKey` from the character, the
+   font, and the size, and looks it up with `find`.
+2. **Found:** it returns a reference to the glyph already in the map.
+   Nothing is made, and the font library is not called.
+3. **Not found:** `try_emplace` builds a new `Glyph` inside the map, which
+   calls `rasterise` to make its mask. If that throws, the map is
+   unchanged and the exception leaves `get` and `add_line`. The new line
+   was only a local vector, so the document is unchanged too.
+4. **Record the place.** The document stores the glyph's address, the
+   current `x`, the line's `y`, and the style's colour in a `PlacedGlyph`.
+5. **Move the pen** right by the glyph's width: half the size for a
+   letter, a quarter for a space.
+
+Here are the first eight characters of the first line, "the cat sat on
+the mat", in Mono 16 (`y` is 0 for all of them):
+
+| Column | Character | Cache | Glyphs in cache | `x` | Width |
+| ------ | --------- | ----- | --------------- | --- | ----- |
+| 0      | `t`       | made  | 1               | 0   | 8     |
+| 1      | `h`       | made  | 2               | 8   | 8     |
+| 2      | `e`       | made  | 3               | 16  | 8     |
+| 3      | space     | made  | 4               | 24  | 4     |
+| 4      | `c`       | made  | 5               | 28  | 8     |
+| 5      | `a`       | made  | 6               | 36  | 8     |
+| 6      | `t`       | found | 6               | 44  | 8     |
+| 7      | space     | found | 6               | 52  | 4     |
+
+By the end of the first line the cache holds all 10 different
+characters. Each of the other 49 lines of the same text finds every glyph, so it makes
+none; it only adds small `PlacedGlyph` values, with `y` 20 for line 1,
+40 for line 2, and so on (each line is the size plus 4 pixels lower).
+
+**Who owns what.** The cache owns every `Glyph`. The document owns its
+lines and their `PlacedGlyph` values, but each of those only points at a
+glyph it does not own. That is why the cache must be created before the
+document and outlive it, and why the cache must never move a glyph once
+it has handed out its address.
+
+</Walkthrough>
+
+- **`PlacedGlyph` holds only the extrinsic state**, x, y, and colour,
+  plus a pointer to the shared glyph. It is small: 24 bytes against 88
+  for the before-version's `Character` (printed by a scratch program
+  with GCC and Clang on x86-64 Linux; other platforms may differ), and it
+  holds no mask at all.
+- **The client computes the extrinsic state.** `add_line` places each
+  character after the previous one using the shared glyph's width, and
+  sets the colour from the style.
+- **`highlight` changes one `PlacedGlyph`**, never a `Glyph` (FR-2).
+  The glyph is `const` through the pointer, so the compiler rejects an
+  attempt to change it.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="flyweight-glyph-outline"
+  caption="The glyph cache: the Glyph flyweight, the GlyphCache factory, and the Document that keeps each character's place"
+  code={`class Glyph final // the flyweight: immutable, not copyable
+- GlyphKey key_; // character, font, size: intrinsic
+- int width_; // intrinsic
+- std::vector<std::uint8_t> mask_; // intrinsic: size x size bytes
++ explicit Glyph(GlyphKey key); // rasterises; throws for bad input
++ const GlyphKey& key() const;
++ int width() const;
++ std::span<const std::uint8_t> mask() const;
+class GlyphCache // the flyweight factory: owns every glyph; not copyable
+- std::map<GlyphKey, Glyph> glyphs_; // node-based: glyphs never move
++ const Glyph& get(char character, const std::string& font, int size); // made on first request
++ std::size_t size() const;
++ std::size_t mask_bytes() const;
+class Document // the client: keeps the extrinsic state
+- GlyphCache* cache_; // borrowed: must outlive the document
+- std::vector<std::vector<PlacedGlyph>> lines_; // each: glyph pointer, x, y, colour
+- int next_y_;
++ void add_line(std::string_view text, const Style& style);
++ void highlight(std::size_t line, std::size_t column, Colour colour); // throws std::out_of_range
++ const PlacedGlyph& at(std::size_t line, std::size_t column) const; // throws std::out_of_range
++ std::size_t characters() const;`}
+/>
+
+The outline leaves out `GlyphKey`, `PlacedGlyph`, and `Style`, which are
+plain structs shown in the code above, and the stand-in font library
+functions `rasterise` and `advance`.
+
+## Ownership and lifetime
+
+- **The cache owns every glyph**, for as long as the cache lives.
+  Nothing else owns a glyph, and no glyph is destroyed while the cache
+  exists.
+- **Every `PlacedGlyph` observes a glyph** through a `const Glyph*`.
+  It is valid only while the cache lives, so **the cache must outlive
+  every document that uses it**. In `main`, the cache is declared
+  before the document, so the document is destroyed first. A document
+  that outlived its cache would hold dangling pointers in every
+  character.
+- **The pool only grows.** Glyphs are never removed, so a pointer, once
+  handed out, stays valid for the cache's whole life. That is what makes
+  plain observer pointers enough. It also means an editor that opens
+  many documents in many fonts and sizes keeps every glyph it ever made.
+- **Removing unused glyphs changes the ownership.** To free glyphs no
+  document uses any more, the cache would have to know who still uses
+  each one, for example by handing out `std::shared_ptr<const Glyph>`
+  and keeping `std::weak_ptr`s itself. That costs a reference count per
+  glyph and a larger pointer in every character, so do it only when the
+  pool really grows without bound.
+- **Threads:** a glyph, once made, can be read from many threads.
+  `get` changes the map, so a cache shared between threads needs a lock
+  around `get` and around every other function that reads the map
+  (`size` and `mask_bytes`). A glyph obtained through the locked `get`
+  can then be read from any thread without a lock.
+
+## Check
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/flyweight/glyph-cache" />
+
+Read the output against the requirements:
+
+- **1107 characters, 16 glyphs.** "the cat sat on the mat" has 10
+  different characters (counting the space) in `Mono` 16; "THE END"
+  has 6 in `Mono` 24. Those 16 glyphs are all the font library was asked
+  for (C-1), against 1107 calls before.
+- **6016 mask bytes, against 285632** (FR-3): 10 masks of 16 x 16 bytes
+  and 6 of 24 x 24, instead of one per character. This counts only the
+  masks; see [Is it worth it?](#is-it-worth-it) for what it does not
+  count.
+- **`same glyph: yes`**, but line 0's `t` is red and line 1's is black,
+  at different heights (FR-2). Highlighting changed one place only.
+- **`'c'` starts at x 28**: the widths of `t`, `h`, and `e` (8 each)
+  and the space (4), computed by the document from the shared glyphs
+  (FR-1).
+
+<CodeFromExample example="patterns/flyweight/glyph-cache" file="test_glyph.cpp" region="tests" />
+
+- `the_same_character_font_and_size_share_one_glyph` checks the sharing
+  by comparing addresses.
+- `position_and_colour_belong_to_each_place` checks that highlighting
+  one of two `t`s leaves the other alone.
+- `glyphs_stay_where_they_are_as_the_cache_grows` adds 128 glyphs after
+  taking a reference, then checks that the reference still names the
+  same glyph: the property that makes the observer pointers safe.
+
+### Limits of the example
+
+- `rasterise` is a stand-in: its masks have the right size, and are
+  not real shapes. Real font libraries often cache glyphs themselves, in
+  which case the application may not need its own cache.
+- `char` covers only single-byte characters. Real text is Unicode, and
+  what is drawn is often decided per cluster of code points, not per
+  byte; the key would change, and the pattern would not.
+
+## Is it worth it?
+
+The example counts mask bytes. It does **not** measure the whole
+program's memory or speed, and the page does not claim either. Before
+you use the pattern, look at what it costs, not just what it saves:
+
+- **It saves** one copy of the intrinsic state for every repeat. Here,
+  that is a 256- or 576-byte mask, a font name, and a size, per
+  character.
+- **It costs** one map node per distinct glyph, a lookup (and a key holding a copy of the font name) per character
+  when laying out, a pointer per character, and the lifetime rules
+  above.
+
+The saving is large when the intrinsic state is **large** and **often
+repeated**, as here. It is small or negative when:
+
+- **The objects are few.** A dialog box with forty characters does not
+  need a cache.
+- **The shared part is small.** If the intrinsic state is one `int`,
+  a pointer to it is at least as large as the `int` (typically 8 bytes
+  against 4).
+- **There are few repeats.** If almost every object is different, the
+  cache holds as many objects as before, plus the map's overhead.
+
+When the saving is not obvious from the sizes, **measure** the real
+program with a memory profiler, on realistic data, before and after.
+An estimate like "1107 masks against 16" is a reason to measure, not a
+result.
+
+## When to use it
+
+- A program holds **very many** objects (thousands to millions):
+  characters in a document, tiles in a game map, trees in a forest,
+  particles, cells in a spreadsheet.
+- **Much of each object's state repeats**, and that part is large or
+  expensive to make.
+- **The repeated part can be made immutable**, and the rest can be
+  kept by the client or passed in.
+- **Object identity does not matter**: no code needs two `t` glyphs to
+  be different objects.
+
+## When not to use it
+
+- **The objects are few, or the shared part is small.** See above.
+- **The "shared" state must change per use.** If some code needs to
+  change a glyph for one place only, the state is not really intrinsic;
+  move it out, or do not share.
+- **The repeated values are small.** Short strings already fit inside
+  the `std::string` object itself (the small-string optimisation; how
+  short depends on the library), so sharing them saves little. For
+  repeated small values, an `enum` or a small integer id into a table is
+  often enough.
+- **The library already does it.** Font libraries, image caches, and
+  string interning in some libraries share objects for you.
+
+## Costs
+
+- **The split must be right**, and stay right. A requirement that
+  makes intrinsic state vary per use (such as "let users kern one pair
+  of letters") means moving data out of the flyweight and into every
+  client.
+- **Extrinsic state moves to the client**, which must store it or
+  compute it and pass it in. The client's code grows.
+- **Lifetimes are tied to the pool.** Every use is an observer of an
+  object owned elsewhere.
+- **A lookup per use.** Laying out a character now searches a map. For
+  most programs that is cheap next to drawing; in a tight loop, measure.
+
+## Common misuse
+
+- **Mutable flyweights.** A `Glyph` with a `set_colour` would colour
+  every use at once. If a shared object has setters, it is not safe to
+  share.
+- **Extrinsic state in the key.** Putting the colour into `GlyphKey`
+  "fixes" highlighting, but makes a new glyph, with its own mask, for
+  every colour, and the colour still belongs to each place, not to the
+  shape.
+- **A `std::vector` as the pool.** References to its elements dangle
+  when it grows. Use a node-based container, or store
+  `std::unique_ptr`s in the vector so that the objects themselves do not
+  move.
+- **Using it without counting.** A flyweight added "for performance"
+  without a count or a measurement adds lifetime rules and gains
+  nothing that anyone has seen.
+
+## When the requirements change
+
+- **"Support bold and italic."** Part of the shape, so part of the key:
+  `GlyphKey`, `Style`, and the parameters of `GlyphCache::get` gain a
+  weight and a slant. `PlacedGlyph` and the sharing do not change.
+- **"Underline one word."** Per place, so extrinsic: `PlacedGlyph` gains
+  a flag. The glyphs do not change.
+- **"Close a document and free its glyphs."** The pool must learn who
+  uses each glyph: see the `std::shared_ptr` and `std::weak_ptr` note
+  above.
+- **"Lay out on several threads."** A lock around `GlyphCache::get`,
+  or one cache per thread at the cost of some duplicate glyphs.
+
+## Exercise
+
+<Exercise title="Identify intrinsic and extrinsic state">
+
+A map app draws forests: up to 200,000 trees on screen. For each tree it
+knows:
+
+- the species (oak, pine, birch: 12 species in all);
+- a 3D model and a texture for the species, about 2 MB per species;
+- the tree's position on the map;
+- its height, as a scale applied to the model;
+- its health (healthy, dry, or dead), which changes the colour it is
+  drawn with;
+- a name, for the few trees that are landmarks.
+
+1. Sort each item into intrinsic and extrinsic state. Explain any that
+   could go either way.
+2. Sketch the C++ types: the flyweight, its key, the factory, and what
+   each tree stores.
+3. Estimate the saving, roughly, and say what you would measure before
+   believing it.
+4. A designer asks for "a few special oaks with a different bark". What
+   changes?
+
+<Fragment slot="answer">
+
+**1.**
+
+- **Intrinsic** (the same for every tree of a species): the species
+  itself, the model, and the texture.
+- **Extrinsic** (per tree): the position, the height scale, and the
+  health.
+- **Health could go either way.** If "dry" and "dead" only change a
+  colour applied when drawing, health is extrinsic: a small value per
+  tree. If each state has its own texture, the texture for (species,
+  health) is intrinsic, and health becomes part of the key: 36
+  flyweights instead of 12. Either is sound; what matters is that
+  health is not stored in a shared object and then changed.
+- **The landmark name** is extrinsic, and rare. Storing a
+  `std::string` in all 200,000 trees for a few names wastes space;
+  keep names in a separate `std::map` from a stable tree id (add one to
+  `Tree`, or use its index if trees are never removed or reordered) to
+  name.
+
+**2.**
+
+```cpp
+enum class Species { oak, pine, birch /* ... 12 in all */ };
+enum class Health { healthy, dry, dead };
+
+// The intrinsic state: one model and texture per species, about 2 MB each,
+// shared by every tree of that species.
+class TreeModel final {  // the flyweight: immutable, not copyable
+public:
+    explicit TreeModel(Species species);  // loads the model and texture
+    // No copies: a copy would load or hold a second 2 MB for the same species.
+    TreeModel(const TreeModel&) = delete;
+    TreeModel& operator=(const TreeModel&) = delete;
+    // ... const accessors only
+private:
+    Species species_;
+    std::vector<std::byte> model_;    // the 3D model for the species
+    std::vector<std::byte> texture_;  // its texture
+};
+
+// Makes each TreeModel once, on first request, and owns all of them, like
+// GlyphCache above. Here the key is just the species.
+class TreeModels {  // the factory
+public:
+    const TreeModel& get(Species species);  // loads on first request
+private:
+    // As with the glyphs, std::map keeps each model in its own node, so the
+    // references get hands out stay valid as more species are loaded.
+    std::map<Species, TreeModel> models_;  // node-based: never moves
+};
+
+// One of these for each of the 200,000 trees: only what differs from tree
+// to tree, plus a pointer to the shared model. Health is here, not in
+// TreeModel, because it changes per tree.
+struct Tree {  // per tree: the extrinsic state
+    const TreeModel* model;  // observer: TreeModels must outlive the forest
+    float x;      // the position on the map
+    float y;
+    float scale;  // its height, as a scale applied to the model
+    Health health;
+};
+```
+
+**3.** Without sharing, each tree would carry about 2 MB, so 200,000
+trees would need about 400 GB, which is not possible. With sharing,
+the 12 models take about 24 MB, and each `Tree` is a pointer, three floats, and a small enum: about 24 bytes on a typical
+64-bit platform, so 200,000 trees take about 5 MB. That is the kind of
+difference where the pattern is clearly worth it. Still measure the
+real program's memory with realistic forests, and the time to draw
+them, because the drawing code and the graphics library may have costs
+this estimate ignores.
+
+**4.** "A different bark" is a different texture, which is intrinsic.
+Make a new flyweight for it: add a variant to the key, such as
+`(Species::oak, Bark::special)`, and point the special oaks at it. Do
+**not** give the shared oak a setter, or every oak on the map would
+change.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Proxy** can stand in for a flyweight that is expensive to make, and
+  create it only when first drawn. See [Proxy](/patterns/proxy/).
+- **Composite** trees often have many identical leaves, such as the
+  characters of a document; those leaves can be flyweights, as long as
+  they do not store a parent pointer, which is extrinsic. See
+  [Composite](/patterns/composite/).
+- **[Object Pool](/patterns/null-object-and-object-pool/)** also keeps
+  objects for reuse, but hands each one to **one** user at a time and
+  takes it back; a flyweight is shared by many users at once.
+- **[Performance: allocation, locality, and data
+  layout](/advanced/performance/)** looks at memory layout more
+  broadly.
+
+## Summary
+
+- Flyweight saves memory when very many objects repeat a large part of
+  their state: share that part (**intrinsic** state) in one immutable
+  object, and keep the rest (**extrinsic** state) with each use.
+- A factory makes each flyweight once per key and hands out
+  references; it owns them, and its container must never move them.
+- Every user observes a flyweight, so the factory must outlive every
+  user.
+- The hardest step is the split: anything that can differ from one use
+  to the next is extrinsic, even when it looks like part of the object.
+- Count, and then measure, before relying on the savings. With few
+  objects, small shared parts, or few repeats, the pattern costs more
+  than it saves.
+
+## Related pages
+
+<RelatedPages />

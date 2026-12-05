@@ -1,0 +1,558 @@
+---
+title: The Single Responsibility Principle
+description: What "one reason to change" really means, explained with a small payroll program in C++. Find the people (actors) behind each member function, split a class along those lines, keep shared facts apart from each group's rules, and avoid the opposite mistake of splitting one group's rules into many tiny classes.
+pageId: PRN-08
+section: principles
+difficulty: intermediate
+prerequisites: [PRN-03]
+concepts:
+  [
+    single responsibility principle,
+    reason to change,
+    actor,
+    shared facts and separate rules,
+    over-splitting,
+  ]
+related: [PRN-03, PRN-02, PRN-05, PRN-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The single responsibility principle and its reading as "one reason to change, one group of people who ask for changes" are widely taught, explained here without quoting any source. The payroll example is original (examples/principles/srp/payroll), including the flawed Employee class, which is compiled and tested so the bug it describes is checked. The bank-format sketch was compiled, run, and syntax-checked with g++ and clang++, but is not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the **Single Responsibility Principle** (SRP) says, and why
+  "responsibility" means **a reason to change**, not "one thing".
+- How to find the **actors** (the groups of people who ask for changes)
+  behind each member function of a class.
+- How to split a class along those lines, keeping **shared facts** in one
+  place and **each group's rules** in another.
+- How to decide which data members and functions go into which class.
+- How to avoid the opposite mistake: **over-splitting** one group's rules
+  into many tiny classes.
+
+<Callout kind="prerequisite">
+
+This page builds on [separation of concerns](/principles/separation-of-concerns/)
+and uses the "who asks for changes" test from
+[cohesion and coupling](/principles/cohesion-and-coupling/). SRP is that
+test, applied to one class at a time.
+
+</Callout>
+
+## The problem
+
+A small company pays its staff weekly. One program does three jobs:
+
+1. **FR-1** (asked for by **finance**) Pay each person for the hours on
+   their timesheet: up to 40 hours at their hourly rate, anything over 40
+   at 1.5 times the rate.
+2. **FR-2** (asked for by **operations**, for health and safety) Each week,
+   list everyone who worked more than 40 hours, so their manager can talk
+   to them.
+3. **FR-3** (set by **the bank**) Write a file the bank can import: one
+   line per person, `NAME;CENTS`.
+
+Last month, finance signed a new agreement: **Sunday work is always paid as
+overtime**, however many hours someone works. A developer changed the
+program, the pay was right, and the next Monday operations asked why Cy,
+who works 20 hours a week, 16 of them at the weekend, was on the "overworked" list.
+
+## The principle
+
+The <GlossaryTerm id="single-responsibility">Single Responsibility
+Principle</GlossaryTerm> is usually stated as: **a class should have one
+reason to change.**
+
+"Reason to change" is easy to misread, so make it concrete: a reason to
+change is **a person or group who can ask for a change**. Call them
+**actors**. A class has a single responsibility when **one actor** is
+behind all the changes it can need.
+
+SRP is the "S" in <GlossaryTerm id="solid">SOLID</GlossaryTerm>, a set of
+five principles that the next pages of this section cover one by one.
+
+| It does **not** mean                                   | It **does** mean                                                                          |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| "A class does one thing" (one function per class)      | All of a class's rules answer to the same group of people                                 |
+| "A function does one thing"                            | SRP is about classes and modules; "a function does one thing" is a separate guideline |
+| "Make classes as small as possible"                    | Keep together what changes together; split what changes for different people             |
+| "Each class has one public function"                   | A class can have many functions, if one actor is behind all of them                       |
+
+Why actors, not "things"? Because "one thing" depends on how you squint:
+"handle payroll" is one thing, and so is "add two numbers". Asking **who
+would ask for this to change** gives a much steadier answer, though naming the actors still takes
+judgment.
+
+## Step 1: name the actor behind every member
+
+Here is the program's main class:
+
+<CodeFromExample example="principles/srp/payroll" file="before.hpp" region="before" />
+
+Before changing anything, list every member and ask who would ask for it
+to change:
+
+| Member               | What it is         | Who asks for changes             |
+| -------------------- | ------------------ | -------------------------------- |
+| `name_`, `shifts_`   | facts about the week | nobody's rule; changes only if the facts recorded change |
+| `hourly_cents_`      | a fact used by pay | finance (rates are part of the pay agreement) |
+| `pay_cents()`        | a rule             | **finance**                      |
+| `overworked()`       | a rule             | **operations**                   |
+| `payroll_line()`     | a format           | **the bank**                     |
+| `total_minutes()`    | a fact, computed   | nobody's rule                    |
+| `overtime_minutes()` | a rule, **shared** | **finance and operations**       |
+
+Three actors in one class. And the last row is where the bug came from:
+one private helper serves two actors.
+
+## Bad, good, great: who owns overtime?
+
+<Callout kind="bad-solution" title="One Employee class, one shared overtime helper">
+
+<CodeFromExample example="principles/srp/payroll" file="before.cpp" region="before-impl" />
+
+When the class was written, "overtime" meant the same for both groups:
+minutes beyond 40 hours. So `overworked()` reused `overtime_minutes()`.
+That was **coincidental similarity** (see
+[DRY, KISS, and YAGNI](/principles/dry-kiss-yagni/)): the same number for
+two different reasons.
+
+Finance's Sunday rule was a change for **one** actor. The developer made
+it in the obvious place, the helper called `overtime_minutes`, and it
+silently changed a rule owned by **another** actor. Nothing in the class
+said "operations depends on this". A test pins the result: Cy's 20-hour
+week counts as overworked.
+
+The other two actors are tangled in too. The bank's format lives in the
+same class as the pay rules, so a new bank format means editing,
+reviewing, and retesting the class that pays people.
+
+</Callout>
+
+<Callout kind="good-solution" title="Better: give each rule its own helper, in the same class">
+
+Fix the immediate bug by giving operations its own check:
+`overworked()` returns `total_minutes() > 40 * 60` and no longer calls
+`overtime_minutes()`. The report is right again.
+
+But the class still has three actors. The next finance change, operations
+change, and bank change will all land in `Employee`, and nothing stops the
+next developer from sharing a helper again. Testing the pay rules still
+means building an object that also knows the bank's format. The bug is
+fixed; the reason it happened is not.
+
+</Callout>
+
+<Callout kind="great-solution" title="Split by actor: shared facts in one place, each group's rules in its own">
+
+- **`Timesheet`** holds only **facts**: whose week it is and how many
+  minutes they worked on each day. Every actor reads it; no actor's rules
+  live in it.
+- **`pay`** holds finance's rules: what counts as overtime **for pay**,
+  and how much to pay.
+- **`workload`** holds operations' rule: who is over the limit.
+- **`bank_export`** holds the bank's format.
+- Each group's change now lands in exactly one place, and the places do
+  not call each other.
+
+</Callout>
+
+The before and after, as outlines:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="payroll-before-outline"
+  caption="Before: one class with three actors behind it, and a helper shared by two of them"
+  code={`class Employee // finance, operations, and the bank all change this
+- std::string name_;
+- int hourly_cents_; // finance
+- std::vector<Shift> shifts_;
++ Employee(std::string name, int hourly_cents);
++ void add_shift(Day day, int minutes);
++ int pay_cents() const; // finance
++ bool overworked() const; // operations
++ std::string payroll_line() const; // the bank
+- int total_minutes() const;
+- int overtime_minutes() const; // shared by finance and operations`}
+/>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="payroll-after-outline"
+  caption="After: one class of facts, and three groups of rules, one per actor"
+  code={`class Timesheet // facts only; no actor's rules
+- std::string employee_; // never empty
+- std::array<int, 7> minutes_by_day_; // each day at most 24 hours
++ explicit Timesheet(std::string employee);
++ void add_shift(Day day, int minutes); // throws on impossible shifts
++ const std::string& employee() const;
++ int minutes_on(Day day) const;
++ int total_minutes() const;
+namespace pay // finance
+- constexpr int standard_week_minutes = 40 * 60;
++ int overtime_minutes(const Timesheet& week);
++ int weekly_pay_cents(const Timesheet& week, int hourly_cents); // throws if the rate is negative
+namespace workload // operations
+- constexpr int limit_minutes = 40 * 60;
++ bool over_limit(const Timesheet& week);
++ std::vector<std::string> overworked(const std::vector<Timesheet>& weeks);
+namespace bank_export // the bank
++ std::string line(std::string_view employee, int cents);`}
+/>
+
+## The new design
+
+The facts:
+
+<CodeFromExample example="principles/srp/payroll" file="timesheet.hpp" region="timesheet" />
+
+Finance's rules:
+
+<CodeFromExample example="principles/srp/payroll" file="pay.hpp" region="pay" />
+
+<CodeFromExample example="principles/srp/payroll" file="pay.cpp" region="pay-impl" />
+
+<Walkthrough title="pay::overtime_minutes and pay::weekly_pay_cents">
+
+Follow Cy's week through both functions: 240 minutes on Monday, 480 on
+Saturday, 480 on Sunday, at 1800 cents (18.00) an hour.
+
+1. **Overtime.** `minutes_on(Day::sunday)` is 480. The rest of the week is
+   `1200 - 480 = 720` minutes, which is not more than 2400, so
+   `std::max(0, 720 - 2400)` is 0. Overtime is `480 + 0 = 480` minutes.
+2. **Regular time** is everything else: `1200 - 480 = 720` minutes.
+3. **Pricing over 120.** A minute of regular time is worth `rate / 60`
+   cents, and a minute of overtime `rate * 1.5 / 60`. Multiplying top and
+   bottom by 2 gives `rate * 2 / 120` and `rate * 3 / 120`: the same values,
+   with no fraction. So the code adds the two tops and divides once:
+
+| Part                    | Calculation          | Value     |
+| ----------------------- | -------------------- | --------- |
+| regular top             | `720 * 1800 * 2`     | 2,592,000 |
+| overtime top            | `480 * 1800 * 3`     | 2,592,000 |
+| sum                     |                      | 5,184,000 |
+| divided by 120          | `5,184,000 / 120`    | 43,200    |
+
+That is 432.00: 12 hours at 18.00 (216.00) plus 8 hours at 27.00
+(216.00). The test `sunday_is_overtime_for_pay_but_not_for_workload`
+checks this number.
+
+4. **Rounding.** Integer division drops any remainder, so pay is rounded
+   down to the cent, once, at the end. One regular minute at 1999 cents an
+   hour is `1 * 1999 * 2 / 120 = 3998 / 120`, which is 33 (33.3 dropped to
+   33).
+5. **Why `long long`.** The tops are minutes times cents times 3. A week
+   can hold up to 10,080 minutes, so with a large rate the product could
+   pass the largest `int` (about 2.1 billion). Holding the minutes as
+   `long long` makes every multiplication use the wider type.
+
+`overtime_minutes` is called by `weekly_pay_cents` and by nothing in
+operations' code. That is the point of the split: finance can change it,
+and only pay changes.
+
+</Walkthrough>
+
+Operations' rule:
+
+<CodeFromExample example="principles/srp/payroll" file="workload.hpp" region="workload" />
+
+The bank's format:
+
+<CodeFromExample example="principles/srp/payroll" file="bank_export.hpp" region="bank-export" />
+
+### Shared facts are safe; shared rules are not
+
+Every actor still uses `Timesheet`. Is that not the same sharing that
+caused the bug? No, and the difference is the most useful idea on this
+page:
+
+- A **fact** ("Cy worked 480 minutes on Sunday") is true for everyone. If
+  it changes, it is because the world changed, and every reader **should**
+  see the new value.
+- A **rule** ("Sunday minutes count as overtime") belongs to whoever
+  decided it. If it changes, only that group's results should change.
+
+So a class may serve many actors **if it holds only facts**. The trouble
+starts when one actor's rule hides inside it. `Timesheet` has an
+invariant (no day longer than 24 hours), and that is a fact about time,
+not a rule anyone can renegotiate.
+
+### Where each member went, and why
+
+This is the "how do I decide which class gets which member?" question,
+answered for this example:
+
+| Old member              | New home                                  | Why there                                                                                                       |
+| ----------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `name_`                 | `Timesheet::employee_`                    | A fact about whose week it is. The constructor refuses an empty name, so the class keeps one invariant itself.   |
+| `shifts_`               | `Timesheet::minutes_by_day_`              | Every current rule needs only minutes per day, so the class stores exactly that, and checks the 24-hour limit as shifts are added. |
+| `hourly_cents_`         | a parameter of `pay::weekly_pay_cents`    | The rate is finance's data, not a fact about the week. A full program would keep it in finance's own records (a pay agreement per person); the example passes it in. |
+| `total_minutes()`       | `Timesheet::total_minutes()`              | A fact computed from facts. Safe for everyone to share.                                                         |
+| `overtime_minutes()`    | `pay::overtime_minutes()`                 | Finance's definition. Operations no longer calls it, so finance can change it freely.                           |
+| `pay_cents()`           | `pay::weekly_pay_cents()`                 | Finance's rule.                                                                                                 |
+| `overworked()`          | `workload::over_limit()`                  | Operations' rule, written in operations' own terms: total time, whatever the day.                               |
+| `payroll_line()`        | `bank_export::line()`                     | The bank's format, including what the format cannot hold (a `;` in a name, a negative amount).                   |
+
+Three more choices worth naming:
+
+- **Namespaces of free functions, not classes, for the rules.** `pay`,
+  `workload`, and `bank_export` hold no state of their own, so a class
+  would add nothing but a constructor. When a group's rules gain
+  configuration (say, different agreements for different contracts), that
+  is the moment to make a `PayAgreement` class that holds it.
+- **Two `40 * 60` constants.** `pay::standard_week_minutes` and
+  `workload::limit_minutes` are equal today. Sharing one constant would
+  rebuild the bug: the next time finance changes its number, operations'
+  would change too. Equal values, different decisions.
+- **SRP is about modules, not only classes.** Here a "responsibility"
+  lands in a namespace and a pair of files. The principle is the same for
+  a class, a file, or a library: one actor behind each.
+
+## Check
+
+<CodeFromExample example="principles/srp/payroll" file="main.cpp" region="usage" />
+
+<ExampleOutput example="principles/srp/payroll" />
+
+Everyone's pay is the same in both designs. Only the workload report
+differs: before, Cy (20 hours, 8 of them on Sunday) is reported as
+overworked; after, only Ben (45 hours) is.
+
+<CodeFromExample example="principles/srp/payroll" file="test_payroll.cpp" region="tests" />
+
+The first test pins the old bug, so the story above is checked, not just
+told. The others check each actor's rules on their own: Sunday minutes
+count for pay but not for workload; exactly 40 hours is not over the
+limit; minutes beyond 40 hours on weekdays are overtime; pay did not
+change in the split (for Cy's week); the timesheet refuses impossible
+shifts; pay refuses a negative rate; the bank format refuses what it
+cannot hold.
+
+### Limits of the example
+
+- Pay is rounded down to the cent. The intermediate sum uses `long long`,
+  so it cannot overflow, but the result is an `int`: for absurd rates
+  (above about 9 million cents an hour) the conversion would overflow.
+  A real payroll would check an upper limit on the rate and use a money
+  type.
+- A shift is only "minutes on a day". A shift that crosses midnight must
+  be entered as two shifts.
+- The bank format is simplified: real formats have headers, dates, and
+  account numbers.
+
+## Over-splitting: the opposite mistake
+
+SRP tells you where to **split**; it also tells you where **not** to. Here
+is finance's rules, split "one thing per class":
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="payroll-over-split"
+  caption="Too far: finance's one set of rules spread over four classes that mostly change together"
+  code={`class SundayMinuteCounter // finance
++ int count(const Timesheet& week) const;
+class WeekdayOvertimeCalculator // finance
++ int overtime(const Timesheet& week, int sunday_minutes) const;
+class OvertimeMultiplier // finance
++ int apply(int minutes, int hourly_cents) const;
+class PayAssembler // finance; calls all three
++ int pay(const Timesheet& week, int hourly_cents) const;`}
+/>
+
+Every one of these has the **same** actor. When finance changes the
+agreement ("double time after 50 hours"), three of the four change
+together (the calculator, the multiplier, and the assembler), and a
+reader must open four files to see one rule. This is low
+[cohesion](/principles/cohesion-and-coupling/): one reason to change,
+spread out. The `pay` namespace, with two functions, is the right size.
+Small private helper functions inside `pay` are still fine; the mistake
+is separate public classes for what is one actor's one rule.
+
+A quick test for over-splitting: **if two classes always change in the
+same commit, for the same person, they are probably one responsibility.**
+
+## When not to split
+
+- **One actor.** A tool written by one team for its own use may have one
+  actor behind everything. Splitting by actor then gives one piece; keep
+  the facts apart from the rules anyway, because that costs little.
+- **Not yet known.** If you cannot name who would ask for a change, you
+  cannot split by actor yet. Write the simple version and split when the
+  second actor appears (see YAGNI on the
+  [DRY, KISS, and YAGNI](/principles/dry-kiss-yagni/) page).
+- **Tiny programs.** A 50-line script that computes one report does not
+  need four modules. SRP pays off when several groups change the code over
+  months or years.
+
+## Trade-offs
+
+| You gain                                                                 | You pay                                                                  |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| A change for one group cannot silently change another group's results    | More files and names; the code for "pay someone" is in several places    |
+| Each group's rules can be read and tested on their own                   | Callers (here `main`) must put the pieces together                       |
+| Can mean fewer merge conflicts between teams                                     | Some repetition that looks like duplication but is not (the two `40 * 60`) |
+
+## Common mistakes
+
+- **Reading "one thing" instead of "one actor".** It leads to classes
+  with one function each, and to arguments about what "one thing" means.
+- **Sharing a helper between actors because the code is identical.** The
+  helper is exactly where one group's change leaks into another's results.
+- **Putting a rule in the "facts" class for convenience.** An
+  `is_overtime()` member on `Timesheet` looks tidy, but it puts finance's
+  rule in the class every actor shares.
+- **Splitting by technical layer only.** "Data class, logic class, output
+  class" can still mix actors inside the logic class. Ask who changes each
+  rule.
+- **Over-splitting.** Four classes that always change together for one
+  actor are one responsibility.
+
+## When a requirement changes
+
+**The bank's version 2 format: amount first, then the name in capitals.**
+Only `bank_export::line` changes (compiled sketch, not part of the
+example):
+
+```cpp
+// Version 2 of the bank's line: "80000;ANA" instead of "Ana;80000". The
+// refusals are unchanged; only the order and the capitals are new.
+[[nodiscard]] std::string line(std::string_view employee, int cents) {
+    // find_first_of looks for any one of ';', '\n', '\r' and returns its
+    // position, or std::string_view::npos ("not found") if none is there.
+    if (employee.find_first_of(";\n\r") != std::string_view::npos) {
+        throw std::invalid_argument("name cannot be written in the bank format");
+    }
+    if (cents < 0) throw std::invalid_argument("the bank format has no negative amounts");
+    // A string_view cannot be changed, so copy the name into a string first.
+    std::string name{employee};
+    // `char&` is a reference to each character in turn, so assigning to
+    // `letter` changes the string itself, not a copy.
+    for (char& letter : name) {
+        // In ASCII, 'a' to 'z' and 'A' to 'Z' are each in order, so
+        // letter - 'a' is the letter's place in the alphabet (0 for 'a')
+        // and adding 'A' gives the capital. The sum is an int, so
+        // static_cast<char> turns it back into a character.
+        if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
+    }
+    return std::to_string(cents) + ";" + name;  // amount first now
+}
+```
+
+(The capitals loop handles only the letters a to z, which is enough for
+this bank's format; names with other letters would need a decision from
+the bank.) The bank's tests and the expected output change with the
+format; the pay and workload rules, and their tests, do not. (The sketch
+leaves out its includes, `<stdexcept>` and `<string>`.)
+
+**Operations lowers its limit to 38 hours.** Only `workload::limit_minutes`
+changes. Pay is untouched, which is exactly what the separate constant
+protects.
+
+**Night shifts (22:00 to 06:00) are paid 25% more.** This one is harder,
+and honest about SRP's limits: finance's new rule needs a **fact** the
+timesheet does not record, the time of day each shift started. So
+`Timesheet` changes too (to store shifts with start times), and so does
+its invariant. That is fine: the facts changed, and every actor sees the
+richer facts. Operations' rule still only asks for `total_minutes()` and
+does not change.
+
+<Exercise title="Find the actors behind a class" level={2}>
+
+A library's program has this class:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="srp-exercise-member"
+  caption="A library member class with many jobs"
+  code={`class LibraryMember
+- std::string name_;
+- std::string email_;
+- std::vector<Loan> loans_;
++ int fine_cents(std::chrono::sys_days today) const;
++ bool can_borrow(std::chrono::sys_days today) const;
++ std::string card_text() const;
++ std::string overdue_email(std::chrono::sys_days today) const;
++ std::string to_json() const;`}
+/>
+
+The last year's change requests for it:
+
+- The **council** raised the daily fine, and capped it at 10.00.
+- The **head librarian** said members with fines over 5.00 may not borrow.
+- The **print shop** changed the card printer, so the card layout changed.
+- **Marketing** rewrote the overdue email and added the library's logo.
+- The **web team** renamed two fields in the JSON for the new app.
+
+1. Group the five public functions by actor.
+2. Which data members are facts that several actors share?
+3. Propose a split. Which pieces may call which?
+4. Two functions both need the fine total. Does that mean they should
+   share a helper?
+
+<Fragment slot="answer">
+
+**1.** `fine_cents`: the council. `can_borrow`: the head librarian.
+`card_text`: the print shop. `overdue_email`: marketing. `to_json`: the
+web team. Five functions, five actors.
+
+**2.** `name_`, `email_`, and `loans_` are facts: who the member is and
+what they have borrowed, with due dates. Several actors read them; none
+of them decides them.
+
+**3.** One possible split: a `Member` class that holds the facts (and
+checks their invariants, such as a valid email address), and one place per
+actor: `fines::owed(member, today)` for the council's rule,
+`lending::can_borrow(member, today)` for the librarian's, `card_layout`,
+`overdue_email`, and `member_json` for the three formats. The formats may
+call the rules to get values to show (the email shows the fine owed);
+rules should not call formats.
+
+**4.** `can_borrow` and `overdue_email` both need the fine total. That is
+fine **if they both call the council's `fines::owed`**: the total is the
+council's rule, and both want the council's answer. The danger is the
+opposite: if the librarian's rule had its own idea of a "fine" (say,
+ignoring fines under 1.00), it must be written in `lending`, not slipped
+into `fines::owed`, or the council's figures would change. Ask the
+question from the payroll story: if this rule changes, whose results
+should change?
+
+This is not the payroll mistake in a new form. Operations' "overworked"
+was never defined as finance's overtime; the two only happened to share a
+number. The librarian's rule is defined in terms of the council's fine
+("no borrowing with more than 5.00 owed"), so when the council changes
+how fines are counted, `can_borrow` changing too is intended.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **SRP**: a class (or module) should have **one reason to change**, and
+  a reason to change is an **actor**, a group of people who ask for
+  changes.
+- Find the actor behind **every member**. A class with several actors, or
+  a helper shared between actors, is where one group's change silently
+  breaks another's results.
+- **Split by actor**: shared **facts** in one class, each group's
+  **rules** in their own place. Facts are safe to share; rules are not.
+- Equal values owned by different actors (the two `40 * 60` constants)
+  stay separate.
+- **Do not over-split**: things that always change together for the same
+  actor belong together.
+
+## Related pages
+
+<RelatedPages />

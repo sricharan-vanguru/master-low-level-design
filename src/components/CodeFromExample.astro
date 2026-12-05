@@ -1,0 +1,55 @@
+---
+// Shows a snippet region from a file under examples/ with its validation
+// label. The build fails if the example, file, or region is missing.
+import { readFileSync, existsSync } from 'node:fs';
+import { join, basename } from 'node:path';
+import { Code } from '@astrojs/starlight/components';
+import CodeLabel from './CodeLabel.astro';
+import {
+  exampleLabel,
+  extractSnippet,
+  type ExampleMeta,
+  type ValidationReport,
+} from '../lib/snippets.ts';
+
+interface Props {
+  /** Example directory under examples/, e.g. "orientation/hello-design". */
+  example: string;
+  /** File inside the example directory. */
+  file: string;
+  /** Snippet region name; omit to show the whole file. */
+  region?: string;
+  lang?: string;
+  title?: string;
+}
+const { example, file, region, lang = 'cpp', title } = Astro.props;
+const examplesDir = join(process.cwd(), 'examples');
+const dir = join(examplesDir, example);
+const fail = (why: string): never => {
+  throw new Error(`CodeFromExample (${example}/${file}${region ? `#${region}` : ''}): ${why}`);
+};
+if (!existsSync(join(dir, 'example.json'))) fail('example.json not found');
+if (!existsSync(join(dir, file))) fail('file not found');
+const meta = JSON.parse(readFileSync(join(dir, 'example.json'), 'utf8')) as ExampleMeta;
+const reportPath = join(examplesDir, 'validation-report.json');
+const report = existsSync(reportPath)
+  ? (JSON.parse(readFileSync(reportPath, 'utf8')) as ValidationReport)
+  : undefined;
+const source = readFileSync(join(dir, file), 'utf8');
+let code = source.trimEnd();
+if (region) {
+  try {
+    code = extractSnippet(source, region);
+  } catch (error) {
+    fail((error as Error).message);
+  }
+}
+const label = exampleLabel(meta, report);
+---
+
+<CodeLabel label={label} />
+{/* Example code, with its long explanatory comments, counts less in search
+    than the lesson prose, so a page's own topic still ranks first. */}
+<div data-pagefind-weight="0.5">
+  <Code code={code} lang={lang} title={title ?? basename(file)} />
+</div>

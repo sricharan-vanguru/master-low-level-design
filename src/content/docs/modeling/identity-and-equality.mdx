@@ -1,0 +1,263 @@
+---
+title: Identity and equality
+description: The difference between "the same thing" and "equal values", how to write equality with C++20 defaulted comparisons, why strong ID types prevent mix-ups, how to make a type usable as a hash-table key, and why an entity's operator== is easy to get wrong.
+pageId: MOD-03
+section: modeling
+difficulty: intermediate
+prerequisites: [MOD-02]
+concepts:
+  [
+    identity,
+    value equality,
+    operator==,
+    defaulted comparison,
+    operator<=>,
+    strong ID type,
+    std::hash,
+    hash key,
+  ]
+related: [ADV-03, CPP-12]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for defaulted comparison operators (operator== and operator<=>), the standard concepts equality_comparable and convertible_to, and the requirements on std::hash specializations. Examples are original (examples/modeling/identity/member-id, examples/flawed/modeling/entity-equality). The flawed example's result (two members after one save) was observed by running it once by hand with GCC 11.4; it is not run as a test. No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- The three different questions hidden in "are these two the same?".
+- How to write equality and ordering with C++20 **defaulted comparisons**.
+- Why an ID should have its own type, and how to make it a hash-table key.
+- Why `operator==` on an entity is easy to get wrong, and what to write instead.
+
+## Three meanings of "the same"
+
+Given two C++ objects `a` and `b` that describe members, "are they the same?"
+can mean three different things:
+
+1. **The same object in memory:** `&a == &b`. This is about the program, not the
+   domain. Two copies of a member's record are different objects, even when they
+   describe the same person.
+2. **Equal values:** every attribute matches. This is the right meaning for
+   <GlossaryTerm id="value-object">value objects</GlossaryTerm>: two postal
+   addresses with the same street, town, and postcode are the same address.
+3. **The same identity:** they describe the same member, whatever their other
+   attributes say. This is the right meaning for
+   <GlossaryTerm id="entity">entities</GlossaryTerm>. A snapshot taken before a
+   member moved house and the record after the move are the same member.
+
+Most equality bugs are one of these meanings used where another was needed.
+
+## Value equality with defaulted comparisons
+
+<CodeFromExample example="modeling/identity/member-id" file="member.hpp" region="address" />
+
+In C++20, `= default` on `operator==` asks the compiler to compare every member
+in order, with each member's own `==`. That is exactly value equality, written
+in one line, and it stays correct when a member is added later. (Before C++20,
+it had to be written by hand, and adding a member without updating it was a
+classic bug.) `!=` is provided automatically from `==`.
+
+## Strong ID types
+
+<CodeFromExample example="modeling/identity/member-id" file="ids.hpp" region="ids" />
+
+An entity's identity is usually an ID. It is tempting to use a plain `int` or
+`std::string` for it, but then a member ID, a copy ID, and a count of days are
+all the same type, and nothing stops `lend(copy_id, member_id)` being called with
+the arguments the wrong way round. A **strong ID type** wraps the number in a
+class of its own:
+
+- The constructor is `explicit`, so an `int` does not silently become a
+  `MemberId`. Creating one is always visible: `MemberId{1042}`.
+- `MemberId` and `CopyId` are unrelated types, so passing one where the other is
+  expected does not compile.
+- The defaulted `operator<=>` provides `==`, `!=`, `<`, `<=`, `>`, and `>=`, all
+  comparing the wrapped value. Ordering is what lets a `MemberId` be a key in
+  `std::map` or `std::set`.
+
+The cost is a few lines per ID type. A small class template, such as `Id<Tag>`,
+can remove the repetition when there are many; [Strong types and API
+contracts](/advanced/strong-types/) shows one.
+
+## Hashing: using an ID as a hash-table key
+
+`std::unordered_map<MemberId, Member>` needs to turn a key into a number, its
+**hash**, to choose where to store it. The standard library provides hashes for
+built-in types and `std::string`, but not for your classes. You provide one by
+specializing `std::hash`:
+
+<CodeFromExample example="modeling/identity/member-id" file="ids.hpp" region="hash" />
+
+The rule a hash must follow: **if two keys are equal, their hashes must be
+equal.** (Unequal keys may share a hash. That only slows lookups down a little.)
+The simplest way to keep the rule is to hash exactly what `==` compares. Here,
+`==` compares one number, and the hash hashes that number. If `==` ignored a
+field that the hash included, two equal keys could get different hashes, and a
+lookup could fail to find a key that is in the map.
+
+For a key with several fields, the hashes of the fields must be combined. The
+C++20 standard library has no function for that. A common approach is to mix
+them with shifts and an exclusive or, but it is easy to do badly. Often a
+simpler choice is available: give each entity a single ID, and use that as the
+key.
+
+## Entities: compare identity, by name
+
+<CodeFromExample example="modeling/identity/member-id" file="member.hpp" region="member" />
+
+`Member` deliberately has **no** `operator==`. "Equal" would have to mean one of
+two things, and both are needed:
+
+- `same_member` answers the identity question: same ID?
+- `same_details` answers the state question: same name and address?
+
+Each has a name that says which question it answers, so the reader of
+`if (same_member(a, b))` does not have to remember what `==` means for this
+class. Note that `same_details` does not compare IDs. Two different people can
+have the same details.
+
+<CodeFromExample example="modeling/identity/member-id" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/identity/member-id" />
+
+`before` is a copy taken before the move. It is still the same member as
+`after`, but it no longer holds the same details. The map, keyed by the ID,
+still finds the member after the move, because the key never changes.
+
+<Callout kind="warning" title="Never change an entity's key while it is stored">
+A map or set places each element by its key (or the key's hash). If the key of
+a stored element changed, the element would be in the wrong place, and lookups
+would fail. That is one reason the ID is set once, in the constructor, with no
+setter. Other attributes, such as the address, can change freely because the
+map does not use them.
+</Callout>
+
+## Testing identity and equality
+
+<CodeFromExample example="modeling/identity/member-id" file="test_identity.cpp" region="tests" />
+
+The `static_assert`s test the type design itself, at compile time: an `int` does
+not convert to a `MemberId`, a `CopyId` is not a `MemberId`, the two cannot be
+compared with each other, and `Member` has no `==` at all. If someone later adds
+an implicit constructor or an `operator==`, these lines stop the build. The
+runtime tests check that equal IDs hash equally and that both hashed and ordered
+containers treat equal IDs as one key, and they test both directions of identity:
+the same member with different details, and different members with the same
+details.
+
+## Common mistakes
+
+- **A defaulted `operator==` on an entity.** It compares every field, so it
+  answers "same details?", while most callers mean "same member?". The exercise
+  below shows the bug this causes.
+- **Comparing addresses (`&a == &b`) to mean "same member".** Two copies of the
+  record are different objects. Pointer comparison is about memory, not the
+  domain.
+- **A hash that does not match `==`.** Equal keys with different hashes make
+  lookups fail unpredictably, depending on where each hash places the key.
+- **Plain `int` or `std::string` IDs** passed through many functions. A swapped
+  pair of arguments compiles and fails at run time, or silently does the wrong
+  thing.
+- **Changing a stored element's key.**
+
+## When a requirement changes
+
+New requirement: _"Merge two member accounts that turn out to belong to the same
+person."_
+
+With identity by ID, the question is precise: which ID survives? Say M-2 is
+merged into M-1. Then every loan, hold, and fine that refers to M-2 must be moved
+to M-1, and M-2 is closed, perhaps with a note saying where it went. Because IDs
+are a distinct type, a search for `MemberId` finds every place that stores a
+reference to a member, which is where references to M-2 may hide. If `Member` had an `operator==`
+comparing details, there would be a tempting but wrong shortcut, "they are equal
+now, so they are the same", which would also merge two different people who
+happened to have the same name and address.
+
+<Exercise title="Find the equality bug in an entity" level={3}>
+
+This code compiles without warnings. A member edits their e-mail address in a
+form, and the form saves the edited copy:
+
+<CodeFromExample
+  example="flawed/modeling/entity-equality"
+  file="entity_equality.cpp"
+  region="flawed"
+/>
+
+1. How many members does the list hold after `save`, and why?
+2. What is the design mistake, as opposed to the line that fails?
+3. Fix it.
+
+<Fragment slot="answer">
+
+1. **Two.** `save` looks for the stored member with `std::find`, which uses
+   `operator==`. The defaulted `==` compares the ID, the name, **and the
+   e-mail**. The edited copy has a new e-mail, so it equals nothing in the
+   list, and `save` appends it as "a new member". The list now holds member 1042
+   twice, with the old and the new address. (Run once by hand while writing this
+   page, the program returned 2.) Nothing crashes, so the bug can go unnoticed
+   until two records disagree.
+2. **The entity's equality means "same details", but the code needs "same
+   member".** The defaulted `==` was a natural thing to write, because it is
+   correct for values. For an entity, it answers the wrong question, and every
+   standard algorithm that uses `==` (`std::find`, `std::count`, `std::remove`)
+   inherits that meaning silently.
+3. **Compare identity explicitly**, and remove the misleading `==`:
+
+   ```cpp
+   struct Member {
+       int id;  // better: a MemberId strong type
+       std::string name;
+       std::string email;
+       // no operator==
+   };
+
+   void save(const Member& edited) {
+       // std::find_if asks the lambda about each stored member and stops at
+       // the first `true`: a match now means "same ID", whatever the details.
+       const auto found = std::find_if(members_.begin(), members_.end(),
+           [&](const Member& stored) { return stored.id == edited.id; });
+       if (found != members_.end()) {
+           *found = edited;  // replace the old details with the edited ones
+       } else {
+           members_.push_back(edited);  // a genuinely new member
+       }
+   }
+   ```
+
+   Better still, use the lesson's `Member`, with a `MemberId`, and store members
+   in a `std::unordered_map<MemberId, Member>`, as in the example on this page: the key is the identity, and saving is
+   `members.insert_or_assign(edited.id(), edited)`. Removing `operator==` also
+   means that any other code relying on the wrong meaning stops compiling,
+   which finds the rest of the bug.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- "The same" can mean the same object in memory, equal values, or the same
+  identity. Choose the one the domain needs.
+- Value objects use value equality; in C++20, `= default` on `operator==` or
+  `operator<=>` writes it for you.
+- Entities are the same when their IDs are equal. Prefer named functions such as
+  `same_member` to an `operator==` whose meaning is unclear.
+- Give IDs their own types, with `explicit` constructors, so they cannot be mixed
+  up; specialize `std::hash` to use them as keys, hashing exactly what `==`
+  compares.
+- Never change the key of an element stored in a map or set.
+
+## Related pages
+
+<RelatedPages />

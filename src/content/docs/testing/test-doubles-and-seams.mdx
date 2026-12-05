@@ -1,0 +1,865 @@
+---
+title: 'Test doubles, seams, and designing for testability'
+description: What fakes, stubs, spies, and mocks are, when each one fits, and the seams in C++ where a test can put them, through an interface, a function or template parameter, or the link step. Uses a clinic's appointment reminders, and shows how a test that checks too many calls breaks when the code is improved.
+pageId: TST-02
+section: testing
+difficulty: intermediate
+prerequisites: [PRN-07, TST-01]
+concepts:
+  [
+    test double,
+    fake,
+    stub,
+    spy,
+    mock,
+    dummy,
+    seam,
+    interface seam,
+    template seam,
+    link seam,
+    over-mocking,
+    testability,
+  ]
+related: [ARC-04, PRN-07, TST-01, CPP-16, PRN-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from common testing practice and this site's own test harness, in our own words; no text is reproduced. Dummy, fake, stub, spy, and mock are widely used names whose exact meanings vary between teams and libraries, and the page says which meaning it uses; seam is a widely used term for a place where behaviour can be changed without editing the code. The clinic, its requirements, and the exercise are invented for teaching. The example (examples/testing/doubles/notification-fake) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer and ThreadSanitizer. The demo output is the example's recorded expected output, which the build compares with the real output. The over-mocking failure was produced on this machine by a scratch program that is not part of the example, with GCC and with Clang; paths in it are shortened. The exercise's starting code and its answer were compiled with both compilers, and the answer's test was run. An independent review led to corrections in the cost of the template and function seams (only the wait avoids a virtual call; std::function may allocate when stored, never when called), the description of mocks and mocking libraries (strict and ordered is a choice, not the rule), the link-seam note on archives and link order, a spy test that no longer depends on sending order, a test of the lower boundary of the 24-hour window, and the diagram caption; the reviewer reproduced the demo output, the over-mocking output, and the link-seam behaviour with GNU ld, and the over-mocking output was rerun after the doubles changed.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the common kinds of <GlossaryTerm id="test-double">test
+  double</GlossaryTerm> are (dummy, fake, stub, spy, and mock), and
+  how to choose between them for a given test.
+- What a <GlossaryTerm id="seam" /> is, and the four seams C++ offers:
+  an interface, a function parameter, a template parameter, and the
+  link step. What each one costs, and when each one fits.
+- How to test code that calls a library you do not own, without
+  calling the library.
+- Why a test that checks every call can break when the code improves,
+  and how to tell a call that is a requirement from one that is a
+  detail.
+- What "designing for testability" asks of a design, and where it
+  stops being useful.
+
+<Callout kind="prerequisite" title="Before you start">
+  [Dependency injection](/principles/dependency-injection/) shows how a
+  class receives its collaborators instead of building them, and
+  writes its first fake and spy. [Testing
+  strategy](/testing/strategy/) shows which levels of test a design
+  needs; this page looks closely at the doubles those tests use. The
+  ports here are the same idea as in [Hexagonal
+  architecture](/architecture/hexagonal/).
+</Callout>
+
+## The problem: appointment reminders
+
+A dental clinic wants to text each patient the day before an
+appointment, so fewer people forget. A job on the clinic's server runs
+every 15 minutes. The requirements:
+
+| #   | Requirement                                                                                                                       |
+| --- | --------------------------------------------------------------------------------------------------------------------------------- |
+| R1  | Each patient whose appointment starts within the next 24 hours gets one reminder, at the first run that sees it                   |
+| R2  | The text greets the patient and gives the day ("today" or "tomorrow") and the time                                                |
+| R3  | If the SMS network is busy, try again after 100 ms and then 200 ms; if it is still busy, try again at the next run                |
+| R4  | If the number is rejected as invalid, record that and never send to that appointment again; texting a bad number costs money too |
+
+The texts go through an SMS provider. Its C++ library is one plain
+function, not an interface, and the clinic cannot change it. Every
+call sends a real message to a real phone and costs money.
+
+That last fact is why this page exists. A test that calls the real
+function sends texts to whoever owns the number, and a test that waits
+for real time to pass takes minutes. Before any of the requirements
+can be tested, the design needs places where a test can put something
+else.
+
+## Seams: where a test can change the behaviour
+
+A **seam** is a place where the behaviour of code can be changed
+without editing that code. Every test double needs one: the code
+under test must reach its collaborator through something the test can
+point somewhere else. C++ has four common kinds:
+
+| Seam                   | How the test replaces the collaborator                                                   | Chosen                  | Cost                                                                                  |
+| ---------------------- | ---------------------------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------- |
+| **Interface**          | The code holds a reference to an abstract class; the test passes another implementation | When the object is made | A virtual call; an interface to maintain                                              |
+| **Function parameter** | The code takes a `std::function` (or a function pointer); the test passes a lambda      | When the object is made | A possible allocation and an indirect call; no class needed                          |
+| **Template parameter** | The code is a template on the collaborator's type; the test passes its own type          | When compiling          | No run-time cost; the code must be in a header, and errors are longer                |
+| **Link**               | The code calls a plain function; the test executable links a different definition       | When linking            | No change to the code at all; one replacement per executable, usually global state   |
+
+A fifth, the **preprocessor seam** (`#ifdef TESTING` around the real
+call), also works, but it means the code that is tested is not the
+code that ships. It is best kept for code that cannot be changed any
+other way.
+
+The reminder service uses all four. The diagram shows where each one
+is:
+
+<Diagram
+  id="tst-doubles-seams"
+  kind="component"
+  caption="The reminder service and its seams. Solid arrows show the seams as the demo uses them; where tests put something else there, the node names it or a dashed arrow shows it. The vendor function is replaced at the link step."
+  code={`flowchart LR
+  subgraph Core["the reminder service"]
+    RS["ReminderService::run"]
+    DR["deliver_with_retry<br/>(a template on Sleep)"]
+    RT["reminder_text<br/>(pure: no seam needed)"]
+    RS --> DR
+    RS --> RT
+  end
+  RS -->|"AppointmentBook (interface)"| MB["MemoryBook<br/>fake, also used by the demo"]
+  RS -->|"Clock (interface)"| C1["DemoClock in the demo<br/>ManualClock fake in tests"]
+  DR -->|"Notifier (interface)"| SN["SmsNotifier adapter"]
+  DR -.->|"Notifier in tests"| D["StubNotifier, SpyNotifier,<br/>MockNotifier"]
+  RS -->|"Sleeper (function)"| SL["std::this_thread::sleep_for<br/>or a recording lambda"]
+  SN -->|"vendor::sms_send (link)"| V["vendor library<br/>console stand-in in the demo"]
+  SN -.->|"link seam in tests"| FV["fake_vendor_sms.cpp"]`}
+>
+  ReminderService::run calls two free functions from the same library: reminder_text,
+  which is pure and needs no seam, and deliver_with_retry, a template
+  on its waiting function. The service reaches the appointment book
+  and the clock through two interfaces, AppointmentBook and Clock. In
+  the demo these are MemoryBook and a fixed DemoClock; in tests they
+  are MemoryBook and a ManualClock, both fakes. deliver_with_retry
+  sends through the Notifier interface: in production that is the
+  SmsNotifier adapter, and in tests it is a StubNotifier, SpyNotifier,
+  or MockNotifier. The service waits through a Sleeper, a std::function:
+  in production it calls std::this_thread::sleep_for; in tests, a
+  lambda that records the wait. SmsNotifier calls the vendor function
+  vendor::sms_send. The demo links a console stand-in that prints each
+  message; the adapter's test links fake_vendor_sms.cpp instead, a
+  link seam.
+</Diagram>
+
+## The design
+
+The service needs three things from outside: the appointments, a way
+to send a message, and the time. Each is an interface, defined by what
+the service needs, not by what the vendor offers:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="reminders.hpp" region="ports" />
+
+`SendResult` is the service's own vocabulary. The vendor's status
+codes, 0, 1, and 2, appear nowhere in it; one adapter, later on this
+page, translates them. That is what makes the service testable
+without the vendor: nothing in it knows the vendor exists.
+
+The service itself holds references to its three ports and a function
+for waiting. It owns none of the three: whoever builds it, the demo
+or a test, owns them, and they must outlive it.
+
+<CodeFromExample example="testing/doubles/notification-fake" file="reminders.hpp" region="service" />
+
+<CodeFromExample example="testing/doubles/notification-fake" file="reminders.cpp" region="run" />
+
+<Walkthrough title="ReminderService::run">
+
+1. **Read the time once.** `now` is fixed for the whole run, so every
+   appointment is judged against the same moment.
+2. **Ask the book for the window.** `between(now, now + 24h)` returns the
+   appointments that start at `now` or later, and before `now + 24h`.
+3. **Skip what is already done.** `reminded_` is a set of appointment IDs
+   that the service keeps between runs. An ID is in it if a reminder was
+   sent, or if the number was rejected.
+4. **Send, with retries.** `deliver_with_retry` sends the text, retrying
+   while the network is busy, and returns one final `SendResult`.
+5. **Count and remember.** `sent` and `rejected` both add the ID to
+   `reminded_`, so later runs skip it. `unavailable` only counts a failure
+   and does not remember the ID, so the next run tries again, as long as
+   the appointment is still inside the window.
+
+Here is the demo, further down this page, run by run. Its appointments
+are Asha (10:30 today), Ben (07:45 tomorrow), Chidi (11:00 today, with an
+invalid number), and Dana (09:00 tomorrow).
+
+| Run         | Window                              | Asha    | Ben     | Chidi       | Dana               | Report                 |
+| ----------- | ----------------------------------- | ------- | ------- | ----------- | ------------------ | ---------------------- |
+| 08:00       | 08:00 today to 08:00 tomorrow       | sent    | sent    | rejected    | outside the window | 2 sent, 1 rejected     |
+| 08:00 again | the same                            | skipped | skipped | skipped     | outside the window | all zero               |
+| 10:00       | 10:00 today to 10:00 tomorrow       | skipped | skipped | skipped     | sent               | 1 sent                 |
+
+The second run sends nothing because all three IDs are now in
+`reminded_`. Chidi is skipped too, even though no message reached them:
+a rejected number is not tried again.
+
+</Walkthrough>
+
+The text of a reminder is a pure function, `reminder_text`. It needs
+no seam and no double: a test calls it with values and checks the
+string.
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/test_reminders.cpp" region="text-tests" />
+
+That is the first lesson about doubles: the best test needs none.
+Every rule that can be a pure function should be one, and then only
+the code that connects the rules to the outside world needs doubles.
+
+## The kinds of test double
+
+The names below are common but not universal; testing libraries and
+teams use them differently. This page means:
+
+| Kind      | What it does                                                         | The test checks                         | Here                                 |
+| --------- | -------------------------------------------------------------------- | --------------------------------------- | ------------------------------------ |
+| **Dummy** | Fills a parameter; never actually used                               | Nothing about it                        | `no_wait`, in tests where the network is never busy, so it is never called (where it is called, it is a stub that does nothing) |
+| **Fake**  | A real, working implementation, simplified: memory instead of a disk | The result, and the fake's state        | `MemoryBook`, `ManualClock`          |
+| **Stub**  | Gives canned answers; remembers nothing                             | What the code did with the answers      | `StubNotifier`                       |
+| **Spy**   | Records how it was used, for the test to look at afterwards          | The recorded calls, as the test chooses | `SpyNotifier`                        |
+| **Mock**  | Is told beforehand which calls to expect; a strict one, like the one here, fails the test on any other | That exactly those calls happened  | `MockNotifier`                       |
+
+The first four let the test decide, afterwards, what to look at. A
+mock decides before the code runs. That difference matters more than
+any other on this page, and the section on over-mocking shows why.
+
+### Fakes: a working stand-in
+
+A fake really does the job, just without the expensive part. The
+appointment book's fake keeps a vector and answers the same query the
+real database would:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="memory_book.hpp" region="memory-book" />
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/doubles.hpp" region="clock-fake" />
+
+Fakes are the most useful doubles, because tests that use them read
+like ordinary use: book some appointments, move the clock, run. They
+have one risk: a fake that behaves differently from the real thing
+makes tests pass that should fail. `MemoryBook` promises
+`from <= start && start < to`, in booking order; a database implementation must keep the same
+promises, and a [contract test](/testing/strategy/), run against both,
+is how to make sure it does.
+
+### Spies: record, then look
+
+Most of the service's tests use a spy for the notifier. It records
+each call and answers from a short script, so a test can make the
+network busy for exactly as many calls as it needs:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/doubles.hpp" region="spy" />
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/test_reminders.cpp" region="spy-tests" />
+
+<Walkthrough title="the spy tests">
+
+The first test puts one appointment on each side of each edge of the
+window. The clock says 08:00 on day 0, so the window is from 08:00 on
+day 0 up to, but not including, 08:00 on day 1:
+
+| Patient | Starts            | In the window? | Why                              |
+| ------- | ----------------- | -------------- | -------------------------------- |
+| Ben     | 07:59, day 0      | no             | one minute before `now`          |
+| Eve     | 08:00, day 0      | yes            | `from <= start`: the edge counts |
+| Asha    | 10:00, day 0      | yes            | well inside                      |
+| Chidi   | 07:59, day 1      | yes            | the last minute inside           |
+| Dana    | 08:00, day 1      | no             | `start < to`: the edge does not  |
+
+So three reminders go out, and the report is `RunReport{3, 0, 0}`.
+
+The last test scripts the spy to answer "busy" three times. In the
+first run, `deliver_with_retry` makes its three attempts (the default),
+gets "busy" each time, and the service counts one failure without
+remembering Asha. Fifteen minutes later, Asha is still in the window
+and the script has run out, so the fourth call is answered "sent".
+Four calls in all.
+
+</Walkthrough>
+
+- **The boundaries of R1 are tested on both sides.** One appointment
+  starts a minute before the run and one exactly 24 hours after; both
+  are left out. One starts at the very minute of the run and one in
+  the last minute inside the window; both are sent.
+- **The checks are on outcomes.** Which phones received a message
+  (sorted, so the order of sending does not matter), what Asha's text
+  said, and how many calls there were in all. The test does not care
+  how the service decided, or in which order it sent.
+- **"Once" is checked across runs.** A reminder sent at 08:00 is not
+  sent again at 09:00, and a reminder that failed at 08:00 is sent at
+  08:15. The fake clock makes both a single line.
+
+### Stubs: canned answers
+
+When the test is about what the service does with an answer, not
+about the calls, a stub is enough. This one says "busy" to every
+call, and the waits are recorded by a lambda instead of slept:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/doubles.hpp" region="stub" />
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/doubles.hpp" region="sleeper" />
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/test_reminders.cpp" region="stub-test" />
+
+The recorded waits are the evidence for R3: two waits, of 100 ms and
+200 ms, and no third wait after the last attempt. The test takes no
+time at all.
+
+### Mocks: expected calls, stated first
+
+A mock is given a list of expected calls before the code runs. Any
+call that is not on the list, comes in a different order, or has
+different arguments, fails the test; `verify()` fails it if an
+expected call never came. Mocking libraries generate such classes;
+this one is written by hand, so its behaviour is all visible:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/doubles.hpp" region="mock" />
+
+A mock is the right tool when **the calls themselves are the
+requirement**. R4 is such a requirement: a rejected number must be
+sent exactly one message, ever, because each message costs money. The
+mock says that directly:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/test_reminders.cpp" region="mock-test" />
+
+<Walkthrough title="MockNotifier, call by call">
+
+The mock keeps a list of expected calls, `expected_`, and an index,
+`next_`, of the next one it is waiting for. Each `send` goes one of
+three ways:
+
+1. **Nothing more was expected** (`next_` has reached the end of the
+   list): report "unexpected send" and answer `sent`, just so the code
+   under test can carry on.
+2. **The next expected call matches** the phone and text: step `next_`
+   forward and give back the answer stored with it.
+3. **It does not match**: report the difference, step forward anyway,
+   and still give back the stored answer. This is the second
+   `report_failure` call in `send`, the one behind the `doubles.hpp:124`
+   lines in the over-mocking section below.
+
+A report does not stop the test: `report_failure`, from the test
+header, counts the failure and prints it, and the test goes on.
+
+In the test above:
+
+| Step                   | What happens                                                         | `next_` |
+| ---------------------- | -------------------------------------------------------------------- | ------- |
+| `expect_send(...)`     | one expectation is stored: Chidi's number and text, answer `rejected` | 0       |
+| first run, 08:00       | the service sends to Chidi; it matches, so the mock answers `rejected` | 1       |
+| second run, 09:00      | Chidi is in `reminded_`, so the service does not call `send`          | 1       |
+| `verify()`             | `next_` equals the list size, 1, so nothing is reported               | 1       |
+
+If the service had retried the rejected number, or sent again at
+09:00, that call would have taken the first path and failed the test
+at that moment.
+
+</Walkthrough>
+
+A spy could check the same thing, by counting calls afterwards. The
+mock is a little more direct, and it fails at the moment of the
+unexpected call, where a debugger breakpoint in the mock will stop
+with the service's code on the call stack. Either is a reasonable
+choice here. The mock does pin more than R4 asks for, the exact text,
+because a hand-written mock with no way to say "any text" has to; a
+mocking library's wildcards would let the test say only what
+matters. What is not reasonable is using a mock where
+the order and number of calls are not a requirement, which is the
+subject of a later section.
+
+<Callout kind="advanced" title="Mocking libraries">
+  Libraries such as GoogleMock generate the bodies of mock methods
+  (in GoogleMock, the class is written with one `MOCK_METHOD` line per
+  method) and offer a language for expectations: how many times, with
+  which arguments, returning what. They also let the test choose
+  whether order matters (in GoogleMock, it does not unless asked for)
+  and how calls nobody expected are treated: an error in a strict
+  mock, a warning or nothing in a lenient one. They save typing for
+  large interfaces. They also make it easy to write the over-specified
+  tests described below, so the advice there applies even more. This
+  site's examples use no testing library, so the mock here is written
+  by hand.
+</Callout>
+
+## Function and template seams: the waiting
+
+R3 needs the code to wait. A test that really waited would take 300
+ms for each busy-network case, and a test with a real network would
+not be repeatable at all. So waiting is a seam too, and it shows the
+two seams that need no interface.
+
+The retry loop is a function template. Its waiting function is a
+template parameter, constrained by a concept to be callable with a
+duration:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="reminders.hpp" region="retry" />
+
+<Walkthrough title="deliver_with_retry">
+
+The loop has no exit condition of its own; the only way out is the
+`return`. Each time round, it sends once, then decides:
+
+- the answer is `sent` or `rejected`: final, so return it;
+- the answer is `unavailable` and this was the last attempt: return
+  `unavailable`;
+- otherwise: wait, double the wait, and go round again.
+
+With 3 attempts, as the service uses, and a network that is always
+busy:
+
+| `attempt` | `send` returns | Returns now?          | Waits  | `wait` after |
+| --------- | -------------- | --------------------- | ------ | ------------ |
+| 1         | `unavailable`  | no, 1 is less than 3  | 100 ms | 200 ms       |
+| 2         | `unavailable`  | no, 2 is less than 3  | 200 ms | 400 ms       |
+| 3         | `unavailable`  | yes, 3 reaches 3      | none   |              |
+
+Three sends and two waits, of 100 ms and 200 ms. There is no wait after
+the last attempt, because the `return` comes before `sleep`. Because the
+check comes after the first send, a call with `attempts` of 0 still
+sends once.
+
+The template part changes nothing about this logic. It only means that
+`sleep` can be any callable that accepts a duration: the test's lambda,
+or the service's `std::function`.
+
+</Walkthrough>
+
+Its tests pass lambdas. The wait goes through no interface, no
+virtual call, and no allocation; the compiler makes one copy of the
+function for each lambda type. (Sending still goes through the
+`Notifier` interface.)
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/test_retry.cpp" region="retry-tests" />
+
+The service, on the other hand, stores its waiting function in a
+`std::function` (the `Sleeper` alias). That is a function seam: the
+test still passes a lambda, but the service does not have to be a
+template. If `ReminderService` were a template on its sleeper, every
+class that held one would have to name the sleeper's type, and its
+code would have to move into the header. A `std::function` costs an
+indirect call per wait, and possibly one allocation when it is
+stored, in the constructor; calling it never allocates. Both are
+nothing next to sending a text.
+
+<Callout kind="trade-off" title="Interface, function, or template?">
+  An **interface** suits a collaborator with several related
+  operations, or one that other code also needs to hold, as with the
+  appointment book. A **function parameter** suits a single operation
+  where a whole class would be ceremony, such as "how to wait". A
+  **template parameter** suits small, hot code where the cost of an
+  indirect call matters, or code that is a template anyway; it is the
+  most expensive seam to read and to compile. All three make the
+  dependency visible in the constructor or the signature, which is the
+  point of [dependency injection](/principles/dependency-injection/).
+</Callout>
+
+## Link seams: the library you do not own
+
+The vendor's library is one function in a header:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="vendor_sms.hpp" region="vendor" />
+
+The first rule for code like this is **do not let it into the
+service**. One small adapter, the only code that includes the vendor's
+header, implements `Notifier` and translates the status codes:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="sms_notifier.hpp" region="sms-notifier" />
+
+<CodeFromExample example="testing/doubles/notification-fake" file="sms_notifier.cpp" region="sms-notifier-impl" />
+
+The service's tests never see the adapter; they use the doubles above.
+But the adapter has logic of its own, the mapping of codes, and an
+unknown code is a decision someone made: treat it as "try again
+later". How can the adapter be tested without sending texts?
+
+`SmsNotifier` calls a plain function, and there is no object to
+replace. But the function's definition is chosen by the **linker**.
+The adapter is built into its own library, `tst_reminders_sms`, which
+leaves `vendor::sms_send` undefined. Each executable then supplies a
+definition: the demo links a console stand-in that prints the message,
+and the adapter's test links a fake:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/fake_vendor_sms.cpp" region="fake-vendor" />
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/fake_vendor_sms.hpp" region="fake-vendor-controls" />
+
+<Walkthrough title="how a call reaches the fake">
+
+1. A test calls `notifier.send("+15550100", "Hi Asha")` on a real
+   `SmsNotifier`.
+2. `SmsNotifier::send` calls `vendor::sms_send`. When `sms_notifier.cpp`
+   was compiled, the compiler saw only the declaration in
+   `vendor_sms.hpp`, so it left a note for the linker: "a function named
+   `vendor::sms_send` with this signature goes here".
+3. The linker builds the test program from `test_sms_notifier.cpp`,
+   `fake_vendor_sms.cpp`, and the libraries. The only definition of
+   `vendor::sms_send` it finds is the one in `fake_vendor_sms.cpp`, so
+   the call goes there. The demo program is linked with
+   `vendor_sms_console.cpp` instead, so the same call prints a line.
+4. The fake copies the number and text into its global list `sent` and
+   returns the global `status`.
+5. Back in `SmsNotifier::send`, the `switch` turns that number into a
+   `SendResult`.
+
+`reset` and `messages` are how the test talks to the fake, since there
+is no fake object to call methods on: `reset(1)` before a send makes it
+return 1, which the adapter must turn into `rejected`.
+
+</Walkthrough>
+
+The choice is made in the build, not in the code. This excerpt is from
+the example's `CMakeLists.txt` (it is built and run as part of the
+example):
+
+```cmake
+add_library(tst_reminders_sms STATIC sms_notifier.cpp)
+target_link_libraries(tst_reminders_sms PUBLIC tst_reminders)
+
+lld_add_example(tst_reminders_demo
+  SOURCES main.cpp vendor_sms_console.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(tst_reminders_demo PRIVATE tst_reminders_sms)
+
+lld_add_test(tst_reminders_sms_tests
+  SOURCES tests/test_sms_notifier.cpp tests/fake_vendor_sms.cpp LABELS unit)
+target_link_libraries(tst_reminders_sms_tests PRIVATE tst_reminders_sms)
+```
+
+<CodeFromExample example="testing/doubles/notification-fake" file="tests/test_sms_notifier.cpp" region="link-seam-tests" />
+
+Link seams need no change to the code under test, which is their whole
+appeal: they work on code that was never designed to be tested. They
+also have real costs:
+
+- **Global state.** A free function has no object to keep its state,
+  so the fake keeps it in globals, and every test must call `reset()`
+  first. Forget it, and a test depends on the one before it.
+- **One replacement per executable.** Every test in the executable
+  gets the same fake. A test that needs the real library must be a
+  separate executable.
+- **The build decides, silently.** If an executable ends up with two
+  definitions of `vendor::sms_send`, the result depends on how they
+  are linked: two object files give a "multiple definition" error,
+  but a definition in a static library may simply never be pulled in,
+  unless the library comes first on the link line, or its file is
+  pulled in for some other symbol, and then it is an error again.
+  It is easy to test a different program from the one that ships.
+  Keep the test's link line short and explicit, as above.
+- **Not portable in every detail.** Weak symbols, link order, and
+  shared libraries behave differently on different platforms. The
+  approach here, a separate source file in the test executable, is
+  the most portable one.
+
+So the adapter is tested with a link seam, and everything else goes
+through the adapter's interface. The link seam is confined to the
+one file that touches the vendor.
+
+<Callout kind="warning" title="Do not mock what you do not own">
+  It is tempting to write a mock of `vendor::sms_send` itself and use
+  it in the service's tests. Those tests would then encode a guess
+  about how the vendor behaves, and when the guess is wrong, they still
+  pass. Wrap the library in an adapter that speaks your language
+  (`SendResult`), mock or fake that, and test the adapter separately,
+  ideally once against the real service in a test account, where the
+  vendor allows one.
+</Callout>
+
+## Over-mocking: tests that check how, not what
+
+A strict, ordered mock, like the one here, checks exactly the calls
+it was told to expect, in order. That is precise, and it is also a risk: the test now depends on the order of
+calls, even where nobody required one.
+
+To see it, a scratch program ran the same requirement, "both patients
+are reminded", in two styles: one test with a strict, ordered mock,
+and one with a spy that checks which phones were sent to, in any
+order. It ran them against the real service, and then against a
+refactored copy that sends the earliest appointment first, a sensible
+change that keeps every requirement. Ben was booked first, for 15:00,
+and Asha second, for 10:00. Against the real service, both tests
+passed:
+
+```text
+2 test(s), 0 failure(s)
+```
+
+Against the refactored copy, built the same way (paths shortened):
+
+```text
+doubles.hpp:124: check failed: send to +15550100, expected send to +15550101
+doubles.hpp:124: check failed: send to +15550101, expected send to +15550100
+2 test(s), 2 failure(s)
+```
+
+The harness counts failed checks, not failed tests: both failures
+are the mock's, and the spy test passed. Nothing the clinic
+asked for was broken. The mock test failed because it had written
+down one particular order as if it were a requirement. Multiply that
+by a few hundred tests, and every refactoring means rewriting tests
+that were never wrong about the behaviour, which teaches people to
+"fix" tests by copying the new calls into them without thinking.
+
+How to avoid it:
+
+- **Prefer checking state and results.** "Both phones received a
+  text" and "the report says 2 sent" survive any refactoring that
+  keeps the behaviour.
+- **Prefer fakes and spies to mocks.** They let the test choose
+  afterwards what to check, so it can check only what matters.
+- **Use a mock when the interaction is the requirement**, as with R4:
+  "exactly one message to a bad number". Then the expectation is the
+  requirement, and a change that breaks it should fail.
+- **Expect only what matters.** If a mock must be used, do not
+  require an order the requirements do not require, or calls the test
+  is not about.
+- **Count your doubles.** A test with five mocks is testing a class
+  with five collaborators; the design may be telling you something.
+
+## Designing for testability
+
+Every seam on this page was a design decision first. The service has
+ports because it should not know the vendor, the database, or the
+real time; the tests needed the same thing, and so did the clinic,
+the day it changes SMS provider. That is the useful meaning of
+"designing for testability": code that is hard to test is usually
+hard to change for the same reasons, and the seams a test needs are
+often the ones the design needed anyway.
+
+It has limits:
+
+- **Not everything needs a seam.** `reminder_text` is a pure function
+  and `RunReport` is a value; adding an interface for either would be
+  ceremony, and testing them is already trivial.
+- **A seam that exists only for tests is a cost.** An interface with
+  one real implementation, introduced just so a test can mock a
+  private helper, adds code and indirection, and the test then knows
+  the class's insides. Test through the public behaviour instead.
+- **Seams belong at boundaries.** Time, randomness, files, networks,
+  other processes, and code you do not own. Inside the core, plain
+  functions and values are easier to test than any double.
+
+The demo wires the real pieces together: the adapter, a real sleep,
+and the console stand-in for the vendor. Only the clock is fixed, so
+that the output is the same on every run:
+
+<CodeFromExample example="testing/doubles/notification-fake" file="main.cpp" region="composition" />
+
+<ExampleOutput example="testing/doubles/notification-fake" />
+
+Chidi's number, `555-0102`, has no `+` and country code, so the
+stand-in rejects it, and the run reports one rejection. At 10:00, Dana's
+appointment the next day at 09:00 is within 24 hours, and her reminder
+goes out; Asha and Ben are not sent a second one.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="tst-doubles-outline"
+  caption="The service's seams, and the doubles the tests put in them"
+  code={`class clinic::AppointmentBook // interface seam
++ virtual std::vector<Appointment> between(Minutes from, Minutes to) const = 0;
+class clinic::Notifier // interface seam
++ virtual SendResult send(const std::string& phone, const std::string& text) = 0;
+class clinic::Clock // interface seam
++ virtual Minutes now() const = 0;
+class clinic::ReminderService
++ ReminderService(const AppointmentBook& book, Notifier& notifier, const Clock& clock, Sleeper sleep, int attempts = 3);
++ RunReport run(); // R1 to R4
+- const AppointmentBook& book_;
+- Notifier& notifier_;
+- const Clock& clock_;
+- Sleeper sleep_; // function seam: std::function<void(std::chrono::milliseconds)>
+- int attempts_;
+- std::set<int> reminded_;
+class clinic::SmsNotifier // final; the adapter; calls vendor::sms_send, a link seam
++ SendResult send(const std::string& phone, const std::string& text) override;
+class clinic::MemoryBook // final; fake
++ void book(Appointment appointment);
+class clinic::testing::ManualClock // final; fake
++ void advance(Minutes by);
+class clinic::testing::StubNotifier // final; stub
++ explicit StubNotifier(SendResult answer);
+class clinic::testing::SpyNotifier // final; spy
++ std::vector<Call> calls;
+class clinic::testing::MockNotifier // final; mock
++ void expect_send(std::string phone, std::string text, SendResult answer);
++ void verify() const;`}
+/>
+
+## When this approach fits, and when it does not
+
+Doubles fit code that coordinates: services that take decisions and
+call out to the world. They fit less well when:
+
+- **The code is mostly the boundary.** An SQL query, a file format, or
+  a protocol is only tested by running it against the real thing. A
+  fake database tests nothing about the query.
+- **The double is harder than the real thing.** If a real, local
+  dependency is fast and deterministic, such as a temporary file or an
+  in-process database, use it. A double is a means, not a goal.
+- **The code is a thin wrapper.** `SmsNotifier` is nearly all
+  translation. Its link-seam test is worth having because the
+  translation has a decision in it; a wrapper with no decisions may
+  need only the integration test against the real service.
+
+## Common mistakes
+
+- **Mocking everything.** Tests that list every call break on every
+  refactoring and check nothing the user would notice.
+- **Mocking values or pure functions.** Use the real ones; they are
+  already deterministic.
+- **A fake that drifts from the real implementation.** Run the same
+  contract test against both.
+- **Doubles of code you do not own.** Wrap it, and double the wrapper.
+- **Forgetting to reset link-seam state.** A global fake makes test
+  order matter unless every test starts with `reset()`.
+- **Sleeping in tests.** A test that waits for real time is slow and,
+  when the machine is busy, flaky. Make waiting a seam.
+- **Seams for tests only.** An interface added just so a test can
+  reach a private helper; test through the public behaviour instead.
+
+## When the requirements change
+
+- **"Also send reminders by e-mail."** Add an `EmailNotifier` adapter
+  for the same `Notifier` port, or a second port if e-mail needs
+  different data. The service's tests do not change; the new adapter
+  gets its own test, at whatever seam its library offers.
+- **"Store the reminded appointments, so a restart does not resend."**
+  `reminded_` moves behind a port, with a fake for tests and a
+  contract test that both implementations pass. The R1 test "only
+  once" then gains a version that restarts the service between runs.
+- **"Remind 2 hours before, as well as the day before."** A rule
+  change, so `reminder_text` and the window logic change, and their
+  tests with them. The doubles do not.
+
+## Exercise
+
+<Exercise title="Introduce a seam" level={2}>
+
+The clinic's login code records each login in an audit file. This
+function was compiled with both of this site's compilers, but nothing
+tests it, and as written, nothing can:
+
+```cpp
+#include <chrono>
+#include <fstream>
+#include <string>
+
+// Appends one line per login to the audit log, with the time in
+// seconds since the clock's epoch.
+void record_login(const std::string& user) {
+    // Reads the current time from the system clock.
+    const auto now = std::chrono::system_clock::now();
+    // time_since_epoch() is the time since the clock's starting point; duration_cast turns
+    // it into whole seconds (dropping any fraction), and count() gives the plain number.
+    const auto seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    // Opens the audit file. std::ios::app means "append": add to the end, never
+    // overwrite. The file is closed when `log` goes out of scope at the closing brace.
+    std::ofstream log("/var/log/clinic-audit.log", std::ios::app);
+    log << seconds << " login " << user << '\n';
+}
+```
+
+1. Name the two collaborators that stop this function being tested,
+   and say why each one is a problem in a test.
+2. Introduce seams for both, choosing the simplest kind of seam for
+   each. Existing callers of `record_login(user)` must keep working
+   without changes.
+3. Write one test that checks the exact line written.
+
+<Fragment slot="answer">
+
+**1.** The **clock**: the line contains the current time, so a test
+cannot know what to expect. The **file**: the path is fixed, a test may
+not be allowed to write to it, and tests running at the same time
+would write into the same file, including into the real audit log.
+
+**2.** Neither needs an interface. The time is a value, so it can be a
+parameter. The standard library already has a seam for where text
+goes: `std::ostream`, which both a file and a string stream are. The
+old signature stays, as a thin function that wires in the real file
+and the real clock. This answer was compiled with both compilers,
+with the test below, and the test was run and passed:
+
+```cpp
+// The rule, with its two collaborators passed in: where the line goes
+// (any std::ostream) and what time it is (a time point).
+// std::ostream& accepts any output stream by reference: a file, a string stream, or
+// std::cout. The function writes to it but does not own it.
+void record_login(std::ostream& log, std::chrono::system_clock::time_point now,
+                  const std::string& user) {
+    const auto seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    log << seconds << " login " << user << '\n';
+}
+
+// The old signature, kept for existing callers: it only wires in the
+// real file and the real clock.
+// Both functions are named record_login (an overload); the compiler picks the one whose
+// parameters match the call, so the call below goes to the three-parameter version.
+void record_login(const std::string& user) {
+    std::ofstream log("/var/log/clinic-audit.log", std::ios::app);
+    // A std::ofstream is a kind of std::ostream, so it can be passed as `log`.
+    record_login(log, std::chrono::system_clock::now(), user);
+}
+```
+
+**3.**
+
+```cpp
+// Proves the exact line written, for a fixed time and user, with no file involved.
+LLD_TEST(a_login_is_recorded_with_its_time) {
+    std::ostringstream log;  // an output stream that collects text in memory; str() reads it
+    // A fixed moment: 1,700,000,000 seconds after the clock's epoch. The ' marks are digit
+    // separators, there only to make the number easier to read.
+    const std::chrono::system_clock::time_point at{std::chrono::seconds{1'700'000'000}};
+
+    record_login(log, at, "asha");
+
+    LLD_CHECK_EQ(log.str(), "1700000000 login asha\n");
+}
+```
+
+Things to notice:
+
+- **Passing the value is simpler than passing a clock.** The function
+  needs one time, so it takes one time. A `Clock` interface would be
+  the right seam for code that reads the time more than once, or at
+  moments the caller cannot predict, like the reminder service.
+- **The wiring function is not tested here.** It has no logic left; a
+  single integration test, writing to a temporary file, would cover
+  it, as on [Testing strategy](/testing/strategy/).
+- **What a file cannot do in this design is handled nowhere.** If the
+  file cannot be opened, `record_login` writes nothing and says
+  nothing, exactly like the original. Whether a failed audit write
+  should stop the login is a requirement question, and now there is a
+  place to test the answer: a stream with its failure bit set.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A seam is a place where behaviour can change without editing the
+  code. C++ has four common ones: an interface, a function parameter,
+  a template parameter, and the link step. Choose the simplest that
+  fits, and put seams at boundaries: time, randomness, files,
+  networks, and code you do not own.
+- A dummy fills a parameter; a fake really works, simply; a stub gives
+  canned answers; a spy records calls; a mock is told which calls to
+  expect, before the code runs.
+- Prefer real values, then fakes and spies, and check results and
+  state. Use a mock when the interaction itself is the requirement.
+- A strict mock writes down how the code works, and breaks when that
+  changes, even when the behaviour does not.
+- Wrap libraries you do not own in an adapter, double the adapter, and
+  test the adapter on its own, with a link seam if it calls plain
+  functions.
+- Code that is hard to test is usually hard to change; the seams tests
+  need are mostly the ones the design needed anyway.
+
+## Related pages
+
+<RelatedPages />

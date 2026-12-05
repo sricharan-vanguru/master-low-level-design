@@ -1,0 +1,1 @@
+add_executable(flawed_no_virtual_destructor no_virtual_destructor.cpp)

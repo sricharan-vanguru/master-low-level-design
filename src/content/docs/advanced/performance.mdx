@@ -1,0 +1,883 @@
+---
+title: 'Performance: allocation, locality, and data layout'
+description: How to make performance a design decision you can check in C++. Covers measuring before optimizing, what heap allocation costs and how to count it, contiguous memory and cache locality, array of structs versus struct of arrays, and std::pmr memory resources for per-frame scratch memory. Built around one particle system stored three ways, with tests that prove the layouts agree and that frames allocate nothing; no timing results are claimed.
+pageId: ADV-11
+section: advanced
+difficulty: advanced
+prerequisites: [CPP-12]
+concepts:
+  [
+    measure before optimizing,
+    benchmark,
+    heap allocation,
+    allocation counting,
+    reserve,
+    contiguous memory,
+    cache locality,
+    array of structs,
+    struct of arrays,
+    hot and cold data,
+    memory resource,
+    arena,
+  ]
+related: [CPP-12, PAT-11, PAT-32, CPP-07, ADV-02, ADV-07, ADV-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and performance practice in our own words. Array of structs, struct of arrays, cache locality, and data-oriented design are common terms; no text is reproduced. The particle system, the requirements, and the exercise are invented for teaching. The example (examples/advanced/performance/particles) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer; the layout tests and the benchmark smoke test also run under ThreadSanitizer, and the two programs that replace operator new do not. The output shown is the example's recorded expected output, which the build compares with the program's real output. The page publishes no timings. The benchmark was built in a Release configuration and run once to check that it works; its numbers were not recorded here, because they describe one machine on one day. The frame-budget figures are arithmetic. The exercise code was compiled with GCC 11.4 and Clang 14 and run with the example's allocation counter, and the counts quoted are what that run printed. During review, the struct-of-arrays removal was changed to start at the first dead particle, after a reviewer showed that it rewrote every column of every survivor each frame, contradicting the claim that the movement loop leaves the cold columns alone; the mutation result was corrected to what a rerun printed; the allocation-elision caveat, the Clang-only nature of the ThreadSanitizer link failure, and the memory-resource assignment rule were added; and a static_assert now checks the 32-byte particle size.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why performance work starts with a **measurement** and a stated
+  budget, and how to measure without fooling yourself.
+- What a **heap allocation** costs, how to **count** allocations in a
+  test, and the usual ways to remove them from a hot loop.
+- Why **contiguous memory** is usually faster to walk than memory
+  reached through pointers, and what **cache locality** means.
+- How **array of structs** and **struct of arrays** lay out the same
+  data, what each costs in code, and when the second one is worth it.
+- How **`std::pmr` memory resources** let a caller decide where a
+  container's memory comes from, for example a scratch buffer that is
+  thrown away every frame.
+
+<Callout kind="prerequisite">
+  [Containers and complexity basics](/cpp/containers-and-complexity/)
+  covers `std::vector`, `reserve`, capacity, and Big-O, all used below.
+  [Smart pointers](/cpp/smart-pointers/) covers `std::unique_ptr`, which
+  one of the three layouts uses for every particle.
+</Callout>
+
+## The problem: a budget measured in milliseconds
+
+A game draws sparks, smoke, and rain as **particles**: small objects
+with a position, a velocity, and a remaining life. Every frame, the
+game moves each particle, ages it, removes the ones whose life has run
+out, and adds new ones from emitters. Then the renderer draws the
+survivors.
+
+At 60 frames a second, a frame has 1000 ÷ 60 ≈ 16.7 milliseconds for
+everything: input, physics, sound, and drawing. If particles are
+allowed, say, 1 millisecond of that, then a design that is fine for a
+thousand particles may not be fine for a hundred thousand. Unlike most
+pages on this site, the question here is not only "is the design
+clear?" but "does it fit the budget?", and that question has an answer
+only a measurement can give.
+
+This page shows **how** to get that answer. It does not give you one:
+timings depend on the processor, the compiler, the flags, the data
+size, and what else is running, and a number measured on one machine
+is not a fact about your program.
+
+## Requirements
+
+| #   | Requirement                                                                                 | Why it matters                                                                |
+| --- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| R1  | Every frame, move and age every particle, then remove the dead, keeping the order of the rest | The core loop; order is kept so that results are repeatable                   |
+| R2  | Particles are added and removed all the time                                                | Allocation per particle would happen every frame                              |
+| R3  | Other code reads particles: the renderer, and queries such as "which are inside this box?"  | The layout must serve readers that use different fields                       |
+| R4  | Once warmed up, a frame allocates no heap memory                                            | Allocation is a cost and a source of jitter, and it is easy to test for       |
+| R5  | Changing the layout must not change the results                                            | A faster layout that gives different answers is a bug                         |
+| R6  | Layout decisions are backed by measurements on the target, not by intuition                | The point of this page                                                        |
+
+R4 and R5 can be **tested** on any machine: the tests below count
+allocations and compare layouts exactly. R6 cannot: it is a process,
+and the page describes the process.
+
+## Step 1: measure before you optimize
+
+A design change made for speed has a cost that is certain (more code,
+more rules, harder reading) and a benefit that is a guess until it is
+measured. So the order is always the same:
+
+<Diagram
+  id="adv-measure-loop"
+  kind="flowchart"
+  caption="The measurement loop: state a budget, measure, change one thing, measure again, and keep the change only if it helped"
+  code={`flowchart TD
+  B["State the budget, for example 1 ms per frame for particles"] --> M["Measure the real workload in an optimized build"]
+  M --> Q{"Over budget?"}
+  Q -- no --> D["Stop: keep the simplest code"]
+  Q -- yes --> P["Profile to find where the time goes"]
+  P --> C["Change one thing"]
+  C --> M2["Measure again, same inputs and machine"]
+  M2 --> K{"Faster, and still correct?"}
+  K -- yes --> M
+  K -- no --> R["Revert the change"]
+  R --> P`}
+>
+State a budget, such as 1 millisecond per frame for particles. Measure
+the real workload in an optimized build. If it is within budget, stop
+and keep the simplest code. If not, profile to find where the time
+goes, change one thing, and measure again with the same inputs on the
+same machine. If the change made it faster and the tests still pass,
+keep it and measure again; if not, revert it and go back to the
+profile.
+</Diagram>
+
+How to measure without fooling yourself:
+
+- **Measure an optimized build.** A Debug build (no optimization,
+  sanitizers, debug checks in the standard library) measures the
+  checks, not the design. This site's build presets are all Debug
+  builds, so for timing, configure a separate build directory with
+  `-DCMAKE_BUILD_TYPE=Release`.
+- **Time the part you care about, many times.** Build the input
+  outside the timed region, repeat the run, and report the **median**,
+  which a single slow run caused by something else on the machine does
+  not move much.
+- **Use a steady clock.** `std::chrono::steady_clock` does not jump
+  when the system time is corrected; see [Cache policies and
+  invalidation](/advanced/caching/) for why that matters.
+- **Use the result.** An optimizer may delete work whose result is
+  never used. Print a checksum of the output, so that the work has an
+  observable effect.
+- **Change one thing at a time**, and keep the inputs, machine, and
+  flags the same between runs.
+- **Profile before guessing.** A sampling profiler (on Linux, for
+  example, `perf record` and `perf report`) shows where the time goes.
+  Hardware counters (`perf stat`) can show cache misses and branch
+  mispredictions. Both tell you where to look; neither replaces timing
+  the change.
+
+<Callout kind="warning" title="A benchmark is an experiment, not a proof">
+  A small benchmark runs one loop on a warm cache, with nothing else
+  competing for memory. The real program may behave differently. Treat a
+  benchmark result as evidence about that benchmark, and confirm an
+  improvement in the real program before you keep the more complex code.
+</Callout>
+
+The example has a benchmark program that follows these rules. It is
+shown in [Measuring it yourself](#measuring-it-yourself), after the
+designs it compares.
+
+## Step 2: allocation costs, and how to count them
+
+A **heap allocation** (`new`, `std::make_unique`, a `std::vector`
+growing, a `std::string` longer than its small-string buffer) asks the
+allocator for a block of memory. The cost is more than the call:
+
+- The allocator must find a free block of the right size and keep
+  bookkeeping for it. That work varies with the allocator and with how
+  fragmented memory is, so the time per call is not constant; that
+  variation is **jitter**, which matters when a frame has a deadline.
+- With several threads, allocators share some state, so threads that
+  allocate at the same time can slow each other down.
+- Separate allocations end up at separate addresses. Walking from one to
+  the next is **pointer chasing**, which defeats the memory locality
+  described in Step 3.
+- Every allocation needs a matching free, which costs again.
+
+None of this means "never allocate". An allocation when a level loads,
+or once per report, is irrelevant. An allocation per particle per frame
+is the kind that adds up. The first design tool is therefore not a
+clever allocator but a **count**: find out how many allocations a piece
+of code makes, and make that number part of a test.
+
+### Counting allocations
+
+C++ lets a program **replace the global `operator new`**: define a
+function with the standard signature, and every `new`, every
+`std::make_unique`, and every standard container that uses the default
+allocator calls it. One exception: in an optimized build the compiler
+may remove a `new` and `delete` pair whose memory never leaves the
+function (C++14 allows it), so a count from one build type can differ
+from another; keep allocation tests in one fixed configuration. The example's counting version counts each call,
+and can also be told to fail one call, for tests of what a failed
+allocation leaves behind:
+
+<CodeFromExample example="advanced/performance/particles" file="counting_new.cpp" region="counting-new" />
+
+<CodeFromExample example="advanced/performance/particles" file="counting_new.hpp" region="counter" />
+
+<Walkthrough title="How fail_after makes one allocation fail">
+
+`countdown` starts at -1, which means "never fail". A test that calls
+`heap::fail_after(2)` sets it to 2. Then each call to either
+`operator new` runs `count_or_fail` first:
+
+| Allocation | `countdown` before | What `count_or_fail` does              | `countdown` after |
+| ---------- | ------------------ | -------------------------------------- | ----------------- |
+| 1st        | 2                  | counts it, lets it through             | 1                 |
+| 2nd        | 1                  | counts it, lets it through             | 0                 |
+| 3rd        | 0                  | counts it, throws `std::bad_alloc`     | -1                |
+| 4th        | -1                 | counts it, lets it through             | -1                |
+
+So `fail_after(n)` lets `n` allocations succeed and makes the next one
+fail, once. The failed call is still counted, because `calls` is
+increased before the decision. The throw happens before `malloc` is
+called, so a failed allocation takes no memory, just as a real one
+would not.
+
+`AllocationCounter` does not change any of this. It only reads `calls`
+when it is created and again in `count()`, and subtracts.
+
+</Walkthrough>
+
+- **The replacement applies to the whole program**, so it lives in its
+  own file and only the demo and the allocation tests link it. A
+  program can replace each form of the global `operator new` only once.
+- **Replace every form you need to see.** The first version replaced
+  only the plain form, and one test counted nothing when it should have
+  counted several allocations: GCC 11's standard library allocates
+  through the default `std::pmr` memory resource with the **aligned**
+  form of `operator new`, which the counter had not replaced. Replacing
+  the aligned form too fixed the count. A counter that misses
+  allocations gives a confident wrong answer, so test the counter as
+  well.
+- **ThreadSanitizer cannot be used with it here.** With Clang, which
+  the tsan preset uses, the TSan runtime is linked statically and
+  defines `operator new` itself, so the linker refuses a second
+  definition. Both
+  programs that link the counter run one thread, so the tsan preset
+  skips them.
+
+### Removing allocations from a hot loop
+
+The usual fixes, in the order to try them:
+
+| Fix                                                                    | What it removes                                         | Cost                                                 |
+| ---------------------------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------- |
+| `reserve` a vector when the size is known                              | Repeated growth: allocate, copy or move, free           | Must know or estimate the size                       |
+| Keep a container and reuse its capacity instead of making a new one    | Allocation on every use: removing elements keeps capacity | Memory stays reserved after a peak                    |
+| Store objects **by value** in a container, not one `new` per object    | One allocation per object, and the pointer chasing      | Objects move when the vector grows; pointers to them dangle |
+| Pass and loop by `const&`, and move instead of copying                 | Copies of strings and vectors                           | None, usually                                        |
+| Give scratch containers a **memory resource** such as an arena (Step 5) | Heap calls for short-lived memory                       | The arena must outlive every container that uses it  |
+| An object pool or a custom allocator                                   | Whatever is left, once measured                         | More code and more lifetime rules                    |
+
+The last row is last on purpose. [Null Object and Object
+Pool](/patterns/null-object-and-object-pool/) shows a pool and the
+lifetime rules it brings; most programs never need one once the first
+four rows are done.
+
+## Step 3: contiguous memory and locality
+
+A processor does not read memory one byte at a time. It reads a
+**cache line**, a small aligned block (64 bytes on most current x86-64
+processors and many ARM ones), and keeps recently used lines in small,
+fast caches close to the core. Reading something already in a cache is
+much faster than reading main memory. The processor also notices when a
+program walks memory in order and fetches the next lines before they
+are asked for.
+
+So a program is fast at memory when it has
+<GlossaryTerm id="cache-locality">cache locality</GlossaryTerm>: it
+uses every byte of each line it fetches, and it reads lines in an order
+the processor can predict. A `std::vector` walked from front to back is
+the best case: elements are next to each other, and the order is
+simple. A `std::list`, or a vector of pointers to separately allocated
+objects, is the worst common case: each element can be anywhere, so
+each step may wait for main memory, and the line it waited for may hold
+only one useful element.
+
+This is why [Containers and complexity
+basics](/cpp/containers-and-complexity/) recommends `std::vector` by
+default even where Big-O favours another container: Big-O
+counts operations and ignores how long each memory access takes.
+
+## Step 4: the same particles, three layouts
+
+The particle itself is plain data. There is no rule tying its fields
+together, so it is a `struct` with public members:
+
+<CodeFromExample example="advanced/performance/particles" file="particle.hpp" region="particle" />
+
+`Particle` has eight 4-byte fields, 32 bytes in all. The update loop
+uses the first five, 20 bytes; the last three are **cold data** for the
+renderer, which the movement loop never reads; removal copies them
+only when it moves a survivor. That split, between **hot** data
+the busy loop uses and **cold** data it does not, is what layout
+decisions are about.
+
+All three layouts below have the same operations, so the tests can
+check that they agree. Each one is a separate class, because they are
+three designs to compare, not three implementations to choose between
+at run time: nothing calls them through a shared interface.
+
+### Array of structs
+
+<CodeFromExample example="advanced/performance/particles" file="layouts.hpp" region="array-of-structs" />
+
+<CodeFromExample example="advanced/performance/particles" file="layouts.cpp" region="aos-update" />
+
+One `std::vector<Particle>`: one allocation, every particle next to the
+next, and code that reads like the problem. `std::erase_if` (C++20)
+removes the dead in one pass and keeps the order of the rest. This is
+the **default**, and most code should stop here.
+
+Its weakness is the cold data. The update loop walks 32 bytes per
+particle and uses 20, so of each 64-byte cache line it fetches, 24
+bytes are carried along unused.
+
+### Struct of arrays
+
+<CodeFromExample example="advanced/performance/particles" file="layouts.hpp" region="struct-of-arrays" />
+
+<GlossaryTerm id="struct-of-arrays">Struct of arrays</GlossaryTerm>
+turns the layout around: one vector per field, so the movement loop reads five vectors from front to back and never
+touches the other three. Each cache line it fetches is full of values it uses, and a
+loop over plain arrays of `float` is also the shape that compilers can
+most easily turn into vector (SIMD) instructions at higher optimization
+levels, though whether they do depends on the compiler and flags.
+
+The cost is in the code, and it shows how to classify the type:
+
+- **It has an invariant**, so it is a class with private members:
+  every column has the same length, and index `i` in every column
+  belongs to the same particle. A `struct` with eight public vectors
+  would let any caller break that rule with one `push_back`.
+- **One particle is spread over eight places.** `particle(i)` must
+  gather it, and every operation that adds or removes must touch every
+  column. The private `for_each_column` helper keeps that list of
+  columns in one place, so most operations cannot forget one; `add` and
+  `particle` still name each field, because each field comes from a
+  different member of `Particle`.
+- **Adding must not fail half way.**
+
+<CodeFromExample example="advanced/performance/particles" file="layouts.cpp" region="soa-add" />
+
+<Walkthrough title="StructOfArrays::add when an allocation fails">
+
+Take the failure test further down: four particles in columns whose
+capacity is exactly 4, so adding a fifth must grow every column. Say
+the third allocation fails, as it does when the test calls
+`heap::fail_after(2)`.
+
+1. `needed` is 5. `for_each_column` visits the columns in order.
+2. `x_` has capacity 4, less than 5, so it reserves `max(5, 2 * 4)`,
+   which is 8. That works: `x_` now has room for 8, but still holds 4.
+3. `y_` does the same, and also works.
+4. `vx_` tries to reserve 8, and the allocation throws
+   `std::bad_alloc`. A failed `reserve` leaves its vector exactly as
+   it was. The exception leaves the lambda, `for_each_column`, and
+   `add`. None of the `push_back` lines has run.
+5. Afterwards, every column still holds 4 entries, so the invariant
+   holds. Two columns have extra capacity, which changes no particle.
+6. The next `add` finds that `x_` and `y_` already have room, skips
+   them, and reserves the other six. Then all eight `push_back` calls
+   run, none of them allocates, and the size becomes 5.
+
+The rule behind it: do everything that can fail before the first
+change anyone can observe.
+
+</Walkthrough>
+
+If `add` called `push_back` on each column in turn, the third call
+could throw `std::bad_alloc` after the first two had succeeded, and the
+columns would no longer be the same length. So `add` first makes room
+in every column. `reserve` can throw, but it never changes a length,
+so a failure there leaves the invariant intact. Once every column has
+room, `push_back` of a number does not allocate and cannot throw. The
+growth is doubled by hand (`2 * capacity`), because reserving only one
+more element each time would make every `add` copy every column.
+
+<CodeFromExample example="advanced/performance/particles" file="layouts.cpp" region="soa-update" />
+
+<Walkthrough title="Removing the dead from eight columns">
+
+Suppose six particles, A to F, whose lives after the movement loop are
+0.5, 0.25, 0, 0.75, -0.25, and 1.0. A life at or below zero is dead, so
+C and E must go, and the survivors must stay in order.
+
+**The front-skip.** `kept` starts at 0. The `while` loop moves past A
+(0.5) and B (0.25), and stops at C, whose life is 0. Now `kept` is 2:
+the first two are already where they belong, and nothing copies them.
+
+**The compaction loop**, from `i = 2`:
+
+| `i` | Particle at `i` | Alive? | What happens                      | `kept` after |
+| --- | --------------- | ------ | --------------------------------- | ------------ |
+| 2   | C (0)           | no     | skipped                           | 2            |
+| 3   | D (0.75)        | yes    | every column: slot 2 = slot 3     | 3            |
+| 4   | E (-0.25)       | no     | skipped                           | 3            |
+| 5   | F (1.0)         | yes    | every column: slot 3 = slot 5     | 4            |
+
+**The cut.** Every column is resized to 4, and the columns read A, B,
+D, F. Slots 4 and 5 still held E, which is dead, and the old copy of F,
+and `resize` drops them. Because
+the lambda in the loop copies slot `i` to slot `kept` in **all eight**
+columns, the size and colour of D and F travel with their positions,
+even though the loop only tested `life_`.
+
+</Walkthrough>
+
+The update loop is the payoff. Removing the dead is the price:
+`std::erase_if` on one column cannot do it, because the test is on
+`life` and the other columns would not know which entries went. So the
+removal is written by hand, moving every column the same way. Like
+`std::erase_if`, it leaves the particles before the first dead one
+where they are; from there on it must move all eight columns.
+
+### One allocation per particle
+
+<CodeFromExample example="advanced/performance/particles" file="layouts.hpp" region="pointer-per-particle" />
+
+This layout is here to be measured against the other two. It is what a
+class hierarchy of particle types pushes you towards, a
+`std::vector<std::unique_ptr<Base>>`, and it has every cost from Step
+2: one allocation per particle added, one free per particle removed,
+and an update loop that follows a pointer for each particle. The
+vector of pointers is contiguous; the particles are not.
+
+If particle types really do behave differently, a vector per type, or
+a `std::variant` of the types stored by value, keeps the data
+contiguous while keeping the types apart. [Type erasure](/advanced/type-erasure/)
+shows another way to hold different types by value, and counts its
+allocations.
+
+### The layouts in memory
+
+<Diagram
+  id="adv-particle-layouts"
+  kind="component"
+  caption="Three layouts of the same particles: one block of whole particles, one block per field, and a block of pointers to separate particle blocks"
+  code={`flowchart TB
+  subgraph AOS["Array of structs: one block"]
+    direction LR
+    A0["particle 0: x y vx vy life, then size colour emitter"] --- A1["particle 1: x y vx vy life, then size colour emitter"] --- A2["particle 2 ..."]
+  end
+  subgraph SOA["Struct of arrays: one block per field"]
+    direction TB
+    X["x column: x0 x1 x2 ..."]
+    Y["y column: y0 y1 y2 ..."]
+    L["vx, vy, and life columns, the same way"]
+    S["size, colour, and emitter columns, never read by update"]
+  end
+  subgraph PTR["One allocation per particle"]
+    direction LR
+    V["vector of pointers: p0 p1 p2 ..."] --> P0["particle 0, its own block"]
+    V --> P1["particle 1, somewhere else"]
+    V --> P2["particle 2, somewhere else"]
+  end`}
+>
+Array of structs: one block of memory holding particle 0's eight fields
+(x, y, vx, vy, life, then size, colour, emitter), then particle 1's
+eight fields, and so on. Struct of arrays: one block per field; the x
+column holds x0, x1, x2 and so on, and likewise y, vx, vy, and life,
+which update reads, and size, colour, and emitter, which update never
+reads. One allocation per particle: a block of pointers p0, p1, p2 and
+so on, each pointing to a particle in its own block somewhere else in
+memory.
+</Diagram>
+
+| Question                              | Array of structs                   | Struct of arrays                                        | One allocation per particle                 |
+| ------------------------------------- | ---------------------------------- | ------------------------------------------------------- | ------------------------------------------- |
+| Allocations to add n, after `reserve` | 1                                  | 8, one per column                                       | n + 1                                       |
+| Loop that uses a few fields           | Walks the cold fields too          | Walks only the columns it uses                          | Follows a pointer per particle              |
+| Code that uses a whole particle       | Natural                            | Gathers from eight columns                              | Natural                                     |
+| Adding or removing                    | One vector                         | Every column, kept in step by the class                 | An allocation or a free each time           |
+| References to a particle stay valid   | Until the vector grows or removes  | There is no `Particle` object to refer to                | Yes, until that particle is removed         |
+| When it fits                          | The default                        | Hot loops over many elements that use few fields, once measured | Different types with different behaviour, few in number |
+
+There are layouts in between. **Hot/cold splitting** keeps a vector of
+small structs with the hot fields and a parallel vector with the cold
+ones: two columns instead of eight. Some engines group a fixed number
+of particles into a small struct of arrays and keep an array of those
+blocks. Both are the same idea, keeping what the busy loop reads close
+together, at different costs in code.
+
+## Step 5: scratch memory from a memory resource
+
+Some memory lives for one frame: the list of particles inside a box,
+for a collision check, is built, used, and thrown away. A new
+`std::vector` each frame would allocate every frame. A vector kept
+between frames and cleared would not, but someone must own it, and a
+frame may need many such lists, of different types, each with its own
+owner. An arena that every short-lived container in the frame shares,
+released at once, needs no long-lived owners. C++17's
+**polymorphic memory resources** in `<memory_resource>` let the caller
+choose where such a container gets its memory:
+
+<CodeFromExample example="advanced/performance/particles" file="query.hpp" region="query" />
+
+- **`std::pmr::vector<T>`** is a `std::vector` whose allocator holds a
+  pointer to a `std::pmr::memory_resource`. Each allocation is a
+  virtual call on that resource, so the same vector type can take its
+  memory from different places.
+- **`std::pmr::monotonic_buffer_resource`** hands out memory from a
+  buffer it was given, by moving a pointer forward. Freeing does
+  nothing; everything is released at once when the resource is
+  destroyed. Given a buffer on the stack, a query that fits in it never
+  calls the global `operator new`. When the buffer runs out, it asks
+  its **upstream** resource, by default the default resource when the
+  arena was made, which unless changed is `new_delete_resource()`, the
+  global `operator new`, so a big query
+  still works, just more slowly. It is not thread safe.
+- **`std::pmr::unsynchronized_pool_resource`** keeps pools of
+  fixed-size blocks and reuses freed ones, for containers that grow
+  and shrink; `synchronized_pool_resource` is the thread-safe version.
+
+The function takes the resource as a parameter, rather than creating
+one, because the caller knows how long the memory is needed. That is
+the same reasoning as injecting a dependency: the function does the
+work, and the caller decides the policy.
+
+<Callout kind="warning" title="Memory resources bring lifetime rules">
+  The resource must outlive every container that uses it: a
+  `std::pmr::vector` that outlives its arena holds memory that is gone.
+  Declare the buffer and the arena **before** the containers, so that
+  the containers are destroyed first. And **copying** a
+  `std::pmr::vector` does not copy the resource: the copy uses the
+  default resource, usually the heap. Move construction keeps it, but
+  assignment, copy or move, keeps the target's own resource, and a move
+  assignment between different resources copies the elements.
+</Callout>
+
+## Running it
+
+The demo builds 1000 particles in each layout, runs 64 frames of 1/64
+second, adds new particles to replace the dead, and runs one query with
+a 4 KiB arena on the stack, counting heap allocations at each step:
+
+<CodeFromExample example="advanced/performance/particles" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/performance/particles" />
+
+- **Adding, after one `reserve`:** one allocation for the array of
+  structs, eight for the struct of arrays (one per column), and 1001
+  for one allocation per particle (the vector of pointers, then each
+  particle).
+- **64 frames:** no allocations in any layout. Moving and ageing writes
+  to memory that already exists, and removal never allocates; in the
+  pointer layout it frees each dead particle.
+- **Alive after 1 s:** lives run from 0.5 to 1.5 seconds in quarter
+  seconds, so the three shortest of the five lives, 600 particles in
+  all, have run out, and the 400 left are the same in every layout.
+  The sample values are sums of powers of two, so the arithmetic is
+  exact and the comparison can be exact too.
+- **Adding 600 new particles:** none for the two vector layouts,
+  because removing elements kept their capacity; 600 for one
+  allocation per particle. This is R2 and R4 in one line: in a game
+  that adds and removes particles every frame, only the third layout
+  allocates every frame.
+- **The query** found 18 particles: 15 of the new ones, at their
+  starting points, and 3 survivors that moved into the box. It made no
+  heap allocation: the list fitted in the arena.
+
+## Measuring it yourself
+
+The benchmark program times 100 frames of `update` for each layout,
+following the rules of Step 1:
+
+<CodeFromExample example="advanced/performance/particles" file="bench.cpp" region="bench" />
+
+To run it, configure an optimized build in its own directory, from the
+`examples` directory:
+
+```sh
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/release --target adv_particles_bench
+build/release/advanced/performance/particles/adv_particles_bench 100000 11
+```
+
+This page shows no numbers from it, and that is deliberate. Try it with
+1000 particles and with a few million: below the size of the caches,
+the layouts may differ little, and above it, how much each layout reads
+from memory starts to matter. Some things to expect, and to check
+rather than believe:
+
+- **A fresh benchmark flatters the pointer layout.** Its particles were
+  allocated one after another, so the allocator may have put them next
+  to each other. In a game that has been adding and removing particles
+  for an hour, they are scattered. A fair test churns first.
+- **The struct of arrays is not always faster.** With few particles, or
+  with a loop that uses most fields, gathering from eight columns can
+  cost more than it saves.
+- **The checksum must match** between layouts and between runs with the
+  same arguments. If it does not, the benchmark is measuring different
+  work.
+- **Repeat on the target.** A result from a desktop says little about a
+  phone or a console.
+
+The build runs the benchmark only as a smoke test, with 1000 particles
+and 3 runs, to check that it still builds and finishes. Nothing checks
+its timings.
+
+## Testing
+
+Speed is measured; correctness and allocation counts are **tested**.
+
+<CodeFromExample example="advanced/performance/particles" file="tests/test_layouts.cpp" region="agreement-test" />
+
+- **The three layouts agree frame by frame**: same particles, same
+  order, same values, for 100 frames until every particle has died.
+  That is R5, and it is what makes a layout change safe to try. Other
+  tests check the update arithmetic, removal at exactly zero life, and
+  that removal keeps every field of the survivors, including the cold
+  columns a careless compaction would forget.
+
+<CodeFromExample example="advanced/performance/particles" file="tests/test_allocations.cpp" region="allocation-tests" />
+
+- **Allocation counts are exact where the standard fixes them**: one
+  allocation after `reserve`, eight for eight columns, zero during
+  frames, zero to refill reserved capacity. That is R4 as a test that
+  fails the day someone adds an allocation to `update`.
+- **Where the standard does not fix the count, the test does not
+  either.** How often a vector grows without `reserve` depends on the
+  library's growth factor, so that test checks only "more than once,
+  and far fewer than once per element".
+
+<CodeFromExample example="advanced/performance/particles" file="tests/test_allocations.cpp" region="soa-failure-test" />
+
+- **A failed `add` leaves the columns in step.** The test fills a
+  struct of arrays to capacity, so the next `add` must grow all eight
+  columns, then makes each of those eight allocations fail in turn.
+  Each time, the particles must be unchanged and the next `add` must
+  work. To check that the test can fail, the reserve-first loop was
+  removed from `add` in a copy of the example: the test then failed 21
+  checks, starting with a size of 5 where 4 was expected.
+
+<CodeFromExample example="advanced/performance/particles" file="tests/test_allocations.cpp" region="arena-tests" />
+
+- **The arena tests** check both sides: a query that fits allocates
+  nothing, and a query far bigger than a 64-byte buffer still returns
+  every particle, with the extra memory coming from the heap. The
+  second test is the one that exposed the counter's missing aligned
+  form.
+
+The tests run with GCC and Clang and under AddressSanitizer and
+UndefinedBehaviorSanitizer. In the tsan build, only the layout tests
+and the benchmark smoke test are built and run (with `ctest --test-dir
+build/tsan`; the tsan test preset runs only the concurrency tests),
+because the allocation tests and the demo replace `operator new`.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-particles-outline"
+  caption="One particle struct, three layouts with the same operations, a query that takes a memory resource, and an allocation counter for tests"
+  code={`struct particles::Particle // plain data, no invariant
++ float x, y, vx, vy, life; // read by update
++ float size; // cold: drawing data
++ std::uint32_t colour, emitter; // cold
+class particles::ArrayOfStructs // the default
++ void reserve(std::size_t n);
++ void add(const Particle& p);
++ void update(float dt); // moves, ages, removes the dead in order
++ std::size_t size() const noexcept;
++ Particle particle(std::size_t i) const; // i less than size()
++ std::span<const Particle> all() const noexcept;
+- std::vector<Particle> particles_;
+class particles::StructOfArrays // invariant: all columns the same length
++ void reserve(std::size_t n);
++ void add(const Particle& p); // strong guarantee: makes room in every column first
++ void update(float dt);
++ std::size_t size() const noexcept;
++ Particle particle(std::size_t i) const; // gathered from eight columns
+- void for_each_column(F f); // template: the one list of columns
+- std::vector<float> x_, y_, vx_, vy_, life_, size_;
+- std::vector<std::uint32_t> colour_, emitter_;
+class particles::PointerPerParticle // for comparison: one allocation per particle
++ void add(const Particle& p);
++ void update(float dt);
+- std::vector<std::unique_ptr<Particle>> particles_;
+namespace particles
++ std::pmr::vector<std::size_t> inside(const ArrayOfStructs& particles, const Box& box, std::pmr::memory_resource* memory); // caller picks the memory
+namespace heap // links only into the demo and allocation tests
++ std::size_t allocations() noexcept; // calls to the global operator new so far
++ void fail_after(int n) noexcept; // tests: fail one later allocation`}
+/>
+
+## When to change the layout, and when not to
+
+Change the layout when **all** of these hold:
+
+- A measurement on the target shows the loop over budget, and a
+  profile shows the time is in walking the data.
+- There are many elements, typically thousands or more, walked
+  together, often every frame or every request.
+- The hot loop uses a minority of the fields.
+- The tests can prove the new layout gives the same results.
+
+Keep the array of structs, or keep whatever is simplest, when:
+
+- **The code is not hot.** Most of a program, such as configuration,
+  user interface logic, and the business rules of an order, runs too
+  rarely for layout to matter. A struct of arrays there is cost without
+  benefit.
+- **Code mostly uses whole objects**, or picks single elements by key.
+  Gathering eight columns for each object is slower and harder to read.
+- **Objects need stable identity.** Other code holds references to
+  them, or they have behaviour and invariants of their own. A struct of
+  arrays has no object to hold a reference to.
+- **Nobody has measured.** Then the change is a guess with a certain
+  cost.
+
+## Common mistakes
+
+- **Timing a Debug build.** It measures the debug checks, and the
+  ranking of two designs can be different in an optimized build.
+- **Benchmarking one run, or code whose result is unused.** One run
+  measures noise; unused results may be removed by the optimizer.
+- **Allocating in the loop that runs every frame**: a vector or string
+  created inside it, a `std::make_unique` per event, a `std::function`
+  holding a large capture. Count, then hoist or reuse.
+- **Forgetting `reserve` when the size is known**, or calling
+  `reserve(size() + 1)` before every add, which defeats the vector's
+  doubling: every add then reallocates and copies every element, so
+  adding n elements copies on the order of n² elements.
+- **A struct of public vectors.** The invariant that the columns stay
+  in step needs a class that owns them.
+- **Holding a reference or pointer into a vector that may grow.** Growth
+  moves every element. See [Containers and complexity
+  basics](/cpp/containers-and-complexity/).
+- **An arena that dies before its containers**, or copying a
+  `std::pmr::vector` and expecting the copy to use the same arena.
+- **Optimizing what the profile did not point at.** The time is often
+  not where you expect.
+
+## When the requirements change
+
+- **"Particles come in kinds that behave differently."** Do not reach
+  for `std::vector<std::unique_ptr<ParticleBase>>` by habit; that is the
+  third layout. Keep one container per kind, or store a `std::variant`
+  of the kinds by value, and measure if the kinds are many.
+- **"Update on several threads."** Contiguous layouts split well into
+  ranges, one per thread. Make sure threads do not write to the same
+  cache line, which slows them down even when they write different
+  variables (false sharing), and see [Asynchronous work, cancellation, and
+  shutdown](/advanced/async-cancellation-shutdown/) for a worker pool
+  to run the work.
+- **"Other systems keep handles to particles."** Removal moves
+  particles, so an index stops naming the same particle. A handle that
+  pairs a slot index with a generation number, checked on each use,
+  survives removal; [Ownership graphs and lifetime
+  design](/advanced/ownership-graphs/) mentions this kind of checked
+  handle.
+- **"The renderer needs every field."** Then the renderer favours the
+  array of structs, and the update favours the struct of arrays. Measure
+  both together; a hot/cold split may serve both.
+
+## Exercise
+
+<Exercise title="Identify allocation hotspots" level={2}>
+
+This function builds one report line per order. It runs for every page
+view, with a few hundred orders, and a profile shows it near the top.
+Find every place it allocates more than it needs to, say why, and
+rewrite it. Then say how you would check your rewrite.
+
+This code was compiled with GCC 11.4 and Clang 14 and run, with the
+example's allocation counter, in a scratch program; it is not part of
+the example tree.
+
+```cpp
+struct Order {
+    std::string customer;
+    std::vector<std::string> items;
+};
+
+// Returns one line per order, such as "customer ada: pen ink".
+std::vector<std::string> report(const std::vector<Order>& orders) {
+    std::vector<std::string> lines;
+    for (Order order : orders) {
+        std::string line = "customer " + order.customer + ":";
+        for (std::string item : order.items) {
+            line = line + " " + item;
+        }
+        lines.push_back(line);
+    }
+    return lines;
+}
+```
+
+<Fragment slot="answer">
+
+1. **`for (Order order : orders)`** copies each order: its customer
+   string, its vector, and every item string in it. Loop by `const
+   Order&`.
+2. **`for (std::string item : order.items)`** copies each item again.
+   Loop by `const std::string&`.
+3. **`line = line + " " + item`** builds a new string from `line` and
+   the space, then assigns it, for every item, so the line is copied in
+   full each time and the work grows with the square of its length.
+   Append with `+=`.
+4. **`"customer " + order.customer + ":"`** builds the start of the
+   line through temporaries. The library reuses the first one's buffer,
+   so here it costs one allocation, but building the whole line in one
+   string reserved once removes all the regrowth.
+5. **`lines.push_back(line)`** copies the finished line. Move it in:
+   `line` is not used again.
+6. **`lines`** grows several times. Its final size is known:
+   `reserve(orders.size())`.
+
+The rewrite was compiled and run in the same scratch program:
+
+```cpp
+std::vector<std::string> report(const std::vector<Order>& orders) {
+    std::vector<std::string> lines;
+    lines.reserve(orders.size());  // one line per order: allocate once
+    for (const Order& order : orders) {  // a reference: no copy of the order
+        // Work out the line's final length first, so it can be allocated
+        // once: 9 for "customer ", the name, 1 for ':', then 1 + the
+        // length of each item for the space and the item.
+        std::size_t length = 9 + order.customer.size() + 1;  // "customer " and ':'
+        for (const std::string& item : order.items) length += 1 + item.size();
+        std::string line;
+        line.reserve(length);  // after this, the += calls below never allocate
+        line += "customer ";
+        line += order.customer;
+        line += ':';
+        for (const std::string& item : order.items) {
+            line += ' ';
+            line += item;
+        }
+        // Move, not copy: the vector takes over line's buffer, and `line`
+        // is not used again.
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+```
+
+**How to check it.** First, that the output is the same: compare the
+two versions' results on the same orders. Then count: with 100 orders
+of 5 items each, and names long enough not to fit in a string's small
+buffer, the scratch program counted 2408 allocations for the original
+and 101 for the rewrite, one for `lines` and one per line, with both
+compilers and GCC 11's standard library. The exact numbers depend on
+the library's small-string size and growth policy; the shape of the
+change does not. Finally, time it in an optimized build, and keep the
+rewrite only if the page views got faster.
+
+Returning `lines` by value is **not** a hotspot: the vector is moved
+or constructed in place, not copied.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- **Measure first**, in an optimized build, against a stated budget.
+  Change one thing at a time, and keep a change only if the measurement
+  and the tests agree.
+- **Allocation** costs time, adds jitter, and scatters data. Count it
+  in tests, and remove it from hot loops with `reserve`, reused
+  capacity, and storage by value.
+- **Contiguous memory walked in order** has good cache locality; data
+  reached through a pointer per element does not.
+- **Array of structs** is the default. **Struct of arrays** helps loops
+  over many elements that use few fields, and costs a class whose
+  invariant keeps the columns in step.
+- **Memory resources** let the caller choose where memory comes from,
+  such as an arena per frame, and bring lifetime rules with them.
+- This page gives no timings, because a timing is a fact about one
+  machine; the tests check what is true everywhere.
+
+## Related pages
+
+<RelatedPages />

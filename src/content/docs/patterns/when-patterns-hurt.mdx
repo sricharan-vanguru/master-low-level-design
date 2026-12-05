@@ -1,0 +1,841 @@
+---
+title: When patterns hurt
+description: How design patterns go wrong when they are applied without the problem they solve - pattern soup, global and shared mutable state, and their costs in testing, concurrency, and reasoning. Shown with a C++ library-reminder program built with five patterns and a shared context, then simplified to two functions and the one interface that earns its place.
+pageId: PAT-34
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-05, PRN-13]
+concepts:
+  [
+    pattern overuse,
+    shared mutable state,
+    global state,
+    forces,
+    pure function,
+    simplifying a design,
+  ]
+related: [PRN-13, TST-07, PAT-05, PAT-21, PAT-19, PAT-03, PRN-07]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The library-reminder example is original (examples/patterns/overuse/pattern-soup); the pattern-heavy version, its tests (a second subscribe sends every reminder twice, the count includes earlier runs, a change through the shared context changes the selection), and the simplified functions are compiled, run, and tested. Line counts were measured with a script on the example's files and leave out blank and comment-only lines. These claims were checked in scratch programs in /tmp, not in the examples - two threads calling run() on the singleton service were reported as a data race on the shared counter by Clang 14 ThreadSanitizer, and two threads calling send_reminders with their own senders were not reported; a listener that was destroyed without reset() and then called by a later run() was reported by AddressSanitizer as stack-use-after-return (GCC 11.4 and Clang 14, with detect_stack_use_after_return=1). The exercise answer (the Alerter that owns its channels) was compiled and run with GCC 11.4 and Clang 14 under AddressSanitizer and UndefinedBehaviorSanitizer.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How **pattern overuse** happens: a pattern is chosen because a word
+  in the requirements matches its name, not because its problem is
+  present.
+- What **global** and **shared mutable state** cost, shown with code and
+  tests, and with sanitizer results from scratch programs: tests that depend on each other, data
+  races, and code whose result depends on who else changed an object.
+- How to **question each pattern** in a design by asking which force it
+  resolves, and how to simplify the design when the answer is "none".
+- How to tell the abstraction that **earns its place** from the ones
+  that do not, and which requirement changes would bring a removed
+  pattern back.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read [Singleton](/patterns/singleton/) and
+[the cost of unnecessary abstraction](/principles/cost-of-abstraction/).
+That page covers what any interface, factory, or wrapper costs; this
+page is about patterns in particular, and about state that many objects
+share and change. It helps to have seen
+[Strategy](/patterns/strategy/), [Observer](/patterns/observer/), and
+[Builder](/patterns/builder/), because the example uses all three.
+
+</Callout>
+
+## The problem
+
+A public library sends members a reminder the day before a book is due
+back. The program runs once each morning.
+
+1. **FR-1** Email each member one reminder for each loan due back
+   **tomorrow**, naming the book and the due date.
+2. **FR-2** Report how many reminders **this run** sent, for the
+   library's daily log.
+3. **FR-3** Tests check which reminders are sent without sending real
+   email, and can run in any order.
+4. **C-1** (constraint) The mail service is outside the program: a
+   company's mail system, reached through its own library.
+
+That is the whole problem. Hold on to how small it is, because the first
+design below is not.
+
+## How pattern soup happens
+
+A developer who has just learned the patterns reads the requirements
+and finds a pattern for every phrase. Each choice sounds reasonable on
+its own:
+
+| Phrase in the requirements                         | Pattern chosen                                           | What the phrase needed                   |
+| -------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------- |
+| "loans due back tomorrow": a rule for choosing     | **Strategy**: `SelectionStrategy`, `DueTomorrow`         | one `if`; there is one rule              |
+| "a reminder naming the book and date": an object   | **Builder**: `ReminderBuilder`                           | a struct of two strings                  |
+| "make a reminder"                                  | **Factory**: `ReminderFactory::create_builder()`         | nothing; the struct is built directly    |
+| "email each member": something is notified         | **Observer**: `ReminderListener`, `MailListener`         | one call to the mail sender              |
+| "the reminder service": one per program            | **Singleton**: `ReminderService::instance()`             | a function that `main` calls             |
+| "today's date" and "how many": data several need   | a **shared context**: `std::shared_ptr<ReminderContext>` | a parameter and a return value           |
+| "the mail service is outside the program"          | an **interface**: `MailSender`                           | **this one is needed** (C-1 and FR-3)    |
+
+This is often called **pattern soup**: patterns used because they are
+known, not because their problems are present. Every pattern below is
+written correctly. None of them, except the last row, is needed.
+
+## The pattern-heavy version
+
+The shared context holds today's date and a running count:
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="before.hpp" region="context" />
+
+The five patterns:
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="before.hpp" region="soup" />
+
+`run` asks the strategy for the loans, builds each reminder with a
+builder from the factory, and tells every listener. The one listener
+sends the mail and adds one to the shared count:
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="before.cpp" region="run" />
+
+`main` must create the context, the listener, and the strategy, give
+the same context to the listener, the strategy, and the service, configure the singleton, subscribe
+the listener, and then clean up:
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="main.cpp" region="before-usage" />
+
+<Walkthrough title="What one call to run does">
+
+Follow `service.run(loans)` from `main`, with today set to 18 November
+and three loans: Dune and Ulysses due on the 19th, Emma on the 20th.
+
+1. **`run` checks it was configured.** `configure` gave it the context
+   and a `DueTomorrow`; without them it throws `std::logic_error`.
+2. **The strategy picks the loans.** `DueTomorrow::select` reads
+   `context_->today`, the shared date, adds one day, and returns copies
+   of the loans due then: Dune and Ulysses.
+3. **For each picked loan, a factory makes a builder.**
+   `ReminderFactory::create_builder` allocates a `ReminderBuilder`, and
+   the chained calls fill it in and `build` the `Reminder`. The builder
+   is destroyed at the end of each loop step.
+4. **Every subscribed listener is told.** The one `MailListener` calls
+   `printer.send`, which prints the line, and then does
+   `++context_->sent`.
+5. **`run` returns `context_->sent`**, which is now 2.
+6. **`main` calls `reset()`.** The service still holds `&listener`,
+   the address of a local variable in `main`, and the service itself
+   lives until after `main` returns. `reset` drops that pointer, and
+   the context and strategy with it.
+
+Steps 2, 4, and 5 are where the trouble is. The date the strategy uses
+and the count `run` returns are not inputs or results of `run`: they
+live in an object that four holders share and that any of them can
+change. And step 6 is a rule every caller has to remember, because
+the service keeps a pointer it does not own.
+
+</Walkthrough>
+
+It works. It prints the two reminders due on 19 November and "before:
+sent 2". The trouble is everything else it does.
+
+{/* prettier-ignore */}
+<Diagram
+  id="pattern-soup-classes"
+  kind="uml-class"
+  caption="The pattern-heavy version: eight new types, plus the MailSender interface, and one context shared by four owners"
+  code={`classDiagram
+  class ReminderService {
+    <<singleton>>
+    -context_ shared_ptr
+    -strategy_ unique_ptr
+    -listeners_ vector~ReminderListener*~
+    +instance()$ ReminderService&
+    +configure(context, strategy)
+    +subscribe(listener)
+    +run(loans) int
+    +reset()
+  }
+  class SelectionStrategy {
+    <<interface>>
+    +select(loans) vector~Loan~*
+  }
+  class DueTomorrow {
+    -context_ shared_ptr
+  }
+  class ReminderListener {
+    <<interface>>
+    +on_reminder(reminder)*
+  }
+  class MailListener {
+    -sender_ MailSender*
+    -context_ shared_ptr
+  }
+  class ReminderFactory {
+    +create_builder()$ unique_ptr~ReminderBuilder~
+  }
+  class ReminderBuilder {
+    +to(email)
+    +title(title)
+    +due(date)
+    +build() Reminder
+  }
+  class ReminderContext {
+    +today Date
+    +sent int
+  }
+  class MailSender {
+    <<interface>>
+    +send(reminder)*
+  }
+  SelectionStrategy <|.. DueTomorrow
+  ReminderListener <|.. MailListener
+  ReminderService *-- SelectionStrategy : owns one
+  ReminderService o-- ReminderListener : raw pointers
+  ReminderService ..> ReminderFactory : uses
+  ReminderFactory ..> ReminderBuilder : creates
+  ReminderService o-- ReminderContext : shares
+  DueTomorrow o-- ReminderContext : shares
+  MailListener o-- ReminderContext : shares, changes sent
+  MailListener --> MailSender : sender_ (not owned)`}
+>
+A class diagram of the pattern-heavy version. ReminderService is a
+singleton. It owns one SelectionStrategy, whose only implementation is
+DueTomorrow, and keeps raw pointers to ReminderListener objects, whose
+only implementation is MailListener. It uses ReminderFactory, which
+creates a ReminderBuilder. ReminderContext, with the fields today and
+sent, is shared by ReminderService, DueTomorrow, and MailListener (and
+by main, not shown). MailListener changes sent and uses the MailSender
+interface to send mail. MailSender is the only type here that the
+requirements need.
+</Diagram>
+
+## What shared and global state cost
+
+Two kinds of state cause most of the damage here:
+
+- <GlossaryTerm id="shared-mutable-state">Shared mutable
+  state</GlossaryTerm>: the `ReminderContext` is held by `main`, the
+  strategy, the listener, and the service, and any of them can change
+  it. The listener does, on every reminder.
+- **Global state**: the service is a singleton, so it outlives every
+  test and every caller, and whatever one of them leaves in it, the next
+  one finds.
+
+The three tests below pass. Each one pins down behaviour that the
+requirements did not ask for.
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="test_reminders.cpp" region="before-tests" />
+
+### Cost 1: reasoning
+
+To know what `run` returns, it is not enough to read `run`. The count is
+`context_->sent`, which every holder of the context can change, so you
+must find every holder and know what each did before this call. The
+second test shows the result: the first run returns 2, the second
+returns 4, because the count is the total of every run since the
+context was made. FR-2 asked for **this run's** count, and this design
+cannot give it without the caller remembering the old value and
+subtracting.
+
+The third test shows the same problem from the other side. Code that
+holds the context, here a pretend report, moves `today` forward one
+day, and the strategy now selects a different set of loans. Nothing
+called the strategy, and nothing in the strategy changed. A reader
+looking at `DueTomorrow` cannot see that it depends on what some other
+object did to a shared value.
+
+`std::shared_ptr` is not the problem. It answers "who deletes the
+context?", and it answers that correctly. It says nothing about "who
+may change it?", and for a `shared_ptr<T>` to a non-`const` `T` the
+answer is "anyone who has a copy". Sharing a read-only object, created
+with `std::make_shared<const ReminderContext>(...)` so that no
+non-`const` handle exists, would be far less risky, but then
+`sent` could not be counted in it. That is a clue: the count was never
+shared data. It is the result of one run.
+
+### Cost 2: testing
+
+- **Every test that uses the service must reset it, before and after.** Before,
+  because an earlier test may have left a listener or a context in it.
+  After, because the listener is a local variable of the test, and the
+  service still holds a pointer to it when the test returns.
+- **`reset()` exists only for tests.** A function whose only purpose is
+  to undo global state between tests is a sign the state should not be
+  global.
+- **Start-up mistakes are silent.** The first test subscribes the same
+  listener twice, which a reload or a second call to the set-up code
+  could do. The service accepts it, and every member gets each reminder
+  twice.
+- **The tests cannot run in parallel**, because they all use the one
+  service. FR-3's "any order" holds only as long as every test resets
+  correctly.
+
+### Cost 3: concurrency
+
+The count is a plain `int` that every run changes. In a scratch program
+in which two threads called `run` on the singleton at the same time,
+Clang's ThreadSanitizer reported a data race on `++context_->sent`, in
+`MailListener::on_reminder`. A data race is undefined behaviour in C++,
+not only a wrong number.
+
+Making `sent` a `std::atomic<int>` would remove the race on the counter
+but not the mistake: each thread's count would then include the other
+thread's reminders. Both threads would also still call the one
+subscribed listener and its one sender, which would need to be
+thread-safe too, and the `listeners_` vector would need a lock, in case
+one thread subscribes while another runs. (`ReminderContext` would also
+stop being copyable, because `std::atomic` is not.) Every fix adds more code to guard
+state that did not need to be shared.
+
+### Cost 4: lifetime
+
+The service keeps **raw pointers** to its listeners and lives until the
+program ends, because it is a function-local static. Every listener is
+some other code's object, usually a local variable that is destroyed
+long before that. Forgetting `reset()` leaves the service pointing at a
+destroyed listener. In a scratch program in which a function subscribed
+a local listener and returned without calling `reset()`, the next `run`
+called the destroyed listener, and AddressSanitizer reported a
+stack-use-after-return. The
+[Observer page](/patterns/observer/) shows how to write subscriptions
+that cannot dangle, for programs that do need Observer.
+
+<Callout kind="warning" title="A global by another name">
+
+Replacing the singleton with a global variable, a `static` data member,
+or a "service locator" that hands out the same object to anyone who
+asks fixes none of these costs. The dependency is still hidden from
+every function signature, and every test still shares the object. What
+fixes them is passing the object, or the data, to the code that needs
+it.
+
+</Callout>
+
+## Step 1: question each pattern
+
+Every pattern resolves a particular **force**: a pressure in the
+problem, such as "the caller must not name the concrete class" or
+"listeners come and go while the program runs". For each pattern in the
+design, name its force and look for it in the requirements.
+
+| Pattern or abstraction | The force it resolves                                                            | Present here?                                                  | Replace with                              |
+| ---------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------- | ----------------------------------------- |
+| Strategy               | several interchangeable rules, chosen by the caller or while the program runs     | no: one rule, and no second one is asked for                    | the `if` inside one function              |
+| Builder                | many optional parts, with rules about how they combine, checked before creating  | no: two required strings, no rules                              | a struct, created with `{email, text}`    |
+| Factory                | the caller must not name the concrete type                                       | no: one type, which every caller may name                       | nothing (the builder goes too)            |
+| Observer               | a subject that must not depend on its listeners (often because they come and go, or live in another layer) | no: one listener, known when the program is written             | a direct call to `sender.send`            |
+| Singleton              | a type that truly cannot have a second instance                                  | no: tests want their own, and a second branch might want one    | a function that `main` calls              |
+| Shared context         | (not a named pattern) data that many objects read                                | `today`: read-only; `sent`: the result of one run, not shared  | a parameter, and a return value           |
+| `MailSender`           | a boundary with a system outside the program; tests need a fake                  | **yes**: C-1 and FR-3                                           | keep it                                   |
+
+The question is not "could this pattern apply?". Almost any pattern
+could. The question is "**which force in these requirements does it
+resolve?**" When there is no answer, the pattern is
+<GlossaryTerm id="speculative-generality">speculative
+generality</GlossaryTerm>, and it costs reading, testing, and change
+effort every day for a problem that is not present.
+
+## The simplified version
+
+Two functions. The first decides which reminders to send; the second
+sends them:
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="reminders.hpp" region="after" />
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="reminders.cpp" region="after-impl" />
+
+- **`reminders_due` is a pure function.** Its result depends only on
+  its arguments: the same loans and the same date always give the same
+  reminders. All of FR-1's rule is here, and its tests need no fake and
+  no set-up.
+- **`send_reminders` is the only code that reaches outside**, and it
+  does so through `MailSender`, which it is given. Nothing is global.
+- **The count is a return value**, so it is always this run's count
+  (FR-2). Two calls, or two threads with their own senders, cannot mix
+  their counts.
+- **Today's date is a parameter.** A test, or a "what would tomorrow
+  send?" preview, passes any date it likes, without changing an object
+  that something else reads.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="pattern-soup-after-outline"
+  caption="The simplified version: plain data, two functions, and one interface at the boundary"
+  code={`class Loan // a struct: plain data
+- std::string member_email;
+- std::string title;
+- Date due; // std::chrono::sys_days
+class Reminder // a struct: plain data
+- std::string to;
+- std::string text;
+interface MailSender
++ virtual void send(const Reminder& reminder) = 0;
+class PrintingSender final // stands in for the real mail system in this example
++ explicit PrintingSender(std::ostream& out);
+class RecordingSender final // a fake for tests
+- std::vector<Reminder> sent; // public, so tests can read it
+namespace global // not a real namespace: free functions at file scope
++ std::vector<Reminder> reminders_due(const std::vector<Loan>& loans, Date today); // pure
++ int send_reminders(const std::vector<Loan>& loans, Date today, MailSender& sender); // returns this run's count`}
+/>
+
+The outline leaves out `to_text(Date)`, which formats a date as
+`2026-11-19`, the defaulted `operator==` on `Reminder` that the tests
+use, and the `send` overrides of the two senders.
+
+{/* prettier-ignore */}
+<Diagram
+  id="pattern-soup-before-after"
+  kind="before-after"
+  caption="Before, main, a singleton, and two other objects share one changing context; after, main calls one function, which uses the one interface that is needed"
+  code={`flowchart TB
+  subgraph Before
+    BM["main"] -.->|"configure, subscribe"| BS["ReminderService::instance()<br/>one global object"]
+    BS -.->|"select"| BT["DueTomorrow"]
+    BS -.->|"create_builder"| BF["ReminderFactory"]
+    BF -->|"creates"| BB["ReminderBuilder"]
+    BS -.->|"on_reminder"| BL["MailListener"]
+    BL -.->|"send"| BX["MailSender"]
+    BT -.->|"reads today"| BC["ReminderContext<br/>shared and changed"]
+    BL -.->|"adds to sent"| BC
+    BS -.->|"returns sent"| BC
+    BM -.->|"creates, holds"| BC
+  end
+  subgraph After
+    AM["main"] -.->|"send_reminders(loans, today, sender)"| AF["send_reminders"]
+    AF -.->|"reminders_due(loans, today)"| AR["reminders_due<br/>pure"]
+    AF -.->|"send"| AX["MailSender"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. A dashed arrow means "uses", and a solid
+arrow means "creates". The arrow from Before to After shows the
+simplification. Before: main configures ReminderService::instance(), one
+global object, and subscribes a listener to it. The service uses
+DueTomorrow to select loans, uses ReminderFactory, which creates a
+ReminderBuilder, and calls MailListener, which uses MailSender. The
+strategy reads today from ReminderContext, the listener adds to its
+sent count, and the service returns that count. main created the
+context and still holds it, so main, the service, the strategy, and the
+listener share one changing context. After: main calls send_reminders with the loans,
+today's date, and a sender. send_reminders calls the pure function
+reminders_due and uses MailSender to send each reminder. Nothing is
+shared or global.
+</Diagram>
+
+### The abstraction that earns its place
+
+`MailSender` stays, and it is worth saying exactly why:
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="loans.hpp" region="sender" />
+
+- **There is a real boundary.** The mail system is outside the program
+  (C-1). Code on the other side can fail, be slow, or send email that
+  cannot be taken back.
+- **There are two implementations today**, not one "for later": the
+  real one, and the fake that tests use to check what was sent (FR-3).
+  In this example, `PrintingSender` stands in for the real one and
+  prints each reminder.
+- **It is small.** One function, which the rest of the program calls in
+  one place. Its protected copy operations stop one `MailSender&` from
+  being assigned to another, which would copy only the base part,
+  while derived classes can still be copied.
+
+The simplification did not remove every abstraction. It removed the
+ones with no force behind them, and kept the one that has two.
+
+### Measured, not guessed
+
+Counted on the example's files, leaving out blank lines and lines that
+hold only a comment (the files carry long explanatory comments, which
+would swamp the comparison):
+
+| Version         | Files                              | Lines | New types                              |
+| --------------- | ---------------------------------- | ----- | -------------------------------------- |
+| pattern-heavy   | `before.hpp`, `before.cpp`         | 141   | 8, for five patterns and the context   |
+| simplified      | `reminders.hpp`, `reminders.cpp`   | 26    | 0 (two functions)                      |
+
+Both versions use the same `Loan`, `Reminder`, and `MailSender`, from
+`loans.hpp`, which is not counted. The line count matters less than
+what a reader must hold in their head: the simplified functions keep
+no state of their own between calls.
+
+## Ownership and lifetime
+
+- **After:** `send_reminders` borrows `loans` and `sender` for the
+  length of the call and keeps nothing. The reminders are returned by
+  value. No object outlives the call, so nothing can dangle, and there
+  is no clean-up to forget.
+- **Before:** the context has four owners and lives until the last one
+  lets go. The service is a function-local static, destroyed after
+  `main` returns. It keeps raw pointers to listeners that it does not
+  own and that are destroyed long before it is, so every caller must
+  remember `reset()`.
+
+Shorter lifetimes are easier to reason about. An object that exists
+only during one call cannot be changed by anything outside that call.
+
+## Check
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/overuse/pattern-soup" />
+
+Read the output against the requirements:
+
+- Both versions send the same two reminders, for the two loans due on
+  19 November, naming the book and the date (FR-1). Emma, due on the
+  20th, gets no reminder.
+- Both report 2 for this first run (FR-2). Only the simplified version
+  would still report 2 on a second run; the second before-test shows the
+  pattern-heavy version reporting 4.
+
+The tests of the simplified version need no reset, share nothing, and
+can run in any order (FR-3):
+
+<CodeFromExample example="patterns/overuse/pattern-soup" file="test_reminders.cpp" region="tests" />
+
+- `reminders_are_for_loans_due_tomorrow_only` tests the rule with no
+  fake at all, for three different dates.
+- `each_send_counts_only_its_own_reminders` checks FR-2 directly: two
+  runs each return 2, and the fake received 4.
+- `reminders_cross_a_month_end` checks that "tomorrow" from 30 November
+  is 1 December, which `std::chrono` date arithmetic handles.
+
+### Limits of the example
+
+The example does not send real email, retry a failed send, or remember
+which reminders were already sent if the program is run twice in one
+day. Each of those would be a new requirement, and each would be added
+to `send_reminders` or to a real `MailSender`, not to a pattern chosen
+in advance.
+
+## When the requirements change
+
+A removed pattern is not banned. It comes back when its force arrives,
+and adding it then is a small change, because the simple code is small.
+
+- **"Also remind members three days before."** `reminders_due` takes
+  the number of days, or is called twice. No pattern.
+- **"Some branches send text messages instead of email, set in each
+  branch's settings."** Another sender implementation, a text-message
+  sender, chosen in `main` from the settings. The member's contact
+  details and the interface's name (`ReminderSender`, say) change too;
+  the rule and `send_reminders` do not.
+- **"Each branch chooses its own rule: due tomorrow, due in three days,
+  or overdue."** Now there are several rules, chosen while the program
+  runs. That is the force behind [Strategy](/patterns/strategy/), and a
+  rule parameter (an interface, a `std::function`, or an `enum` with a
+  `switch` if the set is fixed) earns its place.
+- **"A statistics page and an audit log, added as plugins, must react
+  to each reminder sent."** Now listeners come and go, and the sender
+  must not know them. That is the force behind
+  [Observer](/patterns/observer/), written there with subscriptions
+  that cannot dangle.
+- **"The reminders run on a background thread while a web page shows
+  the count."** The simplified version returns the count to whoever
+  called it, which hands it to the page. Handing a value from one thread
+  to another still needs synchronisation, such as `std::async` and a
+  `std::future`, but that is one hand-off, not a counter shared by
+  every object. (A count that updates live during a run would be a new
+  requirement.)
+
+## When up-front structure is justified
+
+Adding a pattern before its second case exists is sometimes right:
+
+- **A published interface** that other teams or customers implement,
+  where changing it later would break their code.
+- **A plugin boundary**, where the implementations are not written by
+  you and cannot be listed in `main`.
+- **A requirement with a date**, such as a second payment provider that
+  is already scheduled, as opposed to "we might need it some day".
+- **A framework that requires it**, such as a test framework or GUI
+  library whose extension point is an interface.
+
+[The cost of unnecessary abstraction](/principles/cost-of-abstraction/)
+discusses the same judgement for interfaces and factories in general.
+
+## Signs of overuse
+
+- Class names that are pattern names (`...Strategy`, `...Factory`,
+  `...Builder`, `...Listener`) with **one** implementation and no test
+  fake.
+- A pattern for each noun or verb in the requirements, chosen before
+  any code was written.
+- A **context**, **manager**, or **service** object passed to, or
+  reached by, most of the program, and changed by several parts of it.
+- A `reset()`, `clear_for_testing()`, or set-up order that every test
+  must follow.
+- More pattern participants than requirements.
+- A change to the behaviour (here, "count this run only") that is hard
+  because of the structure, not because of the behaviour.
+
+None of these proves a mistake. Each is a reason to ask the Step 1
+question.
+
+## How to simplify a pattern-heavy design
+
+[The cost of unnecessary abstraction](/principles/cost-of-abstraction/)
+lists the general steps for removing an abstraction. For a
+pattern-heavy design, an order that keeps each step small is:
+
+1. **Pin the behaviour first** with tests that record what the old code
+   does, using a fake at the real boundary (here, `RecordingSender`).
+2. **Remove the singleton.** Make the object an ordinary one, created in
+   `main` and passed in, as on the [Singleton page](/patterns/singleton/).
+   This alone removes `reset()` and lets tests run independently.
+3. **Split the shared context.** Data that is only read becomes a
+   parameter; results become return values. When the context is empty,
+   delete it.
+4. **Inline single-implementation patterns**: the one strategy becomes
+   its `if`, the one listener becomes a direct call.
+5. **Replace a builder without rules** by creating the struct directly,
+   and delete the factory that made the builder.
+6. **Keep the abstractions at real boundaries**, and check each one
+   still has its two implementations.
+
+Run the tests after each step. In this example, the simplified version
+was written next to the pattern-heavy one, and `main` runs both on the
+same loans, so the output above shows that they send the same
+reminders.
+
+## Common mistakes
+
+- **Removing the one abstraction that earns its place.** Calling the
+  mail library directly from `send_reminders` would make it shorter, and
+  would make every test send real email (or fail without a network).
+- **Replacing a singleton with a global variable or a static member.**
+  The same hidden dependency, under another name.
+- **Making the counter atomic and calling the problem solved.** The
+  counter race goes; the count that mixes runs, and the shared listener
+  and sender, stay.
+- **Treating `std::shared_ptr` as a fix for shared state.** It manages
+  lifetime. It does not control who changes the object.
+- **Going too far.** Simple does not mean one long function. The
+  simplified version still separates the rule (a pure function) from
+  the sending (behind an interface), because they change for different
+  reasons and are tested in different ways.
+- **Judging a design by how many patterns it has.** A design with five
+  patterns can be right, if each one resolves a force that is present.
+  The count of patterns says nothing; the forces say everything.
+
+## C++ notes
+
+- **Free functions are normal C++.** A class with one `static` function
+  and no data, such as `ReminderFactory`, is usually a free function in
+  disguise.
+- **Aggregates replace simple builders.** A struct with public members
+  is created with braces. C++20 designated initializers name the
+  fields: `Reminder{.to = email, .text = text}`.
+- **`std::shared_ptr<const T>`** shares an object without letting
+  those holders change it. To make it truly read-only, create it with
+  `std::make_shared<const T>(...)`, so that no non-`const` handle
+  exists. If a design needs `shared_ptr<T>` to a mutable
+  object, ask who changes it and whether the others need to see the
+  change.
+- **Return results; do not accumulate them in shared objects.** A
+  return value belongs to one call, so it cannot be mixed with another
+  call's result.
+- **A raw pointer member to an object owned elsewhere** needs a stated
+  rule about which outlives which. When the set of objects is fixed at
+  start-up, owning them (a `std::vector<std::unique_ptr<T>>` passed to
+  the constructor) removes the rule entirely, as the exercise answer
+  shows.
+
+## Exercise
+
+<Exercise title="Simplify an alert system, and justify each choice">
+
+A server room has a temperature sensor. When a reading is above a
+limit, the program alerts every channel configured for that room:
+email, a pager, or both, read from a settings file at start-up. Tests
+must check alerts without sending email or paging anyone. The current
+design:
+
+```cpp
+// An interface for "should this reading raise an alert?". It has one
+// implementation, below.
+class AlertRule {  // Strategy
+public:
+    virtual ~AlertRule() = default;
+    virtual bool should_alert(double celsius) const = 0;
+};
+
+// True when a reading is above the limit given to the constructor.
+class AboveLimit final : public AlertRule {  // the only rule
+public:
+    explicit AboveLimit(double limit) : limit_{limit} {}
+    bool should_alert(double celsius) const override { return celsius > limit_; }
+
+private:
+    double limit_;
+};
+
+// Somewhere an alert can go: email or a pager.
+class AlertChannel {  // Observer
+public:
+    virtual ~AlertChannel() = default;
+    virtual void alert(const std::string& message) = 0;
+};
+// EmailChannel and PagerChannel implement AlertChannel.
+
+// The one manager, reached through instance(). It owns the rule but only
+// borrows the channels: add_channel stores a raw pointer, which dangles
+// if that channel is destroyed first.
+class AlertManager final {  // Singleton
+public:
+    static AlertManager& instance();
+    void set_rule(std::unique_ptr<AlertRule> rule);
+    void add_channel(AlertChannel& channel);  // keeps a pointer
+    void on_reading(double celsius);          // alerts each channel if the rule says so
+
+private:
+    AlertManager() = default;
+    std::unique_ptr<AlertRule> rule_;
+    std::vector<AlertChannel*> channels_;
+};
+```
+
+1. For each of the three patterns, name the force it would resolve and
+   say whether this program has it.
+2. Write the simplified class, and say who owns what.
+3. Name one requirement change that would bring the rule interface
+   back.
+
+<Fragment slot="answer">
+
+**1.**
+
+- **Singleton (`AlertManager`): no force.** Nothing stops a program
+  from having two alert managers, and tests want one each. A second
+  server room would want a second one too. Create it in `main`.
+- **Strategy (`AlertRule`): no force.** There is one rule, and its only
+  data is a number. A `double` member does the same job.
+- **Observer (`add_channel`): no force.** The channels are fixed at
+  start-up, and nothing subscribes later, so the subject does not need
+  to be independent of listeners that come and go.
+- **But the `AlertChannel` interface stays**, as an interface at a
+  boundary rather than as an Observer. There are two real
+  implementations, chosen while the program runs from the settings
+  file, both talk to systems outside the program, and tests need a
+  fake. A list of channels is justified too, because "both" is a valid
+  setting. Since the list is fixed at start-up, the raw pointers can
+  become owned objects.
+
+**2.**
+
+```cpp
+// The interface stays: two real channels and a test fake implement it.
+class AlertChannel {
+public:
+    virtual ~AlertChannel() = default;
+    virtual void alert(const std::string& message) = 0;
+
+protected:
+    // Derived classes can be built and copied; code cannot assign one
+    // AlertChannel& to another and copy only the base part.
+    AlertChannel() = default;
+    AlertChannel(const AlertChannel&) = default;
+    AlertChannel& operator=(const AlertChannel&) = default;
+};
+
+// Owns its channels and holds the limit as a plain number. Created in
+// main (or in a test) and passed to whoever needs it: no global.
+class Alerter final {
+public:
+    // The vector of unique_ptrs is taken by value and moved into channels_,
+    // so the Alerter becomes the only owner of every channel. A null
+    // channel is refused with std::invalid_argument, so on_reading never
+    // has to check.
+    Alerter(double limit_celsius, std::vector<std::unique_ptr<AlertChannel>> channels)
+        : limit_celsius_{limit_celsius}, channels_{std::move(channels)} {
+        for (const auto& channel : channels_) {
+            if (!channel) {
+                throw std::invalid_argument{"an alert channel must not be null"};
+            }
+        }
+    }
+
+    // At or below the limit: nothing to do. Above it: one message, sent to
+    // every channel in the order they were given.
+    void on_reading(double celsius) {
+        if (celsius <= limit_celsius_) {
+            return;
+        }
+        const std::string message = "temperature " + std::to_string(celsius) + " is above the limit";
+        for (const auto& channel : channels_) {
+            channel->alert(message);
+        }
+    }
+
+private:
+    double limit_celsius_;
+    std::vector<std::unique_ptr<AlertChannel>> channels_;
+};
+```
+
+`main` reads the settings, creates the channels the room needs, and
+moves them into the `Alerter`, which owns them for as long as it
+exists. Nothing can point at a destroyed channel, and a channel cannot
+be added twice by a second call to set-up code, because there is no
+`add_channel`. A test creates an `Alerter` with a fake channel that
+records each message into a `std::vector<std::string>` the test owns;
+the vector is declared before the `Alerter`, so it outlives it. (This
+answer, with such a fake, was compiled and run with GCC and Clang.)
+
+**3.** For example: "some rooms alert on a fast rise, more than 2 °C in
+five minutes, instead of a fixed limit, chosen per room in the
+settings". Now there are several rules, chosen while the program runs,
+and one of them keeps state between readings, so the rule's signature
+also gains a time for each reading. A rule interface, or a
+`std::variant` of rule types if the set is fixed, earns its place.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Singleton** is the most common source of global state in a
+  pattern-heavy design. See [Singleton](/patterns/singleton/).
+- **Strategy** and **Observer** are often added for one implementation
+  or one listener. See [Strategy](/patterns/strategy/) and
+  [Observer](/patterns/observer/) for the forces that justify them.
+- **Builder** is often added for a struct with no rules. See
+  [Builder](/patterns/builder/) for when its checks earn its place.
+- **Dependency injection** is how the simplified version gets its
+  sender. See [dependency injection](/principles/dependency-injection/).
+
+## Summary
+
+- A pattern earns its place by resolving a **force** that is present in
+  the requirements. A pattern chosen because a word matches its name
+  usually resolves nothing.
+- **Shared mutable state** makes results depend on who else changed an
+  object; **global state** makes every test and every thread share it.
+  The costs are in reasoning, testing, concurrency, and lifetime.
+- `std::shared_ptr` manages lifetime, not change. A result belongs in a
+  return value, not in a shared counter.
+- Simplify by asking, for each pattern, which force it resolves; keep
+  the abstractions at real boundaries, such as `MailSender`.
+- A removed pattern comes back when its force arrives, and the simple
+  code makes adding it easy.
+
+## Related pages
+
+<RelatedPages />

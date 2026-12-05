@@ -1,0 +1,708 @@
+---
+title: Composition over inheritance, and programming to interfaces
+description: How to handle behaviour that varies in C++ by composing small objects instead of adding subclasses, how to find the real variation point and put an interface there, and when an interface with one implementation is not worth it, with a refactoring of shipping costs from one Order subclass per combination to composed shipping rates.
+pageId: PRN-04
+section: principles
+difficulty: intermediate
+prerequisites: [CPP-11, PRN-02]
+concepts:
+  [
+    composition over inheritance,
+    programming to an interface,
+    variation point,
+    combinatorial explosion,
+    interface inheritance,
+    implementation inheritance,
+    one-implementation interface,
+  ]
+related: [PRN-13, PAT-21, PAT-29, CPP-10, CPP-11]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. "Favour composition over inheritance" and "program to an interface, not an implementation" are widely repeated design maxims; they are explained here without quoting any source. The example is original (examples/principles/interfaces/shipping-cost), including the flawed class-per-combination version, which is compiled and tested. The "enum and switch" design is an outline only; the parcel-locker requirement change was syntax-checked with g++ and clang++ against the example headers but is not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What "composition over inheritance" and "programming to an interface"
+  mean, and why they are usually taught together.
+- How to find the **variation point**: the one part of a problem that
+  really has several behaviours, and the parts that only look like it.
+- Why one subclass per combination grows out of control, and how small
+  composed objects avoid it.
+- How to design an interface from the implementations you actually have.
+- Who owns what in a composed design, written down in C++ types.
+- When an interface is **not** worth it, including the common case of an
+  interface with a single implementation.
+
+<Callout kind="prerequisite">
+
+This page uses abstract classes, `virtual`, `override`, and `final` from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/), and the
+"has a" versus "is a" idea from
+[composition vs inheritance](/cpp/composition-vs-inheritance/). Those pages
+explain the C++ mechanics. This page is about the design decision: **where**
+to put an interface, and where not to.
+
+</Callout>
+
+## The problem
+
+An online shop sells household goods. At checkout, the customer sees the
+price of shipping for each option and picks one.
+
+1. **FR-1 Post.** 4.50 up to 2 kg, plus 1.50 for each started kilogram
+   above that. Twice the price abroad.
+2. **FR-2 Courier.** 9.90 up to 10 kg, plus 0.80 for each started kilogram
+   above that. 12.00 extra abroad.
+3. **FR-3 Collect in store.** Free, but only for customers at home.
+4. **FR-4 Offers.** Post is free when the goods cost at least 50.00. The
+   marketing team adds or changes an offer every few months, and wants to
+   use offers with any way of shipping.
+5. **FR-5** The customer can change the shipping choice at checkout,
+   as often as they like, without losing the basket.
+
+The shop also knows that new carriers appear about once a year.
+
+## Two ideas
+
+| Idea                              | What it means                                                                                          | What it is not                                                                |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| **Composition over inheritance**  | Build varying behaviour by giving an object **parts** that can be swapped or combined, instead of creating a subclass for each behaviour. | "Never use inheritance." Implementing an interface is inheritance, and it is fine. |
+| **Programming to an interface**   | Code that **uses** a behaviour depends on a small description of what it does (an interface), not on a particular class that does it. | "Put an interface in front of every class." Most classes do not need one.     |
+
+They go together because composition needs something to compose. If an
+order is to be combined with "any way of shipping", there must be a type
+that means "a way of shipping". That type is the interface, and the code
+that works with "any" of them is programming to it.
+
+<GlossaryTerm id="composition">Composition</GlossaryTerm> in this page's
+sense means an object gets behaviour from objects it holds or is given,
+rather than from a base class. Inheriting **an interface** (promising to
+provide some functions) is different from inheriting **an implementation**
+(reusing a base class's code and data). The first is the normal way to
+implement an interface in C++. The second is what composition replaces.
+
+## Step 1: find the variation point
+
+A <GlossaryTerm id="variation-point">variation point</GlossaryTerm> is a
+place where the program must support several behaviours that change
+independently of the code around them. Not everything that differs is one.
+List what differs in the problem, and ask how each thing varies:
+
+| What differs              | How many now    | How it changes                                       | What it is                      |
+| ------------------------- | --------------- | ---------------------------------------------------- | ------------------------------- |
+| the carrier's tariff      | 3               | a new carrier about once a year; tariffs change      | **a variation point**: behaviour |
+| home or abroad            | 2               | never; it is a fact about the order                  | **data** on the order           |
+| offers                    | 1 now           | every few months, combined with any carrier          | **a variation point** that wraps another |
+| the items in the basket   | any number      | the customer adds and removes them                   | data, owned by the order        |
+| how weight rounds up to started kilograms | 1 | not expected to change                       | a plain function                |
+
+Two rules come out of this table:
+
+- **A difference in data is not a new type.** "Abroad" changes the price,
+  and each tariff treats it differently (post doubles, courier adds 12.00,
+  collect in store is not available). But each tariff handles it in one
+  line, so it needs no class of its own. It is a `bool` that each tariff
+  reads.
+- **Things that combine should be separate objects.** Offers apply on top
+  of any carrier. If carriers and offers are both subclasses of one class,
+  every combination needs its own class.
+
+## Bad, good, great: where does shipping live?
+
+<Callout kind="bad-solution" title="One Order subclass per combination">
+
+The first version makes shipping part of what an order **is**:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="before.hpp" region="before" />
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="before.cpp" region="before-impl" />
+
+It works for the five cases it has, and it fails the problem in four ways:
+
+- **The classes multiply.** Two carriers, two destinations, and "offer or
+  no offer" give 2 × 2 × 2 = 8 combinations. Five exist; free post abroad,
+  free courier, and free courier abroad are missing. Collect in store
+  would add more. Each new carrier or offer multiplies the count again.
+- **The choice is fixed when the object is created.** FR-5 says the
+  customer can change their mind. An `Order` cannot become an
+  `ExpressOrder`, so changing the choice means creating a new object and
+  copying the basket into it. The example program has to add the same
+  items to five objects to show five prices.
+- **Rules are scattered across the hierarchy.** `InternationalExpressOrder`
+  derives from `ExpressOrder` to reuse its price, and adds the abroad
+  surcharge itself, while `InternationalOrder` doubles the post price. The
+  "abroad" rule is spread over two classes, and an offer for courier would
+  have to derive from one of them.
+- **`items_` is `protected`.** All four subclasses can read and change the
+  basket. `Order` has no invariants yet (its `add` checks nothing), but the
+  moment it gets one, keeping it depends on five classes behaving well.
+  That is a strong kind of coupling (content coupling) from
+  [cohesion and coupling](/principles/cohesion-and-coupling/).
+
+</Callout>
+
+<Callout kind="good-solution" title="Better, but not enough: an enum and a switch">
+
+One class, with the choice as data:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="shipping-switch-outline"
+  caption="One Order with a carrier enum: no subclasses, but every tariff lives inside Order"
+  code={`enum class Carrier
+post
+courier
+collect
+class Order // shipping chosen by data, priced by a switch
+- std::vector<Item> items_;
+- bool abroad_;
+- Carrier carrier_ = Carrier::post;
+- std::optional<int> free_from_cents_; // empty: no offer
++ explicit Order(bool abroad);
++ void add(const Item& item);
++ void choose(Carrier carrier, std::optional<int> free_from_cents);
++ std::optional<int> shipping_cents() const; // switch over carrier_, then the offer`}
+/>
+
+This fixes two problems: there is one class, and the customer can change
+the choice with `choose`. But `Order` now contains every carrier's tariff
+and the offer rule, so it changes whenever marketing or a carrier does.
+Adding a carrier means editing the `enum`, the `switch`, and `Order`'s
+tests. An offer that is not "free from an amount" (say, "half price
+courier") needs a new data member and another branch.
+
+That said, if the set of carriers were **small and fixed**, this would be
+a perfectly good design. A `switch` over an `enum class` is simple, fast,
+and the compiler can warn about a missing case. (`choose` even combines
+an offer with any carrier.) The table in Step 1 tips the balance here:
+carriers and offers change often, and each change edits one growing
+`switch` and the class that every other part of the shop uses. Moving the
+`switch` into a free function would at least take the tariffs out of
+`Order`, but every new carrier or offer would still edit the same
+function.
+
+</Callout>
+
+<Callout kind="great-solution" title="An interface at the variation point, and composed rates">
+
+- Make **"a way of charging for delivery"** a small interface,
+  `ShippingRate`, with one function.
+- Each carrier is one small class that implements it. Abroad is data in
+  the `Parcel` that every rate receives.
+- An offer is a rate that **holds another rate** and changes its answer.
+  One `FreeAbove` class works with every carrier, now and later.
+- `Order` holds its items and destination, and no data member of it is
+  about shipping. A free function `quote` combines any order with any
+  rate.
+- One `ShippingOptions` object owns all the rates the shop offers.
+
+</Callout>
+
+<Diagram
+  id="shipping-before-after"
+  kind="before-after"
+  caption="Before, every combination is a subclass of Order; after, Order holds no shipping data, and offers wrap any rate"
+  code={`flowchart TB
+  subgraph Before
+    O["Order<br/>post, at home"]
+    E["ExpressOrder"] ==>|is a| O
+    I["InternationalOrder"] ==>|is a| O
+    F["FreeShippingOrder"] ==>|is a| O
+    IE["InternationalExpressOrder"] ==>|is a| E
+  end
+  subgraph After
+    SO["ShippingOptions"] -->|"owns 0..*"| R["ShippingRate<br/>interface"]
+    P["PostRate"] ==>|is a| R
+    C["CourierRate"] ==>|is a| R
+    CS["CollectInStore"] ==>|is a| R
+    FA["FreeAbove"] ==>|is a| R
+    FA -->|owns 1| R
+    QF["quote()"] -.->|uses| R
+    QF -.->|uses| OR["Order<br/>items, home or abroad"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: ExpressOrder, InternationalOrder, and
+FreeShippingOrder each have a thick "is a" arrow to Order (standard post,
+at home), and InternationalExpressOrder has a thick "is a" arrow to
+ExpressOrder. After: ShippingOptions has a solid arrow labelled "owns
+0..\*" to the ShippingRate interface. PostRate, CourierRate,
+CollectInStore, and FreeAbove each have a thick "is a" arrow to
+ShippingRate. FreeAbove also has a solid arrow labelled "owns 1" to
+ShippingRate: it holds the rate it wraps. The quote function has dashed
+"uses" arrows to ShippingRate and to Order, which holds the items and
+whether the order goes abroad. Order has no arrows to anything about
+shipping. An arrow from the Before group to the After group shows the
+refactoring.
+</Diagram>
+
+## The new design
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="shipping-after-outline"
+  caption="The composed design: one interface, small rates, an offer that owns the rate it wraps, and an Order with no shipping data"
+  code={`interface ShippingRate // one way of charging for delivery
++ virtual ~ShippingRate() = default;
++ virtual std::optional<int> cost_cents(const Parcel& parcel) const = 0; // empty: cannot ship
+class PostRate final // implements ShippingRate; no data
++ std::optional<int> cost_cents(const Parcel& parcel) const override;
+class CourierRate final // implements ShippingRate; no data
++ std::optional<int> cost_cents(const Parcel& parcel) const override;
+class CollectInStore final // implements ShippingRate; empty abroad
++ std::optional<int> cost_cents(const Parcel& parcel) const override;
+class FreeAbove final // implements ShippingRate by wrapping another rate
+- int threshold_cents_;
+- std::unique_ptr<const ShippingRate> inner_; // owned; never null
++ FreeAbove(int threshold_cents, std::unique_ptr<const ShippingRate> inner); // throws if null or threshold < 0
++ FreeAbove(FreeAbove&&) = delete; // a moved-from offer would hold no rate
++ std::optional<int> cost_cents(const Parcel& parcel) const override;
+struct Parcel // what a rate may know about an order
+- int weight_grams = 0;
+- int goods_cents = 0;
+- bool abroad = false;
+class Order // items and destination; no shipping data
+- std::vector<Item> items_;
+- bool abroad_;
++ explicit Order(bool abroad);
++ void add(const Item& item); // throws for bad quantity, price, or weight
++ int goods_cents() const;
++ int weight_grams() const;
++ Parcel parcel() const;
+class ShippingOptions // owns the rates the shop offers, by name
+- std::map<std::string, std::unique_ptr<const ShippingRate>, std::less<>> rates_;
++ void add(std::string name, std::unique_ptr<const ShippingRate> rate); // throws if null or taken
++ const ShippingRate& find(std::string_view name) const; // throws std::out_of_range
++ std::vector<std::string> names() const;
+struct Quote // the result of pricing one order with one rate
+- int goods_cents = 0;
+- int shipping_cents = 0;
++ int total_cents() const;`}
+/>
+
+The interface. It has one job and one function, and it is written so
+that a `ShippingRate` can never be sliced out of a rate (the protected
+special members are
+explained in [inheritance and interfaces](/cpp/inheritance-and-interfaces/)):
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="shipping_rate.hpp" region="interface" />
+
+The carriers. Each one is a few lines and knows only its own tariff:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="rates.hpp" region="rates" />
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="rates.cpp" region="rates-impl" />
+
+The offer. This is composition: `FreeAbove` **is a** `ShippingRate`, so
+it can be used anywhere a rate can, and it **has a** `ShippingRate`, the
+one it wraps. Because it only talks to the inner rate through the
+interface, it works with every carrier, including carriers that do not
+exist yet:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="rates.hpp" region="free-above" />
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="rates.cpp" region="free-above-impl" />
+
+<Walkthrough title="FreeAbove: who owns what, and how a price is found">
+
+**Building one.** The example program writes
+`std::make_unique<FreeAbove>(5000, std::make_unique<PostRate>())`.
+
+1. The inner `std::make_unique<PostRate>()` creates a `PostRate` on the
+   heap and returns the `std::unique_ptr` that owns it.
+2. That pointer is moved into the constructor's `inner` parameter, and
+   then, with `std::move(inner)`, into the member `inner_`. From now on the
+   offer owns the `PostRate`; when the offer is destroyed, so is the
+   `PostRate`.
+3. The constructor checks that `inner_` is not null and the threshold is
+   not negative, and throws `std::invalid_argument` otherwise.
+4. The outer `std::make_unique<FreeAbove>(...)` returns a pointer that owns
+   the offer, and `options.add` takes that pointer into its map.
+
+**Asking for a price.** `cost_cents(parcel)` does two things in order:
+
+1. It asks the wrapped rate, through the interface. `inner_->cost_cents`
+   runs `PostRate`'s version here, but `FreeAbove` never names `PostRate`,
+   so the same code works for any rate.
+2. If the wrapped rate gave no price, the offer gives none either. If it
+   did, the offer compares the goods value with the threshold and returns
+   0 or the normal price.
+
+**Worked examples**, with the example basket (65.00 of goods, 2300 g):
+
+| Option                      | Where  | Wrapped rate says          | Goods ≥ threshold? | Result        |
+| --------------------------- | ------ | -------------------------- | ------------------ | ------------- |
+| post, free from 50.00       | home   | 450 + 150 × 1 = 600        | 6500 ≥ 5000: yes   | 0             |
+| post, free from 50.00       | abroad | 2 × 600 = 1200             | 6500 ≥ 5000: yes   | 0             |
+| courier, free from 80.00    | home   | 990                        | 6500 ≥ 8000: no    | 990           |
+| collect in store, free from 0 (test only) | abroad | empty            | not asked          | empty         |
+
+The last row is from the test `free_above_wraps_any_rate`: the offer
+cannot turn "cannot ship" into "free".
+
+</Walkthrough>
+
+The order, and the function that prices it. `quote` takes a
+`const ShippingRate&`, not a `const PostRate&`. That is what "programming
+to an interface" looks like in a signature:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="order.hpp" region="order" />
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="order.cpp" region="quote" />
+
+And the one place that owns the rates:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="shipping_options.hpp" region="options" />
+
+### Who owns what
+
+Composition makes ownership a design decision, so write it down:
+
+| Object                 | Owns                                       | Borrows                              | Lifetime rule                                                                  |
+| ---------------------- | ------------------------------------------ | ------------------------------------ | ------------------------------------------------------------------------------ |
+| `ShippingOptions`      | every rate, through `std::unique_ptr`      | nothing                              | lives as long as the shop offers those options; usually for the whole program  |
+| `FreeAbove`            | the rate it wraps, through `std::unique_ptr` | nothing                            | the inner rate lives exactly as long as the offer; the offer cannot be copied or moved, so it is held through `std::unique_ptr` |
+| `Order`                | its items, by value                        | nothing                              | ordinary value; can be copied and moved                                        |
+| `quote(order, rate)`   | nothing                                    | the order and the rate, for one call | returns a `std::optional<Quote>` by value, which holds no references           |
+| `find(name)`'s result  | nothing                                    | a rate inside `ShippingOptions`      | valid as long as that `ShippingOptions` object exists                          |
+
+Nothing in the design holds a pointer that someone else owns for longer
+than one call. That is a direct result of **not** storing the chosen rate
+inside `Order`: a stored `const ShippingRate*` would have to outlive the
+order, and nothing in the types would enforce it. So where does the
+customer's choice live during checkout? As the option's **name**, a
+`std::string` held by the checkout screen, which calls
+`options.find(name)` each time it needs a price.
+
+### Why each choice
+
+- **Design the interface from all the implementations you have.** Looking
+  at post alone suggests that `cost_cents` returns an `int`. Collect in
+  store shows that a rate may be unable to ship a parcel at all, so the
+  function returns `std::optional<int>`. An interface designed from the
+  first implementation would not fit the third.
+- **One function, `const`.** A rate only answers a question, so the
+  function is `const`, and options hold `const ShippingRate`. Because the
+  rates also have no data that changes, one rate can be shared by any
+  number of quotes, even from several threads. (`const` alone would not
+  promise that; having nothing mutable does.)
+- **`Parcel`, not `Order`, as the parameter.** A rate gets only what it
+  needs: weight, value, and destination. It cannot change the basket, and
+  it can be tested without building an `Order`. That is the data coupling
+  from [cohesion and coupling](/principles/cohesion-and-coupling/).
+- **`final` on the rates.** Nobody should derive from `PostRate` to make a
+  variant of it. A new tariff is a new class implementing `ShippingRate`,
+  or a composed one.
+- **The offer asks the wrapped rate first.** `FreeAbove` returns empty when the
+  wrapped rate cannot ship. An offer makes delivery cheaper; it cannot make
+  it possible. The test `free_above_wraps_any_rate` checks this with
+  collect in store abroad.
+- **The offer cannot be moved.** `FreeAbove` owns its inner rate through a
+  `std::unique_ptr`. A moved-from `FreeAbove` would hold a null pointer,
+  and calling `cost_cents` on it would dereference null. Deleting the move
+  operations removes that state entirely; offers are created with
+  `std::make_unique` and never need to move.
+- **Offers apply abroad too.** The old `FreeShippingOrder` existed only at
+  home, by accident of which subclasses were written. In the new design,
+  "free post from 50.00" also applies abroad, as the output shows. If the
+  shop wants home-only offers, that is a real rule, and it belongs in an
+  offer class (or a parameter of `FreeAbove`), not in a new class per
+  destination. Check behaviour changes like this with the people who own
+  the rules.
+
+### Other ways to vary behaviour in C++
+
+A virtual interface is one tool. Choose by how the variation behaves:
+
+| Tool                                         | Good when                                                                                  | Poor when                                                                                 |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `enum class` and `switch`                    | the set of cases is small, fixed, and owned by one team                                    | cases are added often, or combine with each other                                         |
+| virtual interface (this page)                | cases are added over time, combine, or are chosen at run time; implementations have their own data | there is only ever one implementation                                              |
+| `std::function<std::optional<int>(const Parcel&)>` | the behaviour is one function, with no name, no state anyone inspects, and no other functions | you need several related functions, or want each case to be a named, documented type |
+| template parameter                           | the choice is known at compile time and speed matters                                      | the choice is made at run time (a customer picks it), or you need a list of mixed cases   |
+| `std::variant` of rate types                 | the set is closed, and you want value types with no heap allocation                        | other teams need to add new cases without editing the variant                            |
+
+For the shop, the choice is made at run time by a customer, rates are
+added over time, and offers wrap other rates. A virtual interface fits
+all three. A `std::function` could too (an offer would capture the
+function it wraps). The interface is chosen because each rate is a named,
+documented type that can be found in the code and tested by name, and
+because there is room for a second function, such as a description to
+show at checkout, without changing every caller's type. The Strategy and Decorator patterns, covered in the patterns
+section, are names for exactly these two shapes: an object that can be
+swapped (a rate) and an object that wraps another of the same interface
+(an offer).
+
+## Check: the same basket, every option
+
+The program prices the same basket with the five old subclasses, then
+with one `Order` at home and one abroad against every option:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="main.cpp" region="usage" />
+
+`print_options` quotes one order against every option, borrowing each
+rate for one call:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="main.cpp" region="print-options" />
+
+<ExampleOutput example="principles/interfaces/shipping-cost" />
+
+The basket is two books (400 g each) and a lamp (1500 g): 65.00 of goods
+and 2.3 kg. Post at home is 4.50 plus 1.50 for the started kilogram
+above 2 kg, so 6.00; abroad it is twice that. The new design gives the
+same prices as the old classes where both exist. It also gives the
+combinations the old design never had: collect in store, free courier
+from 80.00 (not reached by 65.00), and free post abroad. Collect in store
+abroad is reported as not available, instead of a misleading 0.00.
+
+The tests price each rate with a `Parcel` made up in the test, check that
+the offer works with any rate, change the shipping choice on one order
+without copying it, and compare the composed rates with all five old
+classes, below and above the free-shipping threshold:
+
+<CodeFromExample example="principles/interfaces/shipping-cost" file="test_shipping.cpp" region="tests" />
+
+Limits of the example: money is an `int` count of cents and weight an
+`int` count of grams, which a real shop would wrap in types of their own;
+the rates' numbers are constants in the code, where a real shop would load
+them from configuration; and `ShippingOptions` cannot remove or replace an
+option, so the references `find` returns never dangle while it exists.
+`add` refuses negative prices and weights but not huge ones, so a large
+enough basket would overflow the `int` sums in `goods_cents` and
+`weight_grams`, which is undefined behaviour in C++.
+
+## Interfaces with one implementation
+
+"Program to an interface" is often read as "every class needs an
+interface in front of it". That reading produces code like this:
+
+```cpp
+// An interface with one implementation. Every function is pure virtual
+// (`= 0`), so each one must be written again, with the same signature, in
+// Order.
+class IOrder {
+public:
+    virtual ~IOrder() = default;
+    virtual void add(const Item& item) = 0;
+    virtual int goods_cents() const = 0;
+    // ... every public function of Order, repeated
+};
+
+class Order final : public IOrder { /* the only implementation */ };
+```
+
+It costs more than it looks: every public function is written twice; a
+reader who follows a call lands on the interface, not the code; objects
+often end up on the heap, held through pointers; and each change
+to `Order`'s functions is made in two places. In return it gives nothing,
+because no code ever chooses between two kinds of order.
+
+Before adding an interface, ask:
+
+1. **Is there a second implementation now, or a concrete, scheduled one?**
+   "A second carrier next quarter, contract signed" counts. "We might
+   switch databases one day" does not.
+2. **Does a test need to replace this dependency?** Code that reads the
+   clock, the network, the file system, or a random number generator is
+   hard to test unless the test can supply its own. That is a real
+   variation point with two implementations: the real one and the test
+   one. (Sometimes passing the value in, such as the current time, is
+   simpler still.)
+3. **Is this a boundary between teams or libraries?** An interface can let
+   two teams work against an agreed contract.
+
+If none apply, use the concrete class. In this design, `Order`,
+`ShippingOptions`, `Parcel`, and `started_kg_above` have no interfaces.
+`Order` is the class most code uses, and it is the one that needs an
+interface least. If a second implementation appears later, extracting an
+interface is a small change **if** callers already take the class by
+reference (`const Order&`): declare the abstract class, make the old class
+implement it, and change those parameter types. It is harder if code
+copies the objects or stores them by value (`std::vector<Order>`), because
+polymorphic objects must then be held through pointers or references, and
+copying them would slice. A class used mostly as a value, like `Order`, is
+another reason not to give it an interface early.
+
+A later page in this section, on the cost of unnecessary abstraction,
+goes further into this trade-off.
+
+## When not to
+
+- **The cases are few and fixed.** Two payment states, three log levels,
+  or the four suits of a card deck: an `enum class` and a `switch` are
+  clearer than four classes.
+- **Inheritance models a real "is a" relationship and shares an
+  interface, not a stash of data.** Implementing `ShippingRate` is
+  inheritance, and it is the right tool. What composition replaces is
+  inheriting **implementation** to get variations.
+- **The variation is data.** Abroad, colour, size, tax rate: store a
+  value. A class per value is the same mistake as the bad solution.
+- **Speed-critical inner loops.** A virtual call through a pointer usually
+  costs little, but it can prevent inlining. In a hot loop, a template or
+  a `std::variant` may be better. Measure before deciding.
+
+## Trade-offs
+
+| You gain                                                       | You pay                                                                  |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| one class per carrier or offer, not per combination            | more, smaller classes, and a reader must find which ones are composed    |
+| the choice can change at run time without copying the order    | rates live on the heap and are used through references                   |
+| new carriers and offers need no change to existing code        | the interface itself is hard to change once many classes implement it   |
+| each rate is tested alone, with plain values                   | the program's actual behaviour depends on how objects are put together, so that setup code needs a test too |
+
+The last row matters. In the composed design, "free post from 50.00" is
+not a class you can read; it is a line in the code that builds
+`ShippingOptions`. That setup code is part of the design and deserves
+tests and a clear home.
+
+## Common mistakes
+
+- **A subclass for every variant.** If class names start combining words
+  (`InternationalExpressFreeOrder`), the variations are combining, and
+  they should be separate objects.
+- **Making a type out of data.** `HomeOrder` and `AbroadOrder` for a
+  `bool`.
+- **An interface designed from the first implementation.** It matches post
+  perfectly and cannot express "not available". Look at all known cases
+  before writing the interface.
+- **Fat interfaces.** An interface with ten functions that most
+  implementations leave empty or make throw. Split it, or rethink where
+  the variation is.
+- **Storing a borrowed pointer to save passing it.** `Order` holding a
+  `const ShippingRate*` creates a lifetime rule that the types cannot
+  enforce. Pass the rate to the call that needs it, or own it.
+- **Interfaces for everything.** See the section above. An interface that
+  never has a second implementation is a cost with no return.
+
+## When a requirement changes
+
+**Change 1: free courier from 80.00.** In the old design, this needs a
+new subclass, `FreeShippingExpressOrder`, and another for abroad, and both
+must decide whether to derive from `ExpressOrder` or `FreeShippingOrder`
+(C++ allows both, through multiple inheritance, which makes things worse).
+In the new design, it is already in the example, and it is one line in the
+setup code, with no new class:
+
+```cpp
+// A courier rate wrapped in a free-above-80.00 offer, owned by `options`.
+options.add("courier, free from 80.00",
+            std::make_unique<FreeAbove>(8000, std::make_unique<CourierRate>()));
+```
+
+**Change 2: a parcel locker.** 3.50 flat, home only, up to 5 kg. It is one
+new class, and it works with every existing offer at once. A sketch
+(syntax-checked against the example headers, but not part of the compiled
+example):
+
+```cpp
+// One more implementation of the interface. It cannot ship abroad or over
+// 5 kg (an empty optional); otherwise it charges a flat 3.50.
+class LockerRate final : public ShippingRate {
+public:
+    [[nodiscard]] std::optional<int> cost_cents(const Parcel& parcel) const override {
+        if (parcel.abroad || parcel.weight_grams > 5000) return std::nullopt;
+        return 350;
+    }
+};
+
+// The existing offer wraps the new rate with no change to FreeAbove. Over
+// 5 kg the offer, too, reports "not available".
+options.add("parcel locker", std::make_unique<LockerRate>());
+options.add("parcel locker, free from 30.00",
+            std::make_unique<FreeAbove>(3000, std::make_unique<LockerRate>()));
+```
+
+`Order`, `quote`, `FreeAbove`, the other rates, and all existing tests are
+unchanged. In the old design, the locker would need `LockerOrder` and
+`FreeShippingLockerOrder` at least.
+
+<Exercise title="Is an interface warranted?" level={2}>
+
+For each case, decide whether to introduce an interface, and say why. If
+not, say what you would do instead.
+
+1. A `PriceFormatter` turns cents into `"12.50"`. There is one
+   implementation. The shop sells in one currency and has no plans to
+   change.
+2. A parking meter charges by the minute. Its `ParkingSession` reads the
+   current time from the system clock in three places. The tests cannot
+   check "two hours costs 4.00" without waiting two hours.
+3. Payments go to one card provider. The shop has signed a contract with a
+   second provider, which goes live next quarter. Customers will choose at
+   checkout.
+4. A small command-line to-do tool saves its list to one JSON file. A
+   developer suggests a `TodoRepository` interface "in case we move to a
+   database".
+
+<Fragment slot="answer">
+
+**1. No interface.** There is one behaviour and no planned second one,
+and the formatter has no dependency that is hard to test. Use a plain
+function, `std::string format_price(int cents)`. If a second currency
+arrives, the change will show what really varies (perhaps a currency
+value passed in, which is data, not a type).
+
+**2. Yes, or pass the time in.** The clock is a real variation point with
+two implementations: the system clock, and a test clock that the test
+controls. A small interface, such as
+`class Clock { public: virtual ~Clock() = default; virtual std::chrono::system_clock::time_point now() const = 0; };`,
+passed to `ParkingSession` by reference, makes the class testable.
+(`system_clock` gives the time of day, which a meter needs if its tariff
+depends on the hour. To measure only how long a car stayed,
+`std::chrono::steady_clock` is safer, because it never jumps when the
+system time is corrected.) A
+simpler alternative, if the session only needs the time at a few calls,
+is to pass the time as a parameter: `int charge_cents(time_point
+started, time_point ended)`. Then no interface is needed at all. The
+dependency injection page, later in this section, covers both.
+
+**3. Yes.** There will be two implementations soon, the choice is made at
+run time by the customer, and the providers are outside systems that
+tests will want to replace. Design the interface from what both
+providers' contracts require (for example, a payment that can be declined
+or can fail to reach the provider), not only from the first one.
+
+**4. No interface yet.** There is one storage format and no concrete plan
+for another. Keep a concrete class, for example `TodoFile`, with a narrow
+public interface (`load`, `save`), so that the rest of the program does
+not know about JSON. If a database ever arrives, the narrow class makes it
+easy to extract an interface then. The narrow public interface is the
+part that matters now; the abstract class can wait.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **Composition over inheritance:** get varying behaviour from parts an
+  object holds or is given, not from subclasses. Implementing an interface
+  is fine; inheriting implementation to make variants is what to avoid.
+- **Programming to an interface:** code that uses a behaviour depends on a
+  small abstract type, such as `const ShippingRate&`.
+- Find the **variation point** first. A difference in data is a value, not
+  a type. Things that combine must be separate objects, or the classes
+  multiply.
+- Design an interface from **all** the implementations you know about.
+- Write down who owns what. Owning through `std::unique_ptr` and borrowing
+  only for the length of a call keeps lifetimes simple.
+- An interface with **one implementation** and no test or team reason is
+  a cost with no return. Small fixed sets of cases are often best as an
+  `enum class`.
+
+## Related pages
+
+<RelatedPages />

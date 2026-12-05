@@ -1,0 +1,8 @@
+lld_add_example(lifetime_trace SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_include_directories(lifetime_trace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_test(lifetime_loan_period_tests SOURCES test_loan_period.cpp)
+target_include_directories(lifetime_loan_period_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(lifetime_exercise SOURCES exercise.cpp EXPECTED_OUTPUT exercise_output.txt)
+target_include_directories(lifetime_exercise PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

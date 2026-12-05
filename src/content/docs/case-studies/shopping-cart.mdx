@@ -1,0 +1,1648 @@
+---
+title: 'Case study: Shopping cart and checkout'
+description: A complete design of a shop's cart and checkout in C++, from a vague request to tested code. Money as whole cents, a cart that holds no prices, promotions applied in order, stock reserved all or nothing, a payment provider that may not answer, a button that may be pressed twice, and a later change, coupons with stacking rules.
+pageId: CS-08
+section: case-studies
+difficulty: intermediate
+prerequisites: [ADV-03, ARC-12, ADV-09]
+sidebar:
+  label: Shopping cart and checkout
+concepts:
+  [
+    money in cents,
+    rounding rule,
+    cart lines,
+    quote as a value,
+    promotions as strategies,
+    stock reservation,
+    idempotency key,
+    lost payment answer,
+    order status,
+    coupon stacking,
+    std::variant,
+  ]
+related: [ADV-03, ARC-12, ADV-09, PAT-21, PRN-09, CS-02, CS-07]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, the promotions, the coupons, and all code are original to this site. This is an educational model of a cart and checkout, not a description of any real shop, payment provider, or payment standard. The example is examples/case-studies/shopping-cart in two steps; both build and pass their tests and demos (checked against expected output) on gcc-debug, clang-debug, and asan-ubsan. Mutation checks in a scratch copy killed 18 of 18 mutants. The flawed and illustrative sketches on this page were not compiled. Independent Opus review applied (2026-11-27).
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why money is a count of whole cents, and why a shop needs exactly
+  **one** place where an amount is rounded.
+- Why a cart holds products and quantities but **no prices**, and how a
+  quote, made fresh each time, carries the prices instead.
+- When promotions earn a small interface (a
+  <GlossaryTerm id="strategy-pattern">Strategy</GlossaryTerm>), and when a
+  plain function would do.
+- How to reserve stock **all or nothing**, and move it to sold or back
+  to available with the payment's answer.
+- How one key per press of the button, and the order id as the payment
+  key, keep a second press or a lost answer from charging twice.
+- How a change (coupons, with stacking rules) lands in the pricing
+  code, and how a coupon's single use moves like stock does.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[Strong types and API contracts](/advanced/strong-types/),
+[API contracts and validation placement](/architecture/api-contracts-and-validation/),
+and [Idempotency, retries, and duplicate handling](/advanced/idempotency-and-retries/).
+Those pages build each idea on its own; here they meet in one program
+where a customer, a catalog, a stock room, and a payment provider can
+each change their mind at a different moment.
+
+<Callout kind="warning" title="A model for learning, not a shop">
+
+Real shops deal with taxes, currencies, shipping, fraud checks, card
+schemes, refunds, and the rules of their payment provider. None of that
+is modelled here, and nothing on this page describes how any particular
+shop or provider works. The aim is the design reasoning: where each
+rule lives, what to check twice, and what to do when the provider does
+not answer.
+
+</Callout>
+
+## The request
+
+> "Our checkout is a mess. Last month a price change charged people more
+> than the page showed them. Customers who double-click 'Place order'
+> sometimes get two orders and two charges. When the card provider times
+> out, we don't know whether to try again. And marketing wants a
+> '3 for 2' on tea and '10% off over 50'. Can you design the cart and
+> checkout?"
+
+Four complaints, and each one is about **time**. The price changed
+between the page and the charge. The button was pressed twice. The
+provider's answer never came. A promotion depends on what else is in
+the cart at the moment it is priced. The design must say, for each
+fact, when it is read and who keeps it.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                         | Answer (from the team)                                                                                  | What it changes                                                                                         |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Which currency, and how exact?                                   | One currency, to the cent. Totals must match the receipt to the cent.                                   | `Money` as a whole number of cents. No floating point anywhere.                                         |
+| When prices change, which price does a cart pay?                 | The price at checkout. But never more than the customer was shown.                                      | The cart keeps no prices. Checkout prices again and refuses a total the customer did not see.           |
+| How do promotions combine?                                       | In a fixed order that marketing sets. "10% off over 50" counts after the "3 for 2".                     | Promotions apply in a list order, each on what is left.                                                 |
+| Can a promotion make an order free?                              | Rarely, but yes. Never below zero.                                                                      | The pricer cuts each discount to what is left. A zero total is paid without a charge.                   |
+| When do we take stock?                                           | When the order is placed, so two people cannot buy the last kettle. Not when it goes in the cart.       | Reserve at checkout; sell on payment; release on a decline.                                             |
+| What does the card provider give us?                             | A charge with an idempotency key. The same key again returns the first answer and does not charge.      | A `PaymentGateway` interface whose contract says so, and a fake that keeps it.                          |
+| Does the provider always answer?                                 | No. Timeouts happen, and sometimes the card was charged and the answer lost.                            | "No answer" is an ordinary reply. The order waits, and a retry under the same key settles it.           |
+| What does the checkout page send?                                | The cart's owner, the total it showed, and a key it makes once per showing of the button.               | A `SubmitRequest` with a `RequestKey`. A second press sends the same key.                               |
+| What if the stock or a product disappears before checkout?       | Tell the customer which products, and change nothing.                                                   | Every refusal is a value, and comes before anything is recorded.                                        |
+| How many in one cart?                                            | Up to 20 of one product, up to 30 different products.                                                   | Two limits, kept by the `Cart` itself.                                                                  |
+| One server?                                                      | One process for now. Requests arrive one at a time.                                                     | Step 1 is single-threaded and says so.                                                                  |
+
+Three answers decide the shape. "Never more than the customer was
+shown" means checkout must price the cart again and compare. "A
+second press sends the same key" makes the key the thing that decides
+whether a request is new. "The card was charged and the answer lost"
+means the shop must be able to ask again **without** charging again,
+which only the provider's own idempotency can promise.
+
+## Scope
+
+**Confirmed:**
+
+- A cart of products and quantities, with limits.
+- A catalog with today's prices, which can change and can drop a
+  product.
+- Promotions: "buy so many, pay for fewer" on one product, and "a
+  percentage off above a spend", applied in a set order.
+- Stock that is reserved when an order is placed, sold when it is
+  paid, and freed when the card is declined.
+- A payment provider behind an interface, which may decline, may not
+  answer, or may lose its answer after charging.
+- Idempotent submission: one order per key, one charge per order.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- The checkout page makes a fresh key each time it shows the button,
+  and sends the same key on a repeat.
+- An order whose payment has no answer can wait, with its stock
+  reserved, until a retry gets one. (A real shop would also give up
+  after a while; see [Production limitations](#production-limitations).)
+
+**Out of scope:** taxes, shipping, currencies, refunds, accounts and
+sign-in, storage (everything is in memory), and the provider's own
+side (the example has a fake). Coupons arrive as a change, below.
+
+## Requirements
+
+**Functional requirements.**
+
+- **FR-1 Cart.** A customer can add a product, change its quantity, or
+  remove it. Each product appears once, with a quantity from 1 to 20,
+  and a cart has at most 30 lines. A change that breaks a rule is
+  refused and changes nothing.
+- **FR-2 Prices.** A cart is priced from today's catalog. A line whose
+  product is no longer sold is listed as unavailable, not priced.
+- **FR-3 Promotions.** The shop's promotions apply in a set order, each
+  on the total left by the ones before. A discount never takes the
+  total below zero.
+- **FR-4 Checkout checks.** Placing an order is refused for an empty
+  cart, a product no longer sold, a total that is not the one the
+  customer was shown, or short stock (naming every short product).
+- **FR-5 Stock.** A placed order reserves its stock, all or nothing.
+  Payment sells it; a decline frees it.
+- **FR-6 Payment.** A placed order is charged its total. A total of
+  zero is paid without a charge.
+- **FR-7 One order per press.** A request sent again under the same key
+  returns the first order, and charges nothing more. The same key for
+  another request is refused.
+- **FR-8 Lost answers.** An order whose charge got no answer waits,
+  with its stock reserved, and a retry settles it without charging
+  twice.
+
+**Non-functional requirements.**
+
+- **NFR-1 Exact money.** Amounts are integer cents. One function rounds,
+  to the nearest cent, a half cent up.
+- **NFR-2 Testable without a provider.** The provider is an interface,
+  and every reply it can give can be produced on demand by a fake.
+- **NFR-3 Refusals are values.** A customer typing 0, or a total that
+  changed, is not an exception. Exceptions mean a bug.
+- **NFR-4 Not thread-safe, on purpose.** One request at a time, and the
+  documentation says so.
+- **NFR-5 Ids that cannot be mixed up.** A product's SKU, a customer, an
+  order, and a request key are four different types.
+
+FR-4 and FR-7 are the team's first two complaints, and FR-8 is the
+third. Most of this design is about the order in which `submit` does
+things, so that each refusal leaves nothing behind and each repeat
+finds what the first attempt left.
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Manage the cart.**
+
+- **AC-1.1** Adding a product again adds to its line.
+- **AC-1.2** A quantity out of range is refused and changes nothing.
+- **AC-1.3** A full cart refuses a new line, but not more of a line it
+  has.
+- **AC-1.4** Setting a quantity changes the line; 0 removes it.
+- **AC-1.5** The cart keeps no prices.
+
+**UC-2 Price the cart.**
+
+- **AC-2.1** The demo cart is priced line by line, then promotion by
+  promotion.
+- **AC-2.2** A multi-buy counts only full groups.
+- **AC-2.3** "Spend and save" measures the total after earlier
+  promotions.
+- **AC-2.4** A percentage rounds to the nearest cent, a half cent up.
+- **AC-2.5** A discount never takes the total below zero.
+- **AC-2.6** A product no longer sold is listed, not priced.
+- **AC-2.7** A promotion that makes no sense is refused when built.
+
+**UC-3 Place an order.**
+
+- **AC-3.1** A placed order is charged once and its stock sold.
+- **AC-3.2** A changed total is refused and does not use up the key.
+- **AC-3.3** Short stock reserves nothing and names every short SKU.
+- **AC-3.4** An empty cart, or a product no longer sold, is refused.
+- **AC-3.5** A declined card fails the order and frees its stock.
+- **AC-3.6** An order with nothing to pay is paid without a charge.
+- **AC-3.7** An order keeps the price it was placed at.
+
+**UC-4 Repeats and lost answers.**
+
+- **AC-4.1** The same key twice is one order and one charge.
+- **AC-4.2** The same key for another request is refused.
+- **AC-4.3** A lost answer, whether or not the card was charged, leaves
+  the order waiting, and a retry charges once.
+- **AC-4.4** A retry that gets no answer again keeps waiting.
+- **AC-4.5** The fake gateway keeps the contract.
+- **AC-4.6** A conflict from the gateway is a bug and throws.
+
+**UC-5 Order and stock moves.**
+
+- **AC-5.1** An order moves once: from awaiting payment to paid or to
+  payment failed.
+- **AC-5.2** Stock is reserved once per order and settled once.
+- **AC-5.3** Reserve adds up a SKU named twice before it checks.
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 The cart is always valid.** One line per SKU, each quantity
+  from 1 to 20, at most 30 lines. Kept by `Cart`, whose only changes
+  are `add` and `set_quantity`, which check first.
+- **INV-2 Stock is never made or lost.** For each SKU, available plus
+  reserved plus sold is what was received. Kept by `Inventory`, which
+  only moves units between its piles.
+- **INV-3 Stock matches the orders.** Reserved stock is exactly the
+  lines of orders awaiting payment, and sold stock the lines of paid
+  orders. Kept by `Checkout::charge`, which moves the order and its
+  stock together, on every answer.
+- **INV-4 One order per key, one charge per order.** Kept by
+  `attempts_` in `Checkout`, and by charging under the order id, which
+  the provider treats as its idempotency key.
+- **INV-5 Discounts are positive and the total is never below zero.**
+  Kept by `Pricer::quote`, not by each promotion.
+- **INV-6 An order's status moves once.** Kept by `Order`, whose
+  `mark_paid` and `mark_failed` throw unless it awaits payment.
+- **INV-7 A refusal leaves nothing behind.** Kept by the order of steps
+  in `Checkout::submit`: every refusal comes before anything is
+  recorded.
+
+The random test makes 3,000 random steps and checks INV-2 and INV-3
+after every one, and at the end that each customer was charged exactly
+the totals of their paid orders.
+
+## Entities and relationships
+
+The nouns from the answers: _customer, cart, line, product, SKU, price,
+catalog, promotion, discount, total, stock, order, payment, provider,
+key, button_. Filtered:
+
+- **Customer** is a `CustomerId`. Accounts are out of scope.
+- **Cart** and **line** become `Cart` and `CartLine`: a SKU and a
+  quantity.
+- **Product**, **SKU**, **price**, and **catalog** become `Product`,
+  `Sku`, `Money`, and `Catalog`.
+- **Promotion** and **discount** become the `Promotion` interface and
+  the `Discount` lines of a quote.
+- **Total** is the last field of a `Quote`: the cart priced now, a value
+  made fresh each time.
+- **Stock** is `Inventory`, with three piles per SKU.
+- **Order** is an `Order`, which keeps the quote it was placed at, and
+  an `OrderStatus`.
+- **Payment** and **provider** become the `PaymentGateway` interface,
+  its `ChargeReply`, and a `FakeGateway`.
+- **Key** and **button** become a `RequestKey` in a `SubmitRequest`.
+
+<Diagram
+  id="cart-entities"
+  kind="flowchart"
+  caption="Entity sketch: what each thing knows, and what it only points to"
+  code={`flowchart LR
+  Customer["Customer (id)"]
+  Cart["Cart: lines of SKU and quantity"]
+  Catalog["Catalog: SKU to product and price"]
+  Quote["Quote: priced lines, discounts, total"]
+  Order["Order: id, customer, quote, status"]
+  Stock["Inventory: available, reserved, sold"]
+  Charge["Charge at the provider, keyed by order id"]
+  Customer -->|fills| Cart
+  Cart -->|priced against| Catalog
+  Catalog -->|makes| Quote
+  Quote -->|copied into| Order
+  Order -->|reserves, then sells or frees| Stock
+  Order -->|one charge| Charge`}
+>
+A customer fills a cart, which holds only lines of SKU and quantity. The
+cart is priced against the catalog, which maps each SKU to a product and
+its price, and that makes a quote: priced lines, discounts, and a total.
+The quote is copied into an order, which also has an id, a customer, and
+a status. The order reserves stock in the inventory, which keeps
+available, reserved, and sold counts, and then sells it or frees it. The
+order has one charge at the provider, keyed by the order id.
+</Diagram>
+
+The arrow that matters is the one that is **not** there: the cart does
+not point at prices. A price lives in the catalog until checkout copies
+it into a quote, and the order keeps that copy. That is how the team's
+first complaint is answered: a price change after the customer saw the
+total changes the new quote, the totals differ, and the order is
+refused instead of charged.
+
+<Diagram
+  id="cart-classes"
+  kind="uml-class"
+  caption="Classes in step 1. Filled diamond: owns. Plain arrow: uses, not owned"
+  code={`classDiagram
+  class Cart {
+    -vector~CartLine~ lines_
+    +add(Sku, int) CartChange
+    +set_quantity(Sku, int) CartChange
+    +lines() vector~CartLine~
+  }
+  class Catalog {
+    -map~Sku, Product~ products_
+    +add(Product)
+    +set_price(Sku, Money)
+    +remove(Sku)
+    +find(Sku) Product*
+  }
+  class Promotion {
+    <<interface>>
+    +label() string*
+    +discount(lines, Money so_far) Money*
+  }
+  class Pricer {
+    -const Catalog* catalog_
+    -vector~unique_ptr~Promotion~~ promotions_
+    +quote(Cart) Quote
+  }
+  class Inventory {
+    -map~Sku, int~ available_
+    -map~Sku, int~ reserved_
+    -map~Sku, int~ sold_
+    +reserve(OrderId, lines) ReserveResult
+    +commit(OrderId)
+    +release(OrderId)
+  }
+  class PaymentGateway {
+    <<interface>>
+    +charge(key, CustomerId, Money) ChargeReply*
+  }
+  class Order {
+    -OrderId id_
+    -Quote quote_
+    -OrderStatus status_
+    +mark_paid()
+    +mark_failed(reason)
+  }
+  class Checkout {
+    -map~RequestKey, Attempt~ attempts_
+    -map~OrderId, Order~ orders_
+    +submit(SubmitRequest, Cart&) SubmitResult
+    +retry_payments() size_t
+  }
+  Promotion <|.. MultiBuy
+  Promotion <|.. SpendAndSave
+  PaymentGateway <|.. FakeGateway
+  Pricer --> Catalog : reads
+  Pricer *-- Promotion : owns
+  Checkout --> Pricer : uses
+  Checkout --> Inventory : uses
+  Checkout --> PaymentGateway : uses
+  Checkout *-- Order : owns`}
+>
+Cart holds a vector of CartLine and offers add, set_quantity, and lines.
+Catalog holds a map from SKU to Product and offers add, set_price,
+remove, and find. Promotion is an interface with label and discount;
+MultiBuy and SpendAndSave implement it. Pricer reads a Catalog it does
+not own and owns its promotions through unique_ptr; it offers quote.
+Inventory holds three maps from SKU to count, available, reserved, and
+sold, and offers reserve, commit, and release. PaymentGateway is an
+interface with charge; FakeGateway implements it. Order holds its id,
+its quote, and its status, and offers mark_paid and mark_failed.
+Checkout owns its orders and a map of request keys to attempts, uses
+the Pricer, the Inventory, and the PaymentGateway without owning them,
+and offers submit and retry_payments.
+</Diagram>
+
+Ownership in one sentence each. The `Pricer` owns its promotions and
+borrows the catalog. The `Checkout` owns its orders and borrows the
+pricer, the inventory, and the gateway. Whoever builds the shop, the
+<GlossaryTerm id="composition-root">composition root</GlossaryTerm>,
+owns everything else, and builds it in the order that each piece needs
+the one before.
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1
+… FR-8. Coupons are added in
+[When the requirements change](#when-the-requirements-change).
+
+### Money and ids
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/money.hpp" region="money" />
+
+`Money` is a <GlossaryTerm id="value-object">value object</GlossaryTerm>:
+whole cents in a 64-bit integer, with only the operations a shop needs.
+Sums are exact, so a receipt adds up to the cent. The one operation
+that cannot be exact, a percentage, is `percent_of`, and it is the
+**only** place in the program that rounds. When the rule is "to the
+nearest cent, a half cent up", there must be one function that says so,
+or two parts of the shop will one day round the same amount two ways.
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/ids.hpp" region="ids" />
+
+Four kinds of id, one template, as in
+[Strong types](/advanced/strong-types/). `submit` takes a `RequestKey`
+and charges under an `OrderId`, and the compiler will not let the two
+be swapped.
+
+### The catalog and the cart
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/catalog.hpp" region="catalog" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/cart.hpp" region="cart" />
+
+The cart knows nothing but SKUs and quantities, and keeps its own rules
+(INV-1). It does not check the catalog or the stock, because both can
+change between "add to cart" and "place order", and checkout must check
+them again anyway. A check made twice, once early and once for real,
+is a check whose first answer someone will one day trust.
+
+A refusal is a `CartChange`, not an exception: a customer who types 0
+has not found a bug. That is the line drawn in
+[API contracts and validation placement](/architecture/api-contracts-and-validation/):
+input from outside is answered with a value; a broken promise between
+parts of our own code throws.
+
+### Pricing
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/pricing.hpp" region="quote" />
+
+A `Quote` is a value made from the cart, the catalog, and the
+promotions, and never stored in the cart. Each `PricedLine` copies the
+name and unit price, so a quote, and the order that keeps it, stay as
+they were when the catalog changes (AC-3.7).
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/pricing.hpp" region="promotion" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/pricing.hpp" region="pricer" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/pricing.cpp" region="quote-impl" />
+
+<Walkthrough title="Pricer::quote on the demo cart">
+
+Alice's cart is 3 teas at 4.50, one mug at 12.00, and one kettle at
+35.00. The promotions are "3 for 2 on tea", then "10% off orders of
+50.00 or more".
+
+| Step                         | What the code does                                        | Value     | `so_far` after |
+| ---------------------------- | --------------------------------------------------------- | --------- | -------------- |
+| tea line                     | `find` gives the product; 4.50 × 3                        | 13.50     |                |
+| mug line                     | 12.00 × 1                                                 | 12.00     |                |
+| kettle line                  | 35.00 × 1                                                 | 35.00     |                |
+| subtotal                     | the sum of the lines                                      | 60.50     | 60.50          |
+| `MultiBuy::discount`         | 3 / 3 = 1 full group, × (3 − 2) free, × 4.50              | 4.50 off  | 56.00          |
+| `SpendAndSave::discount`     | 56.00 ≥ 50.00, so `percent_of(5600, 10)`: (56000 + 50) / 100 = 560 | 5.60 off  | 50.40          |
+| total                        | what is left                                              | 50.40     |                |
+
+Three things to notice:
+
+1. **The order of the list is a business rule.** "10% off" measures
+   56.00, not 60.50, because it comes second. Swapped, it would take
+   6.05 and the total would be 49.95. AC-2.3 tests a cart that is 50.50
+   before the tea and 46.00 after: no 10%.
+2. **The Pricer keeps the rules every promotion must keep.** A
+   discount above `so_far` is cut to `so_far`, and a negative one throws
+   `std::logic_error`. A new kind of promotion cannot break INV-5,
+   because the check is not in it.
+3. **A promotion that takes nothing is not listed.** The receipt shows
+   only what applied.
+
+</Walkthrough>
+
+#### Does Strategy earn its place here?
+
+Honestly, only just. With two promotions that never change, a plain
+function would do, and be easier to read:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Illustrative: the same two promotions, hard-wired in one function.
+// Fine while marketing has exactly these two, in this order.
+Money promotions_off(const std::vector<PricedLine>& lines, Money subtotal, const Sku& tea) {
+    Money off;  // starts at zero
+    for (const PricedLine& line : lines) {
+        // 3 for 2: one tea free for every full group of three.
+        if (line.sku == tea) off = off + line.unit * (line.quantity / 3);
+    }
+    const Money after = subtotal - off;
+    // 10% off 50.00 or more, measured after the tea.
+    if (after >= dollars(50)) off = off + percent_of(after, 10);
+    return off;
+}
+```
+
+The interface pays for itself here for three reasons that come from
+the answers, not from the pattern: marketing adds kinds of promotion
+over time (so the `Pricer` should not change when they do; see
+[the open-closed principle](/principles/ocp/)), each one needs its own
+settings checked when it is built (AC-2.7), and each needs a label on
+the receipt. A test also slips in a promotion of its own (`Fixed`, in
+the tests) to check the `Pricer`'s rules alone. If none of that were
+true, the function above would be the better design. See
+[Strategy](/patterns/strategy/) for the general trade-off.
+
+### Stock
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/inventory.hpp" region="inventory" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/inventory.cpp" region="reserve" />
+
+<Walkthrough title="Inventory::reserve, all or nothing">
+
+`reserve` works in three stages, and the order is the point.
+
+1. **Add up.** The lines are summed per SKU into `wanted`. A cart has
+   one line per SKU, but `reserve` does not trust its caller to have
+   used a `Cart`. AC-5.3 passes two lines of 2 teas with 3 in stock:
+   `wanted` is 4 teas.
+2. **Check everything.** Each SKU in `wanted` is compared with
+   `available`. Every short SKU is listed, not only the first, so that
+   the customer is told everything at once. In AC-5.3, 3 is less than
+   4, so tea is short, and `reserve` returns with nothing moved.
+3. **Move.** Only when nothing is short: first the steps that can
+   throw (a new zero count in `reserved_`, and recording the
+   reservation), then the moves themselves, which only change counts
+   that exist and so cannot throw.
+
+That last split is what makes "all or nothing" hold even for an
+exception: if memory runs out, it runs out before any unit has moved.
+`commit` and `release` share `move_reserved`, which is built the same
+way, and both forget the reservation, so a second one throws (AC-5.2).
+
+</Walkthrough>
+
+Why reserve at checkout, not when a line goes in the cart? Because the
+team said so, and for a reason: a cart is often abandoned, and stock
+held by forgotten carts is stock no one can buy. The price is that a
+cart can hold a kettle that is gone by checkout. The demo's third
+customer meets exactly that.
+
+### Payment
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/payment.hpp" region="payment" />
+
+The contract is the provider's half of
+[idempotency](/advanced/idempotency-and-retries/): the same key, the
+same customer, and the same amount get the first answer back and
+nothing is charged again. "No answer" is a `ChargeStatus`, because a
+timeout is an ordinary event that every caller must handle.
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/fake_gateway.hpp" region="fake-gateway" />
+
+The fake is a <GlossaryTerm id="test-double">test double</GlossaryTerm>
+that keeps the contract (AC-4.5 checks it) and can fail its next call
+in the two ways that matter: the request never arrived, or the card was
+charged and the answer was lost. The shop cannot tell them apart, and
+the design must be right for both.
+
+### The order
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/order.hpp" region="order" />
+
+<Diagram
+  id="cart-order-states"
+  kind="state"
+  caption="The status of an order, and what moves it"
+  code={`stateDiagram-v2
+  [*] --> awaiting_payment : submit records the order, stock reserved
+  awaiting_payment --> awaiting_payment : no answer from the provider
+  awaiting_payment --> paid : approved, or a total of zero
+  awaiting_payment --> payment_failed : declined
+  paid --> [*]
+  payment_failed --> [*]`}
+>
+An order starts awaiting payment when submit records it, with its stock
+reserved. If the provider gives no answer, it stays awaiting payment,
+and a retry charges it again. An approved charge, or a total of zero,
+makes it paid, and its stock is sold. A decline makes it payment failed,
+and its stock is available again. Paid and payment failed are final.
+</Diagram>
+
+Three states and one move, kept by `expect_awaiting` (INV-6). An enum
+is enough here: unlike the ATM's states in
+[the ATM study](/case-studies/atm/), these states carry no data of their
+own beyond a failure reason, and the order is the same object in all
+three.
+
+### Checkout
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/checkout.hpp" region="submit-types" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/checkout.hpp" region="checkout" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/checkout.cpp" region="submit" />
+
+The order of the five steps is the design:
+
+1. **The key first.** A key seen before is a repeat, and the answer is
+   the first order, whatever the cart says now (the first submission
+   emptied it). The request, not the cart, is compared: same customer
+   and same total, or `key_reused`.
+2. **Then the checks that change nothing.** Empty cart, a product gone,
+   a total that is not the one shown. Each returns the fresh quote so
+   the page can show what changed.
+3. **Then the stock**, all or nothing.
+4. **Then record** the order and the key, undoing the reservation if
+   recording throws.
+5. **Then charge.** From here on, whatever the provider says, the
+   order exists and the key is used.
+
+Everything that can be refused comes before anything is recorded
+(INV-7). So a refused request has not used up its key (AC-3.2): bob
+fixes his total and sends the same key again.
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/checkout.cpp" region="charge" />
+
+`charge` moves the order and its stock together on every answer, which
+is what keeps INV-3. The payment key is the **order id**, not the
+request key. A request key says "this press of the button"; an order
+id says "this order". `retry_payments` has no request in hand, only
+orders, and it must charge each one under the same key it used the
+first time.
+
+### Where each rule lives
+
+| Rule                                                | Where it lives                                      |
+| --------------------------------------------------- | --------------------------------------------------- |
+| One line per SKU, quantity and line limits          | `Cart::add`, `Cart::set_quantity`                   |
+| Today's price, and products no longer sold          | `Catalog`, read by `Pricer::quote`                  |
+| What each promotion takes off                       | each `Promotion` class                              |
+| The order of promotions                             | the order of the list given to `Pricer`             |
+| Never negative, never below zero                    | `Pricer::quote`                                     |
+| Rounding                                            | `percent_of`, and nowhere else                      |
+| Stock is never made or lost; all or nothing         | `Inventory`                                         |
+| The total is the one the customer saw               | `Checkout::submit`, step 2                          |
+| One order per key                                   | `Checkout::submit`, step 1, and `attempts_`         |
+| One charge per order                                | the gateway contract, keyed by order id             |
+| Stock follows the payment                           | `Checkout::charge`                                  |
+| An order's status moves once                        | `Order::expect_awaiting`                            |
+
+### Verification trace
+
+Take alice's order in the step 1 demo: the card is charged, the answer
+is lost, alice presses the button again, and then the shop retries.
+
+<Diagram
+  id="cart-submit-sequence"
+  kind="sequence"
+  caption="A lost payment answer, a second press, and a retry that charges once"
+  code={`sequenceDiagram
+  participant P as checkout page
+  participant C as Checkout
+  participant I as Inventory
+  participant G as gateway
+  P->>C: submit(k-1, alice, 50.40)
+  C->>C: quote: 50.40, as shown
+  C->>I: reserve(order-1001, lines)
+  I-->>C: ok
+  C->>C: record order-1001 and key k-1
+  C->>G: charge(order-1001, alice, 50.40)
+  Note over G: charges, then the answer is lost
+  G-->>C: unavailable
+  C-->>P: placed order-1001, awaiting payment
+  P->>C: submit(k-1, alice, 50.40) again
+  C-->>P: duplicate: order-1001, awaiting payment
+  Note over C: later, retry_payments
+  C->>G: charge(order-1001, alice, 50.40)
+  G-->>C: approved (the first answer, no new charge)
+  C->>I: commit(order-1001)
+  C->>C: mark order-1001 paid`}
+>
+The page submits key k-1 for alice with the total 50.40. Checkout
+prices the cart, finds 50.40 as shown, reserves the stock for
+order-1001, and records the order and the key. It charges order-1001
+50.40; the provider charges the card but the answer is lost, so
+checkout sees unavailable, and the page is told the order is placed and
+awaiting payment. The page sends key k-1 again; checkout finds the key
+and answers duplicate, order-1001, awaiting payment, without reserving
+or charging. Later, retry_payments charges order-1001 again under the
+same key; the provider returns its first answer, approved, without a
+new charge. Checkout commits the stock and marks the order paid.
+</Diagram>
+
+Step by step, in the code:
+
+1. `submit` does not find `k-1` in `attempts_`. The cart is not empty,
+   the quote is 50.40, equal to `expected_total`, and the id is
+   `order-1001` (`next_number_` starts at 1001).
+2. `reserve` moves 3 teas, 1 mug, and 1 kettle from available to
+   reserved. The order and the attempt are recorded, `next_number_`
+   becomes 1002, and the cart is cleared.
+3. `charge` calls the fake, which records an approved charge for key
+   `order-1001`, then returns `unavailable`. The `switch` returns at
+   once: stock reserved, order waiting. The gateway has made 1 call.
+4. The second press finds `k-1`, with the same customer and total, and
+   returns a copy of `order-1001`. Nothing is reserved or charged.
+5. `retry_payments` finds `order-1001` waiting and calls `charge`. The
+   fake finds the key, the same customer and amount, and returns the
+   first reply, `approved`. Stock is sold, the order is paid, and the
+   loop counts 0 still waiting.
+6. The demo prints "alice was charged 50.40 in 2 calls": two calls,
+   one charge.
+
+Put the lost answer anywhere else and the story holds. If the request
+never arrived, the retry is the first charge. If the retry gets no
+answer either, the order keeps waiting (AC-4.4). At no point does a
+second charge go out under a new key.
+
+## Architecture and patterns
+
+### Money as a number of cents
+
+<Callout kind="bad-solution" title="Money as a double">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: prices and totals as double, the nearest binary fraction.
+struct PricedLineD {
+    double unit = 0.0;  // 0.10 is stored as a number very close to 0.10, not 0.10
+    int quantity = 0;
+};
+
+double total_of(const std::vector<PricedLineD>& lines) {
+    double total = 0.0;
+    // Each += can add a tiny error, and the errors add up in the order
+    // the lines happen to come in.
+    for (const PricedLineD& line : lines) total += line.unit * line.quantity;
+    return total;
+}
+
+bool shown_total_matches(double shown, double now) {
+    return shown == now;  // 0.10 + 0.20 == 0.30 is false: an order refused for nothing
+}
+```
+
+Binary floating point cannot hold 0.10 exactly, so sums drift, and two
+ways of adding the same cart can disagree in the last place. Then the
+comparison that keeps the team's first promise ("never more than
+shown") either refuses good orders, or is loosened with a tolerance,
+and then it lets small differences through. Rounding also ends up
+wherever someone prints a total.
+
+</Callout>
+
+<Callout kind="good-solution" title="Whole cents, and one rounding function">
+
+`Money` holds an `int64_t` of cents, so every sum and every comparison
+is exact. The only inexact step, a percentage, is `percent_of`, which
+rounds once, to the nearest cent, a half cent up. AC-2.4 tests it at
+the edges: 10% of 50.45 is 5.05, of 50.44 is 5.04, of 0.05 is 0.01, and
+of 0.04 is 0.00.
+
+</Callout>
+
+### Where the price lives
+
+<Callout kind="bad-solution" title="The cart keeps the price it was added at">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: each line remembers the price on the day it went in the cart.
+struct PricedCartLine {
+    Sku sku;
+    int quantity = 0;
+    Money unit;  // copied from the catalog when the line was added
+};
+
+// The total the customer sees, and the total that is charged, come from
+// the copies, so a price change never reaches this cart.
+Money cart_total(const std::vector<PricedCartLine>& lines) {
+    Money total;
+    for (const PricedCartLine& line : lines) total = total + line.unit * line.quantity;
+    return total;
+}
+```
+
+A cart left open for a week pays last week's prices, up or down, and
+"more of a line" now has two prices for one SKU: which wins? Worse, the
+shop now has two sources of truth for a price, and every change to one
+must decide what to do about the other.
+
+</Callout>
+
+<Callout kind="good-solution" title="Price at checkout, and compare with what was shown">
+
+The cart holds SKUs and quantities only. A `Quote` is made from the
+catalog each time, the page shows its total, and `submit` makes a fresh
+one and refuses (`price_changed`) if the totals differ. The order then
+keeps its quote, so a later change does not reach a placed order
+(AC-3.7). Bob's two presses in the demo are this rule at work.
+
+</Callout>
+
+### Which key, and when
+
+<Callout kind="bad-solution" title="Every press is a new order">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: no key from the page, and a fresh payment key on each attempt.
+OrderId place(Checkout& checkout, PaymentGateway& gateway, const CustomerId& customer, const Quote& quote,
+              int& next_number) {
+    // A double click runs this twice: two order ids, two charges.
+    OrderId id("order-" + std::to_string(next_number++));
+    // The attempt number in the key makes each call a "new" charge to
+    // the provider, so a lost answer that is retried is charged again.
+    static int attempt = 0;
+    const ChargeReply reply = gateway.charge(id.str() + "-try-" + std::to_string(++attempt), customer, quote.total);
+    static_cast<void>(reply);  // and a lost answer is simply forgotten
+    return id;
+}
+```
+
+This is the team's second and third complaints in one function. A
+double click places two orders. A retry after a timeout uses a new key,
+so a provider that had charged the card charges it again. Nothing keeps
+the order waiting, so nobody even knows a retry is needed.
+
+</Callout>
+
+<Callout kind="good-solution" title="A key per press, and the order id per charge">
+
+Two keys, for two questions. The page's `RequestKey` answers "is this
+the same press?": `submit` remembers it and returns the first order.
+The `OrderId` answers "is this the same charge?": every charge for an
+order uses it, so the provider's idempotency turns a retry into a
+question, not a second charge. An order with no answer waits, and
+`retry_payments` finds it.
+
+</Callout>
+
+### Reserving stock
+
+<Callout kind="bad-solution" title="Reserve line by line">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: each line is checked and taken in turn.
+bool reserve_each(std::map<Sku, int>& available, const std::vector<CartLine>& lines) {
+    for (const CartLine& line : lines) {
+        if (available[line.sku] < line.quantity) return false;  // the earlier lines are already taken
+        available[line.sku] -= line.quantity;
+    }
+    return true;
+}
+```
+
+A cart of tea and a kettle, with no kettle left, takes the tea and then
+fails. The tea is gone from stock for an order that does not exist,
+and only a careful undo (which this code does not have) gives it back.
+It also reports only the first short product.
+
+</Callout>
+
+<Callout kind="good-solution" title="Add up, check all, then move">
+
+`Inventory::reserve` sums the lines, checks every SKU, lists every
+short one, and moves nothing unless all are there. Its moves cannot
+throw, because everything that can throw is done first. See the
+walkthrough under [Stock](#stock).
+
+</Callout>
+
+### What is not here, and why
+
+- **No inventory interface.** `Inventory` runs in our process and a
+  test uses the real one. An interface is for a boundary, such as the
+  payment provider.
+- **No State pattern for the order.** Three statuses and one move; an
+  enum and a guard say it all.
+- **No retry loop in `submit`.** A customer waiting on a page is the
+  wrong place to retry. The order waits, and `retry_payments` is called
+  by whatever schedules background work.
+- **No exceptions for refusals.** Every refusal is a `SubmitStatus` or
+  a `CartChange`. The exceptions are for bugs: a conflict from the
+  provider, a second commit of a reservation, an order moved twice.
+- **No threads.** One request at a time (NFR-4).
+
+## Building it step by step
+
+The example has two steps, each a complete program with its own tests:
+
+- **Step 1** is the design above: cart, catalog, pricing with
+  promotions, stock, payment, and idempotent checkout.
+- **Step 2** is the change: coupons with stacking rules. See
+  [When the requirements change](#when-the-requirements-change).
+
+The order inside step 1 is worth copying. `Money` and the ids first,
+with the rounding test. Then the cart and the pricer, which need no
+stock and no payment. Then the fake gateway and the tests of its own
+contract (AC-4.5), because every later test trusts it. Then `submit`
+with nothing failing, then each refusal, then each failure of the
+provider, one test at a time.
+
+## Scenarios
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/shopping-cart" file="step-1/expected_output.txt" />
+
+<Walkthrough title="The step 1 demo, call by call">
+
+| Call                          | What `submit` finds                                  | Answer                              | Stock afterwards                    |
+| ----------------------------- | ---------------------------------------------------- | ----------------------------------- | ----------------------------------- |
+| alice, `k-1`, shown 50.40     | new key; quote 50.40; reserve ok; charge lost        | placed order-1001, awaiting payment | 5 units reserved                    |
+| alice, `k-1` again            | key seen, same customer and total                    | duplicate: order-1001               | unchanged                           |
+| `retry_payments`              | order-1001 waits; the provider repeats "approved"    | 0 still waiting; paid               | alice's 5 units sold                |
+| bob, `k-2`, shown 35.00       | the kettle is 38.00 now                              | refused: the total is now 38.00     | unchanged; `k-2` not used           |
+| bob, `k-2`, shown 38.00       | `k-2` not found (the refusal recorded nothing)       | placed order-1002, paid             | second kettle sold                  |
+| carol, `k-3`, shown 38.00     | no kettle available                                  | refused: not enough stock           | unchanged; id 1003 not used         |
+| dave, `k-4`, shown 24.00      | 2 mugs, 24.00, under 50.00: no promotion; declined   | placed order-1003, payment failed   | dave's 2 mugs back to available     |
+
+Read the last lines of the output against INV-2: tea 7 + 0 + 3 = 10
+received, mugs 4 + 0 + 1 = 5, kettles 0 + 0 + 2 = 2. Dave's order is
+`order-1003`, not 1004, because carol's refusal came before the order
+was recorded, so it did not use up the number.
+
+</Walkthrough>
+
+## Tests
+
+The tests are named after the acceptance criteria and run against the
+real classes, with the fake gateway. A `World` builds the shop in the
+order it needs.
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/tests/test_step1.cpp" region="world" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/tests/test_step1.cpp" region="pricing-tests" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/tests/test_step1.cpp" region="place-tests" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/tests/test_step1.cpp" region="repeat-tests" />
+
+`ac_4_3` runs twice, once for a request that never arrived and once
+for a charge whose answer was lost. Both end the same way: one approved
+charge, the order paid, the kettle sold. That is the test of "the shop
+cannot tell them apart, and does not need to".
+
+**A random run.** The last test makes 3,000 random steps.
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-1/tests/test_step1.cpp" region="random-test" />
+
+<Walkthrough title="The step 1 random run">
+
+1. **A repeatable dice.** `std::mt19937 random(2026)` has a fixed seed,
+   so every run makes the same steps and a failure can be replayed.
+   `pick(n)` gives a whole number from 0 to `n - 1`.
+2. **Six kinds of step.** Two of the six place a random cart (one time
+   in eight with a wrong total, one time in four with a lost answer of
+   either kind); one repeats an earlier request on an empty cart, which
+   must never place a new order; one changes a price; one retries
+   payments; one plans a failure.
+3. **The check after every step** works out, from the orders alone,
+   what should be reserved (waiting orders) and sold (paid orders), and
+   compares it with the inventory's piles, along with INV-2.
+4. **The end.** Retry until nothing waits, then check that each
+   customer was charged exactly the sum of their paid orders. A double
+   charge or a lost charge anywhere in the run breaks that line.
+
+</Walkthrough>
+
+**Checking the tests.** The tests were checked by hand-written
+mutations of the code, applied one at a time by a script to a scratch
+copy (the script is not part of the example). All 18 mutants, across
+the two steps, made at least one test fail.
+
+## When the requirements change
+
+> "Marketing wants coupons. A customer types a code at checkout:
+> 'SAVE10' is 10% off, 'TAKE5' is 5.00 off orders over 30.00. They want
+> people to combine some of them, but not go wild. And each customer
+> gets each coupon once."
+
+The team's answers to the questions that follow:
+
+| Question                                                    | Answer                                                                              |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Can coupons be combined?                                     | Amount coupons, yes. Only one percentage coupon per order. At most two in all.      |
+| In what order do they apply?                                 | Promotions first, then the percentage coupon, then amount coupons.                  |
+| Can a coupon be refused when a promotion applies?            | Some say "not with promotions". Only promotions that actually took something count. |
+| Is "orders over 30.00" before or after promotions?           | After promotions, before coupons. Exactly 30.00 is enough.                          |
+| What if a coupon is worth more than what is left?            | It takes what is left. Never below zero.                                            |
+| "Once per customer": when is it used?                        | When the order is paid. A declined order gives it back.                             |
+| Does the case matter, or stray spaces?                       | No. " save10 " is SAVE10.                                                           |
+| How is 15% of 16.50 rounded?                                 | As every percentage: to the nearest cent, a half cent up. 2.48.                     |
+| What does the customer see for a coupon that is refused?     | A reason, for every code they typed.                                                |
+
+One new requirement:
+
+- **FR-9 Coupons.** At checkout a customer may enter codes. Each one is
+  applied, or refused with a reason, by the stacking rules above. A
+  coupon is held by an order that waits for payment, used by a paid
+  order, and freed by a declined one, and each customer uses each
+  coupon at most once.
+
+### Use cases for the change
+
+**UC-6 Use coupons.**
+
+- **AC-6.1** Codes are normalised (trimmed, upper-cased) before lookup.
+- **AC-6.2** Amount coupons stack, but only one percentage coupon
+  applies.
+- **AC-6.3** At most two coupons apply; a refused coupon does not take
+  a place.
+- **AC-6.4** Promotions, then the percentage coupon, then amount
+  coupons, whatever order the codes were typed in.
+- **AC-6.5** A "not with promotions" coupon is refused if any promotion
+  applied.
+- **AC-6.6** A minimum spend is checked against the total after
+  promotions.
+- **AC-6.7** A percentage coupon rounds to the nearest cent, a half cent
+  up.
+- **AC-6.8** Coupons never take the total below zero.
+- **AC-6.9** Every refused coupon is reported with a reason.
+- **AC-6.10** A coupon is used once per customer, when the order is
+  paid.
+- **AC-6.11** A declined payment releases the coupon.
+- **AC-6.12** A lost answer holds the coupon, and a retry uses it once.
+- **AC-6.13** The same key with other coupons is refused.
+- **AC-6.14** A coupon taken meanwhile changes the total and refuses the
+  order.
+- **AC-6.15** A coupon that makes no sense is refused when added.
+- **AC-6.16** The coupon book holds all or nothing, and settles once.
+
+One more invariant:
+
+- **INV-8 A coupon's use matches the orders.** For each customer and
+  coupon, at most one waiting order holds it, or one paid order used
+  it, never both. Kept by `CouponBook`, moved by `Checkout::charge`
+  together with the stock.
+
+### What moved
+
+| File                | Change                                                                                                    |
+| ------------------- | --------------------------------------------------------------------------------------------------------- |
+| `coupon.hpp`        | new: `Coupon`, `PercentOff`, `AmountOff`, `CouponRefusal`, `AppliedCoupon`, `RejectedCoupon`, `normalise_code` |
+| `coupon_book.*`     | new: the coupons, and who has used which; `reserve`, `commit`, `release`                                  |
+| `pricing.*`         | `Quote` gains `after_promotions`, `coupons`, and `rejected`; `Pricer` gains the book and `apply_coupons`   |
+| `checkout.*`        | the request carries the codes; `submit` holds the coupons with the stock; `charge` settles both           |
+| tests               | the 29 step 1 tests are kept, with a `World` that also has a coupon book; 16 coupon tests are added; the random test also checks coupons |
+
+The cart, the catalog, the stock, the order, and the payment did not
+change. The promotions did not change either: coupons are not a new
+kind of promotion, because they differ in the two ways that matter. A
+promotion applies to everyone; a coupon only when typed. A promotion
+can be used any number of times; a coupon once per customer, which
+needs a record that lasts beyond one quote.
+
+### The coupon
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/coupon.hpp" region="coupon" />
+
+A coupon's value is a `std::variant` of `PercentOff` and `AmountOff`.
+A coupon is always exactly one kind, and each kind has only the field
+it needs. The refusal is a `CouponRefusal`, a value a program can test,
+plus a sentence for the customer; the code as typed is kept, so the
+page can point at the right box.
+
+### The stacking rules
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/pricing.hpp" region="quote" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/pricing.cpp" region="apply-coupons" />
+
+The rules live in `Pricer::apply_coupons`, because they are pricing
+rules: which coupons stack, in what order, and what each takes off. The
+`CouponBook` only knows what exists and who used what. Each rule, where
+it is, and why:
+
+| Rule                                  | Where in the code                                                       | Why                                                                                                   |
+| ------------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Codes are normalised                  | `normalise_code`, called by `find`, `use`, `reserve`, and pass 1        | " save10 " and "SAVE10" are one coupon; trimming and case are the commonest typing slips              |
+| Unknown or entered twice              | pass 1, `find` and the `seen` set                                       | the same coupon twice would be a second use; `seen` holds normalised codes, so "take3" and " TAKE3 " clash |
+| Once per customer                     | pass 1, `use(code, customer)`: `used` or `held` is refused              | a paid order used it; a waiting order holds it, and may yet be paid                                   |
+| Not with promotions                   | pass 1, `any_promotion`, which is `!quote.discounts.empty()`            | a promotion that took nothing is not listed, so it does not count (AC-6.5)                            |
+| Minimum spend after promotions        | pass 1, `quote.after_promotions < minimum_spend`                        | the spend the customer really makes; `<` so that exactly the minimum is enough                        |
+| One percentage coupon                 | pass 1, `is_percentage && percentage.has_value()`                       | two percentages compound and are hard to explain; the first one typed is kept                         |
+| At most two in all                    | pass 1, `accepted == max_coupons`, counting accepted coupons only       | a refused coupon (say, an unknown code) does not take a place (AC-6.3)                                |
+| Promotions, percentage, then amounts  | `quote(cart, customer, codes)` prices first; pass 2 takes `percentage` before `amounts` | once the coupons are accepted, the order they were typed in does not change the total (AC-6.4) |
+| Rounding                              | pass 2, `percent_of(so_far, percent)`                                   | the one rounding rule of the shop: to the nearest cent, a half cent up                                |
+| Never below zero                      | pass 2, `std::min(amount, so_far)`; a percentage is at most 100         | a 10.00 coupon on 4.50 takes 4.50                                                                     |
+| Nothing to take off                   | pass 2, `take`, when the amount is zero                                 | a coupon that saves nothing should not be used up                                                     |
+| Every refusal reported                | `refuse`, called on every path that does not accept or apply            | a code typed and silently dropped looks like a bug to the customer                                    |
+
+Note what pass 1 does **not** do: it does not choose the best set of
+coupons for the customer. The first coupons to pass are kept, and a
+later one that would break a stacking rule is refused even if it is
+worth more. "Give the customer the best combination" is a different
+rule, with a search over the combinations, and the team did not ask
+for it.
+
+<Walkthrough title="apply_coupons on alice's four codes">
+
+Alice's cart is the demo cart, 50.40 after both promotions. She types
+`" save10 "`, `"welcome15"`, `"take5"`, `"Take3"`.
+
+**Pass 1**, in the order typed:
+
+| Typed          | Normalised  | Check that decides                                    | Result                         |
+| -------------- | ----------- | ----------------------------------------------------- | ------------------------------ |
+| `" save10 "`   | `SAVE10`    | every check passes; it is a percentage                | accepted as `percentage`       |
+| `"welcome15"`  | `WELCOME15` | not with promotions, and two promotions applied       | refused: not with promotions   |
+| `"take5"`      | `TAKE5`     | 50.40 is at least the 30.00 minimum; 1 accepted so far | accepted into `amounts`        |
+| `"Take3"`      | `TAKE3`     | 2 accepted so far, which is `max_coupons`             | refused: too many coupons      |
+
+**Pass 2**, in the fixed order:
+
+| Coupon   | Amount worked out                                        | `so_far` after |
+| -------- | -------------------------------------------------------- | -------------- |
+| (start)  | `after_promotions`                                       | 50.40          |
+| `SAVE10` | `percent_of(5040, 10)`: (50400 + 50) / 100 = 504, so 5.04 | 45.36          |
+| `TAKE5`  | `std::min(5.00, 45.36)` = 5.00                           | 40.36          |
+
+The total is 40.36, and `rejected` lists `"welcome15"` then `"Take3"`,
+each with the text the demo prints. Had she typed TAKE5 before SAVE10,
+the result would be the same: pass 2 does not follow the typed order.
+
+</Walkthrough>
+
+<Walkthrough title="A coupon that takes nothing keeps its place">
+
+A coupon accepted in pass 1 can still take nothing in pass 2, when
+almost nothing is left. Then `take` refuses it as `nothing_to_take_off`,
+so it is not held and not used up. But its place among the two is
+**not** given to a coupon that pass 1 refused. Two cases, worked out by
+running the step 2 code (they are not in the test suite):
+
+| Cart              | Codes typed               | Pass 1                                   | Pass 2                                               | Total |
+| ----------------- | ------------------------- | ---------------------------------------- | ---------------------------------------------------- | ----- |
+| one kettle, 35.00 | `ALL100`, `TAKE3`, `TAKE1` | ALL100 and TAKE3 accepted; TAKE1 too many | ALL100 takes 35.00; TAKE3 takes nothing, refused     | 0.00  |
+| a 0.04 item       | `SAVE10`, `TAKE3`, `TAKE1` | SAVE10 and TAKE3 accepted; TAKE1 too many | 10% of 0.04 rounds to 0.00, refused; TAKE3 takes 0.04 | 0.00  |
+
+In both, TAKE1 stays "too many coupons", and in both it would have
+taken nothing anyway, because a coupon takes nothing only when (almost)
+nothing is left. That is why the simpler rule costs the customer
+little. Freeing the place would mean going back to pass 1 after pass 2,
+and the reason given for TAKE1 would then depend on amounts worked out
+later, which is harder to explain on the page and harder to test. The
+choice is written in the comment above `apply_coupons`, so that a
+reader does not take it for an accident.
+
+</Walkthrough>
+
+### Who has used which coupon
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/coupon_book.hpp" region="coupon-book" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/coupon_book.cpp" region="coupon-reserve" />
+
+"Once per customer" cannot be a check at pricing time alone. Between
+the quote and the payment, the same customer can open a second tab and
+submit the same coupon again. So a coupon goes through the same three
+steps as the stock: **reserve** it for an order (held), then **commit**
+it when the order is paid (used), or **release** it when the payment is
+declined (unused again). Each customer and code has at most one entry
+in `uses_`, so INV-8 holds by the shape of the data: a code cannot be
+both held and used.
+
+`reserve` follows the pattern of `Inventory::reserve`: check every code
+first, change nothing until all pass, and undo what was put in if an
+insert throws. It throws `std::logic_error` on a code that is not free,
+because the `Pricer` has already refused such a code; reaching it would
+be a bug in the shop, not a mistake by the customer. `commit` and
+`release` erase the hold, so a second call for the same order throws
+(AC-6.16): an order cannot use its coupons twice, or give them back
+after using them.
+
+### Checkout holds the coupons with the stock
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/checkout.cpp" region="submit" />
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/checkout.cpp" region="charge" />
+
+The five steps of `submit` stay. Three things change:
+
+- **Step 1** compares the coupons too. The same key with other codes is
+  a mistake, `key_reused` (AC-6.13), not a duplicate.
+- **Step 2** prices the cart with the codes. A coupon taken meanwhile
+  (by the same customer's other order) is refused now, the total rises,
+  and the order is refused with `price_changed` (AC-6.14), with the new
+  quote so that the page can say why. A code refused both times leaves
+  the total as shown, so the order goes ahead without it.
+- **Step 4** holds only the coupons the quote **applied**, after the
+  stock and before the order is recorded, and the nested `try` blocks
+  free them again if a later step throws.
+
+`charge` then settles the coupons on the same answer as the stock:
+
+| Gateway answer          | Stock        | Coupons             | Order             |
+| ----------------------- | ------------ | ------------------- | ----------------- |
+| approved                | sold         | used (`commit`)     | paid              |
+| total is 0.00, no call  | sold         | used (`commit`)     | paid              |
+| declined                | released     | unused (`release`)  | payment failed    |
+| no answer               | stays held   | stays held          | awaiting payment  |
+
+The "no answer" row is AC-6.12: the charge may have gone through, so
+the coupon must not be free for another order. The retry asks again
+with the same key, gets the one answer, and commits once.
+
+<Walkthrough title="Alice's coupon through a lost answer">
+
+From the step 2 demo, using the fake gateway, which is set to lose the
+first answer:
+
+| Step                                       | `SAVE10` for alice | order-1001         | Gateway calls |
+| ------------------------------------------ | ------------------ | ------------------ | ------------- |
+| quote with SAVE10 and TAKE5: 40.36         | unused             | (none)             | 0             |
+| submit: hold, record, charge, no answer    | held               | awaiting payment   | 1             |
+| press again, same key                      | held               | duplicate returned | 1             |
+| a new cart with SAVE10                     | held: refused      | awaiting payment   | 1             |
+| `retry_payments`: approved                 | used               | paid               | 2             |
+| a new cart with SAVE10 again               | used: refused      | paid               | 2             |
+
+The customer was charged 40.36 once, in two calls with the same key,
+and the coupon was used once.
+
+</Walkthrough>
+
+### Coupons: flawed designs and better ones
+
+<Callout kind="bad-solution" title="Apply coupons in the order they were typed">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: each coupon is applied to what is left, in the order typed.
+Money apply_in_typed_order(Money total, const std::vector<const Coupon*>& typed) {
+    for (const Coupon* coupon : typed) {
+        if (const auto* percent = std::get_if<PercentOff>(&coupon->value)) {
+            total = total - percent_of(total, percent->percent);  // on what is left so far
+        } else {
+            // std::min keeps it from going below zero; that part is fine
+            total = total - std::min(std::get<AmountOff>(coupon->value).amount, total);
+        }
+    }
+    return total;  // depends on the order of the vector, not only on its contents
+}
+```
+
+On the demo cart (50.40 after promotions), SAVE10 then TAKE3 gives
+42.36, and TAKE3 then SAVE10 gives 42.66. Two customers with the same
+cart and the same coupons pay different amounts, depending on the order
+of the boxes, and a test that types the codes in one order hides it.
+
+</Callout>
+
+<Callout kind="good-solution" title="Accept in typed order, apply in a fixed order">
+
+Pass 1 still walks the codes as typed, because "which coupon came
+first" is a fair way to decide which of two percentage coupons to keep.
+Pass 2 applies them in one order: the percentage first, then the
+amounts. AC-6.4 types TAKE3 before SAVE10 and expects 42.36.
+
+</Callout>
+
+<Callout kind="bad-solution" title="Mark the coupon used when the order is placed">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: "used" is written before anyone knows whether the order is paid.
+SubmitResult submit_marking_used(const SubmitRequest& request) {
+    // ... price, check the total, reserve the stock ...
+    for (const AppliedCoupon& coupon : quote.coupons) {
+        used_.insert({coupon.code, request.customer});  // final, at once
+    }
+    // If the card is now declined, the customer has lost the coupon,
+    // and nothing puts it back: there is no "held" to undo.
+    return charge_and_report(order);
+}
+```
+
+A declined card costs the customer a coupon they never used, and
+support has to add it back by hand. Marking it used **after** payment
+instead is no better: until then, a second tab can use the same
+coupon.
+
+</Callout>
+
+<Callout kind="good-solution" title="Hold, then use or release">
+
+The coupon has three states, as the stock has three piles: held while
+the order waits, used once it is paid, and unused again when it is
+declined. A lost answer keeps it held. AC-6.10, AC-6.11 and AC-6.12
+test the three outcomes, and the random test checks after every step
+that each held or used coupon matches an order in the right state.
+
+</Callout>
+
+<Callout kind="bad-solution" title="One coupon class with a flag for each rule">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: every kind of coupon in one struct, told apart by flags.
+struct FlagCoupon {
+    std::string code;
+    bool is_percentage = false;
+    int percent = 0;      // meaningful only if is_percentage
+    Money amount;         // meaningful only if !is_percentage
+    bool stacks = true;   // may it combine with others?
+    bool stacks_with_percentage = true;
+    bool applies_before_promotions = false;
+    bool not_with_promotions = false;
+    bool once_per_customer = true;
+    // Each new rule adds a flag, and every pair of flags is a question:
+    // what does stacks = false with applies_before_promotions = true mean?
+};
+```
+
+A coupon with `is_percentage = true` and an `amount` set is legal, and
+each coupon carries its own stacking rules, so two coupons can disagree
+about whether they may be combined. The rules are spread over the data
+of every coupon, instead of written once.
+
+</Callout>
+
+<Callout kind="good-solution" title="A value that is one kind, and rules in one place">
+
+`CouponValue` is a `std::variant`: a coupon is a percentage or an
+amount, never both, and has only the fields of its kind. The only
+per-coupon conditions are the two the shop really varies,
+`minimum_spend` and `not_with_promotions`. The stacking rules
+(one percentage, two in all, the order) are the same for every coupon,
+so they are written once, in `apply_coupons`.
+
+</Callout>
+
+A note on Strategy again: coupons are **not** a `Promotion` subclass,
+and there is no `CouponRule` interface either. There are two kinds of
+coupon value, fixed by the business, and a `std::variant` with
+`std::get` covers them with no virtual calls and no heap. If marketing
+starts inventing new kinds every month, an interface would start to pay
+for itself; that is a change for when it happens.
+
+### Testing the change
+
+All 29 step 1 tests are kept. Their `World` gains a coupon book, and the
+random test is renamed `inv_stock_coupons_and_money_add_up`, because it
+now checks coupons too. Sixteen tests are added, one or more for each
+of AC-6.1 to AC-6.16.
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/tests/test_step2.cpp" region="coupon-tests" />
+
+<Walkthrough title="What the coupon tests pin down">
+
+The values below are the ones the tests check (the test world's
+coupons: SAVE10, SAVE20, WELCOME15 and FIRST2 not with promotions,
+ALL100, TAKE5 with a 30.00 minimum, TAKE3, TAKE1, GIFT10):
+
+| Test   | Cart and codes                                   | Expected                                                        |
+| ------ | ------------------------------------------------ | --------------------------------------------------------------- |
+| AC-6.1 | a mug, `"  save10 "`                             | SAVE10 applied, total 10.80                                     |
+| AC-6.2 | a kettle, TAKE3 and TAKE1                        | both applied, 31.00                                             |
+| AC-6.2 | a kettle, SAVE20 and SAVE10                      | SAVE20 only, 28.00; SAVE10 refused, one percentage only         |
+| AC-6.4 | the demo cart, TAKE3 typed before SAVE10         | SAVE10 takes 5.04 first, then TAKE3 3.00: 42.36, not 42.66      |
+| AC-6.5 | three teas (3 for 2 applies), WELCOME15 and FIRST2 | both refused, total 9.00                                      |
+| AC-6.6 | a mug and nine spoons, exactly 30.00, SAVE10 and TAKE5 | both apply, 22.00: exactly the minimum is enough, and SAVE10 taking it to 27.00 does not matter |
+| AC-6.7 | WELCOME15 on 16.50, then on 16.49                | 2.48 (2.475 rounds up), then 2.47 (2.4735 rounds down)          |
+| AC-6.7 | 10% of a 0.05 item, and of a 0.04 item           | 0.01, and refused as nothing to take off                        |
+| AC-6.10 | a kettle with save10, paid; then a mug with SAVE10 | paid 31.50; then refused for alice (already used), 12.00; bob still gets it, 10.80 |
+
+</Walkthrough>
+
+The random test runs 3,000 steps with four customers and seven codes:
+adding to carts, submitting with random codes (sometimes with a wrong
+total), pressing again, changing prices, and losing or declining
+payments. After every step it checks the stock piles, as in step 1,
+and, for each customer and code, that at most one order holds or used
+it and that `CouponBook::use` says the same as the orders. At the end
+it checks that each customer was charged exactly what their paid
+orders add up to, and that the run placed more than 100 orders and
+more than 30 with coupons, so that a quiet run cannot pass by doing
+nothing.
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/tests/test_step2.cpp" region="random-test" />
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/shopping-cart" file="step-2/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/shopping-cart" file="step-2/expected_output.txt" />
+
+<Walkthrough title="Reading the step 2 output">
+
+| Who   | What happens                                                                 | Rule shown                                    |
+| ----- | ---------------------------------------------------------------------------- | --------------------------------------------- |
+| alice | `" save10 "` and `"take5"` apply: 50.40, minus 5.04, minus 5.00, is 40.36    | normalising; percentage first; two in all     |
+| alice | `"welcome15"` refused; `"Take3"` refused as the third                        | not with promotions; at most two              |
+| alice | lost answer: SAVE10 held, so her next cart cannot use it                     | held by another order                         |
+| alice | the retry is approved: SAVE10 used, 40.36 charged once in two calls          | once per customer, used on payment            |
+| bob   | 15% of 16.50 is 2.475, shown as 2.48; TAKE5 needs 30.00, he has 16.50        | rounding; minimum spend after promotions      |
+| bob   | declined: WELCOME15 is unused again                                          | release on decline                            |
+| carol | GIFT10 takes all 4.50; TAKE3 refused, nothing to take off; paid with no charge | never below zero; a coupon not used for nothing |
+
+</Walkthrough>
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                       | What to say                                                                                         |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask how money is rounded, when prices are fixed, what a promotion is, when stock is taken, and what the payment provider promises. | "If the provider does not answer, may it still have charged the card?"                              |
+| 5 min       | Sketch `Cart`, `Catalog`, `Pricer` with its promotions, `Inventory`, `PaymentGateway`, `Order`, and `Checkout`. Say who owns what. | "The cart holds only SKUs and quantities. The price is worked out at checkout, every time."        |
+| 10–15 min   | Write `Money` in cents, the `Quote`, and `submit`: key, checks, reserve, record, charge. State INV-2 to INV-4.                    | "Everything that can be refused comes before the charge, and a refusal leaves nothing behind."      |
+| 10 min      | Walk the failures: a double press, a declined card, a lost answer, and the retry with the same key.                              | "The key makes the press safe to repeat; the order id makes the charge safe to repeat."             |
+| About 5 min | Take the change: coupons.                                                                                                        | "Coupons are pricing rules, in one place, plus a book of who used which, held like the stock."      |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                  |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | A cart of lines; a catalog; a total; one or two promotions; checking stock before an order; a payment interface with a fake; a few tests.                                                                                         |
+| Mid-level | All of the above, plus: money in integer cents; prices taken at checkout and compared with what was shown; stock reserved all or nothing and released on failure; order states; refusals as values; promotions in a set order. |
+| Senior    | All of the above, plus: an idempotency key per press and per charge; a lost answer as a waiting state with a retry; undo on every failure path; coupons held, then used or released, like stock; a random test of the totals.   |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+### Questions an interviewer may ask
+
+1. **Why not keep the price in the cart?** Because the price that
+   matters is the one at payment. The cart keeps quantities; the
+   checkout prices them and compares with the total the customer saw.
+2. **What if two customers buy the last kettle?** One request at a time
+   here (NFR-4), so the first reserves it and the second is told
+   `out_of_stock`. With many servers, the reserve becomes one atomic
+   step in the database, and the same rule holds.
+3. **What if the customer presses the button twice?** The same key
+   returns the first order (`duplicate`). A different request under the
+   same key is `key_reused`.
+4. **The provider timed out. Charge again?** Only with the same key,
+   the order id, so that the provider returns the first answer instead
+   of charging twice. Until then, the order waits, and its stock and
+   coupons stay held.
+5. **Is Strategy worth it for two promotions?** Barely. It pays when
+   promotions are added often and each one is a small class with its
+   own tests; with two that never change, a function would do.
+6. **Why does a refused coupon not take one of the two places?**
+   Because the customer could then lose a good coupon to a typo.
+7. **Why is the minimum spend after promotions?** That is what the
+   customer actually spends. It is a business choice, asked for, and
+   written in one place.
+
+## Production limitations
+
+- **Not thread-safe (NFR-4).** Two requests at once could both see the
+  last kettle. A real shop puts the reserve and the coupon hold in one
+  database transaction, or locks per SKU and per customer.
+- **Everything is in memory.** The orders, the stock, the keys, and the
+  coupon book vanish when the process ends. A crash between the charge
+  and recording its answer is not modelled; with a stored order and the
+  same key, a restart could ask the provider again.
+- **Waiting orders wait for ever.** An order with a lost answer holds
+  its stock and its coupons until a retry gets an answer. A real shop
+  gives up after a time, asks the provider for the charge's status,
+  and either settles or cancels it.
+- **Keys are kept for ever.** A real shop keeps them for a set time,
+  as most providers do.
+- **No cancellations, refunds, returns, or partial shipments.** Each
+  would add order states and give stock and coupons back.
+- **No tax, shipping, or currencies.** `Money` has one currency, and
+  tax rounding rules differ by country.
+- **Coupons have no expiry dates, no total use limit, and no guard
+  against guessing.** A real shop limits how many codes one customer
+  can try. A total use limit is the [Exercise](#exercise).
+- **The best combination is not searched.** Pass 1 keeps the first
+  coupons that pass, as the team asked.
+- **The promotions are fixed in code.** Marketing cannot add one
+  without a release.
+
+## Traceability
+
+| Requirement                       | Design element                                              | Code                                     | Tests                                                     | Status |
+| --------------------------------- | ----------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------- | ------ |
+| FR-1 cart                         | `Cart`, `CartChange`, the limits                            | step 1 `cart.*`                          | `ac_1_1_…` to `ac_1_5_…`                                  | Tested |
+| FR-2 prices                       | `Catalog`, `Quote`, `Pricer::quote`                         | step 1 `catalog.*`, `pricing.*`          | `ac_2_1_…`, `ac_2_6_…`, `ac_3_7_…`                        | Tested |
+| FR-3 promotions                   | `Promotion`, `MultiBuy`, `SpendAndSave`, the order in `Pricer` | step 1 `pricing.*`                    | `ac_2_2_…` to `ac_2_5_…`, `ac_2_7_…`                      | Tested |
+| FR-4 checkout checks              | steps 2 and 3 of `submit`                                   | step 1 `checkout.cpp`                    | `ac_3_2_…`, `ac_3_3_…`, `ac_3_4_…`                        | Tested |
+| FR-5 stock                        | `Inventory::reserve`, `commit`, `release`                   | step 1 `inventory.*`                     | `ac_3_1_…`, `ac_3_3_…`, `ac_5_2_…`, `ac_5_3_…`, random test | Tested |
+| FR-6 payment                      | `PaymentGateway`, `Checkout::charge`                        | step 1 `payment.hpp`, `checkout.cpp`     | `ac_3_1_…`, `ac_3_5_…`, `ac_3_6_…`                        | Tested |
+| FR-7 one order per press          | `RequestKey`, the attempts map, the order id as charge key  | step 1 `checkout.*`                      | `ac_4_1_…`, `ac_4_2_…`, `ac_4_5_…`                        | Tested |
+| FR-8 lost answers                 | `awaiting_payment`, `retry_payments`                        | step 1 `checkout.cpp`, `order.*`         | `ac_4_3_…`, `ac_4_4_…`, `ac_4_6_…`, random test           | Tested |
+| NFR-1 exact money                 | `Money` in cents, `percent_of`                              | step 1 `money.hpp`                       | `ac_2_4_…` and every total                                | Tested |
+| NFR-2 testable without a provider | `PaymentGateway`, `FakeGateway`                             | step 1 `payment.hpp`, `fake_gateway.hpp` | every checkout test                                       | Tested |
+| NFR-3 refusals are values         | `CartChange`, `SubmitStatus`, `CouponRefusal`               | both steps                               | every refusal test                                        | Tested |
+| NFR-4 not thread-safe             | documented on `Checkout`                                    | step 1 `checkout.hpp`                    | none: a statement, not a behaviour                        | Stated |
+| NFR-5 ids                         | `Id<Tag>`                                                   | step 1 `ids.hpp`                         | compile-time only: mixing ids does not build              | Stated |
+| FR-9 coupons                      | `Coupon`, `apply_coupons`, `CouponBook`, the hold in `submit` and `charge` | step 2 `coupon*`, `pricing.cpp`, `checkout.cpp` | `ac_6_1_…` to `ac_6_16_…`, step 2 random test | Tested |
+
+## Exercise
+
+<Exercise title="The first 100 orders only" level={2}>
+
+Marketing wants a coupon, LAUNCH20, that only the first 100 orders can
+use, across all customers, on top of the once-per-customer rule. Start
+from step 2.
+
+1. Which class knows how many orders have used a coupon? What does it
+   need to keep?
+2. Does an order waiting for payment count as one of the 100? What
+   about a declined one?
+3. Where is the new refusal decided, and what does a customer see if
+   the last use is taken between their quote and their press?
+4. What does `CouponBook::reserve` do if it is asked for a coupon with
+   no uses left?
+5. Which tests would you add, and what would the random test check?
+
+<Fragment slot="answer">
+
+1. **The `CouponBook`.** It already records who holds or used which
+   coupon. It needs the limit on the coupon, and a count per code of
+   the orders that hold or used it. The `Pricer` asks it, as it asks
+   `use` today.
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // Illustrative, not compiled: a limit on uses across all customers.
+   struct Coupon {
+       std::string code;
+       CouponValue value;
+       Money minimum_spend;
+       bool not_with_promotions = false;
+       std::optional<int> max_uses;  // std::nullopt: no limit
+   };
+
+   class CouponBook {
+   public:
+       // How many more orders can take the coupon: those holding it and
+       // those that used it both count. std::nullopt: no limit.
+       [[nodiscard]] std::optional<int> uses_left(std::string_view code) const;
+       // ... add, find, use, reserve, commit, release as in step 2 ...
+   private:
+       std::map<std::string, int> taken_;  // code -> orders holding or having used it
+   };
+   ```
+
+2. **A waiting order counts; a declined one does not.** If only paid
+   orders counted, 100 waiting orders and 20 more could all be paid,
+   and the shop would give 120. So `reserve` adds one to `taken_`,
+   `commit` leaves it, and `release` takes one off, which gives the use
+   back to the next customer. A lost answer keeps its use held, as it
+   keeps the coupon held for that customer today.
+3. **In pass 1 of `apply_coupons`**, next to the once-per-customer
+   check, with a new `CouponRefusal`, say `all_taken`:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // Illustrative: in pass 1, after the use(code, customer) checks.
+   // left is set only for a coupon with a limit; *left reads its value.
+   if (const std::optional<int> left = coupons_->uses_left(code); left.has_value() && *left == 0) {
+       refuse(entered, CouponRefusal::all_taken, code + " has been used by as many orders as it allows.");
+       continue;
+   }
+   ```
+
+   A use taken between the quote and the press needs no new code in
+   `Checkout`: `submit` prices again, LAUNCH20 is now refused, the total
+   rises, and the order is refused as `price_changed` with the new
+   quote, as in AC-6.14. The customer sees the new total and why.
+4. **It throws `std::logic_error`**, as it does for a coupon the
+   customer already holds. The `Pricer` refused such a coupon a moment
+   earlier, on the same thread, so reaching `reserve` with it is a bug.
+   The check must come before anything changes, so that a throw leaves
+   the book as it was.
+5. **Tests:** the 100th order gets it and the 101st is refused; a
+   declined order gives its use back, and the next customer gets it; a
+   lost answer keeps the use until the retry; the last use taken
+   between quote and submit gives `price_changed`. With a limit of 100
+   on one coupon, the step 2 random test would never reach it, so give
+   one test coupon a small limit, say 3, and check after every step
+   that `taken_` for each code equals the number of orders that hold or
+   used it, and never exceeds the limit.
+
+The answer has not been written into the example; the sketches above
+are illustrative and were not compiled.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Keep **money in integer cents** with one rounding function, so every
+  total and every comparison is exact.
+- The cart keeps **what** and **how many**; the price is worked out at
+  checkout and compared with what the customer saw.
+- Promotions are a small **Strategy** with a fixed order. It earns its
+  place only if promotions keep changing; say so rather than assume it.
+- Put every refusal **before** the charge, and make each refusal leave
+  nothing behind: check all, then change, then undo on failure.
+- **Hold, then settle**: stock and coupons are held while an order
+  waits, then sold or used on approval, or freed on a decline. A lost
+  answer keeps them held.
+- One **key per press** makes the button safe to press twice; the
+  **order id as the charge key** makes the retry safe.
+- Write **stacking rules once**, in the pricer, in two passes: decide
+  which coupons are accepted in the order typed, then apply them in a
+  fixed order, so that, for the coupons accepted, the total does not
+  depend on the order they were typed in.
+
+## Related pages
+
+<RelatedPages />

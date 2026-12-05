@@ -1,0 +1,345 @@
+---
+title: 'Traceability: requirement → design → test'
+description: How to build a traceability table that links each requirement to the design elements that implement it and the tests that check it, and how to read it in both directions to find untested requirements and code that no requirement asks for.
+pageId: REQ-10
+section: requirements
+difficulty: intermediate
+prerequisites: [REQ-06]
+concepts:
+  [
+    traceability,
+    traceability table,
+    forward trace,
+    backward trace,
+    untested requirement,
+    unjustified code,
+    coverage gap,
+  ]
+related: [CS-00, TST-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Requirement traceability is general software engineering practice, described here from general knowledge without quoting any source. The table is built from the print-release examples in this repository (examples/requirements/acceptance/print-release and examples/requirements/failures/printer-offline); the AC-2.7 test was added to the acceptance example as a result of the gap this page finds. No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- What <GlossaryTerm id="traceability">traceability</GlossaryTerm> is: the
+  links from each requirement to the design that implements it and the tests
+  that check it.
+- How to build a traceability table from the IDs the earlier lessons gave
+  every requirement, criterion, and test.
+- How to read it **forwards** (requirement → test) to find untested
+  requirements, and **backwards** (code → requirement) to find code nobody
+  asked for.
+- How much traceability is worth keeping, and how to keep it from going out
+  of date.
+
+## Why links matter
+
+By now the print-release service has requirements (FR-1 to FR-9, NFR-1 to
+NFR-5), assumptions (A1 to A8), acceptance criteria (AC-1.1 to AC-4.2),
+failure scenarios (F-1 to F-8), two examples, and about twenty tests. Three
+questions are hard to answer from any one of them:
+
+- _Is every requirement checked by something?_
+- _If FR-4 changes, which code and which tests change?_
+- _Why does this function exist?_
+
+Each answer needs the **links** between them. Traceability is the practice of
+keeping those links where someone can read them.
+
+## The naive version
+
+> "All 20 tests pass, so the requirements are met."
+
+Passing tests show that the behaviour they check works. They say nothing about
+the behaviour nobody wrote a test for. Without a link from each requirement to
+its tests, "all tests pass" and "a requirement is missing" can both be true.
+This page finds two such cases in the examples.
+
+## IDs make the links
+
+The earlier lessons gave everything an ID, and carried those IDs into the
+code:
+
+- Requirements have IDs and sources (the requirements lesson).
+- Each acceptance criterion belongs to a flow of a use case and names its
+  requirements (the use-case lesson).
+- Each test's name starts with its criterion's ID, and its comment repeats
+  the criterion.
+- Comments in the code name the requirement or assumption a line exists for:
+
+<CodeFromExample example="requirements/acceptance/print-release" file="release_station.cpp" region="release" />
+
+`FR-8`, `FR-3`, `FR-4`, and `A5` appear in the code where they are
+implemented. A search for any of them finds the code, the criterion, and the
+test. That is traceability at its cheapest: no extra document, only a
+discipline about names.
+
+## Building the table
+
+A **traceability table** has one row per requirement, and columns for the
+design elements, the criteria, and the tests. Here it is for the
+print-release service, built from both examples. The last column is the
+point of the exercise.
+
+| Requirement             | Design elements                                                 | Criteria / scenarios | Tests                                                                          | Status                                               |
+| ----------------------- | --------------------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------- |
+| FR-1 hold, no print until released | `HeldJobs::hold`; printing only from `ReleaseStation::release` | AC-1.1         | `ac_1_1_…`                                                                      | Tested                                               |
+| FR-2 release at any printer | one `ReleaseStation` per printer; `BadgeDirectory`              | AC-2.1, AC-2.7       | `ac_2_1_…`, `ac_2_7_…`                                                          | **Gap found and closed** (below)                    |
+| FR-3 at that printer, oldest first | `HeldJobs` keeps submission order; station's printer ID | AC-2.1               | `ac_2_1_…`                                                                      | Tested                                               |
+| FR-4 quota, panel says why | `QuotaAccount::try_charge`, `pages_charged`, `panel_text`      | AC-2.4, AC-2.5       | `ac_2_4_…`, `ac_2_5_…`                                                          | Tested                                               |
+| FR-5 extra pages        | `QuotaAccount::grant_extra`, `start_new_month`                  | AC-4.1, AC-4.2       | `ac_4_1_…`, `ac_4_2_…`                                                          | Tested                                               |
+| FR-6 set a user's quota | `Quotas` (the default of 500 only)                              | none                 | none                                                                           | **Partly designed:** the default exists; setting a user's quota does not. "Could" in REQ-09, but now needed by the Q7 decision |
+| FR-7 24-hour expiry     | `HeldJobs::expire`, `hold_limit`                                | AC-3.1               | `ac_3_1_…`; `i6_…` (failures example)                                           | Tested, but **nothing calls `expire` on a timer yet** |
+| FR-8 owner only         | `HeldJobs::jobs_for(owner)`; identity only from `BadgeDirectory` | AC-2.6               | `ac_2_6_…`                                                                      | Tested                                               |
+| FR-9 jam keeps the rest | failures example: `keep_unprinted`, `refund`, `print_one`       | F-2, F-3             | `f2_…` (three tests), `f3_…`                                                    | Tested in the failures example, not yet in the main one |
+| NFR-1 10 s for 95%      | a time limit on the badge lookup (not built)                    | n/a                  | none: checked by **measuring**                                                  | Needs a measurement plan                             |
+| NFR-2 2,000 held, 500 an hour | a `std::vector` of held jobs, justified by the estimate   | none                 | none                                                                           | Justified by estimate; a load test could check it    |
+| NFR-3 owner's badge only | as FR-8; fail closed on F-1                                    | AC-2.2, AC-2.6, F-1  | `ac_2_2_…`, `ac_2_6_…`, `f1_…`                                                  | Tested                                               |
+| NFR-4 survive a restart | none                                                            | none                 | none                                                                           | **Not built**; decided in REQ-09 (no names on disk)  |
+| NFR-5 change rules without a release | none: values are constants                        | none                 | none                                                                           | **Not met**, and said so on REQ-04 and REQ-06       |
+
+Assumptions get rows too, because a test that pins an assumption is the
+alarm that rings when it changes:
+
+| Assumption                         | Design element                    | Tests                                       |
+| ---------------------------------- | --------------------------------- | ------------------------------------------- |
+| A3 colour pages count the same     | `pages_charged`                   | none directly (every quota test relies on it) |
+| A5 a refused job stays held        | the `continue` in `release`       | `ac_2_4_…`, `ac_4_1_…`                       |
+| A6 extra pages do not carry over   | `QuotaAccount::start_new_month`   | `ac_4_2_…`                                   |
+| A8 page counts are correct         | `HeldJobs::hold` rejects 0 pages  | `ac_1_2_…`                                   |
+
+## Reading it forwards: requirements with no test
+
+Read down the Tests column. Every empty cell is a requirement that nothing
+checks. They fall into four kinds, and each needs a different response:
+
+- **Not designed yet** (FR-6, NFR-4). Not a testing gap but a design gap.
+  The table makes it visible; the priority decides when it is closed.
+- **Not met** (NFR-5). Recorded honestly, with the reason.
+- **Checked another way** (NFR-1, NFR-2). Some requirements are checked by
+  measurement or by a load test, not by a unit test. The table should still
+  name the check, or the requirement is effectively untested.
+- **Tested too weakly.** This is the one that needs a careful look, because
+  the cell is not empty.
+
+### A gap that looked covered: FR-2
+
+FR-2 says a user can release at **any** printer. When the table was first
+filled in, its only test was `ac_2_1_…`, which releases at 2-East, the one
+printer in the test fixture. The demonstration program uses two printers, but
+a demonstration is not a test. A design where every job printed at 2-East
+regardless of where the user stood would have passed every test.
+
+The fix is small: a new criterion, AC-2.7 (_"Given Robin holds a job, when
+Robin badges in at 3-West, then it prints at 3-West"_), added to the use-case
+lesson's table, and one test:
+
+<CodeFromExample example="requirements/acceptance/print-release" file="test_acceptance.cpp" region="tests" />
+
+The new test is `ac_2_7_jobs_print_at_whichever_printer_the_user_badges_in_at`,
+near the end. Its comment says why it was added.
+
+The general lesson: a test **covers** a requirement only if a design that
+broke the requirement would fail it. For each row, ask: _what is the simplest
+wrong design that would pass these tests?_ If one exists, the coverage is
+weaker than the table suggests.
+
+### A gap between the code and the system: FR-7
+
+`HeldJobs::expire` is tested at the 24-hour edge. But nothing in either
+example **calls** it regularly. The function is right; the system around it
+does not yet use it. The table records it as a design gap: _something must
+run the expiry check, for example once a minute._ Unit tests cannot find this
+kind of gap; only reading the table against the whole design can.
+
+## Reading it backwards: code no requirement asks for
+
+Now read the other way. List the public parts of the design and find, for
+each, the requirement, flow, assumption, or constraint that justifies it:
+
+| Design element                            | Justified by                                        |
+| ----------------------------------------- | --------------------------------------------------- |
+| `HeldJobs::hold`, `remove`                | FR-1                                                |
+| `HeldJobs::jobs_for`                      | FR-3, FR-8                                          |
+| `HeldJobs::expire`                        | FR-7                                                |
+| `HeldJobs::count`                         | none: used only by tests and the demonstration      |
+| `QuotaAccount::try_charge`, `remaining`   | FR-4                                                |
+| `QuotaAccount::grant_extra`               | FR-5                                                |
+| `QuotaAccount::start_new_month`           | Q7 (a calendar month), A6                           |
+| `Quotas` giving new users the default     | FR-6's default of 500                               |
+| `BadgeDirectory`, `PrintServer`           | C-2, C-1 (the boundary)                             |
+| `ReleaseOutcome::no_jobs_waiting`         | UC-2 flow 3a                                         |
+| `panel_text`                              | FR-4 ("the panel says why"), UC-2 step 6             |
+
+Two observations:
+
+- **A use-case flow is a valid justification.** `no_jobs_waiting` has no FR,
+  but it implements flow 3a, which was agreed with the stakeholders. The
+  backward trace accepts requirements, flows, criteria, assumptions, and
+  constraints, but not "it seemed useful".
+- **Support code is fine, if it is recognised as such.** `count` exists for
+  tests and output. That is a reasonable reason, but it is a different kind of
+  reason. If it began to be used by the release logic, it would need a
+  requirement.
+
+Code with no justification at all is a question, not automatically a mistake:
+it might be a requirement nobody wrote down (add it), or a feature nobody
+asked for (remove it, or ask). Either way, it should not stay unexplained.
+Unrequested code has a cost: it must be tested, maintained, and secured, and
+it is often where unexpected behaviour comes from.
+
+<Callout kind="trade-off" title="How fine should the links be?">
+Trace at the level where changes happen: requirement to class or function,
+and to test. Tracing to individual lines costs far more and goes out of date
+with every edit. Tracing only to "the release module" is too coarse to answer
+"which tests change if FR-4 changes?" The level used on this page (function
+and test name) is a good default for a small service.
+</Callout>
+
+## Keeping the table alive
+
+A traceability table that is updated by hand, separately from the code, goes
+out of date. Keep it cheap:
+
+- **Put IDs where they are already maintained:** test names, test comments,
+  and code comments. A search reconstructs most of the table.
+- **Check it mechanically where you can.** Because every acceptance test is
+  named after its criterion, a short script can list the criterion IDs in the
+  use-case table and the test names in the code, and report any criterion with
+  no test. (This site does not include such a script for the examples; it is
+  an exercise in any language you like.)
+- **Update it with each change.** The prioritization lesson's change check
+  (record, list IDs, follow to tests) _is_ a walk through this table.
+- **Review the Status column** at the moments the design commits further:
+  before building a new part, before a release.
+
+## When not to
+
+- **For a tiny program.** A script with three requirements needs a sentence in
+  the README, not a table.
+- **As a substitute for thinking about coverage.** A full table with weak
+  tests is false confidence; FR-2 showed how.
+- **Beyond what anyone reads.** If the table is required by a regulator (for
+  medical or aviation software, for example), it must be complete and formal.
+  Otherwise, keep it at the level that helps answer real questions.
+
+## Trade-offs
+
+Traceability costs a little on every change: an ID in a test name, a comment,
+a row. It pays back when a requirement changes (the rework is found, not
+guessed), when a stakeholder asks "is X done?", and when someone asks why a
+function exists. The cost rises steeply with granularity and with manual
+upkeep, so the cheapest form that answers those questions is the right one.
+
+## Common mistakes
+
+- **Counting tests instead of checking requirements.** Twenty passing tests
+  can leave a requirement unchecked.
+- **Treating any test that mentions a requirement as coverage**, as FR-2's
+  single-printer test showed.
+- **Ignoring requirements that cannot be unit-tested**, instead of naming the
+  measurement that checks them.
+- **Only tracing forwards.** Code with no reason to exist is found only by
+  tracing backwards.
+- **A separate document nobody updates.**
+
+## When a requirement changes
+
+Facilities decides that FR-7's 24 hours becomes 8 hours, to reduce how long
+confidential jobs wait.
+
+Follow the FR-7 row: design element `hold_limit` (one constant; with NFR-5
+met, it would be a setting instead), criterion AC-3.1, tests `ac_3_1_…` and
+the failures example's `i6_…`. The criterion's values change (8 hours and
+7 hours 59 minutes), and so do both tests. The demonstration program's expiry
+lines change too. Nothing else in the table mentions FR-7, so nothing else
+should change, and the rework estimate is a few lines plus their review.
+
+<Exercise title="Fill the gaps in a traceability table" level={2}>
+
+A meeting-room booking service has these requirements:
+
+- **R-1** A user can book a free room for a time slot.
+- **R-2** A room cannot be booked twice for overlapping times.
+- **R-3** A user can cancel their own booking, up to its start time.
+- **R-4** Only the person who booked, or an office administrator, can cancel
+  a booking.
+- **R-5** Bookings can be made at most 2 weeks ahead.
+
+The design has a class `BookingService` with `book`, `cancel`,
+`bookings_for(room, day)`, and `export_to_csv`. The tests are:
+`books_a_free_room`, `refuses_an_overlapping_booking`,
+`refuses_a_booking_three_weeks_ahead`, `owner_can_cancel_before_start`.
+
+1. Build the traceability table (requirement → design element → tests →
+   status).
+2. Which requirements are untested, or tested too weakly? For each, write a
+   test name.
+3. Which design element has no requirement? What would you do about it?
+
+<Fragment slot="answer">
+
+**1. The table.**
+
+| Requirement            | Design element                | Tests                                   | Status                                        |
+| ---------------------- | ----------------------------- | --------------------------------------- | --------------------------------------------- |
+| R-1 book a free room   | `book`                        | `books_a_free_room`                     | Tested                                        |
+| R-2 no overlaps        | `book` (overlap check)        | `refuses_an_overlapping_booking`        | Tested, but weakly (see below)                |
+| R-3 cancel up to start | `cancel`                      | `owner_can_cancel_before_start`         | Half tested: nothing checks the refusal       |
+| R-4 who may cancel     | `cancel` (permission check)   | none                                    | **Untested**                                  |
+| R-5 2 weeks ahead      | `book` (window check)         | `refuses_a_booking_three_weeks_ahead`   | Tested, but not at the edge                   |
+
+**2. Missing or weak tests.**
+
+- **R-4:** `another_user_cannot_cancel`, `administrator_can_cancel_any_booking`.
+  Security rules with no test are the most important gap here.
+- **R-3:** `cannot_cancel_after_start`. Only the allowed side is tested; a
+  design that let anyone cancel at any time would pass.
+- **R-2:** _which_ overlap does `refuses_an_overlapping_booking` test? Add
+  `refuses_a_booking_inside_another`, `refuses_a_booking_overlapping_the_end`,
+  and `allows_a_booking_that_starts_when_another_ends` (touching is not
+  overlapping, which is an assumption to confirm).
+- **R-5:** `allows_a_booking_exactly_two_weeks_ahead`. Three weeks is far from
+  the edge; a design with a 20-day limit would pass.
+
+The question to ask for each row: _what is the simplest wrong design that
+passes these tests?_
+
+**3. Unjustified code.** `export_to_csv` has no requirement. Ask who wanted
+it and why. If someone needs it (the office manager wants usage reports),
+write the requirement (_R-6: the office manager can export a month's bookings_)
+and test it. If nobody does, remove it: it is code to maintain, and it exports
+who met whom, which may be a privacy question. `bookings_for(room, day)` has no
+requirement either, but it is plausibly needed for R-1 (to see which rooms are
+free); writing that down, as a requirement or as part of R-1, closes the gap.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Traceability links each requirement to its design elements and its tests.
+  IDs in test names and code comments make most of the links free.
+- Read forwards to find requirements with no test: some are design gaps, some
+  are checked by measurement, and some are tested too weakly.
+- A test covers a requirement only if a design that broke the requirement
+  would fail it. Ask what the simplest wrong design is.
+- Read backwards to find code with no requirement. Either write the missing
+  requirement, or question the code.
+- Trace at the level of functions and test names, keep IDs where they are
+  already maintained, and update the table with each change.
+
+## Related pages
+
+<RelatedPages />

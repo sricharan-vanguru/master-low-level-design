@@ -1,0 +1,354 @@
+---
+title: Constructors, destructors, and object lifetime
+description: How constructors establish an object's invariant, why member initializer lists and explicit matter, exactly when C++ destroys an object, and how scope decides lifetime, shown with objects that print their own construction and destruction.
+pageId: CPP-02
+section: cpp
+difficulty: beginner
+prerequisites: [CPP-01]
+concepts:
+  [
+    constructor,
+    destructor,
+    lifetime,
+    scope,
+    member initializer list,
+    explicit,
+    temporary,
+    destruction order,
+  ]
+related: [CPP-06, ADV-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for object lifetime, initialization, and destruction order. Examples are original (examples/cpp/lifetime/trace-lifetime). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- How a constructor makes an object valid from its first moment.
+- Why member initializer lists and `explicit` matter for design.
+- Exactly when C++ destroys an object, and in what order.
+- How scope decides an object's lifetime, and why that is a design tool.
+
+## Why lifetime matters for design
+
+In garbage-collected languages such as Java or Python, an object lives until the
+runtime notices nobody uses it, and you rarely know exactly when that is. In C++,
+for most objects, **you can point to the line where an object is created and the
+line where it is destroyed**. That precision is what lets a C++ object release a
+file, a lock, or a network connection at a known moment, and it is also what makes
+a reference to a destroyed object a real danger.
+
+An object's <GlossaryTerm id="lifetime">lifetime</GlossaryTerm> starts when its
+constructor finishes and ends when its destructor starts. Two special member
+functions bracket it:
+
+- a **constructor**, which runs when the object is created and makes it valid;
+- a **destructor**, which runs when the object is destroyed and releases whatever
+  it holds.
+
+## Constructors establish the invariant
+
+The previous lesson's `Book` checked its rules in its constructor, so an invalid
+`Book` could never exist. Here is the same idea on a smaller type. A loan lasts
+between 1 and 90 days:
+
+<CodeFromExample
+  example="cpp/lifetime/trace-lifetime"
+  file="loan_period.hpp"
+  region="loan-period"
+/>
+
+Recall from the previous lesson that an _invariant_ is a rule that must always
+hold for an object. Two markers from the conventions page appear again:
+`[[nodiscard]]` makes the compiler warn if a caller ignores the result, and
+`noexcept` promises the function will not throw an exception. Several design
+decisions are packed into these few lines.
+
+- **The constructor is the only way in.** There is no default constructor and no
+  setter, so every `LoanPeriod` that exists went through the check. Code that
+  receives a `LoanPeriod` never needs to check it again.
+- **The check happens in the member initializer list.** The part after the colon,
+  `: days_(checked(days))`, initializes `days_` directly, before the constructor
+  body runs. The small helper `checked` throws if the value is out of range, so
+  `days_` is never set to a bad value, even briefly.
+- **Throwing means the object never existed.** If a constructor throws, the
+  object's lifetime never starts, and its destructor does not run. Any members
+  that were already constructed are destroyed, so nothing leaks, and the caller
+  cannot end up holding a half-built object.
+- **`explicit` prevents silent conversions.** Without it, C++ would let an `int`
+  turn into a `LoanPeriod` wherever one is expected, so `renew(loan, 14)` would
+  compile even if the author meant 14 _weeks_. With `explicit`, the caller must
+  write `LoanPeriod(14)`, which names the unit's type at the call site.
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Extends `loan` by `extra`. The parameter type is LoanPeriod, not int, so
+// every value that reaches renew has already passed the 1-to-90 check.
+void renew(Loan& loan, LoanPeriod extra);
+
+renew(loan, 14);              // error: no implicit conversion from int
+renew(loan, LoanPeriod(14));  // fine: the conversion is visible
+```
+
+The tests check both ends of the range, values outside it, and, with
+`static_assert`, that the compiler really refuses an implicit conversion:
+
+<CodeFromExample example="cpp/lifetime/trace-lifetime" file="test_loan_period.cpp" region="tests" />
+
+A `static_assert` is checked while the code compiles: if the condition is false,
+the build fails. So the `explicit` guarantee is tested even though no code runs.
+
+### Initializer list or constructor body?
+
+You could write the constructor as `LoanPeriod(int days) { days_ = checked(days); }`.
+For an `int` the effect is the same. In general it is not:
+
+- Without an initializer list entry, each member is first **default-initialized**
+  (given whatever starting value its type gives by default: an empty string, or,
+  for an `int`, no defined value at all) and then **assigned** in the body: two steps instead of one. For a `std::string`
+  that means building an empty string and then replacing it.
+- Some members **cannot be assigned at all**: `const` members, reference members,
+  and members of types with no default constructor. They must be initialized in
+  the list.
+
+Use the initializer list for every member, and use the body only for work that
+needs the members to exist already. For a member whose starting value never
+depends on constructor arguments, a **default member initializer** in the class,
+such as `int copies_on_loan_ = 0;` in `Book`, is simplest.
+
+<Callout kind="warning" title="Members are initialized in declaration order">
+Members are always initialized in the order they are **declared in the class**,
+not the order you write them in the initializer list. If one member's initializer
+uses another member declared later, it reads an uninitialized value. Compilers
+warn about a mismatched order (GCC and Clang with `-Wall`); this site's examples
+treat that warning as an error. Write the list in declaration order.
+</Callout>
+
+## Watching lifetime happen
+
+To see construction and destruction, here is a class that prints a line in each:
+
+<CodeFromExample example="cpp/lifetime/trace-lifetime" file="tracer.hpp" region="tracer" />
+
+The destructor is the function named `~Tracer`. It takes no arguments and cannot
+be called with different options: C++ calls it automatically when the object's
+lifetime ends. A class with members that hold resources, such as `std::string`,
+usually needs no destructor at all, because each member's own destructor runs
+automatically. `Tracer` has one only to print.
+
+A function with a local object:
+
+<CodeFromExample example="cpp/lifetime/trace-lifetime" file="main.cpp" region="helper" />
+
+And a program that creates objects in different scopes:
+
+<CodeFromExample example="cpp/lifetime/trace-lifetime" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/lifetime/trace-lifetime" />
+
+Read the output against the code. Each rule below is visible in it.
+
+1. **A local object is destroyed when its scope ends.** A _scope_ is a region of
+   code between braces. `member` is destroyed at the closing brace of the inner
+   block, before `lend_book` is called. `loan` is destroyed when `lend_book`
+   returns, after its last line runs.
+2. **A temporary is destroyed at the end of its full statement.** `Tracer("receipt");`
+   creates an object with no name. It is destroyed at the semicolon, so
+   "destroy receipt" comes immediately after "construct receipt". (Writing
+   `Tracer receipt("receipt");` instead would create a named object that lives
+   to the end of the scope.)
+3. **Members are constructed before the constructor body runs, in declaration
+   order.** `session.log` and `session.cache` are constructed, then "session body
+   runs" is printed.
+4. **Destruction is the reverse of construction.** At the end of `main`, the
+   objects still alive are destroyed in reverse order: `session` first (its
+   destructor body, then its members in reverse order: `cache` before `log`),
+   then `catalog`, which was created first.
+
+Rule 4 is not arbitrary. An object created later may depend on one created
+earlier (a session may write to a log created before it), so destroying the later
+one first means nothing is destroyed while something still uses it.
+
+<Diagram
+  id="lifetime-timeline"
+  kind="sequence"
+  caption="When each object in the program is constructed and destroyed"
+  code={`sequenceDiagram
+  participant main
+  participant catalog
+  participant member
+  participant loan
+  participant session
+  main->>catalog: construct
+  Note over main,member: inner scope
+  main->>member: construct
+  main->>member: destroy at closing brace
+  Note over main,loan: lend_book() runs
+  main->>loan: lend_book constructs
+  main->>loan: destroyed when lend_book returns
+  main->>session: construct log, cache, then body
+  Note over main: main ends
+  main->>session: destroy body, then cache, then log
+  main->>catalog: destroy last`}
+>
+A timeline of the program, top to bottom. `main` constructs `catalog` first.
+Inside the inner scope it constructs `member`, which is destroyed at that scope's
+closing brace. Then `lend_book` runs: it constructs `loan`, which is destroyed
+when `lend_book` returns. (The `receipt` temporary, created and destroyed in
+one statement, is left out to keep the picture small.) Next `main` constructs
+`session`: its members `log` and `cache` first, then its constructor body. When
+`main` ends, `session` is destroyed first (its destructor body, then `cache`,
+then `log`), and `catalog`, the first object created, is destroyed last.
+</Diagram>
+
+## Other kinds of lifetime
+
+Every object in the example has **automatic storage duration**: it lives in a
+scope and is destroyed when the scope ends. This is the default, and the best
+choice whenever it fits, because the compiler guarantees destruction on every
+path out of the scope, including when an exception is thrown (and caught
+somewhere up the call chain).
+
+Two other kinds appear in later lessons:
+
+- **Dynamic lifetime**: an object created with `new` lives until something
+  destroys it explicitly. Modern C++ hands that job to an owning object such as
+  `std::unique_ptr`, so the destruction is again tied to a scope. The ownership,
+  RAII, and smart pointer lessons cover this.
+- **Static lifetime**: global variables and `static` local variables live until
+  the program ends. They are hard to test, and global variables in different
+  files are created in an order that is hard to control, so this site avoids them
+  in designs.
+
+<Callout kind="warning" title="A reference does not extend a lifetime">
+A reference to a local object becomes a
+<GlossaryTerm id="dangling-reference">dangling reference</GlossaryTerm> when the
+object's scope ends. Using it has undefined behaviour: the program may print
+garbage, crash, or appear to work. The classic mistake is returning a reference
+to a local variable from a function. The references and ownership lesson covers
+how to design interfaces that avoid this.
+</Callout>
+
+## When to write a constructor, and when not
+
+Write a constructor when the type has an invariant: a value range, a non-empty
+name, a relationship between members. Make the constructor reject bad input, so
+the rest of the code can trust every object.
+
+Do not write one when the type is a plain struct with no rule. `BookDetails` in the
+previous lesson has no constructor; it is built with braces,
+`{"978-0201633610", "Design Patterns"}`, and that is clearer.
+
+Mark single-argument constructors `explicit` unless the conversion is truly
+natural and harmless, for example a `std::string` from a string literal. Most
+domain types (`LoanPeriod`, `MemberId`, `Isbn`) should be `explicit`.
+
+## Trade-offs
+
+**Throwing constructors versus a factory function.** A constructor can report a
+problem only by throwing. If bad input is an expected, everyday event (a user
+typing a loan period in a form), throwing may be the wrong tool. An alternative is
+a static function such as `static std::optional<LoanPeriod> parse(int days)` that
+returns "nothing" for bad input, with a private constructor. That costs a little
+more code and makes every caller handle the empty case. The error handling lessons
+compare these options.
+
+**Two-phase initialization is not a good alternative.** Some older code has a
+constructor that does nothing and an `init()` function that must be called before
+use. Every member function must then check whether `init()` was called, and every
+caller can forget. Prefer making the constructor do the work.
+
+**Destructors should not fail.** Destructors are `noexcept` by default: if an
+exception escapes one, the program terminates. A destructor should release
+resources and nothing more. If releasing can fail in a way the caller must know
+about (such as flushing a file to disk), offer an explicit function such as
+`close()` that reports errors, and let the destructor clean up quietly if it was
+not called.
+
+## Common mistakes
+
+- **Assigning members in the constructor body.** It works for simple types but
+  wastes work, and fails for `const` and reference members. Use the initializer
+  list.
+- **Initializer list in a different order from the declarations.** The
+  declaration order wins, which can read an uninitialized member.
+- **Forgetting `explicit`.** Single-argument constructors become silent
+  conversions.
+- **An `init()` function.** It leaves a window in which the object exists but is
+  not valid.
+- **Doing risky work in a destructor.** Anything that can throw or block for a
+  long time belongs in an explicit function.
+- **Keeping a reference to an object after its scope ends.** The reference
+  dangles.
+
+## When a requirement changes
+
+New requirement: _"Students may borrow for at most 28 days; everyone else for up
+to 90."_
+
+It is tempting to give `LoanPeriod` a second constructor parameter for the
+member type. That would make `LoanPeriod` depend on membership rules it has no
+other reason to know. A better split: `LoanPeriod` keeps its absolute rule (1 to
+90 days), which is true for everyone, and a separate loan policy checks the
+member-specific limit, which can change without touching `LoanPeriod`. A
+constructor should enforce the rules that are always true for the type itself;
+rules that depend on context belong to the code that has the context.
+
+<Exercise title="Predict construction and destruction order" level={2}>
+
+Write down, in order, every line this program prints. `Tracer` is the class from
+this page. Then check your answer.
+
+<CodeFromExample example="cpp/lifetime/trace-lifetime" file="exercise.cpp" region="exercise" />
+
+<Fragment slot="answer">
+
+This program is part of the examples, and this output is checked against its real
+output on every validation run:
+
+<ExampleOutput example="cpp/lifetime/trace-lifetime" file="exercise_output.txt" />
+
+Why:
+
+- `a` is constructed first. Then `desk`: its members in declaration order,
+  `lamp` then `chair`. (`Desk` has no constructor of its own; the braces after
+  each member are default member initializers.)
+- Each loop iteration is its own scope, so `step 1` is destroyed before `step 2`
+  is constructed.
+- `Tracer("note");` is a temporary, destroyed at the end of its statement.
+- At the end of `main`, the remaining objects are destroyed in reverse order of
+  construction: `b`, then `desk` (whose members go in reverse, `chair` before
+  `lamp`), then `a`.
+
+The most common wrong answers are destroying `lamp` before `chair`, and leaving
+`note` alive until the end of `main`.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A constructor makes an object valid; if it throws, the object never existed.
+- Initialize members in the initializer list, in declaration order; use default
+  member initializers for fixed starting values.
+- Mark single-argument constructors `explicit` to prevent silent conversions.
+- Local objects are destroyed when their scope ends, temporaries at the end of
+  their statement, and objects in reverse order of construction.
+- Destructors release resources, run automatically, and must not throw.
+
+## Related pages
+
+<RelatedPages />

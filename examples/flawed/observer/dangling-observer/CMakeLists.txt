@@ -1,0 +1,1 @@
+add_executable(flawed_dangling_observer dangling_observer.cpp)

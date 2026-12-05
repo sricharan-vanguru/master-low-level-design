@@ -1,0 +1,625 @@
+---
+title: Composition-based alternatives to inheritance-heavy patterns
+description: Many designs use inheritance for jobs that C++ can do with less coupling. This page takes an editor's plug-in hierarchy, with empty virtual hooks, a Template Method per line, a subclass made only to reuse another, and a class derived from std::vector, and replaces each use of inheritance with the tool that fits it - std::function hooks, a std::variant of values, a function template, and delegation - with the cost of each and the cases where a virtual interface is still the better choice.
+pageId: PAT-29
+section: patterns
+difficulty: advanced
+prerequisites: [PAT-21, PAT-22, PRN-04]
+concepts:
+  [
+    composition over inheritance,
+    std::function,
+    std::variant,
+    function templates,
+    delegation,
+  ]
+related: [PRN-04, PAT-21, PAT-22, PAT-30, ADV-12, ADV-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The example is original (examples/patterns/alternatives/plugin-hooks), with an inheritance-heavy before-version and a composition-based version, both compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the tests check that both versions save the same text. The output shown is the example's recorded expected output, which the build compares against the program's real output. The exercise's notifier hierarchy is described in prose and was not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to tell **what a base class is really for** in a design: an
+  extension point, a closed list of variants, a fixed loop with one
+  varying step, or code reuse.
+- Four C++ tools that do each of those jobs without a class hierarchy:
+  `std::function`, `std::variant`, a function template, and
+  delegation.
+- What each tool costs, who owns what with each, and when a virtual
+  interface is still the better choice.
+
+<Callout kind="prerequisite">
+
+This page assumes [Strategy](/patterns/strategy/),
+[Template Method](/patterns/template-method/), and
+[Composition over inheritance](/principles/composition-and-interfaces/).
+The Strategy page's
+[three ways to write a strategy](/patterns/strategy/#three-ways-to-write-a-strategy-in-c)
+compares a virtual interface, `std::function`, and a template parameter
+for **one** strategy. This page applies the same tools, and two more,
+to a whole hierarchy.
+
+</Callout>
+
+## The problem
+
+A text editor lets extensions act when a document is saved.
+
+- **FR-1.** Extensions run before the save, and may change the text
+  that is written, or after it, and see the saved text. They run in
+  the order they were added.
+- **FR-2.** Users choose cleanup rules in a settings file: `trim`
+  (remove trailing spaces), `tabs:N` (replace tabs with spaces), and
+  `collapse-blank` (one blank line where there were several). The
+  settings screen lists the chosen rules back to the user.
+- **FR-3.** Any combination of extensions can be used, including ones
+  written by other teams, such as a word count shown in the status
+  bar.
+- **FR-4.** The editor keeps the last few saved versions, never more
+  than a limit, so that a user can compare with an earlier save.
+
+The open document must not be changed by a save: extensions work on
+the copy that is written.
+
+## The inheritance-heavy version
+
+The first design uses inheritance for everything:
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="before.hpp" region="before" />
+
+It works, and the tests confirm that it saves exactly the same text as
+the version later on this page. But each class exists for a different
+reason, and inheritance is a poor fit for most of them:
+
+1. **`EditorPlugin` is an extension point with empty hooks.** Each
+   extension overrides one function and inherits an empty one. A word
+   count, which is one line of code, needs a class, a header, and a
+   `std::make_unique`.
+2. **`LinePlugin` is a Template Method for a loop.** The fixed part is
+   three lines, "for each line, edit it"; the varying part is one
+   function. Every line edit must become a class to reuse those three
+   lines.
+3. **`TrimAndCountPlugin` derives from `TrimPlugin` only to reuse it.**
+   It is a combination of two extensions written as a subclass. Every
+   other combination would need another class, and the word count
+   cannot be used without trimming.
+4. **The cleanup rules are classes, but they are really settings.**
+   FR-2 asks to read them from a file and list them back. A
+   `std::unique_ptr<EditorPlugin>` cannot say which setting it came
+   from, cannot be compared ("is `trim` already on?"), and cannot be
+   copied.
+5. **`SavedVersions` derives from `std::vector` to reuse it.** Its
+   `add` keeps the limit, but everything `std::vector` offers is also
+   public. This test, against the before-version, passes:
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="test_plugins.cpp" region="before-tests" />
+
+The first test shows the invariant broken. After one `push_back`,
+`add` no longer drops anything, because it only checks for a size
+**equal** to the limit. FR-4 is broken by a line that compiled without
+a warning.
+
+## Step 1: name what each base class is for
+
+Before replacing anything, say what each use of inheritance actually
+needs. The answer picks the tool:
+
+| In the before-version   | What it really needs                                          | Tool that fits                     |
+| ----------------------- | ------------------------------------------------------------- | ---------------------------------- |
+| `EditorPlugin`          | an open list of actions, each one call, added at run time     | `std::function`, stored in a list  |
+| the three cleanup classes | a closed set of named options, read from and shown as text | `std::variant` of small structs    |
+| `LinePlugin`            | a fixed loop with one varying step, used during one call      | a function template                |
+| `TrimAndCountPlugin`    | two extensions used together                                  | add both; no new type at all       |
+| `SavedVersions`         | a container's storage, behind a smaller interface             | delegation: hold it, and forward   |
+
+One gap in the first row: an extension that needs both hooks and
+shared state registers two lambdas that borrow one object, as `words`
+does below. When extensions routinely need several related hooks,
+that is a role, and an interface fits better.
+
+The sections below take these in turn. Each tool keeps one benefit of
+the base class it replaces and drops the coupling that came with it.
+
+## Tool 1: `std::function` for an open set of hooks
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="editor.hpp" region="editor" />
+
+A hook is now **any callable** with the right signature. Nothing
+derives from anything. The editor keeps two lists and runs them in
+order:
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="editor.cpp" region="editor-impl" />
+
+<Walkthrough title="Editor::save and its guard">
+
+1. **Refuse a nested save.** `refuse_while_saving("save")` throws
+   `std::logic_error` if a save is already running, which can only
+   happen when one of the hooks calls `save` on this editor.
+2. **Raise the flag.** `saving_ = true`. From now on, `before_save`,
+   `after_save`, and `save` all throw at their first line, so no hook
+   can change `before_` or `after_` while the loops below walk them.
+3. **Arm the reset.** `reset` is a small local object holding a
+   reference to `saving_`. Its destructor sets the flag back to
+   `false`, and C++ runs that destructor however `save` ends: by the
+   `return`, or by an exception thrown from a hook.
+4. **Run the before-save hooks** in the order they were added, each on
+   the same `document`, so each one sees what the earlier ones did.
+   `document` is the function's own parameter, taken by value, so the
+   hooks never change a document the caller still uses (the example
+   passes `notes`, which is copied).
+5. **Join the lines** into `text`, each line followed by `'\n'`.
+6. **Run the after-save hooks** with the finished document and text.
+7. **Return the text.** `reset` is destroyed on the way out, and the
+   editor is ready for the next save.
+
+Why the flag matters: if a hook called `before_save` during the loop,
+`push_back` could make the vector move its elements to new memory. The
+loop's position, and the `std::function` that is running, would then
+refer to memory that has been freed. Refusing the call turns that
+undefined behaviour into a clear exception.
+
+If a hook throws, the exception passes out of `save` to the caller, the
+remaining hooks do not run, nothing is returned, and the flag is still
+cleared, so the next save works.
+
+</Walkthrough>
+
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="composition-alternatives-editor"
+  caption="The editor: two lists of callables, and a flag that protects them while they run"
+  code={`class Editor final // no base class; holds its hooks by value
+- std::vector<BeforeSave> before_; // owned copies of the callables, in the order added
+- std::vector<AfterSave> after_;
+- bool saving_; // true during save: the lists must not change while they run
+- void refuse_while_saving(const char* function) const; // private: throws std::logic_error
++ void before_save(BeforeSave hook); // refuses an empty hook
++ void after_save(AfterSave hook);
++ std::string save(Document document); // works on its own copy; returns the saved text`}
+/>
+
+**Ownership.** A `std::function` owns a copy of the callable it is
+given, together with everything that callable captured **by value**.
+Anything captured **by reference** is only borrowed, exactly like a
+raw pointer: the word-count hook captures `&words`, so `words` must
+outlive the editor. The usage below declares it first for that
+reason.
+
+**Re-entrancy.** A hook could capture the editor itself and add a hook
+during `save`. `push_back` might reallocate the list being looped
+over, which invalidates the loop's iterators and can destroy the very
+`std::function` that is running: undefined behaviour either way.
+(Adding to the other list would be safe, but the editor refuses both
+for simplicity.) The editor refuses this
+with a flag, as the [Mediator](/patterns/mediator/) room refuses
+`join` while delivering. A small local struct resets the flag however
+`save` ends, so one failed save does not lock the editor.
+
+What `std::function` costs:
+
+- **Type erasure.** Each call goes through an indirect call, much like
+  a virtual call, and a callable that the library will not keep in
+  the `std::function` object's internal buffer, because it is too
+  large or (in some implementations) not trivially copyable, is
+  allocated on the heap. Which callables fit depends on the standard
+  library; with libstdc++, a lambda that captures a `std::string` is
+  already allocated. For hooks that run once
+  per save, neither cost matters; for a call made millions of times in
+  a tight loop, measure.
+- **It must be copyable.** A lambda that captures a
+  `std::unique_ptr` cannot be stored in a `std::function`.
+- **Hooks have no names.** You cannot ask a hook what it is, list the
+  active extensions, or remove one. If FR-1 grows "disable an
+  extension", `before_save` should return a handle, like the
+  [Observer](/patterns/observer/) page's `Subscription`, or the editor
+  should store a name with each hook.
+
+<Callout kind="later-standard">
+
+C++23 adds `std::move_only_function`, which can hold a callable that
+cannot be copied, such as a lambda that owns a `std::unique_ptr`.
+C++26 adds `std::function_ref`, a non-owning reference to a callable,
+for parameters that are only called during the call. This site's
+examples use C++20, so the editor uses `std::function`.
+
+</Callout>
+
+## Tool 2: `std::variant` for a closed set of values
+
+The cleanup rules are not extensions: they are three known options
+with a little data each. That is what a `std::variant` of small
+structs expresses:
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="cleanup.hpp" region="cleanup" />
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="cleanup.cpp" region="cleanup-impl" />
+
+<Walkthrough title="parse_cleanup, describe, and apply">
+
+**`parse_cleanup`** tries each spelling in turn and returns as soon as
+one matches. Only the tab rule has a number in it, so it checks the
+prefix `tabs:`, looks at what follows, and accepts exactly one digit
+from 1 to 8. `digits[0] - '0'` turns that character into its number.
+The match is exact, so a capital letter or an extra space is refused.
+
+| Setting          | Result                          |
+| ---------------- | ------------------------------- |
+| `trim`           | a `TrimTrailing`                |
+| `tabs:2`         | an `ExpandTabs` with width 2    |
+| `collapse-blank` | a `CollapseBlankLines`          |
+| `tabs:0`         | throws `std::invalid_argument`  |
+| `tabs:12`        | throws: two characters follow   |
+| `Trim`           | throws: no spelling matches     |
+
+**`describe`** goes the other way. `std::visit` looks at which struct
+the `Cleanup` holds and runs the matching lambda, so a rule parsed
+from `tabs:2` is described as `tabs:2` again.
+
+**`apply`** uses `std::visit` in the same way, but each lambda changes
+the document, which it reaches through the `[&]` capture. Trimming and
+tab expansion are per-line edits, handed to `edit_lines`; collapsing
+blank lines must see neighbouring lines, so it works on the whole list.
+The width check in the tab branch exists for a rule made directly in
+code, such as `ExpandTabs{0}`, because `parse_cleanup` never produces
+one.
+
+</Walkthrough>
+
+
+The `overloaded` helper, which combines several lambdas into one
+visitor, is explained on the
+[Visitor](/patterns/visitor/#the-stdvariant-form) page. What changed:
+
+- **FR-2 is now easy.** `describe` turns a rule back into its setting,
+  so the settings screen can list it; the tests check that every
+  setting survives the round trip. Rules compare with `==`, so
+  "is `tabs:2` already on?" is one expression.
+- **A rule is a value.** It is copied into the hook that applies it,
+  `[rule](Document& document) { apply(rule, document); }`, so the hook
+  owns its rule and nothing dangles. There is no heap allocation, and
+  a `Cleanup` is as large as its largest alternative, plus a tag and any padding.
+- **The compiler checks completeness.** Because `overloaded` has no
+  catch-all case, adding a fourth struct to `Cleanup` makes every
+  `std::visit` that does not handle it fail to compile, as long as no
+  lambda takes `auto` and the new struct does not convert to a type
+  already handled.
+
+The cost is the reverse of that last point: the set is **closed**.
+Another team cannot add a cleanup rule without editing `cleanup.hpp`,
+and every function that visits a `Cleanup` changes when a rule is
+added. That is right for a list of settings that one team owns, and
+wrong for FR-3's extensions, which is why the extensions stay
+`std::function` hooks. The two tools meet in the usage below: each
+parsed rule becomes a hook.
+
+## Tool 3: a function template for a fixed loop
+
+`LinePlugin` was a Template Method whose fixed part is a loop. A
+function template does the same job:
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="edit_lines.hpp" region="edit-lines" />
+
+`apply` uses it with a plain function, `edit_lines(document,
+trim_trailing)`, and with a lambda that captures the tab width. The
+concept `std::invocable<std::string&>` states what an edit must
+provide, and a call with something else fails at the call, with a
+message that names the concept. The concept checks the call, not the
+effect: an edit that takes `std::string` by value also satisfies it,
+and silently changes nothing.
+
+This is the form the standard library uses: the algorithms, such as
+`std::for_each` and `std::sort` with a comparison, and `std::erase_if`
+all take the varying step as a template parameter. It usually costs
+nothing at run time: with a lambda, the compiler sees the edit's type
+and can inline it; a plain function is passed as a pointer and is
+inlined only when the optimiser can see which function it is. It has
+limits:
+
+- **It cannot be stored in a mixed list.** Each lambda has its own
+  type, so `edit_lines` with two different lambdas is two different
+  functions. That is fine for a step used **during** one call, and is
+  why the hooks, which are **stored**, use `std::function` instead.
+- **It lives in a header**, and each different edit is a separate
+  instantiation, compiled where it is used.
+
+A short rule: **use a template parameter when the callable is used
+during the call, and `std::function` when it must be kept.** The
+[Template Method](/patterns/template-method/) page's
+[cost section](/patterns/template-method/#the-cost-inheritance-is-a-tight-coupling)
+explains when a skeleton is worth a base class after all.
+
+## Tool 4: delegation instead of inheriting for reuse
+
+`SavedVersions` needed a container's storage, not its interface. So it
+holds one, and forwards only what keeps the limit true:
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="saved_versions.hpp" region="versions" />
+
+There is no `push_back` to call, so the limit cannot be broken from
+outside, and the after-version's test checks that three adds keep two
+versions. Forwarding takes a line per function, and that is the point:
+each forwarded function is a decision that it keeps the invariant.
+Because no caller can depend on the container, it could also change.
+The before-version used a `std::vector`, which shifts every element
+when it drops the oldest; the after-version uses a `std::deque`, which
+drops from the front cheaply, and no caller had to change.
+
+Public inheritance from a standard container has a second problem:
+the containers have no virtual destructor, so deleting a
+`SavedVersions` through a `std::vector<std::string>*` would be
+undefined behaviour. Delegation avoids the question. The
+[Composition versus inheritance](/cpp/composition-vs-inheritance/)
+lesson shows the same mistake with a `std::deque`, and a report
+hierarchy refactored the same way.
+
+## The two extensions that were one class
+
+`TrimAndCountPlugin` needs no replacement. With hooks, trimming and
+counting are two independent hooks, and a user can have either one,
+both, or neither:
+
+<CodeFromExample example="patterns/alternatives/plugin-hooks" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/alternatives/plugin-hooks" />
+
+<Walkthrough title="the first save, hook by hook">
+
+The editor has three before-save hooks, in the order of the settings,
+and two after-save hooks. `save` copies `notes` and runs them on the
+copy. Spaces are shown as `·` and tabs as `→`:
+
+| After                   | Line 1        | Line 2 | Line 3 | Line 4      |
+| ----------------------- | ------------- | ------ | ------ | ----------- |
+| the copy of `notes`     | `→buy·milk··` | empty  | `··`   | `call·ana→` |
+| `trim`                  | `→buy·milk`   | empty  | empty  | `call·ana`  |
+| `tabs:2`                | `··buy·milk`  | empty  | empty  | `call·ana`  |
+| `collapse-blank`        | `··buy·milk`  | empty  | (removed) | `call·ana` |
+
+- `trim` removes the spaces and tabs at the end of each line. Line 3
+  had nothing else, so it becomes empty.
+- `tabs:2` replaces the leading tab with spaces up to the next
+  multiple of 2. It starts at column 0, so it adds one space, sees that
+  1 is not a multiple of 2, and adds a second.
+- `collapse-blank` keeps the first of two blank lines in a row and
+  drops the second.
+
+The three remaining lines are joined with a `'\n'` after each, giving
+`"  buy milk\n\ncall ana\n"`. Then the after-save hooks run: the word
+count sets `words` to 4 (buy, milk, call, ana), and `versions` stores
+the text.
+
+The program then adds "pay rent" and saves, then adds "water plants"
+and saves. At the third save, `versions` already holds two texts, its
+limit, so `add` drops the first save before storing the third. That
+leaves the second save as the oldest, and `words` is 8 after the last
+save.
+
+</Walkthrough>
+
+
+Reading the output:
+
+- The settings become three rules, and `describe` lists them back.
+- The saved text is trimmed, the leading tab is two spaces, and the
+  two blank lines became one. The open document still has its tab,
+  because `save` works on a copy.
+- After three saves the editor kept two versions, the limit, and the
+  oldest is the second save. The word count follows the last save.
+- The class-based editor, given the same three rules as plug-in
+  objects, writes the same text.
+- `tabs:0` is refused when the setting is parsed, before any hook
+  exists.
+
+## Before and after
+
+<Diagram
+  id="composition-alternatives-before-after"
+  kind="before-after"
+  caption="Before, every extension and rule is a class in one hierarchy; after, the editor holds callables, rules are values, and the versions hold their container"
+  code={`flowchart TB
+  subgraph Before
+    EP["EditorPlugin<br/>empty virtual hooks"]
+    LP["LinePlugin<br/>loop, virtual edit_line"] ==>|is a| EP
+    TP["TrimPlugin"] ==>|is a| LP
+    XP["ExpandTabsPlugin"] ==>|is a| LP
+    CP["CollapseBlankLinesPlugin"] ==>|is a| EP
+    TC["TrimAndCountPlugin"] ==>|is a| TP
+    SV["SavedVersions"] ==>|is a| VEC["std::vector of string"]
+    OE["Editor"] -->|"owns 0..*"| EP
+  end
+  subgraph After
+    ED["Editor"] -->|"owns 0..*"| FN["std::function hooks"]
+    FN -.->|"each holds a copy of"| CL["Cleanup<br/>std::variant of 3 structs"]
+    CL -.->|"applying it uses"| EL["edit_lines<br/>function template"]
+    FN -.->|"borrows, by reference"| SV2["SavedVersions"]
+    SV2 -->|"owns 1"| DQ["std::deque of string"]
+  end`}
+>
+Two diagrams. Before: EditorPlugin is a base class with empty virtual
+hooks. LinePlugin derives from it and holds the loop over lines, with a
+virtual edit_line. TrimPlugin and ExpandTabsPlugin derive from
+LinePlugin; CollapseBlankLinesPlugin derives from EditorPlugin directly.
+TrimAndCountPlugin derives from TrimPlugin. SavedVersions derives from
+std::vector of string. The Editor owns any number of EditorPlugin
+objects. After: the Editor owns any number of std::function hooks. A
+cleanup hook holds a copy of a Cleanup value, which is a std::variant of
+three structs, and applying it uses the edit_lines function template.
+The hook that records versions borrows a SavedVersions by reference,
+and SavedVersions owns one std::deque of string. There is no class
+hierarchy in the after-version.
+</Diagram>
+
+## Choosing a tool
+
+| Tool                    | Good when                                                               | Poor when                                                                  | Who owns what                                              |
+| ----------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `std::function`         | the set is open, each case is one call, and cases are stored            | a case needs several functions, a name, or removal; the callable is not copyable | the holder owns the callable and its by-value captures; by-reference captures are borrowed |
+| `std::variant`          | the set is closed and owned by one team; cases are data you compare, copy, or print | other code must add cases; alternatives differ greatly in size              | the variant holds its alternative by value, with no heap   |
+| function template       | the step is used during one call, and speed or simplicity matters       | cases must be stored together, or chosen while the program runs            | nothing is kept; the callable is a parameter                |
+| delegation              | you want another class's storage or work, not its interface             | the class really is a kind of the other, and must be usable as one          | the wrapper owns, or borrows, the object it forwards to    |
+| virtual interface       | the set is open and each case is a **role**: several related functions, a name, its own data | a case is one function, or the set is closed                    | usually a `std::unique_ptr` to the base                    |
+
+## When inheritance is still the right choice
+
+Inheritance is not the problem; using it for the wrong job is. Keep a
+virtual interface when:
+
+- **The variant is a role, not a call.** A `Shape` that has `draw`,
+  `bounds`, and `name`, used together, is better as an interface than
+  as three `std::function` members that could be set inconsistently.
+  The [Bridge](/patterns/bridge/) page's `Canvas` is one.
+- **The cases need to be found, named, and documented.** A class called
+  `ExpressRate` shows up in searches, stack traces, and reviews; a
+  lambda in `main` does not.
+- **The boundary is a binary one.** A plug-in loaded from a shared
+  library is usually reached through C functions or an abstract class
+  with a stable layout. `std::function` and `std::variant` are library
+  types whose layout can differ between standard library versions and
+  implementations. Inside the program, the editor can still adapt such
+  a plug-in into a hook.
+- **A skeleton must never be skipped.** When derived classes must not
+  bypass a step, such as a check before every write, a non-virtual
+  public function that calls private virtual steps enforces it, as
+  [Template Method](/patterns/template-method/) shows. A function that
+  takes callables enforces the skeleton only when it is used; whoever
+  holds the callables can also call them directly and skip the check,
+  whereas private virtual steps cannot be called from outside.
+
+## When the requirements change
+
+- **An extension can be disabled.** `before_save` returns a handle that
+  removes the hook when destroyed or cancelled. The
+  [Observer](/patterns/observer/) page shows one, including what happens
+  when a hook removes itself during `save`.
+- **A fourth cleanup rule, `wrap:N`.** Add a struct to `Cleanup`. The
+  compiler then refuses `describe` and `apply` until they handle it,
+  and `parse_cleanup` needs one more branch, which no compiler can
+  check, so a test should.
+- **Other teams want their own cleanup rules.** The set is no longer
+  closed, so a variant no longer fits. Those rules become ordinary
+  hooks, and only the built-in ones stay in `Cleanup`.
+- **Versions are kept on disk.** `SavedVersions` changes inside, and
+  no caller notices, because none of them could depend on the
+  container.
+
+## Exercise
+
+<Exercise title="Refactor a notifier hierarchy">
+
+An alerts service has grown this hierarchy. `notify` calls
+`should_send`, and if it returns true, sends `format(event)` to every
+recipient.
+
+```cpp
+// The base class. notify is not virtual: it is the fixed skeleton (ask
+// should_send, then format the event and send it to each recipient). The
+// three protected virtual functions are the steps a derived class fills in.
+class Notifier {
+public:
+    virtual ~Notifier() = default;
+    void notify(const Event& event, const Recipients& recipients) const;
+protected:
+    // A filter with a default: send everything unless a derived class says no.
+    virtual bool should_send(const Event&) const { return true; }
+    // Pure virtual (= 0): each channel must say how to word and deliver it.
+    virtual std::string format(const Event& event) const = 0;
+    virtual void send(const std::string& to, const std::string& text) const = 0;
+};
+// The derived classes. The comment inside each says which functions it
+// overrides.
+class EmailNotifier : public Notifier { /* format, send */ };
+class QuietHoursEmailNotifier : public EmailNotifier { /* should_send: not 22:00-07:00 */ };
+class SmsNotifier : public Notifier { /* format: at most 160 characters; send */ };
+class QuietHoursSmsNotifier : public SmsNotifier { /* should_send: not 22:00-07:00 */ };
+class UrgentOnlySmsNotifier : public SmsNotifier { /* should_send: urgent events only */ };
+// The addresses to send to. all_valid reports whether every one is valid.
+class Recipients : public std::vector<std::string> {
+public:
+    bool all_valid() const;
+};
+```
+
+Users choose a channel, and tick "quiet hours" and "urgent only",
+which can be combined. Another team will add a push-notification
+channel next month, and product managers keep asking for new filters,
+such as "only during a user's working hours".
+
+1. For each class, say what its use of inheritance is for, using the
+   table in Step 1.
+2. Choose a replacement for each, or say why the inheritance should
+   stay.
+3. Say who owns what in your design.
+
+<Fragment slot="answer">
+
+**1 and 2, class by class.**
+
+- **`Notifier`, `EmailNotifier`, and `SmsNotifier`: keep an interface,
+  but only for the channel.** A channel is a **role** with two
+  related functions, `format` and `send`, and the set of channels is
+  **open**: another team is adding push. That is what a virtual
+  interface is for. A `std::variant` would force that team to edit
+  the variant. What should change is that the filter is no longer part
+  of the channel: make a `Channel` interface with `format` and `send`,
+  and nothing else.
+- **The quiet-hours and urgent-only subclasses: hooks, not classes.**
+  They exist to combine "a channel" with "a filter", which is the
+  `TrimAndCountPlugin` problem again, and `QuietHoursSmsNotifier`
+  repeats `QuietHoursEmailNotifier`'s rule. A filter is one call,
+  "should this event be sent?", and new ones keep arriving, so store
+  them as `std::function<bool(const Event&)>` in a list, and send only
+  if every filter agrees. "Quiet hours" and "urgent only" can then be
+  used with any channel, together or alone. If the filters were a
+  fixed list of settings that must be shown back to the user, a
+  `std::variant` of filter structs would fit better, for the same
+  reasons as `Cleanup`; with new filters arriving often, it would not.
+- **`notify`'s loop: a plain function.** Once the filter and the
+  channel are separate, "if every filter agrees, format once and send
+  to each recipient" is a short function that takes the filters and
+  the channel. It needs no base class.
+- **`Recipients`: delegation, or nothing.** It derives from
+  `std::vector` only to add `all_valid`. A free function,
+  `bool all_valid(const std::vector<std::string>& recipients)`, does
+  that without a new type. If the list must keep an invariant, for
+  example every address is valid, make it a class that holds the
+  vector, checks each address in `add`, and offers no other way in,
+  like `SavedVersions`.
+
+**3. Ownership.** The code that reads the user's choices creates the
+channel and owns it as a `std::unique_ptr<Channel>`, and builds the
+list of filters, which owns its callables. A filter that needs the
+clock or the user's time zone captures it by value, or borrows an
+object that the service owns and that outlives the list. `notify`
+borrows the channel, the filters, and the recipients for the call and
+keeps none of them. Five subclasses become one interface with two
+implementations, a list of small functions, and two free functions,
+and the push team adds one class.
+
+With a public `Channel::send` and a free `notify`, any code can send
+without the filters. If no message may ever bypass them, wrap them in
+a small `Notifier` class that owns the `std::unique_ptr<Channel>` and
+the filter list, and make `notify` its only public function. That is
+still composition, not a hierarchy.
+
+</Fragment>
+
+</Exercise>
+
+## Related pages
+
+<RelatedPages />

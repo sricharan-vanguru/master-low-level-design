@@ -1,0 +1,3 @@
+find_package(Threads REQUIRED)
+add_executable(flawed_detached_autosaver detached_autosaver.cpp)
+target_link_libraries(flawed_detached_autosaver PRIVATE Threads::Threads)

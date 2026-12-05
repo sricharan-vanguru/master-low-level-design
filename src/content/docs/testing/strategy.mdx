@@ -1,0 +1,806 @@
+---
+title: 'Testing strategy: unit, integration, and contract tests'
+description: How to decide which tests a design needs and at which level. Uses a parcel locker's drop-off feature to show unit tests for pure rules, acceptance tests derived one by one from the acceptance criteria and run through test doubles, one contract test that every implementation of a storage interface must pass, integration tests for what only the real storage can show, and a demo as a smoke test; with ctest labels per level, a real failure from a broken store, and how to keep tests fast and deterministic.
+pageId: TST-01
+section: testing
+difficulty: intermediate
+prerequisites: [CPP-16, REQ-10]
+concepts:
+  [
+    test level,
+    unit test,
+    acceptance test,
+    contract test,
+    integration test,
+    end-to-end test,
+    test pyramid,
+    deterministic test,
+    test label,
+  ]
+related: [TST-02, CPP-16, REQ-10, ARC-10, ARC-04, PRN-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from common testing practice and this site's own test harness and CMake setup, in our own words; no text is reproduced. Unit, integration, contract, and end-to-end test and test pyramid are common terms with varying definitions, and the page says which meaning it uses. The locker feature, its acceptance criteria, and the exercise are invented for teaching. The example (examples/testing/strategy/repository-contract) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer and ThreadSanitizer. The demo output is the example's recorded expected output, which the build compares with the real output. The ctest label runs and the broken-store failure were produced on this machine, the failure in a scratch program that is not part of the example; paths in it are shortened and test numbers depend on the build. An independent review led to corrections in the file store's durability claim (a rename protects against a program crash, not a power cut, and this example does not fsync), two new contract blocks (a refused compartment leaves the holder unchanged, and a removed reservation's code and compartment can be reused), a contract promise that codes are non-empty with no whitespace (the file store could save such a code but not load it), notes on who calls release_expired and on unpredictable codes, the diagram caption, acceptance as a purpose rather than a scope, and the consumer-driven contract and Liskov wording; the reviewer reproduced the broken-store output and the ctest label runs, and the broken-store output was rerun after the contract changed.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the common **levels** of testing are, what each one can and
+  cannot catch, and what each one costs.
+- How to turn **acceptance criteria** into tests, one criterion at a
+  time, so that every promise to the customer has a test that fails
+  when it is broken.
+- How a <GlossaryTerm id="contract-test" /> checks that every
+  implementation of an interface keeps the interface's promises, and
+  what it cannot check.
+- Which few things need **integration tests** with real files,
+  databases, or networks, and why there should be only a few.
+- How to keep a test suite fast and **deterministic**, and how to run
+  one level at a time.
+
+<Callout kind="prerequisite" title="Before you start">
+  [Testing basics](/cpp/testing-basics/) introduces this site's test
+  harness (`LLD_TEST`, `LLD_CHECK`, `LLD_CHECK_EQ`, `LLD_CHECK_THROWS`)
+  and CTest. [Traceability](/requirements/traceability/) links
+  requirements to tests; this page shows how to write those tests.
+  Interfaces with more than one implementation, as in [Hexagonal
+  architecture](/architecture/hexagonal/), are what contract tests are
+  for.
+</Callout>
+
+## The problem: a parcel locker
+
+A delivery company puts banks of lockers in shops and stations. A
+courier drops a parcel into a free compartment; the customer receives
+a code and opens the compartment with it. The team writes down what
+the drop-off feature must do:
+
+| #   | Acceptance criterion                                                                                                   |
+| --- | ---------------------------------------------------------------------------------------------------------------------- |
+| AC1 | A parcel goes in the smallest free compartment it fits in; among equal sizes, the lowest-numbered one                  |
+| AC2 | When no free compartment fits, the courier is told "no space", and nothing is reserved                                 |
+| AC3 | A customer's code opens its compartment once; after that, and for any code never issued, nothing opens                |
+| AC4 | A code works until 72 hours after the drop-off; after that it opens nothing, and the compartment is released for reuse |
+
+Reservations must also survive a restart of the locker's computer,
+which happens at night and after power cuts. The example meets the
+first part fully and the second only in part; the file store section
+below says why.
+
+The design has three parts: pure **rules** (`choose_compartment`,
+`is_expired`), a **service** that applies them in order, and
+**ports** for what the service needs from outside: a store for
+reservations, a clock, and a source of codes. The service never
+reads the real time or the disk itself.
+
+<CodeFromExample example="testing/strategy/repository-contract" file="lockers.hpp" region="domain" />
+
+<CodeFromExample example="testing/strategy/repository-contract" file="service.hpp" region="ports" />
+
+<CodeFromExample example="testing/strategy/repository-contract" file="service.hpp" region="service" />
+
+<CodeFromExample example="testing/strategy/repository-contract" file="service.cpp" region="service-impl" />
+
+<Walkthrough title="DropOffService">
+
+Each of the three public functions reads the store, decides, and only
+then changes the store.
+
+1. **`drop_off`** first builds the set of occupied compartment
+   numbers from `store_.all()`. Every stored reservation counts, even
+   an expired one, because an expired reservation keeps its
+   compartment until `release_expired` runs. It hands that set to the
+   pure rule `choose_compartment`. If the rule finds nothing, the
+   function returns `Refusal::no_space` before drawing a code or
+   touching the store: that is AC2's "nothing is reserved". Otherwise
+   it draws an unused code, sets the deadline to now plus 72 hours,
+   stores the reservation, and returns it.
+2. **`pick_up`** looks the code up. An unknown code is refused. An
+   expired code is refused too, but it stays in the store; only
+   `release_expired` frees it. A valid code is removed before the
+   function returns, so the same code finds nothing the second time
+   (AC3's "once").
+3. **`release_expired`** walks a copy of every reservation (the
+   vector that `all()` returns) and removes each expired one. Because
+   it walks a copy, removing from the store during the loop is safe.
+4. **`unused_code`** draws up to five codes and returns the first one
+   that no reservation has. If all five are in use, it throws, and
+   since `drop_off` calls it before `store_.add`, nothing is stored.
+
+Here is the test `ac4_after_72_hours_the_code_fails_and_the_compartment_is_released`
+traced step by step. The bank is compartment 1 (small), 2 and 3
+(medium), and 4 (large); the clock starts at minute 1000; 72 hours is
+4320 minutes.
+
+| Step | Call                     | Store afterwards                            | Result                 |
+| ---- | ------------------------ | ------------------------------------------- | ---------------------- |
+| 1    | `drop_off(Size::small)`  | `AAAAAA` in 1, expires at 5320              | compartment 1          |
+| 2    | `drop_off(Size::small)`  | also `BBBBBB` in 2, expires at 5320         | compartment 2 (1 is taken, so the next size up) |
+| 3    | `clock.advance(72h)`     | unchanged; the time is now 5320             |                        |
+| 4    | `pick_up("AAAAAA")`      | unchanged: an expired code is not removed   | "expired", because 5320 >= 5320 |
+| 5    | `release_expired()`      | empty                                       | 2                      |
+| 6    | `drop_off(Size::small)`  | `CCCCCC` in 1, expires at 9640              | compartment 1          |
+
+</Walkthrough>
+
+
+The service does nothing on its own. `release_expired` frees the
+compartments of expired codes only when something calls it, so the
+real locker needs a scheduled job that calls it every few minutes;
+until then, an expired reservation still holds its compartment.
+
+## Why a strategy
+
+Every test answers one question: **if this were broken, would I find
+out, and how soon?** Tests differ in what they can see, how fast they
+run, how reliably they give the same answer, and how precisely a
+failure points at the cause. No single kind is good at all four, so a
+suite mixes them on purpose. A strategy is the decision about which
+mix, and it is part of the design: code whose rules are pure
+functions and whose outside world comes through ports can be tested
+quickly and precisely; code that reads the clock and the disk itself
+can be tested only slowly, or not at all.
+
+## The levels of testing
+
+The names below are common, but teams use them differently. This page
+means:
+
+| Level           | What runs                                                    | Catches                                                                 | Misses                                                    | Cost                             |
+| --------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------- | --------------------------------------------------------- | -------------------------------- |
+| **Unit**        | One function or class, with plain values                     | Wrong rules, wrong edge cases; points at the exact function             | Parts that each work but do not fit together              | Microseconds; no setup           |
+| **Acceptance**  | The service, with test doubles for its ports                 | A criterion that is not met; wrong order of steps                       | Bugs in the real adapters                                 | Microseconds; a small fixture    |
+| **Contract**    | The same checks against every implementation of one interface | An implementation that breaks a written promise                         | Promises nobody wrote into the contract                   | As fast as the slowest implementation |
+| **Integration** | Your code with a real file, database, or network             | Wrong formats, wrong assumptions about the real thing, lost data       | Not the place for rule bugs: slow and imprecise there    | Milliseconds or more; cleanup    |
+| **End-to-end**  | The whole program, as a user or another system uses it       | Wiring mistakes: the wrong adapter built, a missing step at start-up    | Almost every detail; failures point nowhere in particular | Slowest; often flaky             |
+
+"Acceptance" is not quite a level like the others: it names what a
+test checks, an acceptance criterion, not how much of the program it
+runs. Many teams check acceptance criteria end to end, through the
+user interface or the API. This page checks them through the service,
+with doubles for its ports; tests run that way are often called
+component, service, or subcutaneous tests. Some teams also call every
+test that uses more than one class an integration test. The names
+matter less than knowing, for each test, what is real and what is
+replaced.
+
+<Diagram
+  id="tst-strategy-levels"
+  kind="component"
+  caption="Which code each level of test exercises. Lower levels see less of the program and run faster; only the tests that use FileStore (its contract test, the integration tests, and the demo) touch the real file."
+  code={`flowchart TB
+  subgraph Program["the locker program"]
+    R["rules<br/>choose_compartment, is_expired"]
+    S["DropOffService"]
+    MS["MemoryStore"]
+    FS["FileStore"]
+    F[("reservations file")]
+    S --> R
+    S -->|"ReservationStore"| MS
+    S -->|"ReservationStore"| FS
+    FS --> F
+  end
+  U["unit tests"] --> R
+  A["acceptance tests<br/>+ manual clock, listed codes"] --> S
+  A -.->|"uses"| MS
+  C["one contract test"] --> MS
+  C --> FS
+  I["integration tests"] --> S
+  I --> FS
+  E["demo, end to end"] --> S
+  E --> FS`}
+>
+  The program has rules (choose_compartment and is_expired), a
+  DropOffService that uses the rules, and two implementations of the
+  ReservationStore interface: MemoryStore and FileStore, which reads
+  and writes the reservations file. Unit tests call only the rules.
+  Acceptance tests call the DropOffService, with a manual clock and a
+  list of codes, and use MemoryStore as its store. One contract test
+  runs against both MemoryStore and FileStore. Integration tests run
+  the DropOffService with the FileStore, so they reach the real file.
+  The demo, end to end, also runs the service with the FileStore.
+</Diagram>
+
+## Unit tests: the rules
+
+The rules are pure functions: given the same values, they always give
+the same answer, and they touch nothing outside. That makes them the
+cheapest code in the program to test, and the place where the edge
+cases belong.
+
+<CodeFromExample example="testing/strategy/repository-contract" file="lockers.cpp" region="choose" />
+
+<Walkthrough title="choose_compartment">
+
+The function makes one pass over the bank and remembers the best
+usable compartment so far in `best`, a pointer that starts as
+`nullptr` ("none yet").
+
+1. A compartment that is too small, or whose number is in `occupied`,
+   is skipped with `continue`.
+2. A usable compartment replaces `best` if there is no best yet, if it
+   is a smaller size, or if it is the same size with a lower number.
+3. After the loop, `nullptr` means nothing fitted, so the result is an
+   empty optional; otherwise it is the best compartment's number.
+
+A trace of `choose_compartment(bank, {1}, Size::small)`, with the
+bank from the tests:
+
+| Compartment | Usable?                       | Replaces `best`?                        | `best` afterwards |
+| ----------- | ----------------------------- | --------------------------------------- | ----------------- |
+| 1, small    | no: it is occupied            |                                         | none              |
+| 2, medium   | yes: medium holds a small parcel | yes: it is the first usable one      | 2                 |
+| 3, medium   | yes                           | no: same size, and 3 is not below 2     | 2                 |
+| 4, large    | yes                           | no: large is not smaller than medium    | 2                 |
+
+The result is 2. Because the decision compares sizes and numbers
+rather than positions, the order of the bank does not matter: with
+the shuffled bank `{3, medium}, {2, medium}`, `best` is 3 after the
+first compartment and 2 after the second.
+
+</Walkthrough>
+
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_rules.cpp" region="unit-tests" />
+
+- **Each test names the rule it checks.** When one fails, its name
+  says what broke, before anyone reads the code.
+- **Boundaries are tested on both sides.** The expiry test checks a
+  minute before the deadline, the deadline itself, and a minute after:
+  "at 72 hours" is exactly where an off-by-one bug would hide, with
+  `>` written for `>=`.
+- **Input order is varied on purpose.** The shuffled bank checks that
+  "lowest number" does not secretly mean "first in the list".
+- **A `static_assert` checks a constant at compile time.** If someone
+  changes the hold time, the test file stops compiling, and the
+  change has to be made on purpose. The AC4 acceptance tests would
+  catch the change too, later and less directly; the `static_assert`
+  is kept because it costs nothing and sits next to the rule it
+  guards.
+
+## Acceptance tests: one criterion at a time
+
+Acceptance tests check the promises in the table above, through the
+service, which is the code that keeps them. They replace the three
+ports with simple stand-ins, called <GlossaryTerm id="test-double">test
+doubles</GlossaryTerm>: an in-memory store, a clock that moves only
+when the test says so, and a code source that hands out a known list.
+[Test doubles and seams](/testing/test-doubles-and-seams/) covers the
+kinds of doubles in detail.
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/support.hpp" region="doubles" />
+
+A small fixture builds everything a test needs, fresh for each test,
+so no test can leave state behind for the next:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_acceptance.cpp" region="fixture" />
+
+Then each criterion becomes one or more tests. The method: read the
+criterion, find each separate promise in it, and for each one write
+the smallest scenario where breaking the promise would change what
+the customer sees.
+
+| Criterion | Promises in it                                        | Tests                                                                                   |
+| --------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| AC1       | smallest that fits; lowest number among equals        | `ac1_each_parcel_gets_the_smallest_free_compartment_it_fits` (the bank here is in order, so "lowest number" versus "first in the list" is left to the shuffled unit test) |
+| AC2       | "no space" is reported; nothing is reserved           | `ac2_when_nothing_fits_the_courier_is_told_and_nothing_is_reserved`                     |
+| AC3       | opens once; never-issued codes open nothing           | `ac3_a_code_opens_its_compartment_once`, `ac3_a_code_that_was_never_issued_opens_nothing` |
+| AC4       | still works just before 72 hours; fails at 72; released | `ac4_a_code_still_works_a_minute_before_72_hours`, `ac4_after_72_hours_the_code_fails_and_the_compartment_is_released` |
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_acceptance.cpp" region="acceptance-tests" />
+
+- **The names start with the criterion.** That makes the table above,
+  and the [traceability](/requirements/traceability/) table, easy to
+  keep true: search for `ac4_` to find every test of AC4.
+- **"Nothing is reserved" is checked, not assumed.** AC2 has two
+  promises. A test that checked only the reply would pass for a
+  service that reserved a compartment and then said "no space".
+- **Time is controlled.** The manual clock moves 72 hours in a
+  microsecond. A test that used the real clock could not check AC4 at
+  all.
+- **Codes are known.** Because the list is fixed, a test can pick up
+  `"AAAAAA"`; with random codes, the test would have to fish the code
+  out of the result first, and could never test a collision.
+
+The design also made a promise the criteria did not ask for: a code
+that is in use is never handed out twice. It needs tests of its own,
+and the listed codes make the rare case, a collision, easy to set up:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_acceptance.cpp" region="edge-tests" />
+
+<Callout kind="trade-off" title="What the doubles hide">
+  These tests pass with an in-memory store. They say nothing about
+  whether the file store works, or whether the service and the file
+  store work together. That is not a flaw of the tests; it is what the
+  next two levels are for. A suite that has only tests with doubles
+  can be completely green while the real program loses every
+  reservation at the first restart.
+</Callout>
+
+## Contract tests: one set of promises, every implementation
+
+The store is an interface with two implementations: `MemoryStore`, used
+by the acceptance tests, and `FileStore`, used by the real locker. The
+acceptance tests are only worth something if the two behave the same
+way. The interface's comments say what "the same" means:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="store.hpp" region="port" />
+
+The promise about empty codes and whitespace comes from the file
+store: it writes one reservation per line, with spaces between the
+fields, so a code with a space in it could be saved but never loaded
+again. The rule could have gone into `FileStore` alone, but then the
+two stores would accept different codes, and code that worked with
+one could fail with the other. Putting it in the contract keeps them
+substitutable.
+
+A **contract test** turns those comments into checks, written once, and
+runs them against every implementation. Here it is a function that
+takes a factory, so each check can start with a fresh, empty store:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/store_contract.hpp" region="contract" />
+
+<Walkthrough title="check_store_contract">
+
+1. **The factory.** `StoreFactory` is a `std::function` that can hold
+   any function, including a lambda, that takes nothing and returns a
+   `std::unique_ptr<ReservationStore>`: a new, empty store, owned by
+   whoever calls it. The contract does not know or care which kind of
+   store it gets; it uses only the interface.
+2. **Two sample reservations.** `a` is code `ABC234` in compartment 2,
+   expiring at minute 600; `b` is code `XYZ789` in compartment 1,
+   expiring at minute 900. Their compartments are in the opposite
+   order to their codes on purpose, for the last block.
+3. **One block per promise.** Each pair of braces starts with
+   `fresh()`, so it gets its own empty store, and ends with `}`, where
+   the `unique_ptr` deletes that store. No block can see what an
+   earlier block did. `store->` calls a function through the pointer.
+4. **"Changes nothing" is checked, not assumed.** After each refused
+   `add`, the block checks that the store still holds exactly what it
+   held before.
+5. **The last block** adds `a` then `b` and expects `all()` to return
+   `b` first, because `b` has the lower compartment number. A store
+   that returned reservations in code order, or in the order they were
+   added, would return `a` first and fail both of the final checks.
+
+`find` returns a `std::optional<Reservation>`, and `store->find(...) == a`
+is true only if the optional holds a reservation equal to `a`, using
+the `==` that `Reservation` asked the compiler to write.
+
+</Walkthrough>
+
+
+Each implementation then needs only a few lines:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_memory_store.cpp" region="memory-contract" />
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_file_store.cpp" region="file-contract" />
+
+To see the contract test catch something, it was run in a scratch
+program against a third store, written carelessly: it checks for
+duplicate codes but not for a compartment that is already taken, and
+returns reservations in code order. It compiled without warnings,
+and it ran like this (paths shortened):
+
+```text
+store_contract.hpp:52: check failed: store->add({"NEW567", 2, 999min}) throws AlreadyReserved
+store_contract.hpp:53: check failed: !store->find("NEW567")
+  actual:   2
+  expected: 1
+store_contract.hpp:55: check failed: store->all().size() == std::size_t{1}
+store_contract.hpp:86: check failed: everything.at(0) == b
+store_contract.hpp:87: check failed: everything.at(1) == a
+1 test(s), 5 failure(s)
+```
+
+Both mistakes were found, and neither would have been found by the
+acceptance tests, which never use that store. Two things are worth
+noticing:
+
+- **The failure points at the contract, not at the store.** The line
+  numbers are in `store_contract.hpp`; the test's name,
+  `lazy_store_keeps_the_store_contract` in the scratch program, says
+  which implementation failed. Give each implementation's test a name
+  that says which one it is.
+- **A contract test checks a sample of the [Liskov substitution
+  principle](/principles/lsp/).** Code that uses a
+  `ReservationStore` relies on these promises; an implementation that
+  breaks one is not substitutable, whatever it inherits from. Like
+  any test, it can show that an implementation is not substitutable,
+  never prove that one is.
+- **A contract is only as good as the promises written into it.**
+  Without the block that removes a reservation and adds another for
+  the same compartment, a store that never freed a compartment once
+  used would pass every other check, and the service's "released for
+  reuse" would silently break. When a bug slips past the contract
+  test, add the missing promise to the contract, not only a test to
+  one store.
+
+A contract test checks only what is in the contract. "Survives a
+restart" is not a promise of `ReservationStore`, because `MemoryStore`
+does not keep it. The file store states its own promises, and their
+limits:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="store.hpp" region="file-store" />
+
+Its own tests check those promises:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_file_store.cpp" region="file-specific" />
+
+The last test makes a save fail on purpose: a directory with the
+temporary file's name means the file cannot be written. It then checks
+the file store's strongest promise, that a failed save changes nothing,
+as [Exception safety](/advanced/exception-safety/) calls the strong
+guarantee. The store achieves it by changing a copy, saving it, and
+only then keeping it:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="store.cpp" region="file-store-impl" />
+
+<Walkthrough title="FileStore">
+
+**Construction.** `path_` is set first, from the moved-in parameter,
+and `cache_` is then filled by `load(path_)`, which reads every line
+of the file into a `MemoryStore`. This works only because `path_` is
+declared before `cache_` in the class: members are always set in the
+order they are declared, whatever order the initialiser list uses. If
+loading throws, no `FileStore` is made at all.
+
+**Every change follows four steps:**
+
+1. Copy: `next` is a complete copy of `cache_`.
+2. Change the copy. `MemoryStore::add` checks the contract's rules,
+   so a bad reservation throws here, before anything is written.
+3. Save the copy to the file. This may throw.
+4. Keep the copy: `cache_ = std::move(next)`.
+
+If step 2 or 3 throws, step 4 never runs, and `next` is simply thrown
+away when the function exits. `cache_` was never touched, and neither
+was the file: the rename that replaces it is the last thing a save
+does, so a save that throws has not reached it.
+
+A trace of the test `a_failed_save_changes_neither_the_file_nor_the_store`:
+
+| Step | What happens                                        | `cache_`         | File               |
+| ---- | --------------------------------------------------- | ---------------- | ------------------ |
+| 1    | `add({"ABC234", 2, 600min})` saves normally         | `ABC234`         | `ABC234`           |
+| 2    | the test makes a directory with the temporary file's name | `ABC234`   | `ABC234`           |
+| 3    | `add({"XYZ789", 1, 900min})`: the copy holds both, the save cannot open the temporary file and throws | `ABC234` | `ABC234` |
+| 4    | `remove("ABC234")`: the copy is empty, the save throws again | `ABC234` | `ABC234`        |
+| 5    | a new `FileStore` reads the file                    |                  | one reservation    |
+
+The price is a full copy of every reservation, and a rewrite of the
+whole file, for each change. That is cheap for one bank of lockers,
+but the cost grows with the number of reservations.
+
+</Walkthrough>
+
+
+<Callout kind="advanced" title="Contracts for other kinds of boundary">
+  The same idea works between programs. When a service and its
+  clients are built by different teams, each side can test against a
+  shared, written description of the requests and replies, so that a
+  change on one side that would break the other fails a test before it
+  is released. When each client writes the description from what it
+  actually uses, and the service's build checks every client's
+  description, this is called consumer-driven contract testing.
+  It needs tooling to share the descriptions, and it was not built
+  here.
+</Callout>
+
+## Integration tests: only what needs the real thing
+
+The file store's own tests above are already integration tests: they
+use a real file in the temporary directory. One more checks what no
+other test can: that the service and the file store, together, keep a
+reservation across a restart.
+
+<CodeFromExample example="testing/strategy/repository-contract" file="tests/test_restart.cpp" region="integration-test" />
+
+A "restart" here means closing the file store and opening the file
+again. That shows the format and the loading work, but it cannot
+simulate a power cut, where the operating system may not yet have
+written the data to the disk. As the `FileStore` comment above says,
+surviving that needs `fsync` (or the platform's equivalent) on the file
+and its directory, which standard C++ does not provide and this
+example does not do. Testing it needs a machine whose power can be
+cut, or a file system that can simulate it; that is rare, and it is a
+good reason to keep durability in a well-tested database instead.
+
+
+Integration tests are worth having and worth keeping few:
+
+- **They are slower.** Each one here writes files; one that started a
+  database or a server would take seconds.
+- **They need cleanup.** `TempFile`, in `tests/support.hpp`, picks a
+  unique name and removes the file when the test ends, even if a check
+  fails, so tests cannot see each other's files, or a file left by
+  yesterday's run.
+- **Their failures are imprecise.** "The parcel cannot be picked up
+  after a restart" could be the file format, the loading, the service,
+  or the clock. If the unit and contract tests are thorough, an
+  integration failure usually means the parts were connected wrongly,
+  which is the one thing only this level can show.
+
+The rule of thumb: test each rule once, at the lowest level that can
+see it, and use integration tests for how the parts meet.
+
+## End to end: the demo as a smoke test
+
+The demo builds the program the way the real locker would, with the
+system clock, random codes, and a file store, and runs a short day:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="main.cpp" region="composition" />
+
+The real clock and code source are deliberately thin, so there is
+almost nothing in them left untested. The code source has one promise
+that no test here checks: the codes must be unpredictable, because a
+code is all that stands between a stranger and the parcel. Its comment
+says what that means for a real locker:
+
+<CodeFromExample example="testing/strategy/repository-contract" file="adapters.hpp" region="adapters" />
+
+<ExampleOutput example="testing/strategy/repository-contract" />
+
+The build runs the demo and compares its output with the recorded
+expected output, so it is a test too: a **smoke test** that the real
+parts start and work together. It shows its limits as well. The codes
+and times change on every run, so it can print only what does not:
+compartments and refusals. And it cannot show AC4 at all, because
+expiry takes 72 real hours. A suite that relied on tests like this
+would be slow, vague, and would never test the deadline.
+
+## Running one level at a time
+
+Each test executable in the example has a CTest label for its level,
+set in its `CMakeLists.txt`, so a developer can run the fast tests
+after every change and the rest before sharing it. (The demo carries
+only the generic `example` label that every example on this site
+gets. `-L` takes a regular expression, so `-L "unit|contract"` runs
+both levels.) These commands were
+run on this machine, from the GCC build directory; the test numbers
+depend on the build, and only the matching lines are shown:
+
+```text
+$ ctest -R tst_lockers -L unit
+1/1 Test #264: tst_lockers_unit_tests ...........   Passed    0.00 sec
+$ ctest -R tst_lockers -L contract
+1/2 Test #265: tst_lockers_memory_store_tests ...   Passed    0.00 sec
+2/2 Test #266: tst_lockers_file_store_tests .....   Passed    0.00 sec
+$ ctest -R tst_lockers -L integration
+1/2 Test #266: tst_lockers_file_store_tests .....   Passed    0.00 sec
+2/2 Test #268: tst_lockers_integration_tests ....   Passed    0.00 sec
+```
+
+The file store's tests carry both labels, because they are both. In a
+project this small every level takes milliseconds; the labels start
+to matter when the integration tests need a database.
+
+## The shape of a suite
+
+A common picture is the **test pyramid**: many unit tests at the
+bottom, fewer tests at each level above, and very few end-to-end
+tests at the top. It is a tendency, not a rule. Its reasoning is the
+table of levels: lower tests are faster and point at causes, so most
+checking should happen there.
+
+The right shape follows from where the risk is:
+
+| Where the code's risk is                                   | Shape                                                                       |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Rules: pricing, scheduling, allocation, as here             | Mostly unit and acceptance tests; a contract test per port; a few integration tests |
+| Little logic over a database or a remote service           | More integration tests: the risk is in the queries and formats, which doubles cannot show |
+| Many implementations of a few interfaces (drivers, plugins) | A strong contract test per interface; it is where most of the value is      |
+| Wiring of many independent parts                           | A few end-to-end tests that each start the real program                     |
+
+## Keeping tests deterministic
+
+A test that sometimes fails without any change to the code is
+**flaky**. Flaky tests can be worse than missing ones: people learn to
+rerun them and ignore them, and then they ignore a real failure. The
+usual causes, and how this design avoids them:
+
+- **The real clock.** The service reads time only through `Clock`; the
+  tests use `ManualClock`.
+- **Randomness.** Codes come through `CodeSource`; the tests use a
+  fixed list.
+- **Shared files or state.** Every test builds its own fixture and its
+  own `TempFile`, so tests can run in any order, or in parallel.
+- **Threads and timing.** None here; testing concurrent code has its
+  own page, [Testing concurrent code](/testing/concurrency-testing/).
+- **Undefined behaviour and unspecified order.** Reading uninitialised
+  memory, or relying on the iteration order of an
+  `std::unordered_map`, can give different results on different runs
+  or builds. The sanitizer builds catch the first; `MemoryStore` uses
+  an ordered `std::map`, and `all()` sorts, so the second cannot
+  happen here.
+
+Each of these is a design decision, not a testing one. The ports exist
+because the tests needed them, and the real program is better for
+them too: the clock and the code source can be changed without
+touching the service.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="tst-strategy-outline"
+  caption="The seams the tests use: three ports into the service, and one contract for the store"
+  code={`class lockers::ReservationStore // the contract; checked by check_store_contract
++ virtual void add(const Reservation& reservation) = 0; // may throw AlreadyReserved or invalid_argument; then changes nothing
++ virtual std::optional<Reservation> find(std::string_view code) const = 0;
++ virtual bool remove(std::string_view code) = 0;
++ virtual std::vector<Reservation> all() const = 0; // compartment order
+class lockers::Clock
++ virtual Minutes now() const = 0;
+class lockers::CodeSource
++ virtual std::string next() = 0;
+class lockers::DropOffService
++ DropOffService(std::vector<Compartment> bank, ReservationStore& store, const Clock& clock, CodeSource& codes);
++ DropOffResult drop_off(Size parcel); // AC1, AC2
++ PickUpResult pick_up(std::string_view code); // AC3, AC4
++ int release_expired(); // AC4
+- std::vector<Compartment> bank_;
+- ReservationStore& store_;
+- const Clock& clock_;
+- CodeSource& codes_;`}
+/>
+
+## When this strategy fits, and when it does not
+
+It fits code with real rules and a few dependencies on the outside
+world, which describes most of the designs on this site. It fits less
+well when:
+
+- **The program is mostly glue.** A tool that copies rows from one
+  database to another has almost no rules; ports and doubles would
+  add code without adding confidence. Test it against real databases.
+- **The interface has one implementation, forever.** A contract test
+  is still a fine way to write that implementation's tests, but its
+  main benefit, checking implementations against each other, is gone.
+- **The code is a prototype.** A program that may be thrown away next
+  week needs a smoke test, not a suite. Write the suite when it is
+  kept, before it grows.
+
+## Common mistakes
+
+- **Testing everything through the end-to-end path.** It is slow,
+  flaky, and its failures point nowhere; and some promises, like a
+  72-hour deadline, cannot be tested that way at all.
+- **Testing nothing but doubles.** Every acceptance test passes while
+  the real store loses data. Run the contract test against the real
+  implementation, and keep a few integration tests.
+- **A contract test that only one implementation runs.** Its value
+  is that every implementation runs it. Add a new implementation to
+  it the day it is written.
+- **Testing the same rule at every level.** One precise unit test, and
+  an acceptance test of the criterion it serves, is enough. More
+  copies mean more tests to change when the rule changes, without any
+  more confidence.
+- **Checking only the reply.** "Nothing is reserved" and "nothing is
+  stored" are promises too; check the state after a refusal.
+- **Tests that share a file, a database, or a global.** They pass
+  alone and fail together, or in a different order.
+- **Tests named `test1`, `test2`.** The name is the first thing anyone
+  reads when it fails.
+
+## When the requirements change
+
+- **"Add a database store for the head office."** Write it, and add it
+  to the contract test first: `check_store_contract` with a factory
+  that makes a fresh database store. Add integration tests for what is
+  specific to it, such as two lockers writing at once. The service and
+  its acceptance tests do not change.
+- **"Codes expire after 48 hours in stations."** The hold time becomes
+  a setting. The unit test of `is_expired` does not change; the AC4
+  acceptance tests gain a case for each setting; the `static_assert`
+  becomes a test of the default.
+- **"A courier may reserve two compartments for one delivery."** A new
+  criterion, so new acceptance tests, written before the code; and
+  the store's contract may need a new promise, such as adding two
+  reservations together or neither, which every implementation must
+  then pass.
+
+## Exercise
+
+<Exercise title="Plan tests for a feature" level={2}>
+
+The locker team adds a feature: **"A customer may extend a code once,
+by 24 hours, as long as it has not expired."** The service gains
+`ExtendResult extend(std::string_view code)`, which returns the new
+deadline or a refusal (`unknown_code`, `expired`, or a new
+`already_extended`). Extending must be remembered across a restart.
+
+Plan the tests: list them by level, give each a name, and say which
+level each belongs to and why. Say which, if any, existing tests change,
+and what the store's contract needs. This is a planning exercise; no
+code is needed.
+
+<Fragment slot="answer">
+
+One reasonable plan; others are fine if every promise has a test at
+the lowest level that can see it.
+
+**The criteria, split into promises.** Extending adds 24 hours; only
+once; only before expiry; an unknown code is refused; and the
+extension survives a restart.
+
+**Unit level.** If the rule is a pure function, such as
+`extended(const Reservation&, Minutes now)`, test it directly:
+
+- `extending_adds_24_hours_to_the_deadline`
+- `a_code_cannot_be_extended_at_or_after_its_deadline`, with the
+  deadline minus one minute, the deadline, and one minute after.
+- `a_code_cannot_be_extended_twice`
+
+**Acceptance level**, with the manual clock and listed codes:
+
+- `ac5_an_extended_code_works_until_96_hours_after_drop_off`: drop
+  off, extend, advance 96 hours minus a minute, pick up; and in a
+  second test, at 96 hours it is expired.
+- `ac5_a_code_can_be_extended_only_once`: the second `extend` returns
+  `already_extended`, and the deadline does not move.
+- `ac5_an_expired_code_cannot_be_extended`, and that the compartment
+  is still released by `release_expired`.
+- `ac5_an_unknown_code_cannot_be_extended`.
+- In each refusal test, check the state as well as the reply: the
+  deadline did not move, and the reservation is otherwise unchanged.
+
+**Contract level.** The reservation now has an "extended" flag, or the
+store gains an update operation. Either way it is a new promise every
+store must keep: "after an update, `find` returns the updated
+reservation, and `all` too"; and if the update can be refused, that a
+refused update changes nothing. Add those checks to
+`check_store_contract`, so both stores run them.
+
+**Integration level.** One test: extend, restart, and check that the
+extension is still there and that a second extension is still
+refused. This catches a file format that forgot the new field. A
+compatibility test belongs here too: a file written before the change,
+with no flag, must still load, as unextended reservations. And, as for
+`add`, a file-store test that makes the save fail during `extend` and
+checks that nothing changed.
+
+**Existing tests.** None should break: the old criteria still hold.
+For the existing `Reservation{code, compartment, expires}` initialisers
+to keep compiling, the new field needs a default, such as
+`bool extended = false;`.
+The `Reservation` equality used by the contract test now includes the
+new field, which is what it should do. If the file format changes, the
+malformed-file test still applies, and the new test for old files is
+needed.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Tests differ in what they can see, how fast they are, how reliable
+  they are, and how precisely they point at a cause. A strategy mixes
+  them on purpose, and the design decides what is possible.
+- Unit tests check pure rules and their edges. Acceptance tests check
+  each criterion through the service, with test doubles for time,
+  randomness, and storage; name them after the criterion.
+- A contract test writes an interface's promises down once and runs
+  them against every implementation. It finds the implementation that
+  differs, which tests with doubles never can.
+- Integration tests use the real file, database, or network, for what
+  only the real thing can show. Keep them few, isolated, and
+  self-cleaning; and keep a smoke test of the real program.
+- Keep tests deterministic: time, randomness, and state come through
+  ports the tests control.
+
+## Related pages
+
+<RelatedPages />

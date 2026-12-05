@@ -1,0 +1,811 @@
+---
+title: Observer
+description: When one object changes and a changing set of others must be told, let them subscribe to it through one small interface, so the object that changes never names who is listening. Shown with a C++ price feed, with RAII subscription handles, a listener that unsubscribes itself during a notification, and the dangling-listener bug the handles prevent.
+pageId: PAT-19
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, CPP-07]
+concepts:
+  [
+    observer pattern,
+    subject and observers,
+    RAII subscription handle,
+    subscription lifetime,
+    re-entrancy during notification,
+    dangling listeners,
+  ]
+related: [PAT-28, PAT-17, ARC-06, ARC-07, CS-06, PAT-14, CPP-06, MOD-03]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Observer is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The stock-ticker example is original (examples/patterns/observer/stock-ticker); the direct-call ticker and the subscription design are compiled, run, and tested, including the re-entrant cases. The flawed raw-pointer feed (examples/flawed/observer/dangling-observer) is compiled but never run as a test; separately, we ran it with GCC 11.4 and Clang 14 under AddressSanitizer, which reported stack-use-after-scope for the dangling listener, and ran its detach-during-notify part, whose output and sanitizer results are reported on the page exactly as observed. The two fixes discussed in the exercise answer were compiled and run the same way in a scratch directory; they are not part of the examples.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Observer solves, shown before the pattern is named: one
+  object changes, and a **changing set** of other objects must be told.
+- How to decide what the **subject** knows, what each **listener**
+  knows, and why the **subscription** itself deserves a class.
+- The two lifetime questions every C++ Observer must answer: **who
+  outlives whom**, and **what may change while listeners are being
+  told**.
+- A safe design: an RAII subscription handle that unsubscribes when it
+  is destroyed, and a notification loop that survives listeners
+  unsubscribing, subscribing, and even throwing in the middle of it.
+- When direct calls are better, and why threads make this much harder.
+
+<Callout kind="prerequisite">
+
+This page assumes you know `std::shared_ptr` and `std::weak_ptr` from
+[smart pointers](/cpp/smart-pointers/), RAII from
+[RAII](/cpp/raii/), and virtual functions from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/). The
+patterns overview, [how to study design patterns](/patterns/), explains
+how pattern pages are laid out.
+
+</Callout>
+
+## The problem
+
+A trading-floor dashboard receives price changes from an exchange, one
+at a time, on the app's main thread. Several parts of the dashboard
+care about them, and more are added every few months.
+
+**Requirements:**
+
+1. **FR-1** The price feed receives each update (a symbol and a price)
+   and tells every part of the app that is interested.
+2. **FR-2** Parts of the app start and stop listening **while the app
+   runs** (a chart window opens, then closes). Adding a new kind of
+   listener must not change the feed.
+3. **FR-3** Listeners are told in the order they started listening.
+4. **FR-4** A price alert fires **once**, when a symbol falls below a
+   price, and then stops listening. It stops from inside its own
+   reaction to the update.
+5. **FR-5** A listener that has been destroyed is **never** called
+   again, even if someone forgot to stop it listening.
+
+**Non-functional requirement:**
+
+- **NFR-1** Single-threaded: updates arrive and are handled on one
+  thread.
+
+<Diagram
+  id="observer-feed-context"
+  kind="component"
+  caption="One feed, a changing set of listeners: each new part of the dashboard listens without the feed changing"
+  code={`flowchart LR
+  EX["exchange connection"] -->|"price updates"| FEED["price feed"]
+  FEED -.->|tells| BOARD["price board"]
+  FEED -.->|tells| LOG["trade log"]
+  FEED -.->|"tells, until it fires"| ALERT["drop alert"]
+  FEED -.->|"tells, while open"| CHART["chart window<br/>added later"]`}
+>
+A solid arrow is a flow of data and a dashed arrow means "uses". The
+exchange connection sends price updates to the price feed. The feed
+tells the price board, the trade log, the drop alert (until it fires),
+and a chart window that is added later (while it is open).
+</Diagram>
+
+**Where Observer shows up in requirements.** Listen for "**when** X
+changes, **tell**…", "**notify**", "**subscribe**", "**whoever is
+interested**", "**listeners**", "**events**", and "the list of who to
+tell keeps growing". In code, the signal is a class that calls three
+unrelated classes by name every time it changes, and keeps gaining
+constructor parameters as more are added. Observer comes up **often**
+in user interfaces, event-driven code, and anywhere a model must keep
+several views up to date; [MVC, MVP, and MVVM](/architecture/mvc-mvp-mvvm/)
+shows three ways a screen uses it.
+
+## The straightforward solution
+
+The first version calls each listener by name:
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="before.cpp" region="before-impl" />
+
+It works, and it is easy to follow:
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="test_feed.cpp" region="before-tests" />
+
+But it fails two of the requirements, and has a third problem:
+
+- **FR-2 fails.** The set of listeners is fixed when the `Ticker` is
+  built. A chart window that opens later cannot join, and adding a
+  fourth kind of listener means a new member, a new constructor
+  parameter, a new line in `publish`, and a change to every place that
+  creates a `Ticker`.
+- **FR-4 is faked.** The alert cannot stop listening, so it keeps a
+  flag and ignores updates forever after it fires.
+- **The ticker depends on every listener.** Its header includes them
+  all, and a test of the ticker needs a real board, log, and alert.
+
+<Callout kind="trade-off" title="When direct calls are the right design">
+
+If the listeners are **few**, **known when you write the code**, and
+**never change** while the program runs, direct calls are better. They
+are easier to read ("publish updates the board, then the log"), easier
+to step through in a debugger, and the order is visible in one place.
+Observer hides who gets called; that is a cost you pay only when the
+set of listeners must be open.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+For each piece of data, ask: **whose is it?**
+
+| Data                                    | It is about            | So it belongs to                    |
+| --------------------------------------- | ---------------------- | ----------------------------------- |
+| the latest price per symbol             | what the board shows   | the board                           |
+| the lines written so far                | the log                | the log                             |
+| symbol, threshold, the message          | one alert              | that alert                          |
+| who is listening, in what order         | the feed's audience    | **the feed**                        |
+| "this listener is listening to that feed" | **one relationship** | **a subscription object**           |
+
+The last row is the new idea. Starting to listen creates a relationship
+between two objects that have their own lifetimes. Somebody must end it
+when either side goes away. In C++, a thing that must be ended reliably
+is a resource, and a resource gets an RAII class.
+
+Then, for each function, ask: **who knows enough to do it?**
+
+| Function                                  | Who knows enough            | So it belongs to                      |
+| ----------------------------------------- | --------------------------- | ------------------------------------- |
+| react to one update                       | each listener, about itself | each listener, as **one** function    |
+| tell everyone, in order                   | the feed                    | the feed (`publish`)                  |
+| start listening                           | the feed (it keeps the list) | the feed (`subscribe`)               |
+| stop listening                            | the relationship            | the subscription (`cancel`, or its destructor) |
+| decide who listens to what                | the code that builds the app | `main`, or the window that opens     |
+
+Every listener has the same single job, so they share one interface,
+and the feed calls only that.
+
+## The pattern
+
+<Callout kind="good-solution" title="Observer, in one sentence">
+
+Let any number of objects subscribe to an object that changes, through
+one small interface, so that the changing object tells all of them
+without knowing what they are.
+
+</Callout>
+
+That is the <GlossaryTerm id="observer-pattern">Observer pattern</GlossaryTerm>.
+The changing object is often called the **subject** or **publisher**,
+and the listeners **observers** or **subscribers**.
+
+| Role                     | What it does                                                    | In this example                          |
+| ------------------------ | --------------------------------------------------------------- | ---------------------------------------- |
+| **Subject**              | Keeps the list of listeners and tells them about each change    | `PriceFeed`                              |
+| **Observer interface**   | The one function every listener provides                        | `PriceListener::on_price`                |
+| **Concrete observers**   | React to changes in their own way                               | `PriceBoard`, `TradeLog`, `DropAlert`    |
+| **Subscription** (C++)   | Owns one listener's place in the list; unsubscribes when destroyed | `Subscription`                        |
+
+The subscription is not part of the classic description of the
+pattern, which only says that observers attach and detach. In C++ it is
+the part that makes the pattern safe, as the next section shows.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="observer-feed-outline"
+  caption="The feed keeps the list; each subscription owns one place in it; each listener provides one function"
+  code={`class PriceFeed final // the subject
+- std::shared_ptr<ListenerList> listeners_; // never null; handles watch it through weak_ptr
++ Subscription subscribe(PriceListener& listener); // [[nodiscard]]
++ void publish(const PriceUpdate& update);
++ std::size_t listener_count() const;
+class Subscription final // move-only RAII handle
+- std::weak_ptr<ListenerList> list_; // does not keep the list alive
+- std::size_t id_; // which entry is ours
++ void cancel() noexcept; // also run by the destructor
++ bool active() const noexcept;
+interface PriceListener // not copyable or movable
++ virtual void on_price(const PriceUpdate& update) = 0;
+class PriceBoard final // a PriceListener
+- std::map<std::string, int> latest_;
+class TradeLog final // a PriceListener
+- std::vector<std::string> lines_;
+class DropAlert final // a PriceListener
+- std::string symbol_;
+- int below_cents_;
+- std::optional<std::string> message_;
+- Subscription subscription_; // its own; declared last`}
+/>
+
+<Diagram
+  id="observer-feed-entities"
+  kind="flowchart"
+  caption="The feed owns the list; subscriptions only watch it; the list points at listeners it does not own"
+  code={`flowchart TB
+  FEED["PriceFeed<br/>subject"] -->|owns| LIST["ListenerList<br/>id and listener, in order"]
+  SUB["Subscription<br/>one entry's id"] -.->|"watches, weak_ptr"| LIST
+  LIST -.->|"points at"| PL["PriceListener<br/>interface"]
+  FEED -.->|"calls on_price"| PL
+  BOARD["PriceBoard"] ==>|implements| PL
+  LOG["TradeLog"] ==>|implements| PL
+  ALERT["DropAlert"] ==>|implements| PL
+  ALERT -->|owns| SUB
+  MAIN["main"] -->|"owns the board, the log,<br/>and their subscriptions"| SUB`}
+>
+A solid arrow means "owns", a dashed arrow means "uses", and a thick
+arrow means "implements". PriceFeed (the subject) owns the
+ListenerList, which holds an id and a listener for each entry, in order.
+A Subscription, holding one entry's id, watches the list through a
+weak_ptr. The list points at each listener through the PriceListener
+interface, and the feed calls on_price through it.
+PriceBoard, TradeLog, and DropAlert implement PriceListener. DropAlert
+owns its own Subscription, and main owns the board, the log, and their
+subscriptions.
+</Diagram>
+
+## The naive version, and its two lifetime bugs
+
+The shortest Observer stores a pointer to each listener:
+
+<CodeFromExample example="flawed/observer/dangling-observer" file="dangling_observer.cpp" region="naive-feed" />
+
+It compiles without warnings with this site's flags, and it has two
+bugs that appear only when lifetimes change.
+
+<Callout kind="flawed-example" title="A listener destroyed without detaching">
+
+<CodeFromExample example="flawed/observer/dangling-observer" file="dangling_observer.cpp" region="dangling" />
+
+The feed still holds the address of `printer` after `printer` is gone,
+and `publish` calls a member function through it. That is undefined
+behaviour. Built with GCC 11 or Clang 14 and AddressSanitizer, the
+program stops at that call with a "stack-use-after-scope" report. Nothing
+in the code reminds anyone to call `detach`, and every early `return`
+or exception between `attach` and `detach` is another way to forget.
+
+</Callout>
+
+<Callout kind="flawed-example" title="A listener that detaches itself during a notification">
+
+<CodeFromExample example="flawed/observer/dangling-observer" file="dangling_observer.cpp" region="detach-during-notify" />
+
+<CodeFromExample example="flawed/observer/dangling-observer" file="dangling_observer.cpp" region="detach-run" />
+
+`detach` erases from the vector that the `for` loop in `publish` is
+walking, which invalidates the loop's iterators: undefined behaviour
+again. When we ran just this part with GCC 11 and with Clang 14, both
+printed `b heard BOLT` **twice** and never printed `a heard BOLT`: the
+erase moved `a` into the slot the loop had just finished, and the loop
+then read past the vector's new end, where an old copy of `b` was still
+sitting. Plain AddressSanitizer reported **nothing**, because that slot
+is still inside the vector's allocated memory. Only GCC's library with
+its vector checks turned on (`-D_GLIBCXX_SANITIZE_VECTOR` with
+AddressSanitizer) reported a "container-overflow". This is the worst
+kind of bug: wrong output, no crash, and most tools silent.
+
+</Callout>
+
+These are the two questions any C++ Observer must answer:
+
+1. **Who outlives whom?** The feed points at listeners it does not own.
+   Something must guarantee that a listener leaves the list before it
+   is destroyed, and that leaving is safe even if the feed is already
+   gone.
+2. **What may change during a notification?** A listener's reaction
+   may unsubscribe itself (FR-4), unsubscribe another, subscribe a new
+   one, publish again, or throw. The loop in `publish` must survive
+   each of these with a rule you can state.
+
+## The C++ implementation
+
+### The update and the listener interface
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="price_update.hpp" region="update" />
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="price_listener.hpp" region="listener" />
+
+The feed finds listeners by **address**, so a listener is an object
+with identity, like an entity: a copy at a different address would be a
+different listener that nobody subscribed. Deleting the copy operations
+in the interface makes every listener class non-copyable and, because
+declaring them suppresses the implicit move operations, non-movable
+too. A test checks this with `static_assert`.
+
+### The subscription handle
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="subscription.hpp" region="subscription" />
+
+This answers the first question. Whoever holds a `Subscription` holds
+the listener's place in the list, and when the handle is destroyed, the
+place is given up, the same way a `std::unique_ptr` gives up its
+memory. It is **move-only**, so there is always exactly one owner of
+each place, and `subscribe` is `[[nodiscard]]`, because a handle that is
+thrown away unsubscribes at once.
+
+The handle holds a `std::weak_ptr` to the feed's list, not a pointer to
+the feed. If the feed is destroyed first, the list dies with it, the
+`weak_ptr` expires, and `cancel` finds nothing to do. Nobody else keeps
+the list alive beyond a single `cancel` call (whose `lock()` shares
+ownership just long enough to mark the entry); the `std::shared_ptr` in the feed exists only so the
+handles can ask "is it still there?" safely.
+
+### The feed
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="price_feed.hpp" region="feed" />
+
+The feed cannot be copied: a copy would share one list between two
+feeds, and every handle would refer to both. Deleting the copy
+operations also stops the compiler from generating moves, so the feed
+cannot be moved either, and that keeps the "never null" comment true: a
+moved-from feed would have a null `listeners_`. The comment on `subscribe`
+is the one rule the caller must keep: **the listener must outlive its
+subscription**. The listeners below keep it by holding their own
+subscription, and `main` keeps it by declaring each subscription after
+its listener, so it is destroyed first.
+Local objects are destroyed in reverse order of declaration, so when
+`main` returns, the objects from the first snippet in the Check section below go in this order:
+`alert` (its own subscription first, since it is declared last inside
+it), `log_subscription`, `log`, `board_subscription`, `board`, and
+finally `feed`. Every subscription goes before its listener. (The
+`survivor` and `outlived` objects of the second snippet are declared
+later, so they go before all of these.)
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="price_feed.cpp" region="list" />
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="price_feed.cpp" region="feed-impl" />
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="price_feed.cpp" region="subscription-impl" />
+
+<Walkthrough title="PriceFeed::publish and the Round guard">
+
+1. **Raise the count.** `const Round round{list}` adds one to
+   `list.depth`. For a call from `main`, depth goes from 0 to 1. While
+   depth is above 0, `sweep` removes nothing, so no entry can leave the
+   vector while the loop below is walking it.
+2. **Fix the length of the round.** `count` is the number of entries
+   right now. Entries that `subscribe` adds during the round go after
+   position `count - 1`, so this loop never reaches them.
+3. **Visit each position.** For `i` from 0 to `count - 1`, the loop reads
+   `list.entries[i].listener` again (never a saved reference or
+   iterator), skips it if it is null (cancelled), and otherwise calls
+   `on_price`.
+4. **What a listener may do during its call.**
+   - Cancel any subscription: `ListenerList::cancel` sets that entry's
+     pointer to null, and its `sweep` does nothing because depth is not 0.
+     A later position that is cancelled is skipped by step 3.
+   - Subscribe: `push_back` adds at the end, and may move the whole
+     vector to new memory. Reading by index in step 3 is still correct.
+   - Publish again: a second `Round` raises depth to 2, the inner loop
+     runs, and its guard lowers depth back to 1 without removing anything.
+   - Throw: the exception leaves the loop and `publish`, and the guard's
+     destructor still runs on the way out.
+5. **Lower the count.** When `publish` ends, normally or by an
+   exception, `round` is destroyed: depth goes back down, and if it is
+   now 0, `sweep` removes every null entry.
+
+A trace of the test
+`a_nested_round_does_not_remove_entries_under_the_outer_one`, where
+`first` cancels itself and publishes BOLT from inside the ACME round.
+Entries are written as id and listener; "x" marks a cancelled entry.
+
+| Step | What runs                                                     | depth | Entries               | Heard so far                                               |
+| ---- | ------------------------------------------------------------- | ----- | --------------------- | ---------------------------------------------------------- |
+| 1    | outer `publish(ACME)` starts, `count` is 3                    | 1     | 1 first, 2 second, 3 third | (nothing)                                             |
+| 2    | `i = 0`: `first` hears ACME                                   | 1     | same                  | first:ACME                                                 |
+| 3    | `first` calls `a.cancel()`: entry 1 marked, not removed       | 1     | 1 x, 2 second, 3 third | first:ACME                                                |
+| 4    | inner `publish(BOLT)`, `count` is 3; entry 1 skipped          | 2     | same                  | first:ACME second:BOLT third:BOLT                          |
+| 5    | inner round ends; depth is 1, so `sweep` removes nothing      | 1     | same                  | same                                                       |
+| 6    | outer loop goes on: `i = 1` second, `i = 2` third             | 1     | same                  | first:ACME second:BOLT third:BOLT second:ACME third:ACME   |
+| 7    | outer round ends; depth is 0, so `sweep` removes entry 1      | 0     | 2 second, 3 third     | same                                                       |
+
+If step 5 had removed entry 1, `second` and `third` would have moved
+down to positions 0 and 1. The outer loop's next position, `i = 1`,
+would then have been `third`, so `second` would have missed ACME, and
+`i = 2` would have read past the end of the vector.
+
+</Walkthrough>
+
+<Walkthrough title="Subscription: one owner for each place">
+
+A `Subscription` holds two things: a `std::weak_ptr` to the feed's list,
+and the id of its entry. Every member function keeps one rule: **at
+most one handle refers to each entry, and an empty handle does nothing.**
+
+1. **Making one.** `subscribe` returns `Subscription{listeners_, id}`.
+   The `std::shared_ptr` is turned into a `std::weak_ptr`, so the handle
+   watches the list without becoming one of its owners.
+2. **Moving one.** `Subscription b = std::move(a);` takes `a`'s weak
+   pointer and id, then calls `reset()` on `a`'s weak pointer. Now `a` is
+   empty: `a.active()` is false, and when `a` is destroyed, its
+   `cancel` finds nothing to do. Move **assignment** (`b = std::move(a);`)
+   does the same, but first cancels whatever `b` held before, so that old
+   entry is not left behind with no handle.
+3. **Cancelling one.** `cancel` calls `list_.lock()`, which gives a
+   `std::shared_ptr` to the list, or null. There are three cases:
+   - The handle is live and the feed exists: the list is told to mark
+     the entry.
+   - The feed has been destroyed: its `std::shared_ptr` was the only
+     owner, so the list was destroyed with it, and `lock()` gives null.
+   - The handle is empty (moved from, or already cancelled): `lock()`
+     gives null.
+
+   In every case, `list_.reset()` then empties the handle, so the
+   destructor's own `cancel` (or a second explicit one) does nothing.
+4. **Destroying one.** The destructor just calls `cancel`. That is what
+   makes the leaving automatic: a handle that goes out of scope, on any
+   path, unsubscribes.
+
+</Walkthrough>
+
+This answers the second question with four rules. Each rule's
+behaviour is tested; when marked entries are removed cannot be seen from
+outside, so the nested-round test is built so that removing them too
+early would change what is heard:
+
+- **Cancelling during a round only marks the entry.** The listener is
+  not called again, even later in the same round, but the vector does
+  not change while the loop walks it. Marked entries are removed when
+  the outermost round ends.
+- **A listener added during a round waits for the next update.** The
+  loop counts the entries **before** it starts, and reads
+  `list.entries[i]` afresh each time, because `push_back` may have moved
+  the vector's storage. A range-`for` or a saved reference would be the
+  same kind of bug as the second flawed example, caused by reallocation
+  instead of `erase`.
+- **Publishing from inside a listener is allowed.** `depth` counts the
+  rounds that are running, so the inner round does not remove entries
+  under the outer one.
+- **A listener that throws ends the round.** The exception reaches the
+  caller of `publish`, later listeners are not told about that update,
+  and the `Round` guard still lowers `depth` and removes marked entries,
+  so the feed keeps working.
+
+### The listeners
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="listeners.hpp" region="listeners" />
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="listeners.cpp" region="alert-impl" />
+
+`DropAlert` owns its subscription, so the "listener outlives its
+subscription" rule holds by construction. `subscription_` is declared
+**last**, so it is initialized last (after the data that `on_price`
+reads) and destroyed first (before that data). Subscribing `*this` in
+the constructor is safe because nothing calls `on_price` until the
+next `publish`, which cannot happen before the constructor finishes.
+
+When the alert fires, it calls `subscription_.cancel()` from inside
+`on_price`, which is the case the naive feed got wrong. Here it only
+marks the entry.
+
+## Ownership and lifetime
+
+| Object                     | Owner                                         | Lives                                                       |
+| -------------------------- | --------------------------------------------- | ----------------------------------------------------------- |
+| The listener list          | the `PriceFeed`, through `std::shared_ptr`    | as long as the feed                                         |
+| A listener                 | whoever created it (`main`, a window)         | its owner decides; it must outlive its subscription          |
+| A subscription             | whoever subscribed: `main`, or the listener itself | the handle lives until destroyed; its entry is marked at `cancel` or destruction and removed then, or when the current outermost round ends |
+| The list, seen from a handle | nobody: a `std::weak_ptr`                   | the handle checks on every `cancel`                          |
+| A listener, seen from the list | nobody: a raw pointer                     | valid because the subscription removes it first             |
+
+The raw pointer in the list is safe **only** because of the rule in the
+last row, and the rule is kept by the type system as far as it can be:
+the only way into the list is `subscribe`, and it returns a handle that
+cannot be copied, cannot be silently dropped, and ends the entry when
+it dies. What the type system cannot check is that the listener
+outlives its handle; that is why the comment says so, and why the
+listener holding its own handle is the safest arrangement.
+
+One case remains forbidden: destroying the **feed** from inside one of
+its own listeners. `publish` is still running on the feed's list when
+the listener returns. If `publish` took a local `std::shared_ptr` copy
+of `listeners_`, the list would at least stay alive, but the loop would
+then be running for a feed that no longer exists, and every rule above
+would need a second look. The design does not try to support it.
+
+## One update, step by step
+
+<Diagram
+  id="observer-alert-sequence"
+  kind="sequence"
+  caption="ACME falls to 99.50: the alert fires and cancels itself in the middle of the round, and the entry is removed after the round"
+  code={`sequenceDiagram
+  participant M as main
+  participant F as PriceFeed
+  participant B as PriceBoard
+  participant L as TradeLog
+  participant A as DropAlert
+  participant S as alert's Subscription
+  participant LL as feed's ListenerList
+  M->>F: publish(ACME 99.50)
+  F->>LL: Round guard sets depth = 1, count = 3 entries
+  F->>B: on_price
+  F->>L: on_price
+  F->>A: on_price
+  A->>A: below 100.00: set message
+  A->>S: cancel()
+  S->>LL: cancel: mark the alert's entry (depth is 1, so not removed)
+  F->>LL: round ends: depth = 0, remove marked entries
+  F-->>M: returns`}
+>
+Main calls publish on the PriceFeed with ACME at 99.50. The feed's
+Round guard sets the list's depth to 1, and the feed counts 3 entries. It calls on_price on the PriceBoard,
+then the TradeLog, then the DropAlert. The DropAlert sees the price is
+below 100.00 and sets its message, then calls cancel on its own
+Subscription. The Subscription calls cancel on the feed's ListenerList,
+which marks the alert's entry; because depth is 1, it is not removed
+yet. The round ends: the feed's guard sets the list's depth back to 0
+and the marked entries are removed. Then publish returns
+to main.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="main.cpp" region="usage" />
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="main.cpp" region="feed-first" />
+
+<Walkthrough title="main, one update at a time">
+
+Prices are in cents, so 10'150 is 101.50. The alert watches ACME below
+100.00.
+
+| Code                                     | Subscribed before it        | Who hears it            | What changes                                                          |
+| ---------------------------------------- | --------------------------- | ----------------------- | --------------------------------------------------------------------- |
+| three `subscribe` calls                  | (none)                      | (none)                  | prints `listeners: 3`                                                 |
+| `publish({"ACME", 10'150})`              | board, log, alert           | board, log, alert       | 101.50 is not below 100.00, so the alert does nothing                 |
+| `publish({"BOLT", 2'000})`               | board, log, alert           | board, log, alert       | the alert ignores BOLT                                                |
+| `publish({"ACME", 9'950})`               | board, log, alert           | board, log, alert       | the alert sets its message and cancels; its entry goes as the round ends |
+| `publish({"ACME", 9'800})`               | board, log                  | board, log              | the board now shows ACME 98.00                                        |
+| block: `subscribe(short_log)`, `publish({"BOLT", 2'100})` | board, log, short_log | board, log, short_log | short_log has 1 line; at the closing brace its handle unsubscribes it at once (no round is running) |
+| `log_subscription.cancel()`              | board, log                  | (none)                  | only the board is left                                                |
+| `publish({"ACME", 9'900})`               | board                       | board                   | the board now shows ACME 99.00 and BOLT 21.00; the log stays at 5 lines |
+
+In the second snippet, `outlived = short_feed.subscribe(survivor)` is a
+move assignment from the returned handle. When `short_feed` is destroyed
+at its closing brace, its list goes with it, the handle's weak pointer
+expires, and `active()` changes from yes to no without the handle being
+told anything.
+
+</Walkthrough>
+
+<ExampleOutput example="patterns/observer/stock-ticker" />
+
+Read the output against the requirements:
+
+- Three listeners at the start, two after the alert fires: it left
+  from inside its own `on_price` (FR-4), and the board still shows
+  ACME at 98.00, the update after it left (FR-1).
+- The short-lived log heard the one update published while it was
+  subscribed, and leaving the block removed it (FR-2, FR-5) without
+  an explicit `cancel` call: the handle's destructor made it.
+- The main log heard five updates and missed the last one, because it
+  was cancelled before it (FR-2).
+- A handle that outlives its feed reports itself inactive, and
+  cancelling it is harmless.
+
+The tests cover each rule, including the re-entrant cases:
+
+<CodeFromExample example="patterns/observer/stock-ticker" file="test_feed.cpp" region="tests" />
+
+## Design choices inside the pattern
+
+**Push or pull.** This feed **pushes** the update: each listener gets
+the symbol and price. The alternative is to **pull**: the feed only says
+"something changed", and each listener asks the feed for what it needs.
+Push suits small, self-contained updates like this one. Pull suits a
+subject with a lot of state, where each listener needs a different part
+of it; the cost is that listeners then depend on the subject's whole
+interface.
+
+**An interface or a function.** `subscribe` could take a
+`std::function<void(const PriceUpdate&)>` instead of a `PriceListener&`,
+so a lambda could listen without a class. That is common and fine, and
+the lifetime rule does not go away: a lambda that captures `this` or a
+reference must not outlive what it captured, so the handle is still
+needed, and it is now less obvious who should hold it. Classes make the
+"listener owns its subscription" arrangement easy to see.
+
+**What the order means.** FR-3 promises subscription order, and the
+tests rely on it. Code that **needs** a particular order between
+listeners (the board must update before the chart reads it) is a hint
+that those two are not independent listeners; call them in order
+yourself.
+
+<Callout kind="advanced" title="Why this design is single-threaded, and stays that way">
+
+Making Observer safe across threads is not a matter of adding a
+`std::mutex` to `PriceFeed`. If `publish` holds a lock while calling
+listeners, a listener that subscribes, cancels, or publishes would try
+to take the same lock again: locking a `std::mutex` that the same
+thread already holds is undefined behaviour, and in practice usually a
+deadlock. Calling unknown code while holding a lock also invites
+lock-order deadlocks between threads. If it does not hold the lock, a
+thread can cancel and **destroy** a listener while another thread is in
+the middle of calling it, which is the dangling-listener bug again,
+now timing-dependent. Thread-safe designs exist (copying the list under
+a lock and keeping listeners alive with `std::shared_ptr` while they
+are called, or delivering updates through a queue to one thread), and
+each changes the ownership story. Decide on threads first, then design
+the subscription around that decision.
+
+</Callout>
+
+## When to use it
+
+Use Observer when:
+
+- one object changes and **several** others must react;
+- the set of reactions is **open**: it grows over time, or changes while
+  the program runs;
+- the object that changes should not depend on the ones that react (a
+  model that must not include its views).
+
+Do not use it when:
+
+- there are one or two listeners, fixed at compile time (call them);
+- the reactions must happen in a precise order with results passed
+  between them (that is a sequence of calls, or a pipeline);
+- the "listener" really answers a question the subject needs ("may I
+  delete this?"). Observers are told; they are not asked.
+
+## Costs
+
+- **Hidden control flow.** Reading `publish` no longer tells you what
+  happens. To find out, you must find every `subscribe` call.
+- **Lifetime rules.** Raw pointers are hidden inside the subject; the
+  subscription handle and the "listener outlives its handle" rule are
+  the price of keeping them safe.
+- **Re-entrancy rules.** Every subject must decide, and test, what
+  happens when a listener cancels, subscribes, publishes, or throws
+  during a round.
+- **Cascades.** A listener that changes another subject can trigger a
+  chain of notifications that is hard to follow, or a loop that never
+  ends if two subjects listen to each other.
+
+## Common misuse
+
+- **Forgetting to unsubscribe.** The original Observer bug. In C++,
+  make forgetting impossible with a handle, as here.
+- **Listeners that depend on each other's order**, or on another
+  listener having already run. Make that dependency an explicit call.
+- **A global event bus for everything.** When every part of the program
+  talks through one bus, nobody can tell who reacts to what. Prefer
+  small, specific subjects.
+- **Huge updates.** Pushing an object's whole state to every listener
+  on every change wastes work. Send what changed, or let listeners pull.
+- **Threads added later.** A single-threaded Observer that starts being
+  called from two threads breaks in the ways the advanced callout
+  describes.
+
+## When the requirements change
+
+| New requirement                                  | What changes                                                                                     |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| **Listen to one symbol only**                    | the listener filters (as `DropAlert` does), or `subscribe` takes a symbol and the feed keeps a list per symbol |
+| **Updates arrive on a network thread**           | hand each update to the main thread through a queue, and publish there; the feed stays single-threaded |
+| **A listener must not slow the others down**     | that listener queues the update for later (a Command) instead of doing the work in `on_price`      |
+| **Some listeners must run before others**        | a priority in `subscribe`, kept sorted; consider whether those listeners should be one object      |
+| **A listener wants to stop the rest of the round** | a return value from `on_price`; think twice, since it makes listeners depend on each other     |
+
+## Exercise
+
+<Exercise title="Fix unsubscribe during a notification, three ways" level={2}>
+
+Go back to the `NaiveFeed` in the second flawed example, where `once`
+detaches itself during `publish` and the program printed `b heard BOLT`
+twice.
+
+1. Explain, step by step through the vector's contents, why `a` was
+   skipped and `b` was called twice.
+2. The smallest fix is to loop over a **copy** of the vector in
+   `publish`. Write it. Which bug does it fix, and which bug does it
+   leave? Hint: think of a listener that, during the round, detaches
+   **and destroys** another listener later in the list.
+3. How does the example's `PriceFeed` handle both cases?
+4. When is the copy good enough?
+
+<Fragment slot="answer">
+
+**1.** Before the round, the vector is `[once, a, b]`, and the range-for
+has saved its begin and end. The loop calls `once`, which erases itself:
+the vector becomes `[a, b]`, with `a` moved into slot 0, where `once`
+was. The loop moves on to slot 1 and calls `b`. It then moves on to
+slot 2, which is past the new end but not yet at the saved end; that
+slot still holds the old copy of `b`, so `b` is called again. Then the
+loop reaches the saved end and stops. `a`, in slot 0, was never called.
+All of this is undefined behaviour, because `erase` invalidated the
+iterators the loop was using; what we observed is only what these two
+compilers happened to do.
+
+**2.**
+
+```cpp
+// NaiveFeed::publish, changed to loop over a snapshot of the list.
+void publish(const PriceUpdate& update) {
+    // Copies the vector of pointers (not the listeners) at the start of the
+    // round. A detach during the loop erases from listeners_, not from this.
+    const std::vector<PriceListener*> round = listeners_;  // a copy
+    for (PriceListener* listener : round) {
+        // Still a raw pointer from the start of the round: if this listener
+        // was destroyed earlier in the round, the call dangles.
+        listener->on_price(update);
+    }
+}
+```
+
+With this change, the run prints `a heard BOLT` and `b heard BOLT`,
+once each: erasing from `listeners_` no longer affects the loop. But
+the copy still holds every pointer from the start of the round. If one
+listener detaches **and destroys** another one that comes later in the
+list, the copy calls the destroyed one. We built that case too, and
+AddressSanitizer reported a heap-use-after-free inside `publish`. The
+copy also allocates on every `publish`.
+
+**3.** It never removes entries during a round. A cancel only sets the
+entry's pointer to null, and the loop reads the entry afresh before
+each call, so a listener cancelled earlier in the round, by itself or
+by anyone else, is skipped. As long as the rule "the listener outlives
+its subscription" is kept, a `Subscription` is always cancelled before
+its listener is destroyed, so a destroyed listener's entry is
+always already null. The vector is cleaned up when the outermost round
+ends.
+
+**4.** When no listener can be destroyed during a round, and it does
+not matter that a listener detached earlier in the round is still called
+from the copy (which breaks the first rule above), the copy is simple
+and good enough, as long as the extra allocation per update does not
+matter. It is the right first fix for a small program; the marking
+design is for code where listeners come and go during notifications, as
+windows and one-shot alerts do.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Mediator:** also removes direct links between objects, but a
+  mediator knows the participants and coordinates them, while a subject
+  only broadcasts to whoever subscribed. See
+  [Mediator](/patterns/mediator/); the two are compared on the
+  [Observer vs Mediator](/patterns/compare-observer-mediator/) page.
+- **Command:** an update can be turned into a command and queued, so a
+  slow listener, or one on another thread, handles it later. See
+  [Command](/patterns/command/).
+- **State:** a subject with a lifecycle often notifies listeners when
+  it changes stage. See [State](/patterns/state/).
+
+## Summary
+
+- Observer lets a changing set of listeners subscribe to an object that
+  changes, through one small interface, so the object never names who
+  listens.
+- The subscription is a **relationship with a lifetime**. In C++, give
+  it an RAII handle that unsubscribes when destroyed, is move-only, and
+  watches the subject's list through a `std::weak_ptr`, so either side
+  may go first.
+- A listener is known by its **address**: make listeners non-copyable
+  and non-movable, and let a listener own its own subscription when it
+  can, declared last.
+- Decide what may happen **during** a notification, and test it: here,
+  cancelling only marks, new listeners wait for the next update, nested
+  publishing works, and a throwing listener ends the round safely.
+- Raw-pointer observers fail silently: a destroyed listener is called
+  anyway, and erasing during the loop skips one listener and calls
+  another twice, with no crash.
+- Prefer direct calls while the listeners are few and fixed, and do not
+  add threads to an Observer without redesigning its ownership.
+
+## Related pages
+
+<RelatedPages />

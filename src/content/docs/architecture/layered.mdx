@@ -1,0 +1,744 @@
+---
+title: Layered architecture
+description: The course-enrollment program rebuilt in four layers, presentation, application, domain, and infrastructure, with one C++ library per layer and the build refusing includes that break the direction. Covers what each layer may know, strict and relaxed layering, control and data flow through the layers, testing seams, where each failure is detected, the anemic domain model, and the coupling layers leave behind.
+pageId: ARC-02
+section: architecture
+difficulty: intermediate
+prerequisites: [ARC-01]
+concepts:
+  [
+    layered architecture,
+    presentation layer,
+    application layer,
+    domain layer,
+    infrastructure layer,
+    strict layering,
+    relaxed layering,
+    anemic domain model,
+    composition root,
+  ]
+related: [ARC-03, ARC-04, ARC-05, ARC-13, PRN-03]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software architecture practice in our own words. The four layer names are in wide use; the term anemic domain model is Martin Fowler's, used here without quoting. The example is original (examples/architecture/enrollment/layered), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output, and a separate test checks that it is identical to version 0's. The claim that the presentation layer cannot include infrastructure headers was checked by compiling a scratch file that includes memory_store.hpp with only the presentation target's include directories; it failed with "No such file or directory". The layer-violation snippets in the exercise are described code and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The four usual layers, **presentation**, **application**, **domain**,
+  and **infrastructure**, and what each may know.
+- How to build each layer as its own C++ library, so the build
+  **refuses** an include that breaks the direction.
+- **Strict** and **relaxed** layering, and where each is worth it.
+- How control and data move through the layers, where the **testing
+  seams** are, and which layer detects each **failure**.
+- The **anemic domain model**: what goes wrong when the domain layer
+  holds only data.
+- The coupling layers leave behind, which the next pages remove.
+
+<Callout kind="prerequisite">
+  Read [From classes to components](/architecture/) first. It
+  introduces the course-enrollment application, version 0, and the
+  module candidates this page turns into layers.
+</Callout>
+
+## Four layers
+
+A **layer** is a module whose place in a stack says what it may depend
+on: code in a layer may use the layers below it, never the layers
+above. The usual four:
+
+| Layer              | Responsibility                                                      | In the example                        | Must not                                            |
+| ------------------ | ------------------------------------------------------------------- | ------------------------------------- | --------------------------------------------------- |
+| **Presentation**   | Talks to people or other programs: reads input, formats output      | `presentation::Console`               | Decide rules, or reach storage directly             |
+| **Application**    | One function per **use case**: finds the data, asks the domain, tells the students | `application::EnrollmentService` | Hold business rules of its own, or format replies |
+| **Domain**         | The business rules and the objects they protect                    | `domain::Course`                      | Know about commands, storage, or email              |
+| **Infrastructure** | Technical details: storage, email, files, clocks                    | `MemoryStore`, `MailOutbox`           | Decide rules, or call the application               |
+
+Each row holds one or more of the module candidates from version 0;
+infrastructure takes both storage and notifications. Running one
+request, the candidate that appeared only after the others were
+separated, became the application layer.
+
+## The classic stack, and the one used here
+
+The classic picture stacks the layers in the order of the table, each
+depending on the one below. That puts **infrastructure at the bottom**,
+so the domain depends on it: a `Course` might load and save itself
+through a database class. The rules then cannot be compiled, or tested,
+without the storage code.
+
+This page's version makes one change. **The domain depends on
+nothing.** Infrastructure depends on the domain instead, because it
+stores domain objects. The application uses both:
+
+<Diagram
+  id="arc-layers"
+  kind="flowchart"
+  caption="The four layers and their allowed dependencies: the domain is at the bottom and depends on nothing; main, the composition root, sits outside and uses every layer"
+  code={`flowchart TB
+  Main["main<br/>composition root"]
+  P["Presentation<br/>Console"]
+  A["Application<br/>EnrollmentService"]
+  I["Infrastructure<br/>MemoryStore, MailOutbox"]
+  D["Domain<br/>Course, Student"]
+  P -->|uses| A
+  A -->|uses| I
+  A -->|uses| D
+  I -->|stores| D
+  Main -.->|creates and depends on| P
+  Main -.->|creates and depends on| A
+  Main -.->|creates and depends on| I`}
+>
+A layer diagram with four layers from top to bottom: Presentation
+(Console), Application (EnrollmentService), Infrastructure (MemoryStore
+and MailOutbox), and Domain (Course and Student). Presentation uses
+Application. Application uses Infrastructure and Domain.
+Infrastructure stores Domain objects. Domain has no outgoing arrows.
+Outside the stack, main, the composition root, creates the
+presentation, application, and infrastructure objects and depends on
+all three; those arrows are dashed.
+</Diagram>
+
+One coupling remains, and it is on purpose: the **application uses the
+concrete** `MemoryStore` **and** `MailOutbox` classes. A test of the
+application must use them too. Here that is cheap, because both are in
+memory, but with a real database it would not be. The page on the
+hexagonal architecture removes this coupling with interfaces the
+application owns.
+
+## Strict and relaxed layering
+
+- **Strict layering**: each layer uses only the layer **directly**
+  below it.
+- **Relaxed layering**: a layer may use **any** layer below it.
+
+In the example, the presentation layer is **strict**: the console calls
+only the application, never the domain or the store. The application
+layer is **relaxed**: it uses both infrastructure and the domain below
+it.
+
+Strictness has a cost. If the application could reach the domain
+only through infrastructure, `MemoryStore` would need a function for
+every `Course` operation that does nothing but forward the call. Strictness also has a benefit: the presentation layer cannot
+skip the use cases, so it cannot change a course without the
+notifications being sent.
+
+A useful rule: **be strict where skipping a layer would skip a rule**,
+and relaxed where it would only skip a forwarding function. A console
+that reads `MemoryStore` directly to print a report skips nothing
+today, but the day a report must hide students who asked not to be
+listed, that rule is in the application, and the console misses it.
+
+## The code, layer by layer
+
+The example has one directory and one library per layer. Here are the
+classes, from the bottom up:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-layered-outline"
+  caption="The classes of the layered version, one block per layer from the domain up; members are summarized"
+  code={`class domain::Course // domain: the rules; depends on nothing
+- CourseCode code_;
+- std::string title_;
+- int capacity_; // at least 1
+- std::vector<StudentId> seated_; // size() <= capacity_
+- std::deque<StudentId> waitlist_; // first in line first
++ EnrollOutcome enroll(const StudentId& student);
++ DropOutcome drop(const StudentId& student);
++ static bool is_valid_capacity(int capacity);
+class infrastructure::MemoryStore // infrastructure: stands in for a database
+- std::map<CourseCode, domain::Course> courses_; // owned
+- std::map<StudentId, domain::Student> students_; // owned
++ domain::Course* find_course(const CourseCode& code); // null if none
++ const domain::Student* find_student(const StudentId& id) const;
+class infrastructure::MailOutbox // infrastructure: stands in for an email gateway
+- std::ostream* out_; // non-owning, never null
++ void send(const StudentId& to, std::string_view text);
+class application::EnrollmentService // application: one function per use case
+- infrastructure::MemoryStore* store_; // non-owning, never null
+- infrastructure::MailOutbox* mail_; // non-owning, never null
++ EnrollResult enroll(const std::string& student, const std::string& course);
++ DropResult drop(const std::string& student, const std::string& course);
++ std::optional<CourseReport> report(const std::string& course) const;
+class presentation::Console // presentation: text in, text out
+- application::EnrollmentService* service_; // non-owning, never null
++ std::string run(std::string_view line);`}
+/>
+
+### Domain: the rules, and nothing else
+
+`Course` keeps every enrollment rule: the capacity, no student listed
+twice, and the first student waiting gets a freed seat. Its results
+say what happened, in the domain's own words:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="domain/course.hpp"
+  region="outcomes"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="domain/course.hpp"
+  region="course"
+/>
+
+The rules themselves are the same checks as in version 0's `enroll`
+and `drop`, without the parsing, the lookups, and the email:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="domain/course.cpp"
+  region="course-rules"
+/>
+
+<Walkthrough title="Course::drop, traced with the script's values">
+
+`drop` asks one question at a time and stops at the first "yes".
+
+1. **Is the student seated?** If so, `erase` removes them from
+   `seated_`. If nobody is waiting, that is all: `left_seat`, with no
+   one promoted. Otherwise the first id in `waitlist_` is moved to the
+   back of `seated_`, removed from the front of the waitlist, and
+   returned in `promoted`.
+2. **Is the student waiting?** If so, they are erased from the
+   waitlist, and everyone behind them moves up one place.
+3. **Neither.** `not_in_course`, and nothing changed.
+
+In the script, CS101 has 2 seats, and after the six enroll commands it
+holds:
+
+| Call               | `seated_` before | `waitlist_` before | Outcome                     | `seated_` after | `waitlist_` after |
+| ------------------ | ---------------- | ------------------ | --------------------------- | --------------- | ----------------- |
+| `drop("S1")`       | S1, S2           | S3, S4             | `left_seat`, promoted S3    | S2, S3          | S4                |
+| `drop("S4")`       | S2, S3           | S4                 | `left_waitlist`             | S2, S3          | empty             |
+
+After each call the invariants still hold: never more than 2 seated,
+nobody listed twice, and nobody waiting while a seat is free. The course only
+returns the outcome; it is the service, a layer up, that turns
+"promoted S3" into a notification.
+
+</Walkthrough>
+
+The invariant `seated_.size() <= capacity_` cannot be broken from
+outside: the only functions that change the lists are `enroll` and
+`drop`, and both keep it. The constructor refuses a capacity below 1.
+
+### Infrastructure: storage and email stand-ins
+
+`MemoryStore` keeps the courses and students in maps, standing in for
+a database. It owns the objects and hands out pointers, which stay
+valid because `std::map` never moves its elements and the store has
+no function that erases one:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="infrastructure/memory_store.hpp"
+  region="store"
+/>
+
+`MailOutbox` stands in for an email gateway. It borrows the stream
+from `main`:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="infrastructure/mail_outbox.hpp"
+  region="outbox"
+/>
+
+### Application: one function per use case
+
+The application's header defines its own result types. The
+presentation layer reads these, so it never needs a domain type:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="application/enrollment_service.hpp"
+  region="results"
+/>
+
+The service **only declares** the infrastructure classes, at the top
+of its header, and holds pointers to them. That small choice matters
+for the build, as the next section shows.
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="application/enrollment_service.hpp"
+  region="service"
+/>
+
+`enroll` is the version 0 function with the rules taken out. It finds
+the student and the course, lets the course decide, and sends the
+notification that matches the outcome:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="application/enrollment_service.cpp"
+  region="enroll"
+/>
+
+<Walkthrough title="One enroll request through the four layers">
+
+Follow `enroll S3 CS101` from the script, when both seats are taken.
+
+1. **`main` (composition root)** passes the line to `console.run`.
+   `main` owns the store, the outbox, the service, and the console as
+   local objects; every other object only borrows.
+2. **Presentation.** `Console::run` splits the line into words and
+   calls the `enroll` function in `console.cpp`, which checks there are
+   three words and calls `service.enroll("S3", "CS101")`. This is the
+   boundary between text and use cases: only strings cross it, and the
+   console never sees a `domain::Course`.
+3. **Application.** `EnrollmentService::enroll` asks the store for the
+   student and the course. `find_course` returns a pointer into the
+   store's map, so no course is copied.
+4. **Infrastructure (lookup).** `MemoryStore` finds both and returns
+   the pointers. The store keeps owning the `Course`; the service only
+   holds a pointer to it for the rest of this call.
+5. **Domain.** The service calls `found->enroll("S3")`. The course
+   finds two students seated out of two seats, pushes S3 onto its
+   waitlist, and returns `{waitlisted, 1}`. This is the only place that
+   counts seats.
+6. **Application again.** The `switch` picks the `waitlisted` case,
+   asks the outbox to send `"you are number 1 on the waitlist for CS101
+   Software Design"`, and returns `{EnrollStatus::waitlisted, 1}`.
+7. **Infrastructure (mail).** `MailOutbox::send` writes the `notify S3:
+   ...` line to `std::cout`.
+8. **Presentation again.** The console turns the result into
+   `ok: S3 waitlisted for CS101 (position 1)`, and `main` prints it.
+
+Each call goes **down** a layer and each result comes back **up**: the
+domain never calls the service, and the service never builds reply
+text. Notice also that the service calls two concrete infrastructure
+classes, `MemoryStore` and `MailOutbox`, directly; that coupling is what
+the [hexagonal page](/architecture/hexagonal/) removes.
+
+</Walkthrough>
+
+The application decides **that** a student is told and **what** the
+message says. It does not decide **how** it is delivered; that is the
+outbox. The function ends with a `return` after the `switch` because
+GCC warns, under `-Wreturn-type`, that control could reach the end of
+the function: an `enum class` variable can hold values that are not
+listed. (Clang does not warn for a switch that lists every
+enumerator.)
+
+### Presentation: text in, text out
+
+The console turns a line into one call and a result into a reply. It
+checks only what only it can know, such as whether `2x` is a whole
+number:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="presentation/console.cpp"
+  region="enroll-reply"
+/>
+
+### The composition root
+
+`main` is the only code that sees every layer. It creates the objects
+from the bottom up, so each one exists before anything that borrows
+it, and they are destroyed in the reverse order:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="main.cpp"
+  region="main"
+/>
+
+Every borrowed pointer in the layers points to an object `main` created
+earlier in the same scope, or to `std::cout`, which outlives `main`, so
+every borrower is destroyed before what
+it borrows. The [dependency injection
+page](/principles/dependency-injection/) covers this rule in general.
+
+## Making the build enforce the direction
+
+A layer rule written only in a document is broken the first time it is
+in the way. The example puts each layer in its own library, and gives
+each library an include directory that only the layers allowed to use
+it can see:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="CMakeLists.txt"
+  lang="cmake"
+/>
+
+What this enforces:
+
+- **The domain sees only itself.** Its library links nothing, so
+  `#include "memory_store.hpp"` in `course.cpp` fails to compile.
+- **The presentation layer sees only the application.** The
+  application links the lower layers `PRIVATE`, so their include
+  directories do not pass up to its users. That works only because the
+  application's header **declares** `MemoryStore` and `MailOutbox`
+  instead of including their headers. A scratch file that includes
+  `memory_store.hpp` with only the presentation target's include
+  directories fails with "No such file or directory".
+- **Infrastructure sees only the domain**, because it links only the
+  domain library, so it cannot include application or presentation
+  headers.
+- **The domain tests link only the domain library**, which shows that
+  the rules compile and run without anything else.
+
+`PRIVATE` stops include directories, not linking. For static libraries
+CMake still passes the lower libraries to the final link, which is why
+the executable links. `main` and the tests list infrastructure
+themselves because they include its headers.
+
+What it does not enforce:
+
+- An include by relative path, such as
+  `#include "../infrastructure/memory_store.hpp"`, bypasses include
+  directories. A review rule, or a script that rejects `..` in
+  includes, closes that gap.
+- Anyone can edit the `CMakeLists.txt` and change `PRIVATE` to
+  `PUBLIC`. The build is a guard, not a lock.
+- A domain header that no domain `.cpp` file includes is compiled only
+  in targets that can see more, so a bad include in it goes
+  unnoticed. The [modular monolith page](/architecture/modular-monolith/)
+  covers stronger checks.
+
+## Same behaviour, different structure
+
+The layered program runs the same script as version 0:
+
+<ExampleOutput example="architecture/enrollment/layered" />
+
+The build has a test, `arch_enrollment_same_output`, that compares this
+expected output with version 0's and fails if they differ. The
+restructuring changed where the code lives, not what the program does.
+
+## Control and data flow
+
+A dependency diagram says who may know whom. This sequence diagram
+shows what happens at run time for `enroll S3 CS101` when the course
+is full:
+
+<Diagram
+  id="arc-layered-enroll-sequence"
+  kind="sequence"
+  caption="At run time, one enroll command passes down through the layers and its result comes back up as a reply; the email is sent after the course has changed"
+  code={`sequenceDiagram
+  participant C as Console
+  participant S as EnrollmentService
+  participant St as MemoryStore
+  participant Co as Course
+  participant M as MailOutbox
+  C->>S: enroll("S3", "CS101")
+  S->>St: find_student("S3")
+  St-->>S: the student
+  S->>St: find_course("CS101")
+  St-->>S: the course
+  S->>Co: enroll("S3")
+  Co-->>S: waitlisted, position 1
+  S->>M: send("S3", waitlist message)
+  S-->>C: EnrollResult waitlisted, 1
+  Note over C: formats "ok: S3 waitlisted..."`}
+>
+A sequence diagram for one enroll command. The Console calls
+EnrollmentService enroll with S3 and CS101. The service asks the
+MemoryStore for student S3 and course CS101 and gets both. It calls
+enroll S3 on the Course, which answers waitlisted, position 1. The
+service asks the MailOutbox to send S3 the waitlist message, then
+returns an EnrollResult of waitlisted, position 1 to the Console, which
+formats the reply "ok: S3 waitlisted for CS101 (position 1)".
+</Diagram>
+
+**Control** goes down, one layer at a time. **Data** comes back up as
+results, changing type at each boundary: an `EnrollOutcome` from the
+domain, an `EnrollResult` from the application, and a reply string
+from the presentation layer. Each layer translates into the language
+of the layer above, so a renamed field or a changed representation
+stops at the next boundary. A new outcome still has to be handled in
+the layer above.
+
+## Testing seams
+
+Each layer can be tested at its own boundary. The domain needs nothing
+else:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="test_domain.cpp"
+  region="domain-tests"
+/>
+
+The application is tested through its functions and result types, not
+through text. It has to use the real infrastructure classes, because
+it names them:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="test_application.cpp"
+  region="application-tests"
+/>
+
+The console tests check only what the console does: reading text and
+writing replies.
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="test_console.cpp"
+  region="console-tests"
+/>
+
+Compare version 0, where every rule test went through a command and a
+reply string. Here a change to the reply wording breaks only the
+console tests, and a change to a rule breaks only the tests that check
+that rule, apart from the end-to-end output tests, which break for
+either, by design.
+
+## Failure paths: which layer says no
+
+Each refusal is detected by the layer that has the knowledge:
+
+| Failure                                 | Detected in    | How                                            |
+| --------------------------------------- | -------------- | ---------------------------------------------- |
+| Empty, unknown, or malformed command    | Presentation   | Reply `refused: ...`; the application is not called |
+| Capacity text that is not a whole number | Presentation   | Only the console sees text                     |
+| Capacity below 1                        | Domain rule, asked by the application | `Course::is_valid_capacity`; the constructor also throws, as a backstop |
+| Unknown student (enroll) or course      | Application    | The store returns null; `no_such_student` or `no_such_course`. An unknown student who drops is `not_in_course` |
+| Course or student id already exists     | Infrastructure, reported by the application | `MemoryStore::add_*` returns false, like a database's unique key; the application returns `already_exists` |
+| Already seated, already waiting, not in the course | Domain | `EnrollOutcome` or `DropOutcome`               |
+
+Unique ids are a rule, but one that storage enforces best, as a
+database enforces a unique key. The store only reports that the id is
+taken; the application decides what that means for the request.
+
+Two failure paths are not handled, and the next pages need them:
+
+- **Sending fails after the course changed.** If `MailOutbox::send`
+  threw, the seat change would already be in the store, and the
+  exception would skip the reply. With an in-memory store there is
+  nothing to roll back. With a database, the use case must decide the
+  order: save, then send, and what to do if sending fails. [Transaction
+  and persistence boundaries](/architecture/transaction-boundaries/)
+  answers this with an outbox, and [Event-driven application
+  components](/architecture/event-driven/) builds on it.
+- **Two requests at the same time.** The program handles one command
+  at a time. A web form with many users would need the course's
+  changes to be atomic, which is a transaction question again.
+
+## The anemic domain model
+
+The layers can be drawn correctly and still go wrong in one specific
+way: the domain layer holds only **data**, and every rule lives in the
+application layer's functions. Martin Fowler named this the **anemic
+domain model**. It looks layered, but the rules have no home, so each
+use case repeats the ones it remembers.
+
+The example includes one, deliberately flawed:
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="anemic/anemic_course.hpp"
+  region="anemic"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="anemic/anemic_course.cpp"
+  region="anemic-impl"
+/>
+
+<Callout kind="flawed-example" title="A later use case forgets a rule">
+  `enroll` checks capacity, duplicates, and the waitlist. A second use
+  case, written months later to move a student between two sections of
+  a course, pushes into `seated` directly. Nothing stops it: the lists
+  are public, and the rules are in another function. The test below
+  shows two students in a one-seat section.
+</Callout>
+
+<CodeFromExample
+  example="architecture/enrollment/layered"
+  file="test_anemic.cpp"
+  region="anemic-tests"
+/>
+
+With `domain::Course`, a move between sections can only call `enroll`
+on the new section and `drop` on the old one, so the capacity and the
+waitlist rules apply whether or not the person writing the move
+remembers them.
+
+Signs of an anemic model:
+
+- Domain types that have rules to protect are structs with public
+  members, or classes whose member functions are only getters and
+  setters. (`domain::Student` is a plain struct because it has no rules
+  to protect; that is fine.)
+- Functions in the application layer check rules about one object's
+  fields, such as `if (std::ssize(course.seated) < course.capacity)`.
+- The same check appears in several use cases.
+
+An anemic model is not always wrong. When the program is mostly
+storing and showing records, with few rules, a plain struct and a
+function per use case is simpler. The problem is a program **with
+rules** that keeps them outside the objects they protect.
+
+## When layers help, and when they do not
+
+Layers help when:
+
+- There are real rules worth testing alone, as here.
+- More than one way in is planned, such as a console and a web form,
+  which must apply the same rules.
+- The storage or delivery technology is expected to change.
+
+They do not help when:
+
+- The program is a thin wrapper around storage, with no rules. The
+  application and domain layers would only forward calls.
+- The program is small and short-lived. Version 0 is easier to read.
+- Every change cuts across all four layers anyway, because the program
+  is organized around features that are each small. The modular
+  monolith page shows grouping by feature first, with layers inside
+  each module where needed.
+
+## Common mistakes
+
+- **Rules in the application layer.** The use case checks the
+  capacity; the domain object only stores it. This is the anemic model
+  above.
+- **Domain types in the presentation layer.** The console reads
+  `Course` directly. Then every change to `Course` reaches the user
+  interface, and the console can call `enroll` without the
+  notifications.
+- **Infrastructure calling upward.** `MemoryStore` calls the
+  application to send email when it saves. The arrow now points up,
+  and the layers form a cycle.
+- **Pass-through layers.** Every application function only forwards to
+  one domain function. If that is true of all of them, the layer may not
+  be needed yet, or the rules are in the wrong place.
+- **A layer rule only in a document.** Without the build enforcing it,
+  the first deadline breaks it.
+
+## When the requirements change
+
+- **Tests must run without the real storage**: the application names
+  `MemoryStore`, so it cannot be given a fake. Give the application
+  interfaces it owns, such as `CourseStore`, implemented by
+  infrastructure. That is the hexagonal architecture.
+- **A web form is added**: a second presentation layer calls the same
+  `EnrollmentService`; the rules and the notifications come with it.
+- **The data must survive a restart**: replace `MemoryStore` with a
+  database class. Every use case that changes a course must now also
+  save it, and decide what happens if saving fails. Repository and
+  Unit of Work answer this.
+- **Notifications by email and SMS, without delay**: the application
+  records "S3 got a seat" and something else delivers it later. That is
+  [Event-driven application components](/architecture/event-driven/).
+
+<Exercise title="Find the layer violations" level={2}>
+
+Each snippet below would compile in some version of the example. For
+each, say which layer it is in, which rule it breaks, and what problem
+that causes. One snippet breaks no layer rule, and the answer for one
+depends on who owns the rule.
+
+1. In `Console`'s report command:
+
+   ```cpp
+   const domain::Course* course = store.find_course(words[1]);
+   ```
+
+2. In `Course::enroll`:
+
+   ```cpp
+   std::cout << "notify " << student << ": you have a seat\n";
+   ```
+
+3. In `EnrollmentService::enroll`:
+
+   ```cpp
+   if (found->seated().size() >= static_cast<std::size_t>(found->capacity())) {
+       return {EnrollStatus::waitlisted, 0};
+   }
+   ```
+
+4. In `MemoryStore::add_course`:
+
+   ```cpp
+   if (!domain::Course::is_valid_capacity(course.capacity())) return false;
+   ```
+
+5. In `Console`'s enroll command:
+
+   ```cpp
+   if (words[1].empty() || words[1][0] != 'S') return "refused: student ids start with S";
+   ```
+
+<Fragment slot="answer">
+
+1. **Presentation reaching infrastructure and the domain.** The
+   console skips the application, so any rule the report gains, such as
+   hiding students who asked not to be listed, is skipped too. In the
+   example it would not even compile: the console cannot see
+   `memory_store.hpp` or `course.hpp`.
+2. **The domain doing I/O.** The rules now depend on a stream and a
+   message format. Tests of `Course` must capture `std::cout`, and
+   changing email to SMS changes the domain. Return the outcome and let
+   the application send the message.
+3. **A rule in the application layer.** The capacity check is the
+   domain's job, and here it is wrong as well: the student is reported
+   as waitlisted, but nothing added them to the waitlist. This is the
+   anemic-model mistake, even though `Course` still has its own
+   `enroll`. The check also runs before the duplicate checks, so a
+   seated student who enrolls again in a full course is told
+   "waitlisted", with position 0 and no notification.
+4. **No layer rule is broken.** Infrastructure may use the domain,
+   and it asks the domain's rule instead of deciding its own. It is
+   still dead code: `Course`'s constructor already refuses such a
+   capacity, so the condition is never true and `return false` is
+   never reached. Remove it.
+5. **A business rule in the presentation layer**, if "ids start with
+   S" is a rule of the registrar's office: a web form would have to
+   repeat it. If it is only a check on the console's input format, it
+   belongs here. The answer depends on who owns the rule; the page on
+   API contracts and validation placement covers this question.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- The four layers are **presentation**, **application**, **domain**, and
+  **infrastructure**. A layer may use the layers below it, never above.
+- In this version the **domain depends on nothing**, and infrastructure
+  depends on the domain because it stores domain objects. The classic
+  stack, with infrastructure at the bottom, makes the rules depend on
+  storage.
+- **Strict layering** uses only the layer directly below; **relaxed**
+  uses any lower layer. Be strict where skipping a layer would skip a
+  rule.
+- One **library per layer**, with include directories visible only to
+  the layers allowed to use them, lets the **build refuse** a wrong
+  include. Forward declarations let the application hide the layers
+  below it.
+- **Control** goes down and **results** come up, changing type at each
+  boundary; each layer has its own **testing seam**, and each failure
+  is detected by the layer that has the knowledge.
+- An **anemic domain model** keeps only data in the domain and lets
+  rules scatter across use cases.
+- The application still names concrete infrastructure classes. The
+  [hexagonal architecture page](/architecture/hexagonal/) removes that coupling.
+
+## Related pages
+
+<RelatedPages />

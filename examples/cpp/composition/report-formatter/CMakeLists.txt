@@ -1,0 +1,8 @@
+add_library(composition_report_lib STATIC after.cpp)
+target_include_directories(composition_report_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(composition_report SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(composition_report PRIVATE composition_report_lib)
+
+lld_add_test(composition_report_tests SOURCES test_reports.cpp)
+target_link_libraries(composition_report_tests PRIVATE composition_report_lib)

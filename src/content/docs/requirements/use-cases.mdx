@@ -1,0 +1,563 @@
+---
+title: Use cases, user stories, and acceptance criteria
+description: How to write a use case with its main flow and alternate flows, draw a use-case diagram, write user stories, express acceptance criteria as Given/When/Then, and turn each criterion into a named C++ test, using the print-release service's release use case.
+pageId: REQ-06
+section: requirements
+difficulty: beginner
+prerequisites: [REQ-04, MOD-09]
+concepts:
+  [
+    use case,
+    actor,
+    main flow,
+    alternate flow,
+    use-case diagram,
+    user story,
+    acceptance criterion,
+    Given/When/Then,
+    test fake,
+  ]
+related: [REQ-10, TST-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Use cases, user stories, and Given/When/Then acceptance criteria are described from general knowledge of requirements practice, without quoting any source. The use-case diagram is drawn as a Mermaid flowchart because Mermaid has no use-case diagram type; it borrows UML's ovals and stick-figure actors only loosely. Examples are original (examples/requirements/acceptance/print-release). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to write a <GlossaryTerm id="use-case">use case</GlossaryTerm>: an
+  actor's goal, the main flow, and the alternate flows.
+- How a use-case diagram shows which actors take part in which use cases.
+- What a <GlossaryTerm id="user-story">user story</GlossaryTerm> is, and how
+  it differs from a use case.
+- How to write
+  <GlossaryTerm id="acceptance-criterion">acceptance criteria</GlossaryTerm>
+  as Given/When/Then, with concrete values.
+- How each criterion becomes one named C++ test.
+
+## Why requirements need scenarios
+
+The requirements lesson produced a list: FR-1 to FR-9. Each is checkable on
+its own. But a user at a printer does not experience FR-2, FR-3, FR-4, and
+FR-8 separately. They badge in, and several requirements apply at once, in
+some order. Questions appear only when you put them together: if Kim's first
+job does not fit her quota, does her second job still print?
+
+A **use case** describes one interaction from start to finish: an **actor**
+(a person or outside system) with a **goal**, the steps when everything goes
+right, and the steps when something does not. It is the requirements version
+of the sequence diagrams from the modeling section, written before the classes
+exist.
+
+## The naive version
+
+> **Story:** As a user, I want to print.
+> **Acceptance:** Printing works.
+
+This says nothing a test can check. It does not say who the user is, what
+"print" means here (submitting, releasing?), or what happens when anything goes
+wrong. Most of the design questions live in the cases this leaves out.
+
+## The use cases of the print-release service
+
+<Diagram
+  id="print-release-use-cases"
+  kind="flowchart"
+  caption="The print-release service's use cases and the actors that take part in each"
+  code={`flowchart LR
+  PS([Print server])
+  Staff([Staff member])
+  BS([Badge system])
+  Clock([Clock])
+  Fac([Facilities manager])
+  subgraph service [Print-release service]
+    UC1((UC-1 Hold a submitted job))
+    UC2((UC-2 Release held jobs))
+    UC3((UC-3 Delete expired jobs))
+    UC4((UC-4 Grant extra pages))
+    UC5((UC-5 Set a user's quota))
+  end
+  PS --- UC1
+  Staff --- UC2
+  UC2 --- BS
+  Clock --- UC3
+  Fac --- UC4
+  Fac --- UC5`}
+>
+Inside the print-release service are five use cases. The print server takes
+part in UC-1, hold a submitted job. A staff member takes part in UC-2, release
+held jobs, and the badge system also takes part in UC-2, to say who owns the
+badge. The clock takes part in UC-3, delete expired jobs. The facilities
+manager takes part in UC-4, grant extra pages, and UC-5, set a user's quota.
+</Diagram>
+
+A use-case diagram is a **table of contents**. Actors are drawn outside the
+system's box, use cases (the ovals) inside, and a line means "takes part in".
+Actors on the left usually start the use case; the badge system on the right
+only helps. The **clock** is an actor too: nobody presses a button to expire
+jobs, but something starts UC-3 every so often.
+
+The diagram is deliberately thin. It does not show steps, order, or rules.
+Its value is in what it lets you check: every outside party from the context
+diagram appears, and every in-scope item (S1 to S6) is covered by a use case.
+Two choices were made here. The printer is not drawn as an actor, because it
+only passes on the staff member's badge read; it is the staff member's channel.
+The clock is added, because it starts UC-3 but is not an outside system. S5,
+printer failures, does not have its own use case: it is an alternate flow of
+UC-2.
+
+## Writing a use case
+
+Here is UC-2 in full. A written use case has a few standard parts; the flows
+are the important ones.
+
+**UC-2 Release held jobs**
+
+- **Primary actor:** a staff member.
+- **Supporting actor:** the badge system.
+- **Goal:** collect their own printed pages at the printer they are standing
+  at.
+- **Precondition:** the user has a badge.
+- **Trigger:** the user badges in at a printer.
+
+**Main flow** (everything goes right):
+
+1. The printer sends the badge ID and its printer ID to the service.
+2. The service asks the badge system who owns the badge, and gets a user.
+3. The service finds the user's held jobs, oldest first.
+4. For each job, the service checks that its pages fit in the user's
+   remaining quota, and charges them.
+5. The service sends the job to the print server, for this printer, and stops
+   holding it.
+6. The printer's panel says how many jobs are printing.
+
+**Alternate flows** (numbered by the step where they branch):
+
+- **2a. The badge is not known.** Nothing is printed. The panel says "Badge
+  not recognised." The use case ends.
+- **3a. The user has no held jobs.** The panel says "No jobs waiting." The use
+  case ends.
+- **4a. A job does not fit in the remaining quota.** That job is not printed,
+  is not charged, and stays held. The service continues with the next job. The
+  panel says how many jobs were not printed, and why.
+- **5a. The printer jams or goes offline during a job.** The pages not printed
+  must not be lost (FR-9). Designed in the invariants and failures lesson.
+- **\*a. The badge system does not answer** (at any step that needs it).
+  Nothing is printed (Q17). Designed in the invariants and failures lesson.
+
+**Postconditions:** each of the user's held jobs has either been printed and
+charged, or is still held and not charged. No other user's job has changed.
+
+**Requirements covered:** FR-2, FR-3, FR-4, FR-8, FR-9; NFR-1, NFR-3.
+
+### What writing it revealed
+
+Writing step 4 and flow 4a forced two questions the requirements did not
+answer:
+
+- **Does a refused job stay held?** FR-4 says it is not printed, but not what
+  happens to it. The working answer is "yes, until it expires, so it can print
+  after facilities grants extra pages". That is assumption A5 (Q20) in the
+  assumption register.
+- **Do later jobs still print?** If Kim has a 30-page job and then a 5-page
+  job, with 20 pages left, does the 5-page job print? Shown the use case, the
+  facilities manager answered: yes, each job is judged on its own (Q22,
+  confirmed).
+
+The `*a` flow is written with a star because it can happen at any step. The
+postcondition is useful for testing: it is what every flow, normal or not,
+must leave true.
+
+## User stories
+
+A **user story** is a short statement of what someone needs and why:
+
+> **As a** _role_, **I want** _something_, **so that** _benefit_.
+
+For the print-release service:
+
+- _As a staff member, I want my jobs to wait until I badge in, so that nobody
+  else picks up my pages._
+- _As a staff member, I want to release my jobs at whichever printer is
+  nearest, so that I don't have to walk to a particular floor._
+- _As the facilities manager, I want to grant a user extra pages, so that
+  someone with an urgent need is not blocked by their quota._
+
+A story is smaller and less formal than a use case. It is a **placeholder for
+a conversation**: it names who, what, and why, and leaves the details to its
+acceptance criteria. The "so that" part matters most, because it connects the
+story to a goal (the first story serves G2). A story without a benefit is a
+feature request without a reason.
+
+**Use cases or stories?** Teams often use stories to plan work and use cases
+when an interaction has many alternate flows. They work well together: the
+three stories above all live inside UC-2 and UC-4, and UC-2's alternate flows
+supply their acceptance criteria.
+
+## Acceptance criteria: Given / When / Then
+
+An acceptance criterion says when a story or flow works, in a form a test can
+follow:
+
+- **Given** the starting situation, with concrete values;
+- **When** one event happens;
+- **Then** the observable results, including what must **not** change.
+
+These are the criteria for the service's use cases. Each has an ID, so that
+tests and requirements can refer to it.
+
+| ID     | Flow    | Given                                                       | When                                    | Then                                                                                                               |
+| ------ | ------- | ----------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| AC-1.1 | UC-1    | the print server reports a 12-page job for Robin            | it is held                              | nothing prints; it is listed in Robin's held jobs and nobody else's                                                 |
+| AC-1.2 | UC-1    | the print server reports a job with 0 pages                 | it is held                              | it is rejected                                                                                                     |
+| AC-2.1 | main      | Robin holds jobs of 12 and 3 pages, with 500 pages left     | Robin badges in at 2-East               | both print at 2-East, oldest first; Robin has 485 pages left; Robin has no held jobs                               |
+| AC-2.2 | 2a      | a held job, and a badge the badge system does not know      | the badge is used                       | nothing prints; the job is still held; the panel says "Badge not recognised."                                      |
+| AC-2.3 | 3a      | Robin has no held jobs                                      | Robin badges in                         | the panel says "No jobs waiting."                                                                                  |
+| AC-2.4 | 4a      | Kim has 20 pages left and holds a 30-page job                | Kim badges in                           | it does not print; it is still held; Kim still has 20 pages; the panel says the quota is exceeded                 |
+| AC-2.5 | 4a      | Kim has 20 pages left and holds jobs of 30, then 5 pages     | Kim badges in                           | only the 5-page job prints; the 30-page job is still held; Kim has 15 pages left                                   |
+| AC-2.6 | main    | Robin and Kim both hold jobs                                | Robin badges in                         | only Robin's job prints; Kim's job is still held                                                                   |
+| AC-2.7 | main    | Robin holds a job                                           | Robin badges in at 3-West               | it prints at 3-West (added later, by the traceability lesson)                                                      |
+| AC-3.1 | UC-3    | jobs held for exactly 24 hours and for 23 hours 59 minutes  | the expiry check runs                   | the first is deleted and can no longer be released; the second is kept                                             |
+| AC-4.1 | UC-4    | Kim's 30-page job was refused with 20 pages left            | facilities grants 20 pages, and Kim badges in again | the job prints; Kim has 10 pages left                                                                  |
+| AC-4.2 | UC-4    | Kim was granted 50 extra pages this month                   | a new month starts                      | Kim has exactly the normal 500 pages (assumption A6)                                                              |
+
+What makes these good criteria:
+
+- **Concrete values.** "20 pages left and a 30-page job", not "a user over
+  quota". The numbers make the test obvious, and they make edges visible: what
+  if the job is exactly 20 pages? (It fits: "fit" means "not more than what is
+  left". A test for that edge is a good addition.)
+- **One event per criterion.** AC-4.1 has two actions in its When; it is
+  still one scenario, because the point is the second badge-in after the
+  grant.
+- **What does not change.** AC-2.2 and AC-2.4 check that nothing printed and
+  that the jobs are still held; AC-2.4 also checks that
+  the quota stayed the same. Refusals are where bugs hide, as the state
+  machine lesson's refused cells showed.
+- **The domain's words.** "Held", "badges in", "pages left", not "the vector
+  is empty".
+- **Traced.** Each criterion belongs to a flow, and each flow to a use case
+  and its requirements. AC-1.2 is the exception worth noticing: no FR asks for
+  it. It protects assumption A8 (page counts are correct), because a job with
+  no pages means the count is wrong. A criterion with no requirement is either
+  a missing requirement or a guess; here it is recorded against A8.
+
+<Callout kind="warning" title="Criteria cannot check everything">
+No unit test checks NFR-1 (10 seconds, 95% of the time). Response time is
+checked by **measuring** the running service, for example by logging the time
+of each badge read and each hand-over to the print server. A list of
+acceptance criteria should say which requirements are checked some other way,
+so that "all tests pass" is not mistaken for "all requirements are met".
+</Callout>
+
+## From criteria to code
+
+The example implements UC-1 to UC-4 (UC-5, setting a quota, is left for the
+exercise and for the traceability lesson). The first part holds jobs:
+
+<CodeFromExample example="requirements/acceptance/print-release" file="jobs.hpp" region="jobs" />
+
+`HeldJobs` owns the jobs by value, in submission order, which gives "oldest
+first" (FR-3) without sorting. A `std::vector` searched from start to end is
+more than fast enough for NFR-2's 2,000 jobs. The 24-hour limit is a
+constant here, and so is the 500-page default below; NFR-5 asks for both to
+be data that facilities can change, which this small example does not do.
+`Minutes` is a
+`std::chrono::minutes`, so a duration can never be confused with a page count.
+
+<CodeFromExample example="requirements/acceptance/print-release" file="jobs.cpp" region="expire" />
+
+The expiry rule (FR-7) is one comparison: held for `hold_limit` **or longer**.
+AC-3.1 checks both sides of that edge.
+
+<CodeFromExample example="requirements/acceptance/print-release" file="quota.hpp" region="quota" />
+
+`QuotaAccount::try_charge` changes nothing when the pages do not fit, which is
+exactly what AC-2.4 asks. `pages_charged` is where assumption A3 lives.
+`Quotas::account_for` returns a reference into a `std::map`, which stays valid
+while the `Quotas` object lives, because a map never moves its elements when
+others are added.
+
+The badge system and print server are outside the boundary, so the service
+reaches them through two small interfaces:
+
+<CodeFromExample example="requirements/acceptance/print-release" file="release_station.hpp" region="boundary" />
+
+<CodeFromExample example="requirements/acceptance/print-release" file="release_station.hpp" region="station" />
+
+`ReleaseStation` owns nothing. It holds references to the directory, the held
+jobs, the quotas, and the print server, so they must all outlive it. The
+results are values: an outcome for the whole release, and one result per job,
+so the panel can say what happened and tests can check it.
+
+<CodeFromExample example="requirements/acceptance/print-release" file="release_station.cpp" region="release" />
+
+<Walkthrough title="ReleaseStation::release">
+
+`release` answers three questions in order, and leaves as soon as one answer
+means there is nothing to do.
+
+1. **Who is this?** `owner_of` returns a `std::optional<UserId>`. If it is
+   empty, the badge is unknown, and the function returns at once with
+   `badge_not_recognised` and an empty list of jobs (flow 2a). No held job
+   has been looked at, and nothing has changed.
+2. **What is waiting?** `jobs_for(*user)` returns a **copy** of the user's
+   held jobs, oldest first. If it is empty, the function returns
+   `no_jobs_waiting` (flow 3a).
+3. **What fits?** The loop takes each job in turn and asks the user's
+   account to `try_charge` its pages. The account either takes all of them
+   and says `true`, or takes none and says `false`.
+   - `false`: the job is recorded as `over_quota`, it stays held, and
+     `continue` moves straight on to the next job (flow 4a).
+   - `true`: the job is sent to the print server at this station's printer,
+     removed from the held jobs, and recorded as `printed`.
+4. **The result.** `result.outcome` was never changed from its starting
+   value, `released`, and `result.jobs` has one entry per job, in the order
+   they were looked at.
+
+**A worked example.** In the demonstration, Kim has 20 pages left and
+badges in at 3-West with two held jobs. The jobs were the third and fourth
+held, so their IDs are 3 and 4.
+
+| Job              | Pages | `try_charge` | Pages left after | Recorded as                |
+| ---------------- | ----- | ------------ | ---------------- | -------------------------- |
+| 3, contract.pdf  | 30    | `false`      | 20               | `over_quota`, still held   |
+| 4, memo.docx     | 5     | `true`       | 15               | `printed`, removed         |
+
+`panel_text` counts one printed and one refused job, so the panel says
+"Printing 1 job(s). 1 job(s) not printed: quota exceeded." If the loop had
+stopped at the first refusal instead of using `continue`, the memo would
+not have printed, and AC-2.5 would fail.
+
+</Walkthrough>
+
+Each step of the main flow is a line or two, and each alternate flow is an
+early `return` or a `continue`. Two details are worth noticing:
+
+- **`jobs_for` returns a copy.** The loop removes printed jobs from `held_`
+  while it walks through `jobs`. If it walked through `held_`'s own vector
+  instead, each removal would shift the elements, and the loop would skip jobs
+  or read past the end. Copying a user's few jobs is cheap and removes the
+  problem.
+- **Charge, then print.** If `print` throws, the pages are already charged
+  but the job is still held. This example assumes printing succeeds; the
+  invariants and failures lesson handles the failure, as flow 5a says.
+
+<Diagram
+  id="release-held-jobs-sequence"
+  kind="sequence"
+  caption="UC-2, release held jobs, as messages between the objects in the example"
+  code={`sequenceDiagram
+  actor U as Staff member
+  participant S as ReleaseStation
+  participant B as BadgeDirectory
+  participant H as HeldJobs
+  participant Q as QuotaAccount
+  participant P as PrintServer
+  U->>S: release(badge)
+  S->>B: owner_of(badge)
+  B-->>S: user
+  S->>H: jobs_for(user)
+  H-->>S: jobs, oldest first
+  loop each job
+    S->>Q: try_charge(pages_charged(job))
+    Q-->>S: fits?
+    alt fits
+      S->>P: print(printer, job)
+      S->>H: remove(job.id)
+    else does not fit
+      Note over S: over_quota, job stays held
+    end
+  end
+  S-->>U: ReleaseResult`}
+>
+The printer's badge read calls release on the release station with the
+badge. The station asks the badge directory who owns the badge and gets the
+user back. It asks the held jobs for that user's jobs and gets them back,
+oldest first. Then, for each job, it asks the user's quota account to charge
+the job's pages and gets back whether they fit. If they fit, it tells the
+print server to print the job at this printer, and tells the held jobs to
+remove it. If they do not fit, the job is marked over quota and stays held.
+Finally the station returns the release result to the staff member. The two
+early refusals (unknown badge, no held jobs) are left out to keep the diagram
+small.
+</Diagram>
+
+The diagram leaves out `Quotas::account_for`, a lookup inside the station's
+work, as the sequence-diagram lesson recommends for details inside one
+participant.
+
+## Running it
+
+<CodeFromExample example="requirements/acceptance/print-release" file="main.cpp" region="usage" />
+
+<ExampleOutput example="requirements/acceptance/print-release" />
+
+The unknown badge prints nothing (flow 2a). Robin's two jobs print oldest
+first; a second badge-in finds nothing (3a). Kim has 20 pages left: the
+contract does not fit, the memo does (4a). After facilities grants 20 pages,
+the contract prints, leaving Robin with 485 pages and Kim with 5. Finally, a
+job submitted at 10:00 is kept at 09:59 the next day and deleted at 10:00,
+leaving nothing held.
+
+## Tests named after criteria
+
+<CodeFromExample example="requirements/acceptance/print-release" file="test_acceptance.cpp" region="tests" />
+
+Each test's name starts with its criterion's ID, and its comment repeats the
+criterion. When a test fails, the report says which criterion is broken, in
+words a stakeholder would recognise. When a criterion changes, a search for
+its ID finds the test.
+
+The tests use **fakes** for the two outside systems. `FakeBadges` is a map;
+`RecordingPrintServer` records what would have been printed, so a test can
+check the exact jobs, printers, and order. Because the station depends only
+on the `BadgeDirectory` and `PrintServer` interfaces, it cannot tell the
+difference. The `Office` fixture builds the four collaborators before the
+station, because the station refers to them; members are built in the order
+they are declared. For the same reason the fixture cannot be copied: a copy's
+station would still refer to the original's members, which could be destroyed
+first. Its copy operations are deleted, so the compiler refuses that mistake.
+
+The traceability lesson builds a table from these IDs, from requirements to
+criteria to tests, and uses it to find what is not yet tested. (UC-5 and FR-6
+are one gap already.)
+
+## When to use each tool
+
+- **Use cases** pay off when an interaction has several alternate flows, more
+  than one actor, or failures that need deciding, like UC-2.
+- **User stories** suit planning small pieces of work and keeping the "why"
+  visible. Their acceptance criteria do the precise work.
+- **Use-case diagrams** help early, to check that every actor and every scope
+  item is covered. They add little once the use cases are written.
+- **Given/When/Then criteria** are almost always worth writing for behaviour
+  that someone will test.
+
+## When not to
+
+- **A full use case for a one-step interaction.** UC-4 (grant extra pages) is
+  one action and one result; its criteria are enough.
+- **Stories for technical work with no user.** "As a developer, I want a
+  storage interface" is not a user story; it is a design task. Say what it is.
+- **Criteria that repeat the code.** "Then `try_charge` returns false" tests
+  the implementation, not the behaviour. Describe what a user or another
+  system would see.
+
+## Trade-offs
+
+Use cases take longer to write than stories, and they can become long
+documents nobody reads. Stories are quick but easy to leave vague. Criteria
+with concrete values are precise, but there are many of them, and each one
+must be kept up to date. The balance this lesson suggests: a short list of use
+cases for the interactions with real alternatives, stories for planning, and
+concrete criteria for everything a test will check.
+
+## Common mistakes
+
+- **Only the main flow.** The alternate flows are where the design decisions
+  are.
+- **Use cases that describe the user interface** ("click the blue button")
+  instead of the interaction. The interface will change; the goal will not.
+- **Criteria without concrete values**, which leave the tester to invent them.
+- **Criteria that check only the happy result** and not what must stay
+  unchanged.
+- **Tests with no link to a criterion**, so nobody knows which requirement
+  breaks when they fail.
+- **Iterating over a container while removing from it**, as the copy in
+  `release` avoids.
+
+## When a requirement changes
+
+New request: _"Users should be able to choose which of their held jobs to
+release, instead of releasing all of them."_
+
+- **Use case:** UC-2's main flow gains a step between 3 and 4: the panel lists
+  the user's held jobs, and the user selects some. A new alternate flow covers
+  the user selecting nothing.
+- **Criteria:** new ones, such as _"Given Robin holds jobs A and B, when Robin
+  selects only B, then only B prints and A stays held."_ AC-2.1 changes:
+  "all held jobs print" becomes "all selected jobs print".
+- **Code:** `release` takes the selected job IDs, or a second function does.
+  The loop body (charge, print, remove) does not change.
+- **Tests:** AC-2.1's test changes with its criterion; the rest still hold,
+  because each one checks one flow.
+
+The criteria IDs show exactly which tests are affected.
+
+<Exercise title="Write acceptance criteria for a story" level={2}>
+
+Here is a story for UC-5, which the example does not implement yet:
+
+> _As the facilities manager, I want to set a user's monthly quota, so that
+> people whose work needs more printing are not blocked every month._
+
+Write at least four acceptance criteria in Given/When/Then form, with
+concrete values. Include at least one criterion for an edge case. Note any
+question you would have to ask the facilities manager.
+
+<Fragment slot="answer">
+
+One reasonable set:
+
+| ID     | Given                                                           | When                                            | Then                                                                                         |
+| ------ | --------------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| AC-5.1 | Sam has the default 500-page quota and has used 0 pages          | facilities sets Sam's quota to 800              | Sam has 800 pages left                                                                       |
+| AC-5.2 | Sam's quota is 800, and Sam has used 300 pages this month        | facilities sets it to 1,000                     | Sam has 700 pages left this month                                                            |
+| AC-5.3 | Sam's quota is set to 800                                        | a new month starts                              | Sam has 800 pages, not the default 500                                                       |
+| AC-5.4 | Sam has used 300 pages this month                                | facilities sets Sam's quota to 200              | Sam has 0 pages left this month, not a negative number; nothing already printed is undone    |
+| AC-5.5 | any user                                                         | facilities tries to set a quota of −10 pages    | the change is refused, and the quota is unchanged                                            |
+
+How to judge your criteria:
+
+- **Edges.** AC-5.4 (lowering a quota below what has been used) and AC-5.5
+  (an invalid value) are the cases most likely to be missing, and most likely
+  to cause bugs. If you had only "set it and it is set", add them.
+- **Persistence across months.** AC-5.3 separates "this month's quota" from
+  "the user's monthly quota". The story's "every month" says the change must
+  last.
+- **Questions to ask.** AC-5.4 hides a question: _"If someone's quota is cut
+  below what they have already printed, what happens next month?"_ Also:
+  _"Does a new quota apply this month, or from next month?"_ AC-5.2 assumes
+  this month; label that as an assumption until facilities confirms it.
+- **The story's benefit.** "So that people … are not blocked every month"
+  supports AC-5.3 most directly. Criteria that serve the benefit are the most
+  important ones.
+
+Turning these into tests would also need a new operation on `QuotaAccount`,
+such as `set_monthly_pages(int)`. Notice that the criteria were written first,
+in the domain's words, before deciding that.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A use case describes one actor's goal, with a main flow and alternate flows
+  numbered by the step where they branch. Writing it puts several
+  requirements together and surfaces questions.
+- A use-case diagram is a table of contents: which actors take part in which
+  use cases. Use it to check coverage.
+- A user story names a role, a need, and a benefit. Its acceptance criteria
+  make it precise.
+- Given/When/Then criteria use concrete values, one event, observable results,
+  and say what must not change.
+- Each criterion becomes one test named after its ID; outside systems are
+  replaced by fakes through small interfaces. Some requirements, such as
+  response time, are checked by measurement instead.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,8 @@
+add_library(principles_discount_lib STATIC pricing.cpp)
+target_include_directories(principles_discount_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_discount SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_discount PRIVATE principles_discount_lib)
+
+lld_add_test(principles_discount_tests SOURCES test_pricing.cpp)
+target_link_libraries(principles_discount_tests PRIVATE principles_discount_lib)

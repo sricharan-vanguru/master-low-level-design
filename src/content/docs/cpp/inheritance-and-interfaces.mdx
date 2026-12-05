@@ -1,0 +1,497 @@
+---
+title: Inheritance, virtual functions, and interfaces
+description: How to declare an abstract interface in C++, implement it with virtual, override, and final, why a base class used through pointers needs a virtual destructor, how to prevent object slicing, and the non-virtual interface idea, with a reminder service that depends only on an interface.
+pageId: CPP-10
+section: cpp
+difficulty: intermediate
+prerequisites: [CPP-07]
+concepts:
+  [
+    inheritance,
+    virtual function,
+    pure virtual function,
+    abstract class,
+    interface,
+    override,
+    final,
+    virtual destructor,
+    object slicing,
+    non-virtual interface,
+    test double,
+  ]
+related: [CPP-11, PRN-10, PAT-22]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for derived classes, virtual functions, abstract classes, and destructors, and the widely used non-virtual interface idiom. Examples are original (examples/cpp/inheritance/notifier-interface, examples/flawed/inheritance/no-virtual-destructor, examples/flawed/inheritance/slicing). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to declare an interface: a class of pure virtual functions that other code
+  depends on.
+- How `virtual`, `override`, and `final` work, and why each matters.
+- Why a base class used through pointers needs a virtual destructor.
+- How to make object slicing impossible.
+- The non-virtual interface idea: a base class that enforces rules for every
+  implementation.
+
+## The problem: one job, several ways to do it
+
+A library sends reminders to members whose loans are due. Some members have an
+email address, some only a phone number, and next year there may be a mobile app.
+The code that decides _when_ to send a reminder should not change every time a new
+way of sending one is added.
+
+The design tool for this is an
+<GlossaryTerm id="interface">interface</GlossaryTerm>: a description of what an
+operation does, separate from any particular way of doing it. Code that sends
+reminders depends only on the interface; each channel (email, SMS) is a separate
+class that implements it. In C++, an interface is a class whose member functions
+are **pure virtual**.
+
+## Declaring an interface
+
+<CodeFromExample example="cpp/inheritance/notifier-interface" file="notifier.hpp" region="interface" />
+
+Line by line:
+
+- **`virtual`** makes a function dispatch on the object's real type. When code
+  calls `send` through a `Notifier&` or `Notifier*`, the version for the actual
+  object (email or SMS) runs. This is decided at run time, typically through a hidden table
+  of function pointers that each polymorphic object refers to (the standard
+  does not require that mechanism, but compilers use it).
+- **`= 0`** makes the function **pure virtual**: `Notifier` provides no
+  implementation, and every concrete derived class must. A class with at least one
+  pure virtual function is **abstract**: you cannot create a `Notifier` object,
+  only objects of derived classes.
+- **`virtual ~Notifier() = default;`** is the
+  <GlossaryTerm id="virtual-destructor">virtual destructor</GlossaryTerm>. The
+  service below owns channels through `std::unique_ptr<Notifier>`, which deletes
+  them through a `Notifier*`. Only a virtual destructor makes that delete run the
+  derived class's destructor (more below).
+- **The protected special members** follow the previous lesson: declaring the
+  virtual destructor would otherwise suppress the moves, and public copies would
+  allow slicing. Making them `protected` and `= default` lets derived classes copy
+  themselves, while outside code cannot copy a `Notifier` out of one.
+
+## Implementing it: override and final
+
+<CodeFromExample
+  example="cpp/inheritance/notifier-interface"
+  file="notifier.hpp"
+  region="implementations"
+/>
+
+<CodeFromExample
+  example="cpp/inheritance/notifier-interface"
+  file="notifier.cpp"
+  region="implementations-impl"
+/>
+
+- **`: public Notifier`** declares that an `EmailNotifier` _is a_ `Notifier`: it
+  can be used anywhere a `Notifier&` or `Notifier*` is expected. Use `public`
+  inheritance for this relationship; the classes and access lesson noted that
+  `class` inherits privately by default.
+- **`override`** says "this function replaces a virtual function of the base". If
+  the signature does not match exactly, for example because `const` is missing or a
+  parameter type differs, the compiler reports an error. Without
+  `override`, a mismatch silently declares a _new_ function, and calls through the
+  base never reach it. Write `override` on every overriding function.
+- **`final`** on a class forbids deriving from it. `SmsNotifier` is marked `final`
+  because nothing needs to specialize it, and saying so means nobody has to design
+  it for that. (`final` can also be put on a single virtual function.)
+
+Each implementation adds its own state (an outbox, a list of sent messages) and
+its own rules (email needs an `@`, SMS needs a `+` and at most 160 characters),
+while honouring the interface's contract: return `true` if delivered, `false` if
+this channel cannot deliver.
+
+## Code that depends only on the interface
+
+<CodeFromExample example="cpp/inheritance/notifier-interface" file="notifier.hpp" region="service" />
+
+<CodeFromExample
+  example="cpp/inheritance/notifier-interface"
+  file="notifier.cpp"
+  region="service-impl"
+/>
+
+<Walkthrough title="ReminderService::remind">
+
+`remind` walks the channels in the order they were added and stops at the
+first one that says yes.
+
+1. **The loop.** `for (const std::unique_ptr<Notifier>& notifier : channels_)`
+   looks at each owning pointer in turn without copying it (a `unique_ptr`
+   cannot be copied) and without taking it out of the vector.
+2. **The virtual call.** `notifier->send(message)` is written once, against
+   `Notifier`. At run time it runs `EmailNotifier::send` if the pointer holds an
+   email channel, or `SmsNotifier::send` if it holds an SMS channel.
+3. **Stop at the first success.** If `send` returns `true`, the function
+   returns that channel's name at once, so later channels are never asked.
+4. **Nobody could deliver.** If the loop finishes, every channel said `false`,
+   and the function returns an empty string.
+
+**A worked example**, with the channels and reminders from `main` below (email
+added first, then SMS):
+
+| Recipient           | `EmailNotifier::send`  | `SmsNotifier::send`   | `remind` returns |
+| ------------------- | ---------------------- | --------------------- | ---------------- |
+| `"ada@example.org"` | has `@`: `true`        | not asked             | `"email"`        |
+| `"+447700900123"`   | no `@`: `false`        | starts with `+`, text is 20 characters: `true` | `"sms"` |
+| `"unknown"`         | no `@`: `false`        | no `+`: `false`       | `""`             |
+
+</Walkthrough>
+
+`ReminderService` owns its channels through `std::unique_ptr<Notifier>`, because
+they are polymorphic: a vector cannot hold `Notifier` values (the class is
+abstract, and values would slice), so it holds owning pointers. The service never
+names `EmailNotifier` or `SmsNotifier`. Adding a push-notification channel later
+means writing one new class and adding it with `add_channel`; `ReminderService`
+does not change.
+
+<CodeFromExample example="cpp/inheritance/notifier-interface" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/inheritance/notifier-interface" />
+
+<Diagram
+  id="notifier-hierarchy"
+  kind="flowchart"
+  caption="Entity sketch: the service owns its channels through the interface and never names an implementation"
+  code={`flowchart LR
+  ReminderService -->|"owns 0..*, unique_ptr"| Notifier["Notifier (interface)"]
+  EmailNotifier ==>|implements| Notifier
+  SmsNotifier["SmsNotifier (final)"] ==>|implements| Notifier`}
+>
+Four boxes. A solid arrow labelled "owns 0..\*, unique_ptr" goes from
+`ReminderService` to `Notifier`, an interface. Thick "implements" arrows go
+from `EmailNotifier` and from `SmsNotifier`, which is marked final, to
+`Notifier`. No arrow joins `ReminderService` to either implementation.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="notifier-outline"
+  caption="Class outline: the interface has only pure virtual functions and a virtual destructor; each implementation adds its own data"
+  code={`
+interface Notifier // copy and move are protected, so it cannot be sliced by accident
++ virtual ~Notifier() = default;
++ virtual bool send(const Message& message) = 0;
++ virtual std::string_view channel() const noexcept = 0;
+
+class EmailNotifier // implements Notifier
+- std::vector<Message> outbox_;
++ bool send(const Message& message) override;
++ std::string_view channel() const noexcept override; // "email"
++ const std::vector<Message>& outbox() const noexcept;
+
+class SmsNotifier // final; implements Notifier
+- std::vector<Message> sent_;
+- static constexpr std::size_t max_length = 160; // public
++ bool send(const Message& message) override;
++ std::string_view channel() const noexcept override; // "sms"
++ std::size_t sent() const noexcept;
+
+class ReminderService // depends only on Notifier
+- std::vector<std::unique_ptr<Notifier>> channels_; // owns; never null
++ void add_channel(std::unique_ptr<Notifier> notifier); // throws std::invalid_argument if null
++ std::string remind(const Message& message); // the delivering channel's name, or "" if none
+`}
+/>
+
+## Why the destructor must be virtual
+
+Deleting an object through a pointer to its base class runs the destructor that
+the **pointer's type** names, unless that destructor is virtual. Here a plain
+struct, never designed as a base class, has been derived from:
+
+<CodeFromExample
+  example="flawed/inheritance/no-virtual-destructor"
+  file="no_virtual_destructor.cpp"
+  region="no-virtual"
+/>
+
+<Walkthrough title="what goes wrong when store() ends">
+
+1. `std::make_unique<LoanRecord>()` creates a `LoanRecord` on the heap. It has
+   two parts: the `Record` part (`id`) and the `LoanRecord` part (`title`).
+2. `loan->title = ...` makes the string allocate heap memory for its
+   characters. Only the string's destructor, run by `~LoanRecord`, frees it.
+3. `records.push_back(std::move(loan))` moves ownership into a
+   `std::unique_ptr<Record>`. The pointer now only knows "this is a `Record`".
+4. At the closing brace of `store`, `records` is destroyed, and its
+   `unique_ptr<Record>` runs `delete` on a `Record*`.
+5. Because `~Record` is not virtual, `delete` does not look up the real type.
+   The standard calls this undefined behaviour: nothing is promised. What
+   usually happens is that only `~Record` runs, `~LoanRecord` is skipped, and
+   the string's characters are never freed.
+
+The fix is not in `store`: `Record` was never meant to be a base class. Either
+do not derive from it (give `LoanRecord` a `Record` member instead), or, if it
+really is a base used through pointers, give it a virtual destructor, as
+`Notifier` has.
+
+</Walkthrough>
+
+When the vector is destroyed, `std::unique_ptr<Record>` calls `delete` on a
+`Record*`. Because `~Record` is not virtual, this has
+<GlossaryTerm id="undefined-behaviour">undefined behaviour</GlossaryTerm>; nothing
+about the outcome is guaranteed. Typically, `~LoanRecord` does not run, and the
+`title` string's memory leaks.
+
+Compilers help only partly. When the base class has virtual functions, GCC 11 and
+Clang 14 warn about a plain `delete` through the base pointer (GCC's
+`-Wdelete-non-virtual-dtor` and Clang's equivalent, both enabled by `-Wall`), and
+Clang 14 also warns when a `std::unique_ptr` does the deleting; GCC 11 does not.
+When the base has no virtual functions, as here, neither compiler warns, which is why this example is compiled
+to show it but never run.
+
+The rules:
+
+- **A class meant to be used through base pointers** (in practice, any class with
+  virtual functions whose objects are owned through a base pointer) gets a public
+  virtual destructor. A base class whose objects are never deleted through it can
+  instead have a `protected`, non-virtual destructor, which makes such a delete a
+  compile error.
+- **A class not meant as a base** gets no virtual functions and should not be
+  derived from. Mark it `final` if there is any doubt.
+
+## Slicing, and how the interface prevents it
+
+The value semantics lesson showed that copying a derived object into a base-class
+value keeps only the base part. A container of base-class values does that to
+every element:
+
+<CodeFromExample example="flawed/inheritance/slicing" file="slicing.cpp" region="slicing" />
+
+`queue` stores `Reminder` objects, so `push_back(DueSoon{})` copies only the
+`Reminder` part. The loop prints "Library reminder"; the override never runs. It
+compiles without a warning, and it is not undefined behaviour, just wrong.
+
+The `Notifier` design makes this mistake impossible in two ways. `Notifier` is
+abstract, so it cannot be passed by value or added to a `std::vector<Notifier>`.
+And its copy operations are `protected`, so even through a reference,
+`Notifier copy = email;` does not compile. Polymorphic objects are held through
+`std::unique_ptr` (or a reference or pointer), as `ReminderService` does.
+
+## The non-virtual interface idea
+
+An interface of public virtual functions trusts every implementation to follow the
+contract. Sometimes the base class should _enforce_ part of it instead, such as
+checking arguments or counting calls, for every channel, including ones not
+written yet. The **non-virtual interface** (NVI) idea does this: the public function
+is not virtual, and it calls a private virtual function that derived classes
+override.
+
+<CodeFromExample
+  example="cpp/inheritance/notifier-interface"
+  file="checked_channel.hpp"
+  region="nvi"
+/>
+
+<Walkthrough title="a call to LogChannel::send">
+
+Take `LogChannel log;` and the call `log.send({"ada", "hi"})`.
+
+1. `LogChannel` has no `send` of its own, so this is `CheckedChannel::send`.
+   It is not virtual, so no derived class can replace it.
+2. The recipient `"ada"` and the text `"hi"` are both non-empty, so the first
+   check passes. (With `{"", "no recipient"}`, `send` would return `false`
+   here, and `deliver` would never run.)
+3. `deliver(message)` is a virtual call. The object is a `LogChannel`, so
+   `LogChannel::deliver` runs and stores the line `"ada: hi"`. It returns
+   `true`.
+4. Back in `CheckedChannel::send`, `delivered_` goes from 0 to 1, and `send`
+   returns `true`.
+
+The order of control is the point: the base class calls the derived class, not
+the other way round, so the checks in step 2 and the count in step 4 happen for
+every channel, including channels written later.
+
+</Walkthrough>
+
+`CheckedChannel::send` rejects an empty recipient or text and counts successful
+deliveries. A derived class cannot override `send`, so every call through a
+`CheckedChannel&` runs the checks. (A derived class could declare its own `send`,
+which _hides_ the base one for calls made on the derived type; do not.)
+`LogChannel` overrides only `deliver`, which is private: C++ allows overriding a
+private virtual function. Outside code cannot call `deliver`; it is reached only
+through `send`.
+
+Use NVI when the base has real rules to enforce for all implementations. For a
+plain interface with nothing to enforce, as `Notifier` is, public pure virtual
+functions are simpler.
+
+## Testing through the interface
+
+Because `ReminderService` depends only on `Notifier`, a test can give it a **test
+double**: a class written for the test that implements the interface and records
+what happened.
+
+<CodeFromExample example="cpp/inheritance/notifier-interface" file="test_notifier.cpp" region="double" />
+
+<CodeFromExample example="cpp/inheritance/notifier-interface" file="test_notifier.cpp" region="tests" />
+
+The second test checks the service's own behaviour (try channels in order, stop at
+the first success) without sending anything. The last test uses `static_assert` to
+pin down the interface's design: abstract, virtual destructor, not copyable through
+the base, and `SmsNotifier` final.
+
+## When to use inheritance, and when not
+
+Use an interface with virtual functions when:
+
+- several implementations of one operation must be chosen **at run time** (from
+  configuration, user choice, or a list of fallbacks, as here);
+- code should depend on _what_ is done, not _how_, so that implementations can be
+  added or replaced, including by test doubles.
+
+Prefer something else when:
+
+- **The set of types is fixed and small, and known when compiling.** A
+  `std::variant` with `std::visit`, or a plain `enum` with a `switch`, can be
+  simpler.
+- **The choice is made at compile time.** Templates (a later lesson) avoid the
+  run-time cost and allow inlining.
+- **You only want to reuse code.** Inheriting to get access to another class's
+  functions couples the classes tightly. The next lesson explains why composition
+  is usually better.
+
+Virtual calls have a small run-time cost (an indirect call, and usually no
+inlining). It rarely matters next to the work a function like `send` does, but it
+can in a tight inner loop.
+
+## Common mistakes
+
+- **Forgetting the virtual destructor** on a class used through base pointers.
+- **Forgetting `override`.** A small signature mismatch silently creates a new
+  function instead of replacing the base one.
+- **Storing polymorphic objects by value**, in variables or containers. They are
+  sliced.
+- **Deriving from a class not designed as a base**, such as a standard container or
+  a plain record, to reuse its members.
+- **Calling a virtual function from a constructor or destructor.** While the base
+  part is being constructed or destroyed, the derived part does not exist, so the
+  base's version runs (or, for a pure virtual function, the behaviour is
+  undefined).
+- **Deep hierarchies.** Each level adds rules every subclass must know. Keep
+  hierarchies shallow: usually one interface and its implementations.
+
+## When a requirement changes
+
+New requirement: _"Every reminder must be logged, whichever channel sends it."_
+
+There are three places this could go. Putting the logging in each channel
+duplicates it and relies on future channels remembering. Putting it in
+`ReminderService::remind` works if the service is the only caller, and is the
+simplest change. If channels are used from other places too, the NVI shape fits:
+move `Notifier` to a public non-virtual `send` that logs and calls a private
+virtual `deliver`, as `CheckedChannel` does. That changes every implementation's
+override from `send` to `deliver`, which `override` makes the compiler check. A
+fourth option, a wrapper class that implements `Notifier` and forwards to another
+`Notifier`, appears in the patterns section as the Decorator pattern.
+
+<Exercise title="Find the slicing and destructor bugs" level={3}>
+
+This code compiles, given the usual standard headers. (With `-Wall`, GCC 11 warns about one of the bugs and Clang 14
+about two; without warnings enabled, neither says anything.) Find three bugs, say
+what goes wrong at run time, and fix each.
+
+<CodeLabel kind="flawed" />
+
+```cpp
+class Fine {
+public:
+    explicit Fine(int amount) : amount_(amount) {}
+    virtual int amount() const { return amount_; }
+private:
+    int amount_;
+};
+
+class LateFine : public Fine {
+public:
+    LateFine(int amount, int days) : Fine(amount), days_(days) {}
+    // Fine::amount() calls the base class's version by name, not the
+    // virtual one, so this does not call itself.
+    int amount() const override { return Fine::amount() * days_; }
+private:
+    int days_;
+};
+
+class WaivedFine : public Fine {
+public:
+    using Fine::Fine;  // inherit Fine's constructors: WaivedFine(int amount)
+    int amount() { return 0; }  // waived fines cost nothing
+};
+
+// Adds up the amounts of all the fines it is given.
+int total(std::vector<Fine> fines) {
+    int sum = 0;
+    for (const Fine& fine : fines) sum += fine.amount();
+    return sum;
+}
+
+// Records a fine, then deletes it.
+void record(Fine* fine) {
+    // ... store it in a log ...
+    delete fine;
+}
+```
+
+<Fragment slot="answer">
+
+1. **Slicing in `total`.** `std::vector<Fine>` stores `Fine` values, so a
+   `LateFine` added to it loses its `days_` and its override: every fine counts at
+   its base amount. Fix: take `const std::vector<std::unique_ptr<Fine>>&` (or a
+   vector of `const Fine*` if the fines are owned elsewhere), and prevent the
+   mistake by making `Fine`'s copy operations `protected`.
+2. **No virtual destructor.** `Fine` has virtual functions but no virtual
+   destructor, so `delete fine` on a `LateFine` has undefined behaviour. Fix: add
+   `virtual ~Fine() = default;` (and then decide the copy and move operations,
+   as in the Rule of Zero and Rule of Five lesson). GCC and Clang both warn about this `delete` with
+   `-Wall`.
+3. **`WaivedFine::amount` does not override.** It is missing `const`, so it
+   declares a new, unrelated function. Through a `Fine&`, `amount()` still returns
+   the base amount, so waived fines are charged. Fix: `int amount() const override
+   { return 0; }`; with `override`, the original mistake would have been a compile
+   error. (Clang 14 warns about it with `-Wall`, through `-Woverloaded-virtual`;
+   GCC 11 does not.)
+
+A design point as well: `record` takes a raw `Fine*` and deletes it, so ownership
+is invisible in its signature. Take `std::unique_ptr<Fine>` to say it takes
+ownership.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- An interface is a class of pure virtual functions; code that depends on it works
+  with any implementation, including test doubles.
+- `virtual` dispatches on the object's real type; `override` makes the compiler
+  check that a function really replaces a base one; `final` forbids further
+  overriding or deriving.
+- A class used through base pointers needs a public virtual destructor; a class
+  not designed as a base should not be derived from.
+- Hold polymorphic objects through pointers or references, and make slicing
+  impossible with an abstract base and protected copy operations.
+- The non-virtual interface idea lets a base class enforce rules for every
+  implementation.
+
+## Related pages
+
+<RelatedPages />

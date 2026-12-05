@@ -1,0 +1,1305 @@
+---
+title: 'Case study: library management'
+description: A complete design of a branch library's lending in C++, from a one-line request to tested code. Titles kept apart from copies, a copy's status as one value that says where it is and who it is for, loans, renewals, fines, holds that set a copy aside, the rules kept apart from storage by repositories, and a later change, a queue of holds per title.
+pageId: CS-03
+section: case-studies
+difficulty: intermediate
+prerequisites: [ARC-10, MOD-05]
+sidebar:
+  label: Library management
+concepts:
+  [
+    titles versus copies,
+    entities and value objects,
+    std::variant status,
+    aggregates,
+    repositories,
+    passing dates in,
+    outcomes as values,
+    requirement changes,
+  ]
+related: [ARC-09, ARC-10, ARC-14, MOD-02, MOD-03, MOD-05, ADV-03, CS-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The example is examples/case-studies/library-management in two steps; each step compiles on its own with GCC 11 and Clang 14 at C++20 with warnings as errors, and its tests and demo pass under the gcc-debug, clang-debug, and asan-ubsan presets. The claim that the step-2 Title stops the build at ten places in five functions was checked with GCC 11 by building the unchanged step-1 library.cpp against the step-2 title.hpp. The step-1 tests were checked with twenty-two hand-made mutations of library.cpp, and each made at least one test fail; four of them survived until the review added tests. The page gives no measured performance numbers. Reviewed in an independent Opus pass (2026-11-19); it rebuilt both steps, confirmed the ten compile errors and the thirteen original mutations, found four surviving mutations and an untested renewal rule, and every finding was applied.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why "book" is two things, a title and a copy, and how mixing them up
+  makes the commonest questions impossible to answer.
+- How a copy's status can be one value (on the shelf, on loan to one
+  member, or set aside for one member) so that a copy can never be in
+  two places at once.
+- Where the rules live when the data lives in a database: a service
+  that reads and saves through repositories, and why each repository
+  returns a copy of what it stores.
+- Why a library's refusals ("that copy is out", "you owe fines") are
+  values, and which mistakes are still exceptions.
+- How to treat dates as an input, so that "21 days late" can be tested
+  without waiting 21 days.
+- How a change of rule (one waiting member per title becomes a queue)
+  stays inside one type, and how the compiler lists the places that
+  must change.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[Repository and Unit of Work](/architecture/repository-and-unit-of-work/)
+and [Multiplicity and lifecycle](/modeling/multiplicity-and-lifecycle/).
+
+## The request
+
+> "Design a library management system."
+
+"Library management" can mean a catalogue search, an acquisitions
+system, inter-library loans, e-books, or the desk where books go in and
+out. The first job is to find out which one, and what it must get
+right.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                    | Answer (from the client)                                                                                                             | What it changes                                                                   |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| Which part of the library?                                  | Lending at one branch: the desk and the self-service kiosk. Search and buying books are other systems.                               | Loans, returns, holds, and fines. No catalogue search.                            |
+| When a member asks for a book, do they want _that_ book?    | Any copy of the title will do. Some popular titles have ten copies.                                                                  | Title (what is published) and copy (what is on the shelf) are separate.          |
+| How long is a loan? Renewals?                               | 21 days. Renew up to twice, 21 days from the day of renewal. Not if it is overdue, and not if someone is waiting for the title.      | Loan period, renewal count, two refusals.                                         |
+| How many books can a member have?                           | Five at a time.                                                                                                                      | A limit checked across all of a member's loans.                                   |
+| Fines?                                                      | 0.25 a day late, at most 10.00 for one loan. Owing 5.00 or more stops borrowing until they pay some.                                 | Fine rule, a cap, a block, and payments.                                          |
+| Can members reserve a book that is out?                     | Yes, a hold on the title. Today, one member per title: the paper hold card. When a copy comes back it is kept for them for 3 days. | Holds on titles; a hold shelf; expiry. (The change later replaces the one card.) |
+| Do you keep a record of who borrowed what?                  | No. Once a book is back, we do not keep who had it. Privacy policy.                                                                  | No loan history: a loan exists only while the copy is out.                        |
+| Where are the records kept?                                 | The city's database. Your team will not have it for a few months; build against something we can swap.                             | Rules kept apart from storage: repositories (NFR-1).                              |
+| How big?                                                    | About 40,000 copies, 8,000 members, a few hundred loans a day, two desks and a kiosk.                                                | Single process for now; concurrency matters once the database is shared.          |
+
+The answer about history deserves a second look. Without it, a design
+would likely have a `Loan` table that grows forever. With it, a loan is
+just "this copy is out with this member until this date", which is part
+of the copy's status. One answer removed a class.
+
+## Scope
+
+**Confirmed:** titles, copies, and members; check out, renew, check in;
+fines and payments; one hold per title; the hold shelf and its expiry.
+
+**Assumed** (said aloud, written down, and open to correction; see
+[Assumptions versus confirmed requirements](/requirements/assumptions/)):
+
+- Staff add titles, copies, and members; there is no removal yet.
+- Due dates do not skip the days the branch is closed.
+- Every member has the same limits. No child or staff categories.
+- A copy set aside counts as "not on the shelf" for holds.
+- The morning job that clears the hold shelf runs once a day, before
+  opening.
+
+**Out of scope:** search, buying books, other branches, lost and damaged
+copies, notifications (email or text), e-books, and reports.
+
+## Requirements
+
+**Functional**
+
+- **FR-1** Staff list a title (ISBN, name, author), add copies of it
+  with a barcode each, and add members.
+- **FR-2** A member checks out a copy on the shelf for 21 days. A member
+  has at most five copies at once, and cannot borrow while owing 5.00 or
+  more.
+- **FR-3** A member renews a loan for 21 days from the day of renewal, at
+  most twice. Not if the loan is overdue, nor if someone waits for the
+  title, nor while the member owes 5.00 or more.
+- **FR-4** Checking a copy in ends the loan. A late copy costs 0.25 per
+  day after the due date, at most 10.00 per loan, added to what the
+  member owes.
+- **FR-5** A member places a hold on a title when no copy is on the
+  shelf. At most one member waits for a title.
+- **FR-6** A copy that comes free (returned, newly added, or not
+  collected in time) goes to the member waiting, if any. It is set aside
+  for them for 3 days, and only they can borrow it.
+- **FR-7** A member cancels their hold, including one whose copy is
+  already set aside.
+- **FR-8** A member pays some or all of what they owe.
+- **FR-9** A member's current loans and due dates can be listed.
+
+**Non-functional**
+
+- **NFR-1** The rules do not depend on where records are kept. They are
+  tested without a database, and the city's database can be added
+  without changing them.
+- **NFR-2** Dates are calendar days, passed in by the caller. The rules
+  never read a clock.
+- **NFR-3** Money is a whole number of cents in a 64-bit integer.
+- **NFR-4** Each action answers at the desk at once. (Not measured; the
+  in-memory store scans its copies, which a database would replace with
+  an index.)
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Check out.**
+
+- **AC-1.1** A copy on the shelf is lent for 21 days; the due date is
+  21 days after today.
+- **AC-1.2** A copy that is out is refused, even to the member who has
+  it.
+- **AC-1.3** The sixth loan is refused.
+- **AC-1.4** Owing 5.00 or more is refused; once the member pays below
+  5.00, borrowing works again.
+- **AC-1.5** A copy set aside is lent only to the member it is set aside
+  for.
+- **AC-1.6** An unknown member or copy is refused.
+
+**UC-2 Renew.**
+
+- **AC-2.1** A renewal sets the due date 21 days from today; the third
+  renewal is refused.
+- **AC-2.2** A renewal is refused if the copy is not on loan to this
+  member, if it is overdue, if someone waits for the title, or while the
+  member owes 5.00 or more; the due date is unchanged.
+
+**UC-3 Check in.**
+
+- **AC-3.1** On or before the due date: no fine, and the copy is on the
+  shelf.
+- **AC-3.2** After it: 0.25 per day late, at most 10.00 for the loan.
+- **AC-3.3** If a member waits for the title, the copy is set aside for
+  them until the end of the third day, and their hold is met.
+- **AC-3.4** A copy that was not out is refused.
+
+**UC-4 Holds.**
+
+- **AC-4.1** A hold is placed only when no copy of the title is on the
+  shelf.
+- **AC-4.2** A member who has a copy, or already waits, cannot hold the
+  title; a second member cannot hold it while one waits.
+- **AC-4.3** A copy not collected by the end of its last day goes, the
+  next morning, to a member who has placed a hold since, or back to the
+  shelf.
+- **AC-4.4** Cancelling ends the hold; if a copy was set aside, it goes
+  on as in AC-4.3.
+- **AC-4.5** A new copy of a title someone waits for is set aside for
+  them.
+
+**UC-5 Fines.**
+
+- **AC-5.1** Paying reduces what is owed; paying nothing, or more than
+  is owed, is refused.
+
+## Invariants
+
+Each names the code that keeps it. See
+[Invariants and encapsulation](/modeling/invariants/).
+
+- **INV-1** A copy is in exactly one place: on the shelf, on loan to one
+  member, or set aside for one member. _(The `CopyStatus` type)_
+- **INV-2** No member has more than five copies on loan.
+  _(`Library::check_out`)_
+- **INV-3** If a member waits for a title, no copy of it is on the open
+  shelf. _(`place_hold` refuses then; every function that frees a copy
+  calls `route`)_
+- **INV-4** A copy set aside is lent only to its member.
+  _(`check_out`, and `Copy::lend` as a second guard)_
+- **INV-5** What a member owes is never negative, and one loan adds at
+  most 10.00. _(`Member::pay`, `check_in`)_
+
+INV-3 is the interesting one. It is not about one object: it links a
+title's hold to the status of every copy of that title. No single class
+can keep it alone, so the design must make sure every path that puts a
+copy on the shelf asks first whether someone is waiting. That is why
+`route` exists, and why the tests check INV-3 after every simulated
+day.
+
+## Entities and relationships
+
+The nouns from the answers: _library, branch, book, title, copy, ISBN,
+barcode, member, loan, due date, renewal, fine, payment, hold, hold
+shelf, desk, kiosk, database_. Filtered:
+
+- **Title** is the book as published, identified by its ISBN. It is an
+  <GlossaryTerm id="entity">entity</GlossaryTerm>: the same title
+  stays the same as its holds change. Becomes `Title`.
+- **Copy** is one physical book with a barcode. Also an entity, with
+  its own identity: two copies of the same title are different copies.
+  Becomes `Copy`.
+- **Member** has an ID, a name, and what they owe. Becomes `Member`.
+- **ISBN**, **barcode**, and **member ID** are identifiers. Each becomes
+  its own small type, so a barcode cannot be passed where an ISBN is
+  wanted. See [Strong types](/advanced/strong-types/).
+- **Loan** exists only while a copy is out, and records who has it, the
+  due date, and the renewals. With no history to keep, it is part of
+  the copy's status, not an entity of its own.
+- **Hold** is "this member waits for this title". It belongs to the
+  title. Once a copy is set aside, the copy's status records who it is
+  for.
+- **Hold shelf** is a place a copy can be, not a thing with behaviour.
+  It is one of the copy's statuses.
+- **Fine** is an amount added to what the member owes; **payment** an
+  amount taken off. Neither needs a class.
+- **Library**, **desk**, **kiosk**: the desk and kiosk call the library;
+  the library is the service that applies the rules.
+- **Database**: outside. The rules see it through repositories.
+
+<Diagram
+  id="library-entities"
+  kind="flowchart"
+  caption="Entity sketch of the library (step 1). Solid arrows: has, refers to, or is one of. Dashed arrows: uses without owning"
+  code={`flowchart LR
+  Title -->|"identified by"| Isbn
+  Copy -->|"identified by"| Barcode
+  Copy -->|"is a copy of, by ISBN"| Title
+  Copy -->|has exactly one| Status[CopyStatus]
+  Status -->|is one of| OnShelf
+  Status -->|is one of| OnLoan
+  Status -->|is one of| OnHoldShelf
+  OnLoan -->|"refers to, by id"| Member
+  OnHoldShelf -->|"refers to, by id"| Member
+  Title -->|"0..1 waiting member, by id"| Member
+  Library -.->|uses| Repos[Repositories]
+  Repos -.->|store| Title
+  Repos -.->|store| Copy
+  Repos -.->|store| Member`}
+>
+A Title is identified by an Isbn and a Copy by a Barcode. Each Copy is a
+copy of one Title, which it refers to by ISBN. Each Copy has exactly one
+CopyStatus, which is one of OnShelf, OnLoan, or OnHoldShelf. OnLoan and
+OnHoldShelf each refer to one Member by ID. A Title may refer to at most
+one waiting Member by ID. The Library uses the repositories without
+owning them, and the repositories store titles, copies, and members.
+Nothing holds a pointer to another object; every link is an
+identifier.
+</Diagram>
+
+Every link between the three entities is an **identifier**, not a
+pointer or a reference. That matters for storage: a database row has
+no pointer to give, and a copy loaded today must not point into a
+member loaded yesterday. It also sets the
+[aggregate](/architecture/ddd-building-blocks/) boundaries: a title
+with its hold, a copy with its status, and a member with their fines
+are each loaded and saved whole.
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1 …
+FR-9. The hold queue is added in
+[When the requirements change](#when-the-requirements-change).
+
+### Identifiers and dates
+
+<CodeFromExample example="case-studies/library-management" file="step-1/types.hpp" region="types" />
+
+`Isbn` and `Barcode` are <GlossaryTerm id="value-object">value
+objects</GlossaryTerm>: they check their text once, in the constructor,
+and compare by value. `Date` is `std::chrono::sys_days`, a count of days
+with calendar arithmetic: `due + days{21}` and `today - due` are exact,
+and no time of day can creep in.
+
+### Titles, copies, and members
+
+<CodeFromExample example="case-studies/library-management" file="step-1/title.hpp" region="title" />
+
+<CodeFromExample example="case-studies/library-management" file="step-1/copy.hpp" region="status" />
+
+<CodeFromExample example="case-studies/library-management" file="step-1/copy.hpp" region="copy" />
+
+<CodeFromExample example="case-studies/library-management" file="step-1/member.hpp" region="member" />
+
+`Title` is a plain struct: its only rule, "at most one waiting member",
+is said by its type, `std::optional<MemberId>`. `Copy` and `Member` are
+classes because they have rules about how their data may change: a copy
+moves between statuses only in the allowed ways, and what a member owes
+never goes below zero.
+
+### Storage, behind interfaces
+
+<CodeFromExample example="case-studies/library-management" file="step-1/repositories.hpp" region="repositories" />
+
+The interfaces speak the library's language: "the copies of this
+title", "the copies on loan to this member". They say nothing about
+tables or files. Each `find` returns a **copy** of what is stored, in a
+`std::optional`; the caller changes it and gives it back with `save`.
+That is the choice
+[Repository and Unit of Work](/architecture/repository-and-unit-of-work/)
+explains: a database has no object to hand out a reference to, and a
+copy has no lifetime rule to break.
+
+For the tests and the demo, the repositories are maps in memory:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/memory_store.hpp" region="memory-store" />
+
+### The library service
+
+<ClassOutline
+  id="library-outline"
+  caption="The library service and its collaborators in step 1, with the owner of each member"
+  code={`class Library // the rules; owns no records
+- TitleRepository& titles_; // not owned; must outlive the library
+- CopyRepository& copies_; // not owned
+- MemberRepository& members_; // not owned
+- Policy policy_; // owned; the numbers from the client
++ Outcome check_out(MemberId member, const Barcode& barcode, Date today);
++ Outcome renew(MemberId member, const Barcode& barcode, Date today);
++ CheckIn check_in(const Barcode& barcode, Date today);
++ Outcome place_hold(MemberId member, const Isbn& isbn);
++ Outcome cancel_hold(MemberId member, const Isbn& isbn, Date today);
++ std::vector<Barcode> expire_holds(Date today);
++ Outcome pay(MemberId member, Cents amount);
++ std::vector<Copy> loans_of(MemberId member) const;
++ std::optional<MemberId> route(Copy& copy, Title& title, Date today) const; // private: every freed copy goes through it
+class Copy // entity; identified by its barcode
+- Barcode barcode_;
+- Isbn isbn_; // which title, by identifier
+- CopyStatus status_; // OnShelf, OnLoan, or OnHoldShelf
++ const CopyStatus& status() const;
+
++ void lend(MemberId member, Date due);
++ void renew(Date new_due);
++ OnLoan take_back();
++ void set_aside(MemberId member, Date until);
++ void reshelve();
+class Member // entity; identified by its id
+- MemberId id_;
+- std::string name_;
+- Cents fines_; // never negative
++ Cents fines() const;
+
++ void charge(Cents fine);
++ void pay(Cents amount);`}
+/>
+
+The numbers the client gave are in one place:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/library.hpp" region="policy" />
+
+And every answer a desk can get is a value:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/library.hpp" region="outcome" />
+
+### Where each rule lives
+
+| Rule                                                | Where                                     | Why there                                                                                    |
+| --------------------------------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------- |
+| A copy is in one place (INV-1)                      | `CopyStatus`, a `std::variant`            | The type cannot say "on loan and on the hold shelf".                                         |
+| A copy changes status only in allowed ways          | `Copy`'s functions                        | The copy's own data; a wrong call is a bug, so it throws.                                    |
+| Five loans at most (FR-2, INV-2)                    | `Library::check_out`                      | Needs every copy on loan to the member: a question for the repository, not for one object.  |
+| Owing 5.00 blocks borrowing (FR-2)                  | `check_out`, `renew`, using `Policy`      | A rule about using the member's balance, not about the balance itself.                       |
+| Fines are 0.25 a day, at most 10.00 (FR-4)          | `Library::check_in`                       | Needs the loan's due date (from the copy) and changes the member: two aggregates.            |
+| What is owed is never negative (INV-5)              | `Member::pay`                             | The member's own data, so the member guards it.                                              |
+| A freed copy goes to the waiting member (FR-6, INV-3) | `Library::route`, called by every path that frees a copy | One function, so the rule is written once.                                         |
+| At most one waiting member (FR-5)                   | `Title::hold`, a `std::optional`          | The type has room for one.                                                                   |
+
+### Two layers of checking
+
+`check_out` checks the copy's status and returns `held_for_another`
+before it calls `Copy::lend`, and `Copy::lend` checks again and throws.
+That is not an accident. The `Library` reports what a member at the desk
+needs to hear. The `Copy` makes sure that no caller, including one
+written next year, can put it in a state its rules forbid. The first
+check makes the second one never fire in normal use; the test
+`a_copy_refuses_a_change_from_the_wrong_status` makes sure it would.
+
+### Verification trace
+
+Trace one path through the outline before writing it: Ana has M1, the
+only copy of _A Field Guide to Moss_, due 23 March. Ben holds the
+title. M1 comes back on 26 March.
+
+1. `check_in(M1, 26 March)`: `copies_.find(M1)` gives a copy whose
+   status is `OnLoan{ana, 23 March, 0}`.
+2. `titles_.find` gives the title with `hold = ben`;
+   `members_.find(ana)` gives Ana.
+3. `copy.take_back()` returns the ended loan; the status is `OnShelf`.
+4. Three days late: fine `min(3 × 25, 1000) = 75`;
+   `ana.charge(75)`.
+5. `route(copy, title, 26 March)`: the title has a hold, so the hold is
+   cleared and the copy is set aside for Ben until 29 March.
+6. The copy, the title, and Ana are saved. The result says: ok, fine
+   0.75, set aside for Ben.
+
+Each step uses only the outline's members (including the private
+`route`) and the three repositories,
+so the outline covers this use case. The demo runs exactly this.
+
+## Architecture and patterns
+
+### What is a "book"?
+
+<Callout kind="bad-solution" title="One Book class with a count">
+
+A `Book` with an ISBN, a name, and `int available = 3`. Checking out
+does `--available`. Now answer: which copy does Ana have? When is it
+due? A copy comes back with a torn cover; which one is it? Nothing in
+the model can say. The count is a summary of the copies, and a summary
+cannot replace the things it summarizes.
+
+</Callout>
+
+<Callout kind="bad-solution" title="One Book object per copy">
+
+Each physical book is a `Book` with its own name and author. Now the
+name is stored ten times for ten copies, a hold must be placed on one
+particular copy (and Ben waits for M1 while M2 sits on the shelf), and
+"how many copies of this title are in?" needs a search by name.
+
+</Callout>
+
+<Callout kind="good-solution" title="Titles and copies">
+
+A `Title` (what is published, by ISBN) and a `Copy` (a physical book,
+by barcode) that names its title by ISBN. Holds are on the title,
+because any copy will do. Loans are on the copy, because a member walks
+out with one particular book. Each question in the clarifying table now
+has one place to be answered. See
+[Entities, value objects, and services](/modeling/entities-values-services/)
+and [Identity and equality](/modeling/identity-and-equality/).
+
+</Callout>
+
+### Where does a loan live?
+
+<Callout kind="trade-off" title="A Loan entity, or a loan inside the copy's status">
+
+A common design has a `Loan` class with an ID, stored in its own
+repository, pointing to a copy and a member. It is the right design when
+loans must be kept after they end: for history, statistics, or a dispute
+about a fine. This client keeps no history. A loan then exists exactly
+while one copy is out, so it is one alternative of the copy's status:
+`OnLoan{member, due, renewals}`. INV-1 becomes a fact about a type, and
+there is no second record to keep in step with the copy. If the library
+later wants statistics, an append-only record of "loan ended" events
+fits better than turning the status back into an entity.
+
+</Callout>
+
+### The copy's status: flags or one value
+
+<Callout kind="bad-solution" title="Flags and fields beside each other">
+
+`bool on_loan; MemberId borrower; Date due; bool on_hold_shelf;
+MemberId held_for; Date hold_until;` Six fields, and most of their
+combinations are nonsense: on loan _and_ on the hold shelf, or on loan
+with no borrower. Every function must keep them in step. The flawed
+version is shown in [step 1](#building-it-step-by-step).
+
+</Callout>
+
+<Callout kind="great-solution" title="A std::variant of three small structs">
+
+`std::variant<OnShelf, OnLoan, OnHoldShelf>`. Each alternative carries
+exactly the data that status needs, so a copy on the shelf has no
+borrower to forget to clear. This is the same choice as
+[the vending machine's states](/case-studies/vending-machine/), for the
+same reason. See
+[State machines and invalid-state prevention](/advanced/state-machines/).
+
+</Callout>
+
+The difference from the vending machine is where the behaviour is. There,
+each customer action meant something different in every state, so each
+action was a `std::visit`. Here, most actions accept one status and
+refuse the rest, so `std::get_if` and `std::holds_alternative` read
+better. The cost is that adding a status will not stop the build at
+every place that should care. If a fourth status arrived (lost,
+say), the places to review are the five `Copy` functions and the
+status checks in `Library`, found by searching for the type names.
+
+### The repository boundary
+
+<Callout kind="bad-solution" title="The rules hold the maps">
+
+`Library` with `std::map<Barcode, Copy> copies_;` and two more maps. For
+a 45-minute interview with no storage requirement this is fine, and
+simpler. Here the client said the records will live in the city's
+database (NFR-1), and the rules would have to be rewritten around it.
+
+</Callout>
+
+<Callout kind="good-solution" title="One repository per aggregate, returning copies">
+
+Three small interfaces, one each for titles, copies, and members, in
+the library's words. The rules read a copy of a record, change it, and
+save it back. The in-memory version serves the tests now; a database
+version can be written later against the same interfaces, without
+touching `Library`.
+
+</Callout>
+
+`check_in` changes three aggregates: the copy, the title (its hold),
+and the member (the fine). It works out every change on local copies
+first and saves them at the end:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/library.cpp" region="check-in" />
+
+<Walkthrough title="Library::check_in">
+
+`check_in` has three parts: **load and check**, **work out the changes**,
+and **save**.
+
+1. **Load the copy, and refuse early.** If the barcode is unknown, or the
+   copy is not on loan, the function returns at once with a `CheckIn`
+   that has no fine and nobody set aside. Nothing has been changed yet.
+2. **Load the other two records.** The title comes from the copy's ISBN.
+   The borrower's id is inside the copy's `OnLoan`, so the code takes a
+   reference to that `OnLoan` and reads `loan.member`. The reference is
+   declared inside its own pair of braces, so it ceases to exist at the
+   closing brace. That matters because step 4 replaces the `OnLoan`:
+   after that, the reference would point at something destroyed.
+3. **Check the data is whole.** A copy whose title or borrower is missing
+   means the stored data is broken. That is a bug, not a desk refusal,
+   so it throws `std::logic_error`, still before anything has changed.
+4. **Work out the changes, on local copies only.** `take_back` ends the
+   loan and hands back the old `OnLoan`. `today - ended.due` is the
+   number of days late. If it is more than zero, the fine is that many
+   days at 25 cents, but no more than 1000, and the member is charged.
+   Then `route` decides where the copy goes: to the waiting member, or
+   it stays on the open shelf.
+5. **Save all three, then return** the outcome, the fine, and who the
+   copy was set aside for.
+
+**With the values from the trace above.** M1 was due on 23 March and
+comes back on 26 March, with Ben waiting.
+
+| Step               | Value                                                     |
+| ------------------ | --------------------------------------------------------- |
+| `ended`            | `OnLoan{ana, 23 March, 0}`; the copy is now `OnShelf`     |
+| `days_late`        | 26 − 23 = 3                                               |
+| `fine`             | `min(3 × 25, 1000)` = 75; Ana now owes 75                 |
+| `route`            | the title's hold was Ben: it is cleared, and M1 is set aside for Ben until 29 March |
+| result             | `{Outcome::ok, 75, ben}`                                  |
+
+Nothing in steps 1 to 4 can stop halfway through the stores: the only
+`throw` comes before any change, `charge` is only called with a fine
+above zero, and `route` is only given a copy on the open shelf. The
+saves come last, which is why the text below is about what happens if
+one of _them_ fails.
+
+</Walkthrough>
+
+
+In memory, a save can fail only if memory runs out, so in practice the
+three saves all happen. With
+a database, a failure between them could leave a fine without the
+return, or a return without the fine. The answer is one transaction per
+use case, opened by the caller around `check_in`. This step has no Unit
+of Work because there is nothing yet for one to coordinate; it is the
+first thing to add with the database adapter. See
+[Transaction and persistence boundaries](/architecture/transaction-boundaries/).
+
+### What is not here, and why
+
+- **No `Loan` or `Hold` repository.** A loan is part of a copy, and a
+  hold part of a title. See the trade-off above.
+- **No `Book` base class with `Title` and `Copy` deriving from it.**
+  They share nothing but the word "book".
+- **No Strategy for fines.** There is one fine rule; its numbers are in
+  `Policy`. If members had categories with different rules, a fine rule
+  per category might earn an interface; until then it is data.
+- **No Observer for "your hold is ready".** Notifications are out of
+  scope. `check_in` returns who the copy was set aside for, which is
+  what a notifier would need.
+- **No Singleton.** Each test builds its own `Library` over its own
+  in-memory store.
+
+## Building it step by step
+
+The example has two steps:
+
+- `step-1`: titles, copies, loans, renewals, fines, one hold per title
+  (FR-1 … FR-9).
+- `step-2`: the hold queue, the change.
+
+### Step 1: the copy first
+
+Every rule asks "where is this copy, and who is it for?", so start with
+the copy. The tempting first version keeps flags:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Two flags and six fields, all present all the time. Nothing in the type
+// says which fields go with which flag, and nothing stops both flags being
+// true at once: "on loan and on the hold shelf" can be written down.
+struct Copy {
+    Barcode barcode;
+    Isbn isbn;
+    bool on_loan = false;
+    MemberId borrower;  // meaningful only when on_loan
+    Date due;
+    bool on_hold_shelf = false;
+    MemberId held_for;  // meaningful only when on_hold_shelf
+    Date hold_until;
+};
+
+// Each caller must remember to set every related field by hand. This one
+// does not, and the compiler cannot notice.
+void check_in(Copy& copy) {
+    // Where it goes wrong, first: on_loan is now false, but borrower and due
+    // still hold the old loan's member (Ana) and date. Any code that reads
+    // borrower without checking on_loan first gets someone who returned it.
+    copy.on_loan = false;  // forgot: clear borrower and due
+    // And second: the copy is now "on the hold shelf", but held_for still
+    // has its default, MemberId{0}, a member who does not exist, and
+    // hold_until was never set. The member who is waiting is not recorded.
+    if (someone_waiting(copy.isbn)) copy.on_hold_shelf = true;  // forgot held_for
+}
+```
+
+This compiles (given a `someone_waiting` function), and leaves a copy "on the hold shelf" for member 0
+with Ana still recorded as its borrower. The corrected version gives
+each status its own data:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/copy.hpp" region="status" />
+
+`Copy` then guards the moves between them:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/copy.cpp" region="copy-functions" />
+
+<Walkthrough title="The moves a Copy allows">
+
+Each function is allowed from one or two statuses, and throws
+`std::logic_error` (through `wrong_state`) from any other:
+
+| Function                 | Allowed from                                    | Becomes                                                       |
+| ------------------------ | ----------------------------------------------- | ------------------------------------------------------------- |
+| `lend(member, due)`      | `OnShelf`, or `OnHoldShelf` for that same member | `OnLoan{member, due, 0}`                                      |
+| `renew(new_due)`         | `OnLoan`                                        | the same `OnLoan`, with `due = new_due` and `renewals` one higher |
+| `take_back()`            | `OnLoan`                                        | `OnShelf`; returns the loan that ended                        |
+| `set_aside(member, until)` | `OnShelf`                                     | `OnHoldShelf{member, until}`                                  |
+| `reshelve()`             | `OnHoldShelf`                                   | `OnShelf`                                                     |
+
+**How each check works.** `std::get_if<OnLoan>(&status_)` returns a
+pointer to the `OnLoan` inside the variant, or `nullptr` if the variant
+holds something else. So `loan == nullptr` means "not on loan", and
+`wrong_state` is called. Because `wrong_state` never returns, the lines
+after it can use `loan` safely.
+
+**When a pointer into the variant stays valid.** `renew` changes the
+`OnLoan` through the pointer, and the variant keeps holding an `OnLoan`,
+so the pointer stays good. `take_back` and `lend` assign a _different_
+alternative, which destroys the old one. That is why `take_back` copies
+the loan into `ended` first, and why `lend` does not touch `held` after
+its assignment.
+
+**M1's life in the demo**, as a chain of these moves: `OnShelf`, then
+`lend(ana, 23 March)`, then `take_back()` on 26 March (back to `OnShelf`),
+then `set_aside(ben, 29 March)` from `route`, then `reshelve()` from the
+morning job on 30 March, then `lend(chloe, 20 April)`, then two
+`renew` calls. The third renewal is refused by `Library::renew` before
+`Copy` is asked, because `renewals` is already 2.
+
+</Walkthrough>
+
+
+`take_back` copies the loan out **before** it assigns `OnShelf`. The
+pointer `loan` points into `status_`; assigning another alternative
+destroys the `OnLoan` it points to, so reading through it afterwards
+would be undefined behaviour. `check_in` follows the same rule: it reads
+the borrower in a short block, before the status changes.
+
+### The rules
+
+Checking out tries the cheap refusals first and changes one copy:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/library.cpp" region="check-out" />
+
+The member's checks come before the copy's status, so a member who owes
+fines hears that first, whatever copy they picked up. That order is a
+choice; `ac_1_4` fixes it, by trying a copy that is out, so it does not
+change by accident.
+
+Renewing:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/library.cpp" region="renew" />
+
+Every path that frees a copy, whether it was returned, newly added, not
+collected, or released by a cancelled hold, calls the same function.
+That is how INV-3 is kept:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/library.cpp" region="route" />
+
+Holds, cancelling, and the morning job:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/library.cpp" region="holds" />
+
+<Walkthrough title="Holds, cancelling, and the morning job">
+
+**`place_hold`** asks three questions about the title's copies, one copy
+at a time, and stops at the first reason to refuse: is this copy on the
+open shelf (then borrow it), is it on loan to this member, or is it set
+aside for them (then they already have one)? Only if no copy gives a
+reason does it look at the title's hold: this member already waiting is
+`already_held`, someone else waiting is `hold_taken`, and an empty hold
+is filled with this member and saved.
+
+**`cancel_hold`** has two cases. If the member is the one waiting, the
+hold is cleared. If not, the member's hold may already have been met:
+a copy can be on the hold shelf for them, with the title's hold now
+empty or held by someone else. Then that copy goes back on the shelf
+and through `route`, so it passes to whoever waits now.
+
+**`expire_holds`** takes the list of copies on the hold shelf once,
+before its loop starts. A copy is skipped while `today` is on or before
+its last day. Otherwise it goes back on the shelf, through `route`, and
+is saved, and its barcode goes in the result.
+
+**A worked example**, from the test
+`ac_4_3_an_expired_copy_goes_to_a_member_who_held_it_since`:
+
+| Call                          | M1 afterwards                | Moss's `hold` afterwards |
+| ----------------------------- | ---------------------------- | ------------------------ |
+| `check_out(ana, M1, 1 March)` | `OnLoan{ana, 22 March, 0}`   | empty                    |
+| `place_hold(ben, moss)`       | unchanged                    | `ben`                    |
+| `check_in(M1, 10 March)`      | `OnHoldShelf{ben, 13 March}` | empty: `route` met it    |
+| `place_hold(chloe, moss)`     | unchanged                    | `chloe`                  |
+| `expire_holds(14 March)`      | `OnHoldShelf{chloe, 17 March}` | empty: `route` met it  |
+
+Chloe's hold is accepted because M1 is set aside for Ben, not for her,
+and is not on the open shelf. On 14 March, 14 is after 13, so M1 is not
+skipped: `reshelve` puts it on the open shelf, and `route` at once
+sets it aside for Chloe until 14 + 3 = 17 March. The result is `{M1}`.
+
+</Walkthrough>
+
+
+`expire_holds` takes `today` and compares it with each copy's last day.
+It does not know what time it is. The caller, a scheduler in the real
+branch and a test here, decides when "the next morning" is.
+
+### Dates are inputs
+
+Every function that needs today's date takes it as a parameter. A test
+can check out on 1 March and check in on 25 March in two lines, and a
+fine that depends on the date is a plain function of its inputs. The
+same approach passes `Time now` in the
+[parking lot](/case-studies/parking-lot/). The cost is one parameter;
+the alternative, reading the system clock inside the rules, makes the
+fine tests depend on the day they run.
+
+## Scenarios
+
+### A copy's life
+
+<Diagram
+  id="library-copy-states"
+  kind="state"
+  caption="The statuses of a copy and the calls that move it between them"
+  code={`stateDiagram-v2
+  [*] --> OnShelf : add_copy [no one waiting]
+  [*] --> OnHoldShelf : add_copy [a member waiting]
+  OnShelf --> OnLoan : check_out
+  OnLoan --> OnLoan : renew
+  OnLoan --> OnShelf : check_in [no one waiting]
+  OnLoan --> OnHoldShelf : check_in [a member waiting]
+  OnHoldShelf --> OnLoan : check_out [by that member]
+  OnHoldShelf --> OnShelf : expired or cancelled [no one else waiting]
+  OnHoldShelf --> OnHoldShelf : expired or cancelled [another member waiting]`}
+>
+A new copy starts on the shelf, or on the hold shelf if a member is
+waiting for its title. From the shelf, check_out moves it to OnLoan.
+renew keeps it in OnLoan with a new due date. check_in moves it back to
+the shelf if no one waits, or to the hold shelf for the member who
+waits. From the hold shelf, check_out by the member it is for moves it
+to OnLoan. If that member does not collect it in time, or cancels, it
+goes back to the shelf when no one else waits, or stays on the hold
+shelf for the next member who does.
+</Diagram>
+
+### A return that meets a hold
+
+<Diagram
+  id="library-check-in-sequence"
+  kind="sequence"
+  caption="Checking in M1 on 26 March, three days late, with Ben waiting"
+  code={`sequenceDiagram
+  participant D as desk
+  participant L as Library
+  participant C as CopyRepository
+  participant T as TitleRepository
+  participant M as MemberRepository
+  D->>L: check_in(M1, 26 March)
+  L->>C: find(M1)
+  C-->>L: copy, on loan to Ana, due 23 March
+  L->>T: find(Moss)
+  T-->>L: title, Ben waiting
+  L->>M: find(Ana)
+  M-->>L: Ana, owes 0.00
+  L->>L: take_back, 3 days late, Ana owes 0.75
+  L->>L: route, set aside for Ben until 29 March
+  L->>C: save(copy)
+  L->>T: save(title)
+  L->>M: save(Ana)
+  L-->>D: ok, fine 0.75, set aside for Ben`}
+>
+The desk calls check_in for M1 on 26 March. The Library finds the copy,
+which is on loan to Ana and was due on 23 March. It finds the title,
+which Ben is waiting for, and finds Ana, who owes nothing. On local
+copies it ends the loan, charges Ana 0.75 for three days, and routes the
+copy: it is set aside for Ben until 29 March and Ben's hold is cleared.
+Only then does it save the copy, the title, and Ana. It tells the desk:
+ok, fine 0.75, set aside for Ben.
+</Diagram>
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/library-management" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/library-management" file="step-1/expected_output.txt" />
+
+How to read it:
+
+1. Ana borrows both M1 and S1 on 2 March; both are due 23 March
+   (AC-1.1). Ben finds M1 out (AC-1.2) and holds the title. Chloe cannot
+   also hold it in step 1 (AC-4.2). Ben cannot hold _Learning to Sail_,
+   because S2 is on the shelf (AC-4.1). Ana cannot renew M1, because Ben
+   waits (AC-2.2).
+2. M1 comes back three days late: 0.75, and it goes to the hold shelf
+   for Ben until 29 March (AC-3.2, AC-3.3). Chloe cannot take it
+   (AC-1.5).
+3. Ben does not come. On 30 March the morning job puts M1 back on the
+   shelf, and Chloe borrows it (AC-4.3).
+4. Chloe renews twice and is refused the third time (AC-2.1).
+5. S1 comes back 63 days late; the fine is capped at 10.00 (AC-3.2). Ana
+   owes 10.75 and cannot borrow; after paying 6.00, Ana owes 4.75, below
+   the 5.00 block, and can (AC-1.4).
+
+## Tests
+
+The tests are in `step-1/tests/test_step1.cpp`, named after the
+acceptance criteria. Each builds a small library over in-memory
+repositories and calls the same functions the desk would:
+
+<CodeFromExample example="case-studies/library-management" file="step-1/tests/test_step1.cpp" region="rig" />
+
+The test reads results back through the repositories, so it checks what
+was **saved**, not just what a function returned. A forgotten `save` is
+a failing test.
+
+<CodeFromExample example="case-studies/library-management" file="step-1/tests/test_step1.cpp" region="check-out-tests" />
+
+<CodeFromExample example="case-studies/library-management" file="step-1/tests/test_step1.cpp" region="check-in-tests" />
+
+<CodeFromExample example="case-studies/library-management" file="step-1/tests/test_step1.cpp" region="hold-tests" />
+
+The renewal and fine tests are in the `renew-tests` and `fine-tests`
+regions of the same file. The boundaries are tested on purpose: the due
+date itself is not late, the last day on the hold shelf is not expired,
+and owing exactly 5.00 blocks.
+
+**Invariants.** One test runs sixty days with three members, four
+copies, holds, returns, cancels, payments, and the morning job. After
+every day it checks INV-2, INV-3, and INV-5. It also checks that the
+days really reached set-asides, fines, and expiries, because a mixed
+test that never placed a hold would check INV-3 against nothing. (An
+earlier draft of this test did exactly that: with seven copies, no
+title ever ran out.) The same weakness remains for INV-2: with four
+copies, no member can reach five loans in this test, so INV-2 rests on
+`ac_1_3` alone.
+
+<CodeFromExample example="case-studies/library-management" file="step-1/tests/test_step1.cpp" region="invariant-test" />
+
+<Walkthrough title="The sixty-day test">
+
+Each pass of the loop is one day, `d` from 0 to 59, with `today` from
+1 March. The remainders (`%`) give a fixed schedule that is easy to
+repeat and mixes every kind of event. These are the first ten days, as
+**attempts**: many are refused (a copy is already out, a copy is on the
+shelf so no hold is needed), and that is expected.
+
+| `d` | Date     | What the day tries                                                        |
+| --- | -------- | ------------------------------------------------------------------------- |
+| 0   | 1 March  | Ana borrows S1                                                            |
+| 1   | 2 March  | Ben borrows M2; Chloe holds moss                                          |
+| 2   | 3 March  | Chloe borrows M1; M1 is checked in                                        |
+| 3   | 4 March  | Ana borrows S2; Ben holds sail                                            |
+| 4   | 5 March  | Ben borrows S1                                                            |
+| 5   | 6 March  | Chloe borrows M2; Ana holds moss                                          |
+| 6   | 7 March  | Ana borrows M1                                                            |
+| 7   | 8 March  | Ben borrows S2; Chloe holds sail; Ana cancels her hold on moss            |
+| 8   | 9 March  | Chloe borrows S1; Chloe pays off what she owes, if anything               |
+| 9   | 10 March | Ana borrows M2; Ben holds moss; M2 is checked in                          |
+
+Every day also runs the morning job, `expire_holds`. After all of that,
+the test checks the three invariants against what is saved: nobody has
+more than five loans, nobody owes less than zero, and no title that
+someone waits for has a copy on the open shelf.
+
+The last check is about the test itself. The counters record how often
+a returned copy was set aside, a return was fined, and the morning job
+moved a copy. If any of them stayed at zero, the schedule would never
+have reached that kind of event, and the invariant checks would have
+been run against days where nothing interesting happened. So each
+counter must be above zero at the end.
+
+</Walkthrough>
+
+
+**Did the tests check enough?** `library.cpp` was changed by hand in
+twenty-two small ways, one at a time. Thirteen came first: allowing a sixth loan, removing the
+fine cap, a day of grace, lending a set-aside copy to anyone, a new copy
+ignoring a hold, renewing despite a hold, renewing when overdue,
+expiring a hold on its last day, holding with a copy on the shelf,
+blocking only above 5.00, renewing from the due date, not clearing a
+met hold, and not saving the fine. The review added nine more, and four
+of them passed every test: checking the copy before the member, renewing
+despite fines, holding a title whose copy is already set aside for the
+same member, and cancelling a set-aside hold without passing the copy
+on. Tests for those four were added to `ac_1_4`, `ac_1_5`, `ac_4_4`, and a
+new `ac_2_2` renewal test. Now each of the twenty-two makes at least one
+test fail.
+
+Run them with:
+
+```sh
+cd examples
+cmake --preset gcc-debug && cmake --build --preset gcc-debug
+ctest --preset gcc-debug -R cs_library
+```
+
+## Concurrency and persistence
+
+The example runs in one process with one thread, and each test owns
+its store. The branch will not: two desks and a kiosk will share the
+city's database.
+
+1. **The lost update.** Both desks scan M1 at the same moment. Each
+   `find` returns `OnShelf`; each `check_out` saves `OnLoan` for its own
+   member. The second save wins, and the first member walks out with a
+   book the system says the second has. A lock inside `Library` would
+   not help, because the two desks are separate processes. The database
+   must refuse the second save: a version number on each record, checked
+   on save, or a row lock taken by `find` inside a transaction. See
+   [the lost update](/architecture/repository-and-unit-of-work/#what-it-does-not-solve-the-lost-update).
+2. **A rule across records.** Ana has four loans and checks out at the
+   desk and the kiosk at once. Each counts four, each allows the fifth,
+   and Ana has six (INV-2 broken). A version on the copy does not catch
+   this, because the two copies are different records. The member's
+   record must take part: lock it, or bump a version on it, in the same
+   transaction as the loan.
+3. **The morning job and the desk.** If the job runs while the branch is
+   open, it can expire a set-aside copy at the moment its member
+   collects it. Running it before opening, as assumed, avoids the
+   question; otherwise it needs the same versions.
+4. **The invariant across a title and its copies.** Ben places a hold
+   on _Moss_ at the desk while M1 is checked in at the kiosk.
+   `place_hold` reads the copies and sees none on the shelf; `check_in`
+   reads the title and sees no hold, so it shelves M1. Then `place_hold`
+   saves the hold. Ben now waits for a title whose copy sits on the open
+   shelf: INV-3 is broken, and no one will ever set M1 aside for Ben.
+   Both functions save the title, so a version on the title record
+   catches it: the second save is refused and that use case is tried
+   again.
+
+## When the requirements change
+
+The paper hold card has gone, and members complain that they cannot
+queue for a popular book.
+
+> "Let any number of members wait for a title, first come, first served.
+> Show them their place in the queue."
+
+New and changed requirements:
+
+- **FR-5** (changed) A member places a hold on a title when no copy is
+  on the shelf. Any number of members may wait; each waits at most once
+  per title.
+- **FR-10** A member can see their place in the queue for a title.
+- **FR-11** A copy that comes free goes to the member who has waited
+  longest. If it is not collected in time, or the hold is cancelled, it
+  goes to the next member.
+
+**UC-6 The hold queue.**
+
+- **AC-6.1** Copies go to waiting members in the order they asked.
+- **AC-6.2** A member waits at most once per title, and can see their
+  place (1 is next).
+- **AC-6.3** A copy not collected goes to the next member waiting.
+- **AC-6.4** Cancelling a hold whose copy is set aside passes the copy
+  to the next member.
+- **AC-6.5** Leaving the queue moves the others up.
+
+### What moved
+
+The rule "a member waits at most once" is new, and it belongs to the
+queue, not to its callers. The queue becomes a small class with that
+rule inside:
+
+<CodeFromExample example="case-studies/library-management" file="step-2/title.hpp" region="hold-queue" />
+
+<CodeFromExample example="case-studies/library-management" file="step-2/title.hpp" region="title" />
+
+**The compiler finds the places to update.** The member was renamed
+from `hold` to `holds` on purpose. Building the unchanged step 1
+`library.cpp` against the new `Title` fails at ten places in five
+functions: `add_title`, `renew`, `route`, `place_hold`, and
+`cancel_hold`. (Checked with GCC 11.) Had the name stayed `hold`, some
+uses might have compiled with a new meaning; a new name for a new
+meaning makes every old use an error to look at.
+
+Each fix is small. `route` now serves the queue in order:
+
+<CodeFromExample example="case-studies/library-management" file="step-2/library.cpp" region="route" />
+
+And placing a hold lets the queue decide about duplicates:
+
+<CodeFromExample example="case-studies/library-management" file="step-2/library.cpp" region="holds" />
+
+<Walkthrough title="What changed in step 2">
+
+Three small edits, all in the places that touched `Title::hold`:
+
+- **`route`** used to read the one waiting member and clear the hold. It
+  now calls `holds.pop()`, which removes the front member of the queue
+  and returns them, or returns an empty optional if nobody waits.
+- **`place_hold`** used to compare the hold with this member, then with
+  anyone. It now calls `holds.add(id)`, which refuses only a member who
+  is already in the queue. `hold_taken` no longer exists.
+- **`cancel_hold`** used to compare the hold with this member. It now
+  calls `holds.remove(id)`, which succeeds only if the member is in the
+  queue, and moves everyone behind them up a place.
+
+The checks on the copies, and the second half of `cancel_hold` (a copy
+already set aside), are unchanged.
+
+**A trace**, from the test
+`ac_6_4_cancelling_with_a_copy_set_aside_passes_it_on`:
+
+| Call                            | Moss's queue afterwards | M1 afterwards                  |
+| ------------------------------- | ----------------------- | ------------------------------ |
+| `check_out(ana, M1, 1 March)`   | empty                   | `OnLoan{ana, 22 March, 0}`     |
+| `place_hold(ben, moss)`         | Ben                     | unchanged                      |
+| `place_hold(chloe, moss)`       | Ben, Chloe              | unchanged                      |
+| `check_in(M1, 10 March)`        | Chloe (Ben was popped)  | `OnHoldShelf{ben, 13 March}`   |
+| `cancel_hold(ben, moss, 11 March)` | empty (Chloe was popped) | `OnHoldShelf{chloe, 14 March}` |
+
+In the last call, `holds.remove(ben)` returns `false`, because Ben left
+the queue when the copy was set aside for him. So the loop runs, finds
+M1 set aside for Ben, puts it back on the shelf, and `route` pops Chloe
+and sets M1 aside for her until 11 + 3 = 14 March.
+
+**Places in the queue.** With Ben and Chloe waiting, `position(chloe)`
+finds Chloe one entry after the front: `it - waiting_.begin()` is 1, and
+the `+ 1` makes her place 2.
+
+</Walkthrough>
+
+
+`Outcome::hold_taken` can no longer happen, so it was removed. The
+demo's `switch` named it, and stopped compiling until that case was
+deleted: removing an enumerator is another way to make the compiler
+find its uses. One function was added, `hold_position` (FR-10).
+
+**What did not move.** `Copy`, `CopyStatus`, `Member`, the repository
+interfaces, the in-memory store, `check_out`, `check_in`, and
+`expire_holds` are unchanged. `check_in` and `expire_holds` gained the
+queue's behaviour for free, because they already called `route`.
+
+<Callout kind="trade-off" title="A queue inside the title, or holds of their own">
+
+The queue is part of the `Title` aggregate, so it is loaded and saved
+with the title, and placing a hold is one save. That is right while
+queues are short. A title with three hundred people waiting would load
+three hundred IDs to answer "how long is the loan?", and two members
+placing holds at once would conflict on the same title record. Then
+holds become their own records (title, member, time placed) in their
+own repository, ordered by time. Nothing in `Library` outside the hold
+functions would notice.
+
+</Callout>
+
+### Step 2 tests
+
+The step 1 file is reused for step 2 with three kinds of edit: the `Rig`
+reports the queue's length instead of the single hold, AC-4.2 now
+expects a second member to be accepted, and the invariant test checks
+INV-3 against the queue. So the whole step 1 suite runs against step 2.
+The new tests:
+
+<CodeFromExample example="case-studies/library-management" file="step-2/tests/test_step2.cpp" region="queue-tests" />
+
+### The step 2 demo
+
+<ExampleOutput example="case-studies/library-management" file="step-2/expected_output.txt" />
+
+Ben, Chloe, and Dev queue for the title, _A Field Guide to Moss_, in
+that order; Ben's second hold is refused (AC-6.2), and Ana cannot renew
+(AC-2.2). When M1 comes back it is set
+aside for Ben (AC-6.1). Ben does not collect it, so on 16 March it
+passes to Chloe (AC-6.3). Chloe cancels, and it passes to Dev (AC-6.4).
+On 18 March Ben cannot take it, because it is set aside for Dev
+(AC-1.5), and Dev can. Ben's hold was met on 12 March, so Ben can hold
+the title again; the queue is now empty, so Ben is #1.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                                 | What to say                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| About 5 min | Ask which part of the library, title or copy, loan rules, fines, holds, history, storage. Write FR-1 … FR-9 and the out-of-scope list.   | "A member waits for a title but walks out with a copy, so those are two classes."               |
+| 3–5 min     | Sketch `Title`, `Copy`, `Member`, the three identifiers, and the copy's three statuses. Say why there is no `Loan` class.                 | "With no history kept, a loan is just the status of a copy that is out."                         |
+| 10–15 min   | Write `CopyStatus`, outline `Copy` and `Library`, state INV-1 and INV-3.                                                                  | "INV-3 links a title to all its copies, so every path that frees a copy goes through `route`." |
+| 10–15 min   | Write `check_out` and `check_in`; trace a late return that meets a hold.                                                                  | "Dates are passed in, so the fine is a plain function of its inputs."                           |
+| About 5 min | Take the queue change, or the database: repositories, one transaction per use case, the lost update.                                     | "Two desks can both see the copy on the shelf; the database must refuse the second save."      |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                    |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | Asks about loan rules; separates members from books; writes check out and check in with the loan limit and a fine; uses whole days and integer cents.                                                             |
+| Mid-level | All of the above, plus: separates titles from copies; holds on titles; makes the copy's status one value; passes dates in; treats refusals as values; names tests by acceptance criterion.                         |
+| Senior    | All of the above, plus: finds the cross-object invariant (INV-3) and one path that keeps it; puts storage behind repositories with aggregate boundaries; raises the lost update and the cross-record loan limit. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's rubric.
+
+## Production limitations
+
+- **No database adapter.** Only the in-memory store exists. The adapter,
+  its transactions, and version checks are the next piece of work.
+- **The in-memory store scans.** `copies_of` and `on_loan_to` look at
+  every copy. That is fine for tests; a database answers with an index.
+- **No lost, damaged, or withdrawn copies.** A fourth status would be
+  needed, and the fine rules for a lost book.
+- **No closed days.** A due date can fall on a day the branch is shut.
+- **One set of limits.** No child, student, or staff categories.
+- **The ISBN check digit is not verified.** Any thirteen digits pass.
+- **No notifications.** `check_in` and `expire_holds` say who a copy is
+  for; nothing tells the member.
+- **No history.** As the client asked. Fine disputes cannot be settled
+  from the system.
+- **Holds ignore fines and the loan limit.** A member who cannot borrow
+  can still place a hold, be served, and then be refused at the desk.
+  The client has not said which they want.
+- **Uneven handling of a missing title.** `check_in` throws if a copy's
+  title is missing, but `renew` skips the hold check. Both are bugs in
+  the data; one way should be chosen.
+- **`Policy` is not checked.** A negative limit would wrap when it is
+  compared with a count.
+
+## Traceability
+
+| Requirement                           | Design element                                 | Code                                   | Tests                                                                                                                             | Status       |
+| ------------------------------------- | ---------------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| FR-1 setup                            | `add_title`, `add_copy`, `add_member`          | step 1 `library.cpp`                   | `setup_mistakes_are_exceptions`                                                                                                   | Tested       |
+| FR-2 check out, limits, block         | `check_out`, `Policy`                          | step 1 `library.cpp`                   | `ac_1_1_…` to `ac_1_6_…`                                                                                                          | Tested       |
+| FR-3 renew                            | `renew`, `Copy::renew`                         | step 1 `library.cpp`, `copy.cpp`       | `ac_2_1_renewing_runs_21_days_from_today_at_most_twice`, both `ac_2_2_…` tests; `renewing_is_refused_while_anyone_waits_and_allowed_after` (step 2) | Tested       |
+| FR-4 check in, fines                  | `check_in`, `Member::charge`                   | step 1 `library.cpp`                   | `ac_3_1_…`, `ac_3_2_late_returns_cost_0_25_a_day_up_to_10_00`, `ac_3_4_…`                                                         | Tested       |
+| FR-5 one hold per title               | `Title::hold`, `place_hold`                    | `title.hpp`, step 1 `library.cpp`      | `ac_4_1_…`, `ac_4_2_one_member_waits_per_title`                                                                                   | Tested       |
+| FR-6 a freed copy goes to the holder  | `route`                                        | step 1 `library.cpp`                   | `ac_3_3_…`, `ac_4_3_…` (both), `ac_4_5_…`                                                                                         | Tested       |
+| FR-7 cancel a hold                    | `cancel_hold`                                  | step 1 `library.cpp`                   | `ac_4_4_cancelling_a_hold_frees_it_and_any_copy_set_aside`                                                                       | Tested       |
+| FR-8 pay                              | `pay`, `Member::pay`                           | step 1 `library.cpp`, `member.hpp`     | `ac_5_1_paying_reduces_fines_and_bad_amounts_are_refused`                                                                         | Tested       |
+| FR-9 list loans                       | `loans_of`                                     | step 1 `library.cpp`                   | `ac_1_1_…`, `ac_3_1_…`                                                                                                            | Tested       |
+| FR-5 (changed) a queue                | `HoldQueue`                                    | step 2 `title.hpp`, `library.cpp`      | `ac_6_1_…`, `ac_6_2_…`, `the_hold_queue_keeps_its_own_rules` (step 2)                                                             | Tested       |
+| FR-10 place in the queue              | `hold_position`, `HoldQueue::position`         | step 2 `library.cpp`                   | `ac_6_2_…`, `ac_6_5_…` (step 2)                                                                                                   | Tested       |
+| FR-11 passed to the next              | `route` with `HoldQueue::pop`                  | step 2 `library.cpp`                   | `ac_6_3_…`, `ac_6_4_…` (step 2)                                                                                                   | Tested       |
+| NFR-1 storage behind interfaces       | the three repositories                         | `repositories.hpp`, `memory_store.hpp` | every test uses the in-memory store; no database adapter exists                                                                  | Partly       |
+| NFR-2 dates passed in                 | `Date` parameters                              | `library.hpp`                          | every date-dependent test                                                                                                         | Tested       |
+| NFR-3 whole cents                     | `Cents`                                        | `types.hpp`                            | `ac_3_2_…`, `ac_1_4_…`                                                                                                            | Tested       |
+| NFR-4 answers at once                 | small scans in memory                          | `memory_store.hpp`                     | none                                                                                                                              | Not measured |
+| INV-1 one place per copy              | `CopyStatus`                                   | `copy.hpp`                             | by the type; `a_copy_refuses_a_change_from_the_wrong_status`                                                                      | Reviewed     |
+| INV-2 five loans                      | `check_out`                                    | step 1 `library.cpp`                   | `ac_1_3_the_sixth_loan_is_refused` (the sixty-day test cannot reach five loans)                                                   | Tested       |
+| INV-3 no waiting title on the shelf   | `place_hold`, `route`                          | step 1 `library.cpp`                   | `inv_2_3_and_5_hold_through_sixty_days`, `ac_4_1_…`, `ac_4_5_…`                                                                   | Tested       |
+| INV-4 a set-aside copy for its member | `check_out`, `Copy::lend`                      | `library.cpp`, `copy.cpp`              | `ac_1_5_…`, `a_copy_refuses_a_change_from_the_wrong_status`                                                                       | Tested       |
+| INV-5 fines never negative, capped    | `Member::pay`, `check_in`                      | `member.hpp`, `library.cpp`            | `ac_5_1_…`, `ac_3_2_…`, `inv_2_3_and_5_hold_through_sixty_days`                                                                   | Tested       |
+
+## Exercise
+
+<Exercise title="At most five holds per member" level={2}>
+
+The client adds a rule: a member may wait for at most five titles at
+once.
+
+1. Where does "how many titles is this member waiting for?" come from?
+   Give two answers, and say what each costs.
+2. Does a copy already set aside for the member count? Who decides?
+3. Write the check in `place_hold` for your preferred answer.
+4. What would the database version need, given two desks?
+
+<Fragment slot="answer">
+
+1. **Ask the titles.** Add `std::vector<Isbn> held_by(MemberId) const`
+   to `TitleRepository`; in memory it scans every title, and a database
+   answers from an index on the holds. Nothing new to keep in step.
+   **Or count on the member.** `Member` gains `int holds_`, raised by
+   `place_hold` and lowered when the hold ends. If a set-aside copy
+   counts (item 2), a hold ends not in `route` but when the copy is
+   collected, expires with no one to take it, or is cancelled, or when
+   a hold that never met a copy is cancelled: four places across
+   `check_out`, `expire_holds`, and `cancel_hold`. `route` cannot do it
+   anyway, because it is `const` and never loads a member. Each of those
+   places now changes the member as well as the title or copy, in one
+   transaction. Prefer the query until it is measured to be slow.
+2. It is the client's call, not the designer's: ask. Counting it is
+   simpler to explain ("five things waiting for you"), and it is what
+   this sketch assumes.
+3. A sketch, not part of the example:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // In Library::place_hold, after the copy loop and the already_held
+   // check, so a member at the limit who holds again hears already_held.
+   // Count everything this member is waiting for: the titles they hold
+   // (held_by is a new TitleRepository query) plus the copies already set
+   // aside for them. Every copy on the hold shelf is OnHoldShelf, so
+   // std::get<OnHoldShelf> cannot throw here.
+   std::size_t waiting = titles_.held_by(id).size();
+   for (const Copy& copy : copies_.on_hold_shelf()) {
+       if (std::get<OnHoldShelf>(copy.status()).member == id) ++waiting;
+   }
+   // `>=`: with max_holds 5, a member already waiting for five is refused.
+   if (waiting >= static_cast<std::size_t>(policy_.max_holds)) {
+       return Outcome::hold_limit;  // a new outcome, so the demo's switch must name it
+   }
+   ```
+
+   `Policy` gains `int max_holds = 5;`. With step 2's `HoldQueue`, `held_by` is "every title whose
+   `holds.position(id)` has a value". Tests: the fifth hold is
+   accepted and the sixth refused; after a cancel, a new hold is
+   accepted; a copy set aside counts.
+
+4. The same problem as the loan limit under concurrency: two desks each
+   count four and each accept a fifth. The count and the new hold must
+   be in one transaction that locks or versions the member's record.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- "Book" is two things. Members wait for a **title** and walk out with a
+  **copy**; mixing them makes the commonest questions unanswerable.
+- One answer, "we keep no history", removed a `Loan` entity. A loan is
+  the status of a copy that is out.
+- A copy's status is a `std::variant` of three small structs, so a copy
+  cannot be in two places, and each status carries only its own data.
+- Links between entities are identifiers, not pointers, which is what
+  storage needs and what sets the aggregate boundaries.
+- The rules read and save through repositories that return copies. A use
+  case that changes several aggregates works on local copies and saves
+  at the end; with a database, that is one transaction.
+- Cross-object rules, like "no waiting title has a copy on the shelf",
+  need one function that every path goes through.
+- Dates are inputs, so time-dependent rules are plain functions.
+- When a rule changes meaning, change the name too: the compiler then
+  lists every use.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,623 @@
+---
+title: The Liskov Substitution Principle
+description: When is a derived class really a kind of its base class? Learn to answer with contracts (preconditions, postconditions, invariants), see the classic violations in C++ (an override that throws "not supported", the square that is not a rectangle), and fix them by redesigning the hierarchy instead of adding type checks.
+pageId: PRN-10
+section: principles
+difficulty: intermediate
+prerequisites: [CPP-10, PRN-09]
+concepts:
+  [
+    Liskov substitution principle,
+    substitutability,
+    contracts,
+    preconditions and postconditions,
+    invariants,
+    redesigning a hierarchy,
+  ]
+related: [CPP-10, CPP-11, CPP-14, PRN-09, PRN-11, ADV-03]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The Liskov substitution principle and its reading through preconditions, postconditions, and invariants are widely taught, explained here without quoting any source; the rectangle and square case is a well-known teaching example, written here in our own code. The playlist example is original (examples/principles/lsp/read-only-collection), including the flawed Chart, which is compiled, run, and tested. The rectangle and square sketch was compiled and run with g++ and clang++, but is not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the **Liskov Substitution Principle** (LSP) says, and why "is a"
+  in plain English is not enough to justify `public` inheritance.
+- How to write down a class's **contract** (preconditions, postconditions,
+  invariants) and check a derived class against it, line by line.
+- The classic violations: an override that throws "not supported", an
+  override that quietly does nothing, and the square that is not a
+  rectangle.
+- How to fix a violation by **redesigning the hierarchy**, so the compiler
+  rejects the wrong use, instead of adding run-time type checks.
+- How to test substitutability with one **contract test** run against
+  every implementation.
+
+<Callout kind="prerequisite">
+
+You should know [inheritance, virtual functions, and interfaces](/cpp/inheritance-and-interfaces/)
+and the **substitution question** from
+[composition versus inheritance](/cpp/composition-vs-inheritance/): would
+every piece of code that works with an `A&` still be correct if given a
+`B`? This page turns that question into a principle you can check.
+[The open/closed principle](/principles/ocp/) relies on it: new
+implementations can only be "added without editing" if old code still
+works with them.
+
+</Callout>
+
+## The problem
+
+A music app lets listeners keep playlists.
+
+1. **FR-1** A listener can create a named playlist, add songs to the end,
+   and remove songs.
+2. **FR-2** Each week the app publishes a **chart**: the most-played
+   songs, most played first. Listeners can read a chart and copy songs from
+   it into their own playlists, but **cannot edit** it.
+3. **FR-3** "Add missing songs": copy every song from one list into a
+   playlist, skipping titles the playlist already has.
+
+A developer reasoned: "A chart is a playlist that listeners cannot edit."
+So `Chart` derives from `Playlist`, and its editing functions are
+overridden to refuse. The program compiled. A week later, a crash report:
+"add missing songs" had been called with a chart as the **destination**,
+and threw an exception nobody caught.
+
+## The principle
+
+The <GlossaryTerm id="liskov-substitution">Liskov Substitution
+Principle</GlossaryTerm> says:
+
+> Code that works with a base type must keep working, **unchanged**, when
+> it is given any derived type.
+
+"Working" means "doing what the base type promised". So the principle is
+really about promises. Every class has a
+<GlossaryTerm id="contract">contract</GlossaryTerm>, written down or not,
+made of three parts. A derived class must keep each part:
+
+| Part of the contract | What it says                                       | A derived class may…                       | A derived class must not…                                         |
+| -------------------- | -------------------------------------------------- | ------------------------------------------ | ----------------------------------------------------------------- |
+| **Precondition**     | What must be true **before** a call                | ask for the same, or **less**              | ask for **more** ("only if the user is logged in", "only if editable") |
+| **Postcondition**    | What is true **after** a call, including which errors it may report | promise the same, or **more**       | promise **less** (do nothing, throw a new kind of error, return a value outside the promised range) |
+| **Invariant**        | What is always true of an object between calls     | add invariants of its own                  | break one of the base class's                                     |
+
+LSP is the "L" in <GlossaryTerm id="solid">SOLID</GlossaryTerm>.
+
+Why does it matter? Because the point of a base class is that callers do
+**not** need to know which derived class they have. A function that takes
+a `Playlist&` was written, reviewed, and tested against `Playlist`'s
+contract. If some derived class does not keep that contract, every such
+function is now wrong for it, and nothing in the function's code shows it.
+
+<Callout kind="warning" title='"Is a" in English is not "is a" in code'>
+
+"A chart is a playlist" and "a square is a rectangle" are both true in
+everyday speech. In code, "B is an A" means one thing only: **B keeps A's
+contract**. Ask about behaviour (what callers may do and what they get
+back), not about names.
+
+</Callout>
+
+## Step 1: write down the base class's contract
+
+Here is the "before" design. Read the comments: they are `Playlist`'s
+contract.
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="before.hpp" region="before" />
+
+Now check `Chart` against each line of `Playlist`'s contract:
+
+| `Playlist` promises                                                             | Does `Chart` keep it?                                                         |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `add(song)`: afterwards, `size()` is one larger and the last song is `song`      | **No.** It throws `std::logic_error`, which `add`'s contract never mentions   |
+| `add(song)` refuses only a bad song, with `std::invalid_argument`                | **No.** It refuses every song, with a different exception                     |
+| `remove_at(i)` removes the song at `i`, or throws `std::out_of_range`            | **No.** It throws `std::logic_error` even for a valid `i`                     |
+| `name()`, `size()`, `at(i)` read the list                                       | Yes                                                                           |
+
+Three broken promises, all in the editing half. The reading half is
+fine. That split is the clue to the fix.
+
+## Bad, good, great: a list nobody may edit
+
+<Callout kind="bad-solution" title="Derive from Playlist and override the editing functions to throw">
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="before.cpp" region="before-impl" />
+
+Two warning signs are visible in the code itself:
+
+- The constructor calls `Playlist::add`, going **around its own
+  override**. A class that cannot use its own public interface to build
+  itself is telling you that interface is not really its.
+- The override's body has nothing to do with the function's name. `add`
+  that never adds is not a variation of adding.
+
+The real damage is elsewhere, in code that never mentions `Chart`:
+
+```cpp
+// For each song in `songs`, if no song in `playlist` has its title, call
+// playlist.add(song). Returns how many were added. It relies on add
+// keeping Playlist's contract.
+std::size_t add_missing(Playlist& playlist, const std::vector<Song>& songs);
+```
+
+`add_missing` was written for `Playlist`, follows its contract, and has
+tests. A `before::Chart` is a `Playlist`, so passing one compiles, and
+fails at run time. The compiler cannot help: the type says "yes", only the
+behaviour says "no".
+
+An even worse version overrides `add` to **do nothing**. Nothing throws;
+`add_missing` reports songs as added that are not there. A violation that
+fails loudly is at least found quickly.
+
+</Callout>
+
+<Callout kind="good-solution" title="Better: put the refusal in the contract, and make callers ask">
+
+Make the base class honest: give `Playlist` a `virtual bool editable()
+const`, and change `add`'s contract to "throws `std::logic_error` if
+`!editable()`" (and the same for `remove_at`). Now `Chart` keeps the
+contract, because the contract allows the refusal.
+
+This is legitimate, and sometimes it is the right call (the standard
+streams work a little like this: any write can fail, and callers check).
+But look at what it costs here:
+
+- every function that edits a `Playlist&` must remember to check
+  `editable()` first, and one that forgets still compiles. `add_missing`
+  with a chart as destination still throws; it is now "allowed", but it
+  is still a failure, unless `add_missing`'s own contract changes too;
+- every caller of `add` must handle a failure that, for real playlists,
+  never happens;
+- the type `Playlist&` no longer tells you whether you may edit.
+
+The worst form of this is a type check in the callers:
+`if (dynamic_cast<Chart*>(&playlist)) return 0;`. Each new read-only kind
+of list now means editing every such caller, which breaks the
+[open/closed principle](/principles/ocp/) as well.
+
+</Callout>
+
+<Callout kind="great-solution" title="Redesign the hierarchy: a read-only base, and editing only where it exists">
+
+The check in Step 1 showed that `Chart` keeps every **reading** promise
+and none of the **editing** ones. So split the contract along that line:
+
+- `SongList`: an interface with only the reading half (`name`, `size`,
+  `at`), and a contract every list can keep.
+- `Playlist` **is a** `SongList` and adds editing.
+- `Chart` **is a** `SongList` and adds nothing to refuse.
+
+Functions say what they need. `add_missing` needs to **edit** its
+destination, so it takes a `Playlist&`; it only **reads** its source, so
+that is a `const SongList&`. Passing a chart as the destination is now a
+**compile error**, not a crash.
+
+</Callout>
+
+<Diagram
+  id="song-hierarchy-before-after"
+  kind="before-after"
+  caption="Before, Chart inherits editing it must refuse; after, both lists share only a read-only interface, and only Playlist can edit"
+  code={`flowchart TB
+  subgraph Before
+    BC["Chart<br/>add, remove_at: throw"] ==>|is a| BP["Playlist<br/>name, size, at, add, remove_at"]
+    BA["add_missing<br/>destination: Playlist"] -.->|edits| BP
+  end
+  subgraph After
+    AP["Playlist<br/>add, remove_at"] ==>|implements| AS["SongList<br/>name, size, at"]
+    AC["Chart<br/>plays_at"] ==>|implements| AS
+    AA["add_missing<br/>destination: Playlist<br/>source: const SongList"] -.->|edits| AP
+    AA -.->|reads| AS
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: Chart, whose add and remove_at
+throw, has a thick "is a" arrow to Playlist, which has name, size, at, add,
+and remove_at. The add_missing function, whose destination is a
+Playlist, has a dashed arrow labelled "edits" to Playlist. After:
+Playlist, which has add and remove_at, and Chart, which has plays_at, each
+have a thick "implements" arrow to the SongList interface, which has name,
+size, and at. The add_missing function now takes a Playlist as its
+destination and a const SongList as its source; it has a dashed "edits" arrow to Playlist
+and a dashed "reads" arrow to SongList. No arrow connects Chart to
+Playlist. A flow arrow from the Before group to the After group shows the
+redesign.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="song-lists-after-outline"
+  caption="After: one read-only contract, two implementations with different storage, and editing only in Playlist"
+  code={`struct Song // a value: title and length
+- std::string title;
+- std::chrono::seconds length;
+interface SongList // read-only; the contract is written in the header
++ virtual const std::string& name() const = 0; // never empty
++ virtual std::size_t size() const = 0;
++ virtual const Song& at(std::size_t index) const = 0; // throws std::out_of_range if index >= size()
++ virtual ~SongList() = default;
++ SongList(const SongList&) = default; // protected, as are the default constructor and operator=
+class Playlist final // implements SongList; the listener edits it
+- std::string name_;
+- std::vector<Song> songs_;
++ explicit Playlist(std::string name); // throws if the name is empty
++ void add(Song song); // then size() is one larger and at(size() - 1) is song
++ void remove_at(std::size_t index); // throws std::out_of_range
+struct ChartEntry // a song and how often it was played
+- Song song;
+- long long plays;
+class Chart final // implements SongList; nobody edits it
+- std::string name_;
+- std::vector<ChartEntry> entries_; // sorted, most played first
++ Chart(std::string name, std::vector<ChartEntry> entries); // throws on bad input
++ long long plays_at(std::size_t index) const;
+namespace song_lists // free functions, written once against SongList
++ std::chrono::seconds total_length(const SongList& list);
++ bool contains(const SongList& list, std::string_view title);
++ std::size_t add_missing(Playlist& playlist, const SongList& from);`}
+/>
+
+(In the code, the three free functions are at namespace scope; the
+`song_lists` box only groups them.)
+
+The copy operations are `protected` so that code cannot assign one list to
+another through `SongList&`: that would copy only the `SongList` part of
+each object (called **slicing**), which here is nothing at all.
+
+## The new design
+
+**The contract, written where callers see it.** The interface is only the
+reading half, and its comment states the whole contract. The two free
+functions are written once, against that contract, and work for every
+`SongList`, including ones that do not exist yet.
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="song_list.hpp" region="song-list" />
+
+**Editing, where it exists.** `Playlist` keeps the same promises as the
+old `Playlist` did. Nothing is overridden to refuse.
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="playlist.hpp" region="playlist" />
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="playlist.cpp" region="add-missing" />
+
+<Walkthrough title="add_missing">
+
+`add_missing` reads one list and edits the other, and its parameter types
+say which is which.
+
+1. **`added` starts at 0.** It counts the songs this call adds.
+2. **The loop walks the source**, `from`, by position: `i` goes from 0
+   up to, but not including, `from.size()`. Because `from` is a
+   `const SongList&`, the loop can only read it, through `size()` and
+   `at(i)`, so any kind of `SongList` works here.
+3. **For each source song, ask the destination.** `contains(playlist, title)`
+   looks through the playlist for that title. A `Playlist` is a
+   `SongList`, so the same `contains` serves both.
+4. **If the title is missing, add a copy.** `add` takes its `Song` by
+   value, so the copy is made from `from.at(i)` before `add` starts
+   changing the playlist. Then `added` goes up by one.
+5. **Return `added`.**
+
+**A worked example**, with the values from the "Check" section below.
+The chart, sorted by plays, is Paper Moon, Night Drive, Low Tide. The
+road trip starts with Long Road, Night Drive, Coastline.
+
+| `i` | `from.at(i)` | Already in the road trip? | What happens        | `added` |
+| --- | ------------ | ------------------------- | ------------------- | ------- |
+| 0   | Paper Moon   | no                        | added as song 4     | 1       |
+| 1   | Night Drive  | yes                       | skipped             | 1       |
+| 2   | Low Tide     | no                        | added as song 5     | 2       |
+
+The call returns 2, and the program prints "added 2 from Top of the week".
+
+**What cannot happen.** Passing the chart as the first argument does not
+compile: a `Chart` is not a `Playlist`, so there is no run-time failure
+left to find.
+
+</Walkthrough>
+
+**A different implementation, keeping the same promises.** A chart stores
+entries with play counts, sorted, so it could never have reused
+`Playlist`'s storage anyway. It keeps `SongList`'s contract in its own
+way: `at(i)` returns the song part of entry `i`.
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="chart.hpp" region="chart" />
+
+### Why each choice
+
+| Choice                                                     | Why                                                                                               | What it costs                                                                   |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| A read-only base, `SongList`                                | Every list can keep the reading promises; only some can keep editing ones                         | One more type                                                                   |
+| `add_missing(Playlist&, const SongList&)`                   | The parameter types say what the function does to each: edit one, read the other                  | A caller with a bare `std::vector<Song>` must wrap it in a `SongList`, or you keep an overload |
+| `Playlist` and `Chart` are `final`                          | Nobody should derive from them; new kinds of list implement `SongList`                            | Reuse their code by composition, not inheritance                                |
+| `total_length` and `contains` are free functions            | They need only the public contract, so they work for every `SongList`, and no implementation can get them wrong | A call is `total_length(list)` rather than `list.total_length()`   |
+| `at` throws `std::out_of_range`, as `std::vector::at` does   | One documented failure, the same for every implementation                                         | A bounds check on every call                                                    |
+| No `editable()` flag, no `dynamic_cast`                     | The type system answers "may I edit?" at compile time                                             | A function that needs to edit **or** read must say which it needs               |
+
+<Callout kind="advanced" title='Why not just use a const Playlist reference?'>
+
+If the need were "this **caller** may only read this playlist", you would
+not need a new type at all: pass a `const Playlist&`. In C++, `const` is
+the read-only view, checked by the compiler, of the same object. (It is
+shallow: it does not protect what the object points to.) A
+`ReadOnlyPlaylist` subclass is never the answer to that need.
+
+A chart is different. It is not a playlist that some callers may not
+edit; it is a different kind of list that **nobody** edits, stored
+differently. Two kinds of object with a shared reading contract is what
+an interface is for. And if you only ever have one kind of storage, a
+function can take `std::span<const Song>` and need no hierarchy at all.
+
+</Callout>
+
+## Check
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="main.cpp" region="usage" />
+
+<ExampleOutput example="principles/lsp/read-only-collection" />
+
+Before, both calls compiled; the one with a chart as destination failed at
+run time. After, the chart is used only as a source, and the commented
+call that would use it as a destination does not compile.
+
+<CodeFromExample example="principles/lsp/read-only-collection" file="test_song_lists.cpp" region="tests" />
+
+The central test is `check_song_list_contract`: **one** set of checks, written
+against `SongList`'s contract, run against every implementation (an empty
+playlist, a playlist with a song, and a chart). This is how you test LSP
+in practice: when you add a new kind of `SongList`, run the same contract
+test against it. Passing does not prove every promise is kept, but a
+failure shows a broken one before any caller finds it. The
+`static_assert` lines check the fix at compile time: a chart is not a
+`Playlist`, and `add_missing` does not accept one as its destination.
+
+### Limits of the example
+
+- The contract test checks what can be checked from outside: the name, the
+  songs in order, the bounds, and the total. Some promises ("reading never changes the list") are
+  checked only by reading the code.
+- `contains` and `add_missing` scan the list for each song, so adding
+  _n_ songs to a playlist of _m_ is O(_n_ × _m_). Fine for playlists; a
+  large catalogue would keep a set of titles.
+- Song titles are compared exactly: "Night Drive" and "night drive" are
+  different songs.
+- `at` returns a reference into the list. It stays valid until that list
+  is changed; after `add` or `remove_at` on a playlist, an earlier
+  reference may dangle, or quietly refer to a different song.
+
+## The classic violations
+
+The chart is one shape of a common mistake. Here are the others you will
+meet, and what each breaks:
+
+| Violation                                                    | What it breaks                                                      | Typical fix                                                        |
+| ------------------------------------------------------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| An override that throws "not supported"                      | Postcondition (a failure the base never mentioned)                  | Split the interface; give the derived class only what it can do    |
+| An override that quietly does nothing                        | Postcondition, silently                                             | The same; this one is harder to find                               |
+| An override that needs more ("only after `connect()`")        | Precondition, made stronger                                         | Make the need explicit in the type (a connected object), or in the base contract |
+| An override that returns a value outside the promised range (a discount of 120 % when the base promises 0 to 100) | Postcondition, made weaker                                   | Fix the override, or check the range in a non-virtual base function |
+| A derived class that changes protected data so the base's invariant no longer holds | Invariant                                                  | Keep data `private` in the base; give derived classes functions, not data |
+| A mutable `Square` derived from a mutable `Rectangle`        | Postcondition of the setters                                        | Do not derive; or make both immutable                              |
+
+### The square that is not a rectangle
+
+The last row is the best-known example. It is worth seeing in code,
+because every line looks reasonable:
+
+```cpp
+// A rectangle whose sides can be changed one at a time.
+class Rectangle {
+public:
+    Rectangle(int width, int height) : width_{width}, height_{height} {}
+    virtual ~Rectangle() = default;
+    // Postcondition: width() == width, and height() is unchanged.
+    virtual void set_width(int width) { width_ = width; }
+    // Postcondition: height() == height, and width() is unchanged.
+    virtual void set_height(int height) { height_ = height; }
+    int width() const { return width_; }
+    int height() const { return height_; }
+    int area() const { return width_ * height_; }
+
+protected:  // protected only to keep the sketch short
+    int width_;
+    int height_;
+};
+
+// A square "is a" rectangle in geometry, so it derives from Rectangle.
+class Square final : public Rectangle {
+public:
+    // Builds the Rectangle part with equal sides.
+    explicit Square(int side) : Rectangle{side, side} {}
+    // Keeps the square square, and so breaks Rectangle's postcondition.
+    // `width_ = height_ = width` sets both sides: the right-hand
+    // assignment happens first, and its result is assigned to width_.
+    void set_width(int width) override { width_ = height_ = width; }
+    void set_height(int height) override { width_ = height_ = height; }
+};
+
+// Doubles the width and returns the new area. Correct for any shape that
+// keeps Rectangle's promise; set_width is virtual, so a Square's version
+// runs when `shape` is really a Square.
+int widened_area(Rectangle& shape) {  // written for rectangles
+    shape.set_width(shape.width() * 2);
+    return shape.area();  // expects twice the old area
+}
+```
+
+`widened_area` on a 3 × 4 rectangle returns 24, twice the old 12, as
+expected. On a 3 × 3 square it returns 36, four times the old 9, because
+`set_width` also changed the height. `Square` keeps its own invariant
+(all sides equal) only by breaking `Rectangle`'s promise that
+`set_width` leaves the height alone.
+
+The problem is not "squares and rectangles"; it is the **setters**. If
+both are immutable values (no `set_width`, only constructors and
+`width()`, `height()`, `area()`), a square is substitutable for a
+rectangle for every one of those operations: every promise is about
+reading, and a square keeps them all. (Add a new promise, such as an
+equality rule or a function that returns a changed copy, and you must
+check it again.) When a hierarchy keeps failing LSP, look at the mutating
+functions first.
+
+## When LSP is not the question
+
+- **The base contract allows the behaviour.** If `Sink::write` is
+  documented as "may throw `WriteError`", a derived sink that throws
+  `WriteError` keeps the contract. Throwing is not a violation in itself;
+  throwing what the contract does not allow is.
+- **The inheritance is not public.** With `private` (or `protected`)
+  inheritance, outside code cannot convert a derived object to the base,
+  so the derived class makes no promise to callers. (It is usually better
+  written as composition; see
+  [composition versus inheritance](/cpp/composition-vs-inheritance/).)
+  **Public** inheritance always makes the promise, even if it was meant
+  "only to share code" and nobody uses a base reference today.
+- **Templates and concepts.** Code like `template <SongListLike L>` has
+  the same question in a different form: every type that satisfies the
+  concept must keep the behaviour the template relies on, not just
+  compile. A concept checks syntax, not promises.
+
+## Trade-offs
+
+| You gain                                                                       | You pay                                                                                     |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| Code written against a base works for every derived class, including future ones | You must write the contract down, and check every new class against it                      |
+| Wrong uses become compile errors instead of run-time failures                  | More, smaller types (`SongList` and `Playlist` instead of one)                               |
+| One contract test covers every implementation                                  | Hierarchies need redesigning when a new kind does not fit, rather than an override that refuses |
+
+## Common mistakes
+
+- **Deciding inheritance from nouns.** "A chart is a playlist", "a
+  penguin is a bird". Decide from the contract: what may callers do, and
+  what do they get back?
+- **Refusing in an override.** `throw std::logic_error{"not supported"}`
+  in an override is a sign the base class promises too much.
+- **Fixing it in the callers.** `dynamic_cast` or `typeid` checks before
+  calling a virtual function move the problem to every caller.
+- **Leaving the contract unwritten.** If the base class's header does not
+  say what `add` promises, nobody can check a derived class against it.
+  Write preconditions, postconditions, and errors in the comments (see
+  [errors and failure contracts](/cpp/errors-and-contracts/)).
+- **Testing each class only on its own.** A derived class's own tests can
+  all pass while it breaks the base's contract. Run the base's contract
+  test against it too.
+
+## When a requirement changes
+
+**Smart playlists: "all my songs under three minutes", computed from the
+listener's library.** A new kind of list nobody edits directly. It
+implements `SongList`, passes `check_song_list_contract`, and
+`add_missing`, `total_length`, and `contains` work with it unchanged.
+This is the [open/closed principle](/principles/ocp/) working because LSP
+holds.
+
+**Moderators must be able to remove a song from a chart.** Tempting:
+give `Chart` a `remove_at`. But this is an edit made by the chart service,
+not by listeners, and listeners see charts through `SongList` (read-only)
+anyway, so adding a function to `Chart` does not break any contract.
+Whether it is the **right** design is another question: if charts are
+published weekly, building a new `Chart` without the song is simpler and
+keeps every published chart unchanged.
+
+**Collaborative playlists that only their owner may reorder.** If
+"reorder" is added to `Playlist` and a collaborative playlist refuses it
+for non-owners, you are back at the start of this page. (`Playlist` is
+`final`, so the collaborative kind would be a second editable type
+sharing a new base with `Playlist`; that base's `reorder` contract is
+where the question lands.) The precondition
+("only the owner") is part of the operation, so it belongs in the
+operation's type or arguments (for example, reordering takes the person
+asking and returns whether it was allowed), for **every** playlist.
+
+## Exercise
+
+<Exercise title="Spot the LSP violation" level={2}>
+
+For each pair, say whether the derived class can be substituted for the
+base class. If not, say which part of the contract it breaks, and how you
+would redesign.
+
+1. `Account::withdraw(int cents)`, documented as "precondition:
+   `cents <= balance()`; afterwards the balance is `cents` lower".
+   `SavingsAccount::withdraw` throws `std::runtime_error` after three
+   withdrawals in a month.
+2. `Logger::log(std::string_view message)`, documented as "may drop the
+   message (for example, when the logger is busy); never throws". `NullLogger::log` does
+   nothing at all.
+3. `Bird::fly()`, documented as "afterwards `altitude() > 0`".
+   `Penguin::fly()` throws `std::logic_error{"penguins cannot fly"}`.
+4. `Shape::area()`, documented as "returns the area, never negative".
+   `Circle` and `Square` are immutable and each compute their own area.
+
+<Fragment slot="answer">
+
+**1. Violation: a stronger precondition.** Callers of `Account&` only
+check `cents <= balance()`; a savings account demands more ("and fewer
+than three this month"), and fails with an error the base never mentions.
+(You can describe the same flaw as a weaker postcondition: for a valid
+call, it reports an error the base never listed. Both views lead to the
+same fix.) Two honest fixes. If **every** account may refuse a withdrawal, put that in
+the base contract: `bool try_withdraw(int cents)` (or one that returns a
+reason), so all callers handle refusal. If only savings accounts have the
+limit, `withdraw` should not be on a shared base that promises it always
+works; callers that withdraw take the kind of account that allows it.
+
+**2. Not a violation.** The contract allows dropping any message ("when
+busy" is only an example), so a logger that drops all of them keeps every
+promise. (Whether a `NullLogger`
+is useful is a separate question; for tests it often is.) This is why
+writing the contract down matters: with "every message is written" as the
+contract, the same class would be a violation.
+
+**3. Violation: a weaker postcondition.** Code that calls `bird.fly()` and
+then reads the altitude is wrong for a penguin. Do not fix it with
+`if (bird.can_fly())` in every caller. Redesign: `fly` does not belong on
+`Bird`. Put it on a `Flyer` interface that flying birds implement, and let
+code that needs flight ask for a `Flyer&`. (A `can_fly()` query is
+honest only if flying is optional for **every** bird and `Bird::fly`'s
+contract says so, as in the "better" option above; then every caller must
+check, with the costs listed there.)
+
+**4. Substitutable.** Both keep "returns the area, never negative", and
+there are no setters whose promises could be broken. Immutable values are
+the easiest hierarchies to keep LSP-correct.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- LSP: code that works with a base type must keep working, unchanged,
+  with any derived type.
+- Check it with the **contract**: a derived class may not ask for more
+  (preconditions), promise less (postconditions), or break the base's
+  invariants.
+- "Is a" in English is not enough; "keeps the contract" is the test.
+- An override that throws "not supported", or does nothing, means the base
+  promises too much. **Split the hierarchy** so each type promises only
+  what it can do, and let parameter types say what a function needs.
+- Avoid fixing violations in the callers with type checks; that breaks
+  the open/closed principle too.
+- Test substitutability with **one contract test** run against every
+  implementation.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,1578 @@
+---
+title: 'Case study: Parcel locker'
+description: A bank of parcel lockers designed end to end with the five steps of the delivery framework. Compartments of three sizes and the smallest one that fits, pickup codes that are drawn from an injected source, used once, and expire, a courier and a customer who can each do only their own operations, two small state machines, a deposit that changes nothing until it cannot fail, and a later change, a larger compartment when a size is full, and listeners told about every change.
+pageId: CS-16
+section: case-studies
+difficulty: intermediate
+prerequisites: [CS-00, MOD-11, ADV-04]
+sidebar:
+  label: Parcel locker
+concepts:
+  [
+    smallest-fit assignment,
+    state machine as a table,
+    injected code source,
+    injected clock,
+    expiry boundary,
+    refusal reasons and information leaks,
+    roles through access classes,
+    concepts as compile-time checks,
+    strong exception guarantee,
+    size upgrade,
+    Observer,
+    listener lifetime,
+  ]
+related: [ORI-03, MOD-11, MOD-12, ADV-04, ADV-02, ADV-03, PAT-19, CS-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. This is an educational model of a parcel locker, not a description of any real locker network or product. The example is examples/case-studies/parcel-locker in two steps (25 and 39 tests; the demos are checked against their expected output) on gcc-debug, clang-debug, and asan-ubsan; tsan builds it and runs none of its tests, which are single-threaded. The mutation check (22 of 22 mutants made at least one test fail, after one test was pinned) is from the report of the agent that wrote the code and was not rerun for this page. The four compilable flawed sketches were compiled with g++ 11.4 and clang++ 14 against the step 1 headers and run to confirm the failure described (rerun in the independent review, 2026-11-28, with the same results); the two listener sketches are fragments and were not compiled. The exercise answer was rerun in a scratch copy of step 2 in the same review. The trace values come from the demos' expected output and from reading the code. Independent review applied 2026-11-28.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to give each parcel the **smallest compartment that fits**, and
+  why "the first free one" quietly wastes the large compartments.
+- How to write the life of a compartment and of a parcel as two small
+  **state machines**, each a table of legal moves that the code checks.
+- How a pickup code is drawn from an **injected source**, made unique,
+  used once, and expired by an **injected clock**, and what a real
+  locker needs on top (a secure random generator, rate limiting,
+  hashed codes).
+- Where exactly a code stops working: **up to, not at**, its expiry
+  time, and how a test pins that boundary to the second.
+- Why the bank tells its caller the exact reason a code was refused,
+  but the customer's screen shows one text for every reason.
+- How to let a courier do courier things and a customer do customer
+  things, checked by the **compiler**, with two small access classes.
+- How a deposit that **builds everything first and changes the bank
+  last** leaves nothing half done when something throws.
+- How a change (a larger compartment when a size is full, and
+  listeners told about every change) lands, and an honest verdict on
+  whether the Observer pattern earns its place here.
+
+This page follows the five steps of the delivery framework from
+[How to approach a case study](/case-studies/) and
+[The delivery framework](/orientation/design-workflow/). It assumes
+[Finding classes, data members, and member functions](/modeling/finding-classes/)
+and
+[State machines and invalid-state prevention](/advanced/state-machines/).
+
+<Callout kind="prerequisite" title="How to read this page">
+
+Each heading names a step of the framework. The code shown comes from
+the example in `examples/case-studies/parcel-locker`, which builds and
+runs; a box marked flawed or illustrative is a sketch written for this
+page. The change in requirements arrives in Step 5 and is the second
+step of the example.
+
+</Callout>
+
+## The request
+
+> "We are putting parcel lockers outside our shops. A courier drops
+> parcels in, the customer gets a code and opens the door. Our trial
+> went badly: couriers filled the big doors with envelopes, so large
+> parcels went back to the depot, and a customer worked out that codes
+> went up by one each time. Can you design the software that runs one
+> bank of lockers?"
+
+Two complaints again, and both are about choices the old software made
+without anyone deciding them. "The first free door" was a choice, and
+it wasted space. "The next number" was a choice, and it let a stranger
+open someone else's door.
+
+## Step 1 of the framework: Requirements
+
+### Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                               | Answer (from the team)                                                                 | What it changes                                                                                |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| What sizes are there?                                  | Small, medium, and large. Every bank has its own mix.                                  | An `enum class Size` in order, and a layout passed to the bank when it is built.               |
+| Which door does a parcel get?                          | The smallest one it fits. If several are free, any is fine.                            | Its own size only, and the lowest number among those, so the choice is predictable.           |
+| What if every door of that size is taken?              | For now, the courier takes the parcel back.                                            | A refusal with a reason. (Using a larger door arrives later as a change.)                      |
+| How does the customer get in?                          | A six-digit code, sent to their phone. It works once.                                  | A code per parcel, from a source the bank does not need to know about.                        |
+| How long does a code work?                             | 48 hours from the deposit. After that the courier takes the parcel back.               | An expiry time on each parcel, a clock that can be moved in tests, and a courier collection.  |
+| May a code ever be reused for another parcel?          | No. Support staff must be able to say "that code was used" or "that code expired".     | The bank keeps every parcel's record, and never hands out a code any parcel has had.           |
+| What does the screen say when a code is wrong?         | The same thing whatever went wrong. We had complaints about people testing codes.      | Exact reasons for the log, one message for the screen.                                         |
+| Who can do what?                                       | Couriers deposit and collect. Customers only pick up. Staff can close a broken door.   | Two roles, kept apart by the type system.                                                      |
+| How many people use one bank at once?                  | One screen, one person at a time.                                                      | Single-threaded, and the page says so.                                                         |
+
+Three answers decide the shape. "The smallest one it fits" makes
+assignment a rule the tests can pin. "It works once" and "never reused"
+make a code part of a parcel's **record**, kept after the parcel has
+gone. "The same thing whatever went wrong" splits what the program
+knows from what a stranger may learn.
+
+### Scope
+
+**Confirmed:**
+
+- One bank of compartments, each with a number (printed on the door,
+  starting at 1), a size, and a state.
+- Deposit by a courier, into the lowest-numbered free compartment of
+  the parcel's own size.
+- A pickup code per parcel: unique across every parcel the bank has
+  had, single use, expiring a fixed time after the deposit.
+- Pickup by a customer with the code.
+- Expiry, and collection of expired parcels by a courier.
+- Closing a free compartment, and reopening it.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- The code is sent to the recipient by something outside the bank.
+  The bank returns it on the receipt; in step 2 a listener sends it.
+- Checking who a courier is (a login, a badge) happens elsewhere.
+
+**Out of scope:** payments, a network of banks, sending the text
+message, the door hardware, storing anything on disk, and more than one
+person at a time. A larger compartment when a size is full, and
+notifications, arrive as a change in Step 5.
+
+### Requirements
+
+**Functional requirements.**
+
+- **FR-1 Assignment.** A deposited parcel goes into a free compartment
+  of its own size, the lowest-numbered one. If none is free, the
+  deposit is refused, even when a larger compartment is free.
+- **FR-2 Codes.** Each deposit gets a code no parcel in the bank has
+  ever had. If the source keeps giving used codes, the deposit is
+  refused after three tries.
+- **FR-3 Pickup.** The right code opens the parcel's compartment once,
+  and frees it. A wrong, used, or expired code opens nothing.
+- **FR-4 Expiry.** A code works until its parcel's expiry time, and not
+  at it. An expired parcel stays inside until a courier collects it.
+- **FR-5 Roles.** Only a courier deposits, collects, and closes or
+  reopens compartments. Only a customer picks up.
+- **FR-6 Compartments.** Only a free compartment may be closed, and only
+  a closed one reopened. A closed compartment is never chosen.
+
+**Non-functional requirements.**
+
+- **NFR-1 No leaks to strangers.** The screen shows one message for
+  every refused code. The exact reason goes only to the program.
+- **NFR-2 All or nothing.** A refused deposit, or one that throws,
+  leaves the bank exactly as it was.
+- **NFR-3 Testable without hardware or waiting.** The clock and the
+  code source are interfaces, so a test sets the time to the second and
+  knows every code in advance.
+- **NFR-4 Not thread-safe, on purpose.** One person at one screen.
+
+### Use cases and acceptance criteria
+
+The tests are named after these criteria (`ac_1_1_...`). See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Choose a compartment.**
+
+- **AC-1.1** A parcel goes into a compartment of its own size.
+- **AC-1.2** The lowest-numbered free compartment of that size wins.
+- **AC-1.3** With none of its size free, the deposit is refused, even if
+  larger ones are free, and nothing changes; no code is drawn.
+- **AC-1.4** A full bank refuses every size.
+- **AC-1.5** A closed compartment is never chosen.
+- **AC-1.6** A compartment emptied by a pickup is chosen again.
+
+**UC-2 Give out a code.**
+
+- **AC-2.1** A deposit gets the next code, and expires the hold time
+  after the deposit.
+- **AC-2.2** A code any parcel has had (even a picked-up one) is skipped
+  and another drawn.
+- **AC-2.3** After three used codes in a row, the deposit is refused and
+  nothing changes.
+- **AC-2.4** A code source that throws leaves the bank unchanged.
+
+**UC-3 Pick up.**
+
+- **AC-3.1** The right code opens the compartment and frees it.
+- **AC-3.2** A wrong code is refused and changes nothing.
+- **AC-3.3** A code works once.
+- **AC-3.4** A code works one second before its expiry time.
+- **AC-3.5** At exactly the expiry time it is refused, and the parcel
+  becomes expired but stays inside.
+- **AC-3.6** The screen shows one message for every refusal.
+
+**UC-4 Courier operations.**
+
+- **AC-4.1** Only a courier deposits and collects; only a customer picks
+  up (checked when the tests are compiled).
+- **AC-4.2** A courier collects only parcels whose time is up.
+- **AC-4.3** Collected parcels are not collected twice, and their codes
+  stay expired.
+- **AC-4.4** Expiring marks parcels but leaves them in place.
+- **AC-4.5** Only a free compartment goes out of service, and only a
+  closed one returns.
+
+**UC-5 The state machines.** **AC-5.1** and **AC-5.2**: the compartment
+and parcel moves are exactly the tables below; **AC-5.3** an illegal
+move throws and changes nothing.
+
+**UC-6 Build a bank.** **AC-6.1** A bank needs at least one compartment
+and a positive hold time.
+
+### Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 A compartment holds a parcel exactly when it is occupied.**
+  Kept by `Compartment`, whose only ways to change state set or clear
+  the parcel in the same call.
+- **INV-2 Only legal moves.** A compartment and a parcel change state
+  only along their tables. Kept by `can_move` and the one private
+  function in each class that changes the state.
+- **INV-3 No code twice.** No two parcels have ever had the same code.
+  Kept by `deposit`, which checks every record before it accepts a code.
+- **INV-4 An open door means a waiting parcel and an unexpired code.**
+  Kept by `pick_up`, the only customer path to `release`.
+- **INV-5 Nothing half done.** After any deposit, a parcel record exists
+  exactly when its compartment was occupied. Kept by the order of the
+  steps in `deposit`.
+
+## Step 2 of the framework: Entities and relationships
+
+The nouns from the answers: _bank, door, compartment, size, parcel,
+courier, customer, recipient, code, phone, hours, screen, staff_.
+Filtered:
+
+- **Bank** is a `LockerBank`. **Door** and **compartment** are the same
+  thing here: a `Compartment`, with its `Size`.
+- **Parcel** splits in two. What the courier hands over is a
+  `ParcelInfo` (recipient and size); what the bank keeps is a `Parcel`
+  record with its code, times, compartment, and state.
+- **Code** is a string on the record, from a `CodeSource`. **Hours** are
+  a hold time and a `Clock`.
+- **Courier** and **customer** are not objects with data; they are
+  **roles**, and become `CourierAccess` and `CustomerAccess`, each
+  offering only its own operations. **Staff** share the courier's side
+  in this model.
+- **Recipient** and **phone** are one string on `ParcelInfo`. **Screen**
+  is whoever calls `customer_message`.
+
+<Diagram
+  id="parcel-locker-entities"
+  kind="flowchart"
+  caption="Entity sketch of step 1. Solid arrows: owns. Dashed arrows: uses or knows without owning"
+  code={`flowchart LR
+  Courier["CourierAccess"] -.->|"knows 1"| Bank["LockerBank"]
+  Customer["CustomerAccess"] -.->|"knows 1"| Bank
+  Bank -->|"owns 1..*"| Compartment
+  Bank -->|"owns 0..*, every parcel ever"| Parcel
+  Parcel -->|"owns 1"| ParcelInfo
+  Compartment -.->|"knows 0..1 by id"| Parcel
+  Bank -.->|"uses"| Clock
+  Bank -.->|"uses"| CodeSource`}
+>
+Eight boxes. Dashed arrows from CourierAccess and from CustomerAccess to
+LockerBank, each labelled knows 1. A solid arrow from LockerBank to
+Compartment, labelled owns 1 or more, and a solid arrow from LockerBank to
+Parcel, labelled owns 0 or more, every parcel ever. A solid arrow from
+Parcel to ParcelInfo, labelled owns 1. A dashed arrow from Compartment to
+Parcel, labelled knows 0 or 1 by id. Dashed arrows from LockerBank to
+Clock and to CodeSource, each labelled uses.
+</Diagram>
+
+Ownership is the first thing to say out loud. The bank owns its
+compartments and its parcel records **by value**, in two vectors. A
+compartment does not hold a pointer to its parcel, only a `ParcelId`,
+so nothing dangles when the vector of records grows. The clock and the
+code source belong to whoever builds the bank, the
+<GlossaryTerm id="composition-root">composition root</GlossaryTerm>,
+and must outlive it. The two access classes hold a pointer to the bank,
+so the bank must outlive them too.
+
+## Step 3 of the framework: Class design
+
+Step 3 decides, for each class, what it must **remember** and what it
+must **do**, and justifies each from the requirements. The design below
+is step 1 of the example, the complete answer to FR-1 to FR-6. The
+change comes in [Step 5](#step-5-of-the-framework-extensibility).
+
+### What each class must remember
+
+| Requirement                                       | What must be remembered                         | Where         | As                                          |
+| ------------------------------------------------- | ----------------------------------------------- | ------------- | ------------------------------------------- |
+| FR-1 sizes, numbers, the lowest free one          | each compartment's number, size, and state      | `Compartment` | `number_`, `size_`, `state_`                |
+| FR-3 open the parcel's compartment                | which parcel is inside                          | `Compartment` | `std::optional<ParcelId> parcel_`           |
+| FR-2 never reuse a code; support can tell why     | every code ever given, and its parcel's state   | `Parcel`      | `code_`, `state_`, kept after pickup        |
+| FR-4 expiry                                       | when the code stops working                     | `Parcel`      | `TimePoint expires_at_`                     |
+| FR-3 which door to open for a code                | the parcel's compartment                        | `Parcel`      | `CompartmentNumber compartment_`            |
+| Courier's input, for the message                  | recipient and size                              | `Parcel`      | `ParcelInfo info_`                          |
+| FR-1 all compartments; FR-2 all records           | the compartments, and every parcel ever         | `LockerBank`  | two `std::vector`s, by value                |
+| FR-4 how long a code works                        | the hold time                                   | `LockerBank`  | `std::chrono::seconds hold_time_`           |
+| NFR-3 time and codes from outside                 | where to ask                                    | `LockerBank`  | `const Clock*`, `CodeSource*`, not owned    |
+
+Notice what is **not** stored: no count of free compartments (counted
+when asked), no "is expired" flag (the state says it), and no map from
+code to parcel (a search over the records is enough for a sketch, and
+the code says so).
+
+### What each class must do
+
+| Need                                                        | Member function                                        | Class            |
+| ----------------------------------------------------------- | ------------------------------------------------------ | ---------------- |
+| Put a parcel in, take it out, close, reopen (FR-6, INV-1)   | `occupy`, `release`, `take_out_of_service`, `return_to_service` | `Compartment` |
+| Is its time up? (FR-4)                                      | `bool is_overdue(TimePoint now) const`                 | `Parcel`         |
+| Move along its table (INV-2)                                | `void move_to(ParcelState next)`                       | `Parcel`         |
+| A new code (FR-2)                                           | `std::string next_code()`                              | `CodeSource`     |
+| The time (FR-4)                                             | `TimePoint now() const`                                | `Clock`          |
+| Deposit (FR-1, FR-2)                                        | `DepositResult deposit(const ParcelInfo&)`, private    | `LockerBank`     |
+| Pick up (FR-3, FR-4)                                        | `PickupResult pick_up(std::string_view code)`, private | `LockerBank`     |
+| Expire, and collect what expired (FR-4)                     | `expire_overdue()`, and private `collect_expired()`    | `LockerBank`     |
+| Only a courier's operations (FR-5)                          | `deposit`, `collect_expired`, close and reopen         | `CourierAccess`  |
+| Only a customer's operation (FR-5)                          | `pick_up`                                              | `CustomerAccess` |
+| Words for the screen (NFR-1)                                | `customer_message(PickupRefusal)`                      | free function    |
+
+The split follows one question: **is this about one thing, or about the
+rules between things?** A compartment knows which moves it may make; it
+does not know about codes. A parcel knows when its time is up; it does
+not know which compartments are free. The bank holds the rules that
+need both: which compartment, which code, which door to open.
+
+### Class outlines
+
+A class outline is one box per class, listing its data members (`-`)
+and member functions (`+`) as C++ declarations, as described in
+[Finding classes](/modeling/finding-classes/). Data members are private
+unless the outline says otherwise.
+
+<ClassOutline
+  id="parcel-locker-outline-values"
+  caption="The value types of step 1"
+  code={`enum class Size // smallest first; values compare in this order
+small
+medium
+large
+struct ParcelId // a strong type around the number; public member
+- std::size_t value = 0;
+struct ParcelInfo // what a courier hands over; public members
+- std::string recipient;
+- Size size = Size::small;
+class Compartment // one door; a value type
+- CompartmentNumber number_; // 1, 2, 3, ... as printed on the door
+- Size size_;
+- CompartmentState state_ = CompartmentState::free;
+- std::optional<ParcelId> parcel_; // set exactly when occupied
++ void occupy(ParcelId parcel); // free to occupied, or throws
++ void release(); // occupied to free, or throws
++ void take_out_of_service(); // free to out of service, or throws
++ void return_to_service(); // out of service to free, or throws
+class Parcel // the bank's record, kept after the parcel has gone
+- ParcelId id_;
+- ParcelInfo info_;
+- CompartmentNumber compartment_;
+- std::string code_;
+- TimePoint deposited_at_;
+- TimePoint expires_at_;
+- ParcelState state_ = ParcelState::deposited;
++ bool is_overdue(TimePoint now) const; // waiting and now >= expires_at
++ void move_to(ParcelState next); // one move from the table, or throws`}
+/>
+
+<ClassOutline
+  id="parcel-locker-outline-bank"
+  caption="The bank, its two access classes, and the two interfaces it uses"
+  code={`interface Clock
++ virtual TimePoint now() const = 0;
+interface CodeSource
++ virtual std::string next_code() = 0; // may throw
+class LockerBank // the rules; not copyable; not thread-safe
+- std::vector<Compartment> compartments_; // owned, by value
+- std::vector<Parcel> parcels_; // owned; id n is parcels_[n - 1]
+- std::chrono::seconds hold_time_;
+- const Clock* clock_; // not owned
+- CodeSource* codes_; // not owned
++ const std::vector<Compartment>& compartments() const;
++ const Parcel& parcel(ParcelId id) const; // throws std::out_of_range
++ std::size_t free_count(Size size) const;
++ std::vector<ParcelId> expire_overdue();
++ DepositResult deposit(const ParcelInfo& info); // private, for CourierAccess
++ PickupResult pick_up(std::string_view code); // private, for CustomerAccess
++ std::vector<Opened> collect_expired(); // private, for CourierAccess
+class CourierAccess // the courier's side; the bank must outlive it
+- LockerBank* bank_;
++ DepositResult deposit(const ParcelInfo& info);
++ std::vector<Opened> collect_expired();
++ bool take_out_of_service(CompartmentNumber number);
++ bool return_to_service(CompartmentNumber number);
+class CustomerAccess // the customer's side: one operation
+- LockerBank* bank_;
++ PickupResult pick_up(std::string_view code);`}
+/>
+
+### The value types
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/types.hpp" region="types" />
+
+`Size` is an `enum class` declared smallest first, so `Size::small <
+Size::large` is true. Step 1 only compares sizes for equality; step 2's
+upgrade rule uses the order. `ParcelId` is a tiny instance of
+[Strong types](/advanced/strong-types/): a function that takes a
+`ParcelId` cannot be given a compartment number by mistake, although
+both are a `std::size_t` underneath. A compartment number is left as a
+plain alias, because nothing in this design mixes two different kinds
+of number with it except parcel ids, and those are now a different
+type.
+
+### The compartment and its states
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/compartment.hpp" region="compartment" />
+
+<Diagram
+  id="parcel-locker-compartment-states"
+  kind="state"
+  caption="The states of a compartment, and the moves can_move allows"
+  code={`stateDiagram-v2
+  [*] --> free : bank built
+  free --> occupied : occupy (a courier deposits)
+  occupied --> free : release (pickup, or a courier collects)
+  free --> out_of_service : take_out_of_service (staff close the door)
+  out_of_service --> free : return_to_service (staff reopen it)`}
+>
+Three states. Every compartment starts free when the bank is built. From
+free, occupy goes to occupied when a courier deposits, and take out of
+service goes to out of service when staff close the door. From occupied,
+release goes back to free, after a pickup or a courier's collection. From
+out of service, return to service goes back to free. There is no arrow
+between occupied and out of service in either direction.
+</Diagram>
+
+The missing arrow is the point. A door with a parcel behind it cannot
+be closed for repair, or the parcel would be stuck behind a door
+nobody may open. `can_move` is the table written as a function, and
+`move` checks **both** the table and the current state. The second
+check matters because two moves end in `free`: without it, `release()`
+on a closed compartment would pass the table check (out of service to
+free is legal) and reopen the door by the wrong route.
+
+### The parcel and its states
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/parcel.hpp" region="parcel" />
+
+<Diagram
+  id="parcel-locker-parcel-states"
+  kind="state"
+  caption="The states of a parcel record, and the moves can_move allows"
+  code={`stateDiagram-v2
+  [*] --> deposited : deposit
+  deposited --> picked_up : pick_up with the code, before expires_at
+  deposited --> expired : now >= expires_at (pick_up or expire_overdue)
+  expired --> returned : a courier collects it
+  picked_up --> [*]
+  returned --> [*]`}
+>
+Four states. A record starts in deposited. From deposited, a pickup with
+the code before the expiry time goes to picked up, and reaching the
+expiry time goes to expired, noticed either by a pickup attempt or by
+expire overdue. From expired, a courier's collection goes to returned.
+Picked up and returned are final: no move leaves them.
+</Diagram>
+
+A record is never deleted, and that is deliberate. The record is what
+lets the bank say "that code was used" instead of "unknown code", and
+what stops the same code being given to a later parcel. The cost is a
+list that grows forever; a real bank would delete records after some
+months and keep a separate list of old codes, or simply make codes long
+enough that a repeat is too unlikely to matter.
+
+### Where the time and the codes come from
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/clock.hpp" region="clock" />
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/codes.hpp" region="codes" />
+
+Both are interfaces for the same reason: a test must control them. With
+`ManualClock`, a test moves time forward by exactly 48 hours minus one
+second and checks the code still works. With `ScriptedCodes`, a test
+hands over the same code three times and checks the deposit is
+refused. Neither test could be written against the real clock or a
+random generator.
+
+<Callout kind="warning" title="ScriptedCodes is for tests, not for a locker">
+
+A real code source must be unpredictable. The comment in `codes.hpp`
+lists what that needs: a cryptographically secure random generator (the
+one the operating system provides, not `std::rand` or `std::mt19937`,
+whose next outputs can be worked out from earlier ones), enough digits,
+rate limiting at the screen, and storing only a hash of each code. None
+of that is built here; the interface is where it would plug in, and the
+bank would not change.
+
+</Callout>
+
+### What the bank returns
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/locker_bank.hpp" region="results" />
+
+A deposit and a pickup each return a `std::variant`: the success value,
+or a refusal reason. A refusal is not an exception, because a full bank
+or a wrong code is an ordinary outcome that every caller must handle.
+Exceptions are kept for bugs (an illegal state move) and for failures
+the bank cannot decide about (a code source that throws, memory running
+out).
+
+### The bank
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/locker_bank.hpp" region="bank" />
+
+The bank is not copyable, and the comment says why: a copy would be a
+second bank handing out codes for the same doors. Deleting the copy
+operations also stops the compiler from making move operations, so a
+bank cannot move to a new address and leave the access objects pointing
+at the old one.
+
+### Two roles, checked by the compiler
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/locker_bank.hpp" region="access" />
+
+The courier's and the customer's operations are **private** in
+`LockerBank`. Two classes are its `friend`s, so only they can call
+them, and each passes on only its own role's operations.
+`CustomerAccess` has `pick_up` and nothing else. Code that holds only a
+`CustomerAccess` cannot collect parcels, because there is no function
+to call: the mistake is a compile error, not a runtime refusal.
+
+That is a design for **keeping honest code honest**. It does not stop a
+thief: anyone with the `LockerBank` can make a `CourierAccess`. Checking
+who a courier really is (a login, a badge) is a different job, for the
+code that decides who gets a `CourierAccess`, and it is out of scope
+here.
+
+How does a test check "this does not compile" without failing to
+compile? With C++20 **concepts**.
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/tests/test_step1.cpp" region="role-checks" />
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/tests/test_step1.cpp" region="role-test" />
+
+<Walkthrough title="Reading the role checks">
+
+1. A **concept** is a named question about a type, answered `true` or
+   `false` by the compiler. `can_pick_up<CustomerAccess>` asks: "for an
+   object `t` of type `CustomerAccess`, would `t.pick_up("123456")`
+   compile?"
+2. `requires(T& t) { ... }` is the question's body. It lists
+   expressions, and the answer is `true` only if every one of them is
+   valid code. The expressions are never run.
+3. For `CustomerAccess`, `t.pick_up(...)` is a public member, so the
+   answer is `true`. For `CourierAccess`, there is no `pick_up` at all,
+   so `false`. For `LockerBank`, `pick_up` exists but is private, and
+   calling it from outside the class is not valid code, so the answer
+   is again `false`.
+4. The test then checks the answers like any other value. If someone
+   later makes `LockerBank::deposit` public, `can_deposit<LockerBank>`
+   becomes `true` and `ac_4_1` fails, which is exactly the warning
+   wanted.
+
+</Walkthrough>
+
+## Step 4 of the framework: Implementation
+
+Step 4 writes the important functions, checks their edge cases, and
+traces a real run by hand. Four things deserve attention: choosing a
+compartment, drawing a code, making the deposit all or nothing, and
+picking up.
+
+### Choosing a compartment
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/locker_bank.cpp" region="find-free" />
+
+The loop walks the compartments in number order and returns the first
+that is both the parcel's size and free. Walking in number order **is**
+the tie-break: the lowest number wins without any sorting. The test
+`ac_1_2` builds the layout small, medium, small, small and deposits
+three small parcels; they go to compartments 1, 3, and 4, skipping the
+medium one.
+
+The pointer it returns points into `compartments_`. It stays valid for
+the rest of `deposit`, because nothing in `deposit` adds or removes a
+compartment; only the other vector, `parcels_`, grows.
+
+<Callout kind="bad-solution" title="The first free compartment that fits">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: takes the first free compartment that is big enough, in
+// number order, whatever its size.
+Compartment* find_first_that_fits(std::vector<Compartment>& compartments, Size size) {
+    for (Compartment& c : compartments) {
+        // `>=` on the enum: any size at least as big as the parcel will do.
+        if (c.size() >= size && c.state() == CompartmentState::free) return &c;
+    }
+    return nullptr;  // nothing big enough is free
+}
+```
+
+This is the trial's bug. If the large compartments have low numbers,
+every envelope goes into one. In a run of this sketch with the layout
+large, medium, small, a small parcel took compartment 1, the large one,
+and a large parcel that came next found nothing that fits, while the
+small compartment stood empty.
+
+</Callout>
+
+<Callout kind="good-solution" title="The smallest size that fits, then the lowest number">
+
+Look only at the parcel's own size, and within it take the lowest
+number. A small parcel never takes space a large one needs. The price is
+the refusal in AC-1.3: with both small compartments taken, a small
+parcel is turned away even though the medium one is free. The team
+accepted that for now; Step 5 revisits it.
+
+</Callout>
+
+### Drawing a code
+
+A code is drawn only **after** a compartment has been found, so a
+refused deposit takes no code (AC-1.3 checks that `codes.used()` did not
+move). Each draw is checked against **every** record, including picked-up
+and expired ones: that is what makes a code single use for ever, not
+just while its parcel waits. Three draws are allowed, so a source that
+returns an old code now and then does not fail a deposit, but a source
+that is broken does not loop for ever.
+
+<Callout kind="bad-solution" title="A counter as the code">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: every code is the one before plus one.
+class CountingCodes final : public CodeSource {
+public:
+    std::string next_code() override { return std::to_string(100000 + ++count_); }
+
+private:
+    int count_ = 0;  // how many codes have been handed out
+};
+```
+
+The codes are unique, so every test of uniqueness passes, and that is
+what makes this dangerous. In a run, the first two codes were 100001
+and 100002. A customer who gets 100002 can try 100001 and open the
+previous parcel's door. `std::mt19937` seeded with the time is only a
+little better: its outputs can be worked out from enough earlier ones.
+
+</Callout>
+
+<Callout kind="good-solution" title="An injected, unpredictable source, plus limits around it">
+
+The bank asks a `CodeSource` and does not care how the code is made. In
+a real locker that source draws from the operating system's secure
+random generator. The bank around it would add a limit on wrong codes
+per screen and store only a hash of each code. None of that is built
+here; `ScriptedCodes` stands in for it so that tests know every code.
+
+</Callout>
+
+### A deposit that changes nothing until it cannot fail
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/locker_bank.cpp" region="deposit" />
+
+<Walkthrough title="LockerBank::deposit in test ac_2_2">
+
+The test builds a bank of two small compartments with the scripted codes
+`111111`, `111111`, `111111`, `222222`. The first deposit gets `111111`
+and compartment 1, and that parcel is picked up, so compartment 1 is
+free again and parcel 1's record is `picked up`. Then a second deposit:
+
+| Step | What happens                                 | Values                                                          | Bank changed? |
+| ---- | -------------------------------------------- | --------------------------------------------------------------- | ------------- |
+| 1    | `find_free(Size::small)`                     | compartment 1 (free again, lowest number)                       | no            |
+| 2a   | attempt 0: `next_code()`                     | `111111`; parcel 1 had it, so `unique` is false                 | no            |
+| 2b   | attempt 1: `next_code()`                     | `111111` again; still not unique                                | no            |
+| 2c   | attempt 2: `next_code()`                     | `222222`; no record has it, `unique` is true, the loop stops    | no            |
+| 3    | build `Parcel`                               | id 2, compartment 1, code `222222`, expires 48 hours after now  | no            |
+| 4    | `parcels_.push_back(std::move(parcel))`      | the record is now in the bank                                   | **yes**       |
+| 4    | `chosen->occupy(id)`                         | compartment 1 occupied by parcel 2                              | yes           |
+| 5    | return `Receipt`                             | parcel 2, compartment 1, `222222`                               |               |
+
+The test checks the code is `222222` and that four codes were drawn in
+all. Had the third draw also been used, the loop would end with
+`unique` false and the function would return `no_unique_code` from step
+2, with nothing changed (AC-2.3).
+
+Why is this safe when something throws?
+
+1. Steps 1 to 3 only **read** the bank. If `next_code()` throws (the
+   scripted source does when it runs out, AC-2.4), or copying a string
+   throws `std::bad_alloc`, the exception leaves the function and the
+   bank is as it was.
+2. Step 4 is the **commit**. `push_back` is the last thing that can
+   throw (it may need a bigger buffer). If it throws, the standard
+   promises the vector is unchanged, as long as a `Parcel` can be
+   copied, or moved without throwing. `Parcel` is both today. The
+   `static_assert` above the function makes the compiler check the
+   second, so the promise still holds if a later change makes `Parcel`
+   move-only, and a growing vector moves the records instead of copying
+   them.
+3. After `push_back`, nothing can fail: `chosen` was free, so `occupy`
+   succeeds, and moving the code string into the receipt cannot throw.
+
+This is the **strong guarantee** from
+[Exception safety](/advanced/exception-safety/): all or nothing.
+
+</Walkthrough>
+
+<Callout kind="bad-solution" title="Occupy the compartment first, then draw the code">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the order of the steps. Written as a free function to keep it
+// short; the vectors stand for the bank's members.
+std::string deposit_flawed(std::vector<Compartment>& compartments, std::vector<Parcel>& parcels,
+                           CodeSource& codes, const Clock& clock, const ParcelInfo& info) {
+    Compartment* chosen = find_first_that_fits(compartments, info.size);
+    if (chosen == nullptr) return "";  // no room: refused
+    const ParcelId id{parcels.size() + 1};
+    chosen->occupy(id);                     // changed the bank already...
+    std::string code = codes.next_code();  // ...and this may throw
+    const TimePoint now = clock.now();
+    parcels.emplace_back(id, info, chosen->number(), code, now, now + std::chrono::hours{48});
+    return code;
+}
+```
+
+In a run with a code source that had no codes left, `next_code()`
+threw, and afterwards compartment 1 was `occupied` with no parcel record
+behind it. No code opens it, and nothing can expire, because there is
+no record. Inside `LockerBank` it would be worse: `expire_overdue`
+looks up the record of the parcel in every occupied compartment, so
+every timer run and every courier collection would throw
+`std::out_of_range`. The door is lost
+until someone repairs the data by hand.
+
+</Callout>
+
+<Callout kind="good-solution" title="Build everything, then commit in one step">
+
+Do everything that can fail first, into local variables, and change the
+bank only at the end, with one operation that either happens or does
+not. The real `deposit` does exactly that, and its tests (AC-2.3,
+AC-2.4) check that a refused or failed deposit leaves every compartment
+state and the record count as they were.
+
+</Callout>
+
+### Picking up
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/locker_bank.cpp" region="pick-up" />
+
+<Walkthrough title="LockerBank::pick_up on the four codes of the step 1 demo">
+
+The demo deposits at 09:00 on 2 March 2026 (shown as `+0h0m`) with a
+hold time of 48 hours, so every code expires at `+48h0m`.
+
+| Time     | Code entered | `find_by_code`        | Parcel state | Overdue?          | Result               | Changed                                   |
+| -------- | ------------ | --------------------- | ------------ | ----------------- | -------------------- | ----------------------------------------- |
+| `+2h0m`  | `482913`     | parcel 1 (alice)      | deposited    | no, before +48h   | `Opened`, door 1     | parcel 1 picked up, compartment 1 free    |
+| `+2h0m`  | `482913`     | parcel 1              | picked up    | not asked         | `code_already_used`  | nothing                                   |
+| `+2h0m`  | `000000`     | none                  | none         | not asked         | `unknown_code`       | nothing                                   |
+| `+48h0m` | `730154`     | parcel 2 (bob)        | deposited    | yes, `now >= expires_at` | `code_expired` | parcel 2 expired; compartment 2 stays occupied |
+
+The function asks its questions in order and stops at the first answer:
+is there such a code, is its parcel still waiting, is its time up. Only
+if all three pass does a door open. The last row is AC-3.5: the clock is
+exactly at the expiry time, and that counts as expired. The pickup
+attempt itself records the expiry, so the next attempt with the same
+code is refused by the `switch`, without asking the clock again.
+
+</Walkthrough>
+
+The boundary deserves one more look, because it is where off-by-one
+mistakes live. The tests pin both sides of it:
+
+| Test     | Deposit             | Clock at pickup                  | `now >= expires_at` | Result          |
+| -------- | ------------------- | -------------------------------- | ------------------- | --------------- |
+| `ac_3_4` | 2 March 2026, 09:00 | 4 March 2026, 08:59:59 (48 h − 1 s) | false            | door opens      |
+| `ac_3_5` | 2 March 2026, 09:00 | 4 March 2026, 09:00:00 (48 h)    | true                | `code_expired`  |
+
+"Valid for 48 hours" is a sentence people read differently; the code
+picks one meaning, **valid up to, not at**, writes it in a comment on
+`is_overdue`, and two tests hold it there.
+
+<Callout kind="bad-solution" title="The wrong comparison at the boundary">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: `>` instead of `>=`, so the expiry moment itself still counts
+// as valid. Everything else about it is right.
+bool is_overdue_flawed(const Parcel& parcel, TimePoint now) {
+    return parcel.state() == ParcelState::deposited && now > parcel.expires_at();
+}
+```
+
+In a run with a parcel deposited at 09:00 on 2 March and a clock at
+exactly 09:00 on 4 March, this returned false, and the real `is_overdue`
+returned true. One second is not a disaster for a parcel; the point is
+that the rule must be decided once and tested at the boundary, or two
+parts of the code (the screen's "valid until" text and the check) will
+disagree.
+
+</Callout>
+
+<Callout kind="good-solution" title="Decide the boundary, write it down, test both sides">
+
+`now >= expires_at_`, a comment saying what that means, and one test a
+second before and one test at the moment itself.
+
+</Callout>
+
+### Distinct reasons, one message
+
+`pick_up` returns one of three reasons, and the program needs them:
+the log, the tests, and support staff must tell "you typed it wrong"
+from "your parcel went back to the depot". The **screen** must not. A
+stranger who types random codes and sees "code already used" has
+learned that the code was real, and that a parcel was delivered to
+someone recently; "code expired" tells them a parcel may still be
+inside. So `customer_message` ignores its argument and returns one text
+for all three (AC-3.6), and the demo prints both side by side. Keeping
+the exact reason for the caller and a vague one for the screen is a
+small instance of not leaking what a stranger should not learn; see
+[Security-sensitive boundaries](/advanced/security-boundaries/).
+
+### Expiry and collection
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/locker_bank.cpp" region="expiry" />
+
+Both functions follow the deposit's rule in a smaller form: **build the
+list, then change**. Adding to a vector may throw; if it does while the
+list is being built, no parcel has changed yet. The second loop only
+changes states, which cannot fail because each move was just checked.
+
+`expire_overdue` is public and belongs to neither role: a timer in the
+locker would call it, say once a minute. `collect_expired` calls it
+first, so a courier who arrives before the timer has run still collects
+everything whose time is up (AC-4.2).
+
+### Where each rule lives
+
+| Rule                                                | Where                                         |
+| --------------------------------------------------- | --------------------------------------------- |
+| Smallest size, lowest number (FR-1)                 | `LockerBank::find_free`                       |
+| A code no parcel has had, three tries (FR-2, INV-3) | `LockerBank::deposit`, `find_by_code`         |
+| All or nothing (NFR-2, INV-5)                       | the order of steps in `deposit`, the `static_assert` |
+| Once, and not at expiry (FR-3, FR-4)                | `pick_up`, `Parcel::is_overdue`               |
+| Legal moves only (INV-1, INV-2)                     | `can_move`, `Compartment::move`, `Parcel::move_to` |
+| One message for the screen (NFR-1)                  | `customer_message`                            |
+| Roles (FR-5)                                        | private members, `CourierAccess`, `CustomerAccess` |
+| Only a free door closes (FR-6)                      | `LockerBank::take_out_of_service`, and the table |
+
+### Verification trace
+
+A verification trace follows a run through the code by hand, one step
+per line, with the state changes after `→`. Here is the whole step 1
+demo, with four compartments: 1 small, 2 small, 3 medium, 4 large. The
+values are those in the demo's expected output below.
+
+1. `+0h0m` deposit small for alice → compartment 1 occupied, parcel 1,
+   code `482913`, expires `+48h0m`.
+2. `+0h0m` deposit small for bob → compartment 2 occupied, parcel 2,
+   code `730154`.
+3. `+0h0m` deposit small for carol → refused, no free compartment of
+   that size. The medium compartment 3 is free and is not used. No code
+   is drawn.
+4. `+0h0m` deposit large for dave → compartment 4 occupied, parcel 3,
+   code `119806` (the third code, because carol's refusal drew none).
+5. `+2h0m` alice enters `482913` → compartment 1 opens; parcel 1 picked
+   up; compartment 1 free.
+6. `+2h0m` alice enters `482913` again → refused, `code already used`.
+7. `+2h0m` someone enters `000000` → refused, `unknown code`.
+8. `+48h0m` bob enters `730154` → refused, `code expired`; parcel 2
+   expired, still in compartment 2. Dave's parcel is also past its time,
+   but nobody has asked, so it still shows `deposited`.
+9. courier collects → `expire_overdue` first moves dave's parcel to
+   expired; then compartments 2 and 4 open, parcels 2 and 3 returned,
+   both compartments free.
+10. close compartment 1 → done (it was free); compartment 1 out of
+    service.
+11. deposit small for carol → compartment 2 (1 is closed), code
+    `604327`, expires `+96h0m`: 48 hours after the current time,
+    `+48h0m`.
+
+Step 8 is worth a second look: an expired parcel is not marked until
+something asks. That is fine because every path that cares (a pickup,
+a collection) asks first. A screen that listed "parcels waiting" from
+the states alone would be wrong for a while, which is one reason the
+locker's timer calls `expire_overdue`.
+
+### Building it step by step
+
+The example has two steps, each a complete program with its own tests
+and demo:
+
+- **Step 1** is the design above.
+- **Step 2** is the change in
+  [Step 5](#step-5-of-the-framework-extensibility): a larger compartment
+  when a size is full, and listeners.
+
+Inside step 1, the small types came first, with the two state tables
+and their tests (AC-5.x), because everything else relies on them. Then
+the bank's assignment, then codes, then pickup and expiry, each tested
+before the next used it.
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/main.cpp" />
+
+<ExampleOutput example="case-studies/parcel-locker" file="step-1/expected_output.txt" />
+
+Each line matches a step of the trace above. Note the order in `main`:
+the clock and the code source are made before the bank, and the access
+objects after it. Objects in a function are destroyed in reverse order,
+so the bank goes before the clock and codes it points at, and the access
+objects go before the bank.
+
+### Tests
+
+The 25 step 1 tests are named after the acceptance criteria. Every test
+builds a `World`, whose member order does the same job as the order in
+`main`:
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/tests/test_step1.cpp" region="world" />
+
+The assignment tests pin the rule exactly, including the refusal that
+the change will alter:
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/tests/test_step1.cpp" region="assignment-tests" />
+
+The pickup tests pin the boundary and the single message:
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/tests/test_step1.cpp" region="pickup-tests" />
+
+The courier tests check that collection takes only what is due, and
+that expiring and collecting are separate:
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-1/tests/test_step1.cpp" region="courier-tests" />
+
+The other tests check each state table against every pair of states
+(AC-5.1, AC-5.2), that an illegal move throws and changes nothing
+(AC-5.3), that only a free compartment closes (AC-4.5), and that a bank
+needs compartments and a positive hold time (AC-6.1).
+
+## Step 5 of the framework: Extensibility
+
+Step 5 asks what happens when the requirements change, and whether the
+design bends or breaks.
+
+### The change request
+
+> "Couriers hate taking parcels back when the small doors are full and a
+> medium one is empty. Put the parcel in the next size up. Also, we want
+> the code sent by text message as soon as a parcel goes in, a log for
+> our staff, and a status screen in the shop, all told when a parcel
+> goes in, comes out, or expires."
+
+Two changes. The first changes one rule. The second adds things that
+want to **hear about** changes without the bank knowing what they do
+with the news.
+
+### Use cases for the change
+
+**UC-7 Size upgrade.** AC-1.3 now reads "no free compartment of the
+parcel's size **or larger**", and:
+
+- **AC-7.1** A free compartment of the parcel's own size is used first.
+- **AC-7.2** When its size is full, a parcel goes up one size, not
+  straight to the largest.
+- **AC-7.3** When the next size is full too, it goes up again.
+- **AC-7.4** The cost: an upgraded parcel can crowd out a larger one.
+- **AC-7.5** Upgrading skips closed compartments, and an exact fit is
+  not an upgrade. The receipt says whether the parcel was upgraded.
+
+**UC-8 Notifications.**
+
+- **AC-8.1** Every listener hears every event, in the order the
+  listeners were added.
+- **AC-8.2** Events carry the facts of the change (parcel, compartment,
+  recipient, and for a deposit the code, expiry, and upgrade flag).
+- **AC-8.3** Listeners are called after the change is complete.
+- **AC-8.4** A listener that throws changes nothing for the others or
+  for the result.
+- **AC-8.5** A removed listener hears nothing, and the list has no
+  duplicates.
+- **AC-8.6** Changing the listener list from inside a listener is
+  refused.
+- **AC-8.7** Refused and failed operations send no event.
+- **AC-8.8** A parcel expires once, and its event is sent once.
+- **AC-8.9** A listener that calls back into the bank starts a second
+  round of events inside the first. The loop survives, and the list
+  stays locked until the outer round ends; listeners later in the list
+  hear the inner event first (see the warning below).
+
+### What moved
+
+| File               | Change                                                                       |
+| ------------------ | ---------------------------------------------------------------------------- |
+| `types.hpp`        | `all_sizes`, every size smallest first, for the upgrade loop                 |
+| `locker_bank.cpp`  | `find_free` tries each size from the parcel's own upwards; the refusal text says "or larger" |
+| `locker_bank.hpp`  | `Receipt::upgraded`; listener functions; `notify`; three new data members    |
+| `events.hpp`       | new: the three events and the `LockerListener` interface                     |
+| `locker_bank.cpp`  | `add_listener`, `remove_listener`; `deposit`, `pick_up`, and `expire_overdue` build an event and send it after the change |
+| everything else    | unchanged: `Compartment`, `Parcel`, `Clock`, `CodeSource`, and both access classes |
+
+The state machines did not change at all, nor did the roles. That is
+the sign of a split that held: the change was about **which**
+compartment and about **who hears**, and those lived in one place each.
+
+### One size up
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/locker_bank.cpp" region="find-free" />
+
+<Walkthrough title="find_free in the step 2 demo">
+
+The bank is 1 small, 2 small, 3 medium, 4 large. Alice and bob have
+taken compartments 1 and 2.
+
+| Deposit      | Candidate size | Free compartments of that size | Result                  | `upgraded` |
+| ------------ | -------------- | ------------------------------ | ----------------------- | ---------- |
+| carol, small | small          | none (1 and 2 taken)           | try the next size       |            |
+|              | medium         | 3                              | compartment 3           | true       |
+| dave, small  | small          | none                           | try the next size       |            |
+|              | medium         | none (3 taken)                 | try the next size       |            |
+|              | large          | 4                              | compartment 4           | true       |
+| erin, large  | small, medium  | skipped: smaller than large    |                         |            |
+|              | large          | none (4 taken by dave)         | `no_free_compartment`   |            |
+
+The outer loop goes through the sizes smallest first and skips any
+smaller than the parcel. The inner loop is step 1's loop for one size.
+The first size with a free compartment wins, so a parcel goes up **one
+size at a time**, never straight to the largest. `deposit` sets
+`upgraded` when the chosen compartment's size is not the parcel's.
+
+</Walkthrough>
+
+The last row is the cost, and the demo shows it on purpose. Dave's
+envelope sits in the only large compartment, and erin's large parcel
+goes back to the depot. The new rule trades a sure refusal now (dave)
+for a possible refusal later (erin). Whether that is a good trade
+depends on how many large parcels arrive, which is a question for the
+team, not for the code. The receipt's `upgraded` flag, and the audit
+log's "(larger than needed)", make the cost visible so that someone can
+measure it.
+
+<Callout kind="trade-off" title="What the upgrade costs later customers">
+
+Upgrading helps the parcel in front of you and may hurt the next one.
+A bank that sees many large parcels might keep its last large
+compartment for large parcels only; that rule is the exercise at the
+end of this page. Making the rule a choice the bank is built with (a
+<GlossaryTerm id="strategy-pattern">Strategy</GlossaryTerm>) is worth
+it only once there are two rules that real banks need; one rule is a
+function.
+
+</Callout>
+
+### Telling others: events and listeners
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/events.hpp" region="events" />
+
+Each event is a plain value holding **copies** of the facts. A listener
+may keep it as long as it likes, and nothing it holds points into the
+bank. `LockerListener` is the Observer pattern's interface, as in
+[Observer](/patterns/observer/): three virtual functions, each with an
+empty default, so a listener overrides only the events it cares about.
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/locker_bank.hpp" region="listeners" />
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/locker_bank.hpp" region="notify" />
+
+<Walkthrough title="notify, and who must outlive whom">
+
+1. `notify` takes `tell`, a small function that knows which `on_...` to
+   call. Each caller passes a lambda such as
+   `[&event](LockerListener& listener) { listener.on_deposited(event); }`:
+   it captures the event by reference (the event lives until `notify`
+   returns) and calls one function on whichever listener it is given.
+   `notify` is a template so that each lambda is used directly, without
+   wrapping it in a `std::function`.
+2. The loop calls the listeners in the order they were added (AC-8.1).
+   Each call is inside its own `try`, so one listener that throws does
+   not stop the next one, and `catch (...)` catches anything, even an
+   exception that is not a `std::exception`. The failure is counted.
+3. Because every exception is caught, `notify` cannot throw, and
+   `noexcept` says so. That matters: `notify` runs **after** the bank
+   has changed, so an exception escaping from it would tell the caller
+   "this failed" about a deposit that has in fact happened (AC-8.4).
+4. `notify_depth_` counts how many rounds of `notify` are running. While
+   it is above 0, `add_listener` and `remove_listener` throw
+   `std::logic_error`. Changing `listeners_` while the loop walks it
+   could move or free the vector's buffer under the loop. The throw
+   happens inside a listener, so `notify` catches and counts it too
+   (AC-8.6).
+5. **Lifetimes.** The bank keeps a plain pointer to each listener and
+   does not own it. So a listener must stay alive for as long as it is
+   on the list. Two ways keep that true: remove the listener before
+   destroying it, or destroy the bank first. The step 2 demo does the
+   second, by declaring the listeners before the bank: objects in a
+   function are destroyed in reverse order, so the bank goes first.
+
+In the step 2 demo, the listeners are `texts`, `log`, and `screen`, in
+that order. When alice picks up parcel 1, `texts` has no
+`on_picked_up` and does nothing, `log` prints
+`[log] parcel 1 picked up from 1`, and `screen` throws
+`screen offline`. `notify` catches it, `listener_failures()` becomes 1,
+and `pick_up` still returns `Opened`; the demo prints
+`listener failures: 1`.
+
+</Walkthrough>
+
+The step 2 `deposit` builds its event with the record, before the
+change, because copying the strings may throw, and sends it after:
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/locker_bank.cpp" region="deposit" />
+
+<Diagram
+  id="parcel-locker-deposit-sequence"
+  kind="sequence"
+  caption="A deposit in the step 2 demo, with its three listeners"
+  code={`sequenceDiagram
+  participant C as CourierAccess
+  participant B as LockerBank
+  participant S as CodeSource
+  participant K as Clock
+  participant T as TextMessages
+  participant L as AuditLog
+  participant X as BrokenScreen
+  C->>B: deposit(carol, small)
+  B->>B: find_free(small): compartment 3, medium
+  B->>S: next_code()
+  S-->>B: "119806"
+  B->>K: now()
+  K-->>B: +0h0m
+  B->>B: build Parcel and Deposited event (upgraded)
+  B->>B: push_back record, occupy compartment 3
+  B->>T: on_deposited(event)
+  T-->>B: sends the text with the code
+  B->>L: on_deposited(event)
+  L-->>B: logs "parcel 3 in 3 (larger than needed)"
+  B->>X: on_deposited(event)
+  X-->>B: does nothing (default)
+  B-->>C: Receipt (3, "119806", upgraded)`}
+>
+Seven participants: CourierAccess, LockerBank, CodeSource, Clock,
+TextMessages, AuditLog, and BrokenScreen. CourierAccess asks LockerBank
+to deposit carol's small parcel. LockerBank finds compartment 3, a medium
+one, asks the CodeSource for a code and gets 119806, and asks the Clock
+for the time. It builds the Parcel record and the Deposited event, marked
+upgraded, then adds the record and occupies compartment 3. Only then does
+it call on_deposited on TextMessages, which sends the text with the code,
+on AuditLog, which logs parcel 3 in 3, larger than needed, and on
+BrokenScreen, which does nothing for a deposit. Last, LockerBank returns
+the receipt to CourierAccess: compartment 3, code 119806, upgraded.
+</Diagram>
+
+<Callout kind="bad-solution" title="Tell the listeners before the change is made">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: a fragment of pick_up with the last steps in the wrong order.
+// The listeners hear "picked up" while the bank still shows the parcel
+// waiting and its compartment occupied.
+const PickedUp event{parcel->id(), parcel->compartment(), parcel->info().recipient, now};
+notify([&event](LockerListener& listener) { listener.on_picked_up(event); });  // too early
+parcel->move_to(ParcelState::picked_up);  // the change happens only now
+slot(parcel->compartment()).release();
+return Opened{event.parcel, event.compartment};
+```
+
+A status screen that reads the bank when it is told would show the
+compartment as still occupied. Worse, a listener that calls back into
+the bank acts on the old state: if it tried the same code, it would
+find the parcel still waiting. This fragment was not compiled; it is
+here to show the order. Test `ac_8_3` uses a listener that reads the
+bank when told, and checks it sees `picked up/free`, the new state.
+
+</Callout>
+
+<Callout kind="good-solution" title="Change, then tell">
+
+Build the event first (so a failed copy changes nothing), make the
+change, then send the event with `notify`, which cannot throw. Every
+listener sees the bank in its new state.
+
+</Callout>
+
+<Callout kind="bad-solution" title="Listeners that dangle, or keep each other alive">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: a listener that dies while it is still on the bank's list.
+LockerBank bank({Size::small}, std::chrono::hours{48}, clock, codes);
+CourierAccess courier{bank};
+{
+    TextMessages texts;
+    bank.add_listener(texts);  // the bank keeps texts' address
+}  // texts is destroyed here, but its address is still on the list
+// The next event calls on_deposited through a dangling pointer:
+// undefined behaviour, which may crash, or may seem to work.
+static_cast<void>(courier.deposit(ParcelInfo{"alice", Size::small}));
+```
+
+The opposite mistake is to make everything `std::shared_ptr` "to be
+safe": the bank holds `shared_ptr`s to its listeners, and a status
+screen holds a `shared_ptr` to the bank so that it can read it. Now each
+keeps the other alive, the count never reaches zero, and neither is
+ever destroyed: a cycle, as in
+[Ownership graphs](/advanced/ownership-graphs/). This fragment was not
+compiled or run.
+
+</Callout>
+
+<Callout kind="good-solution" title="Not owned, with one stated rule">
+
+The bank does not own its listeners, and says so: whoever adds a
+listener keeps it alive until it is removed or the bank is gone. One
+rule, written on `add_listener`, and kept in the demo and the tests by
+the order of declarations. A larger program might return a small
+subscription object from `add_listener` whose destructor removes the
+listener (RAII), so that forgetting is impossible. That is not built
+here.
+
+</Callout>
+
+### Is Observer worth it here?
+
+An honest verdict. If the only thing that ever wanted news were the
+text message sender, a single `std::function<void(const Deposited&)>`
+passed to the bank would be simpler: one callback, no interface, no
+list, no rules about changing the list. Do not reach for Observer for
+one listener.
+
+Here the request names three independent listeners (texts, the staff
+log, the shop screen), each caring about different events, added by
+different parts of the program, and more are likely. A list of
+listeners with one interface fits that. The cost is real and visible in
+the code: a lifetime rule, a rule about changing the list while it is
+used, and exception handling around every call. That is the usual
+price of Observer, as the [Observer](/patterns/observer/) page explains.
+
+<Callout kind="warning" title="Calling back into the bank is not fully handled">
+
+A listener may call the bank from inside a notification, for example
+a screen that picks up a parcel when told about a deposit. The depth
+counter keeps that from breaking the listener loop, and the events are
+copies, so nothing dangles. But the order is not what a reader would
+expect: the second operation's event is sent **inside** the first
+round, so listeners later in the list hear "picked up" before they hear
+"deposited". The code does not prevent that. Test `ac_8_9` pins both
+halves: the list is still locked after the inner round ends (which is
+why `notify_depth_` is a counter, not a true/false flag), and the later
+listener hears `picked_up` before `deposited`. A real system would
+queue events and send them after the outer operation ends, or refuse
+calls back into the bank during a notification.
+
+</Callout>
+
+### Class outline of step 2
+
+<ClassOutline
+  id="parcel-locker-outline-step-2"
+  caption="What step 2 adds; everything else is as in step 1"
+  code={`struct Deposited // public members; copies, not references
+- ParcelId parcel;
+- CompartmentNumber compartment = 0;
+- std::string recipient;
+- std::string code;
+- TimePoint expires_at;
+- bool upgraded = false;
+struct PickedUp // public members
+- ParcelId parcel;
+- CompartmentNumber compartment = 0;
+- std::string recipient;
+- TimePoint at;
+struct Expired // public members; at is when the bank noticed
+- ParcelId parcel;
+- CompartmentNumber compartment = 0;
+- std::string recipient;
+- TimePoint at;
+interface LockerListener // each function has an empty default
++ virtual void on_deposited(const Deposited&);
++ virtual void on_picked_up(const PickedUp&);
++ virtual void on_expired(const Expired&);
+class LockerBank // only the additions
+- std::vector<LockerListener*> listeners_; // not owned
+- std::size_t listener_failures_ = 0;
+- int notify_depth_ = 0; // above 0 while events are being sent
++ bool add_listener(LockerListener& listener); // false if already there
++ bool remove_listener(LockerListener& listener); // false if not there
++ std::size_t listener_failures() const;
++ void notify(const Tell& tell) noexcept; // private template`}
+/>
+
+### Step 2 tests
+
+The 39 step 2 tests are the 25 of step 1 (with AC-1.3 and AC-1.5
+changed by the upgrade rule) and 14 new ones. The upgrade tests:
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/tests/test_step2.cpp" region="upgrade-tests" />
+
+The notification tests use a `Recorder` that writes one line per event
+into a list shared by several listeners, so the order across listeners
+shows, and that can throw or read the bank when told:
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/tests/test_step2.cpp" region="notification-tests" />
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/parcel-locker" file="step-2/main.cpp" />
+
+<ExampleOutput example="case-studies/parcel-locker" file="step-2/expected_output.txt" />
+
+Read it against the rules:
+
+- **Carol and dave** go up one size each, and the log says "(larger than
+  needed)". **Erin's large parcel** is refused: the cost, shown.
+- On **alice's pickup**, the log line comes **before** "compartment 1
+  opens": listeners run inside `pick_up`, after the change and before it
+  returns. The broken screen's exception is counted, not seen.
+- The **second try** with alice's code sends no event (AC-8.7).
+- At `+48h0m`, **bob's** attempt expires parcel 2 and sends one
+  `on_expired` to each remaining listener. The courier's collection then
+  expires carol's and dave's, with their events, and collects all three.
+- The broken screen was removed after the first round, so it hears
+  nothing more.
+
+## Presenting it in an interview
+
+A parcel locker is a common intermediate question because it looks
+like a parking lot and is not: the codes, the expiry, and the roles are
+where the real decisions are. A plan for 45 minutes, using the time
+boxes from [The delivery framework](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                  | What to say                                                                                           |
+| ----------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask about sizes, which door a parcel gets, how codes reach the customer, how long they work, and who may do what. | "When every small door is full, does the courier take the parcel back, or does it go in a bigger one?" |
+| 5 min       | Sketch the bank, compartments, parcel records, and the two roles. Draw both state machines.                 | "A compartment cannot go out of service while a parcel is inside."                                     |
+| 10–15 min   | Write `find_free`, `deposit`, and `pick_up`, in that order.                                                 | "Everything that can fail comes before the first change."                                             |
+| 10 min      | Trace a run: a full size, a reused code, a wrong code, the expiry moment. Name the tests.                   | "At exactly the expiry time the code no longer works, and a test pins that second."                   |
+| About 5 min | Take a change: a larger door when a size is full, or notifications.                                         | "Listeners are told after the change, and the bank does not own them."                                |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Junior    | Compartments with sizes; a deposit that finds a free one of the right size; a code that opens it once; expiry; refusals with reasons; a few tests.                                               |
+| Mid-level | All of the above, plus: smallest fit with a stated tie-break; two state machines; injected clock and code source; the expiry boundary decided and tested; one screen message; a deposit that is all or nothing. |
+| Senior    | All of the above, plus: why sequential or seeded codes are unsafe and what a real source, rate limit, and hashing need; roles kept apart by the type system and why that is not authentication; the cost of upgrading; Observer's lifetime and re-entrancy rules, and when one callback is enough; what changes with several screens or a server. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+### Questions an interviewer might ask
+
+<Walkthrough title="Interview questions, with short answers">
+
+1. **Why not give the parcel the first free compartment that fits?**
+   Because small parcels then use up the large compartments, and large
+   parcels are refused while small doors stand empty. Smallest fit keeps
+   each size for parcels that need it.
+2. **Why keep a record after the parcel is picked up?** To refuse a
+   reused code with its real reason, and to make sure the same code is
+   never given to a later parcel, which would let the first customer
+   open the second customer's door.
+3. **Why do the caller and the screen see different things?** The
+   caller (log, support) needs the exact reason. A stranger at the
+   screen must not learn whether a guessed code was real.
+4. **Why is the clock an interface?** So a test can stand at exactly the
+   expiry time, and one second before, without waiting 48 hours.
+5. **What if the code source throws in the middle of a deposit?**
+   Nothing has changed yet, because codes are drawn before the first
+   change. The exception reaches the courier's caller and the bank is as
+   it was (AC-2.4).
+6. **Does `CourierAccess` stop a customer from collecting parcels?** It
+   stops **code** written for the customer's screen from calling
+   courier operations, because the functions are not there. It does not
+   prove who someone is; that is authentication, done elsewhere.
+7. **Why not `shared_ptr` for listeners?** The bank does not need to keep
+   a listener alive; it needs the listener to stay alive while
+   registered. Shared ownership hides that question and invites cycles.
+   A plain pointer with one stated rule, or a subscription object that
+   removes itself, says it directly.
+8. **Two screens on one bank?** Then `deposit` and `pick_up` race: two
+   deposits could choose the same free compartment. One mutex around
+   each operation of the bank would be the first step; see the
+   limitations below.
+
+</Walkthrough>
+
+## Production limitations
+
+This is a teaching model. A real locker system would also need:
+
+- **Concurrency.** The bank is single-threaded and says so. Several
+  screens, a courier's handheld, and a timer on other threads would race
+  on the same compartments, and need at least a lock around every
+  operation, and listeners called outside that lock.
+- **Persistence.** Everything is in memory in one process. A power cut
+  loses every code and record, while the parcels are still behind the
+  doors. A real bank stores each change before it opens a door.
+- **Secure codes.** No secure random source, no rate limit on wrong
+  codes, and codes stored in plain text. The comment in `codes.hpp`
+  says what is missing.
+- **Identity.** Nothing checks who a courier is. The two roles are kept
+  apart in code, not by login.
+- **The door itself.** `Opened` is returned and the record says
+  "picked up", but nothing confirms the door opened, or that the parcel
+  was taken. A jammed door would leave the record wrong.
+- **Growth.** Records are never deleted and codes are found by a linear
+  search. Fine for a sketch; a real bank keeps an index and deletes old
+  records.
+- **Slow listeners.** Listeners run inside the operation, on the same
+  thread, so a slow text-message service would freeze the screen. A real
+  bank would put events on a queue and send them elsewhere. Listener
+  failures are only counted, not logged or retried.
+- **Re-entrancy.** A listener that calls back into the bank changes the
+  order of events, as described above. A test pins that behaviour; it
+  is not fixed.
+- **Time.** `system_clock` can jump when the machine's clock is
+  corrected, which can expire a code early or late. Time zones only
+  matter for what the screen shows, which is out of scope.
+- **One bank.** A network of banks, moving a parcel to another bank, and
+  payments are out of scope.
+
+## Traceability
+
+| Requirement               | Design element                                           | Code                                 | Tests                                  | Status |
+| ------------------------- | -------------------------------------------------------- | ------------------------------------ | -------------------------------------- | ------ |
+| FR-1 assignment           | `find_free`, smallest size, lowest number                | step 1 `locker_bank.cpp`             | `ac_1_1_…` to `ac_1_6_…`               | Tested |
+| FR-2 codes                | `CodeSource`, three draws, `find_by_code` over all records | step 1 `codes.hpp`, `locker_bank.cpp` | `ac_2_1_…` to `ac_2_4_…`              | Tested |
+| FR-3 pickup               | `pick_up`, `ParcelState::picked_up`, `release`           | step 1 `locker_bank.cpp`             | `ac_3_1_…` to `ac_3_3_…`               | Tested |
+| FR-4 expiry               | `Clock`, `is_overdue` with `>=`, `expire_overdue`, `collect_expired` | step 1 `parcel.hpp`, `locker_bank.cpp` | `ac_3_4_…`, `ac_3_5_…`, `ac_4_2_…` to `ac_4_4_…` | Tested |
+| FR-5 roles                | private operations, `CourierAccess`, `CustomerAccess`    | step 1 `locker_bank.hpp`             | `ac_4_1_…` (concepts)                  | Tested |
+| FR-6 compartments         | compartment table, `take_out_of_service`                 | step 1 `compartment.hpp`, `locker_bank.cpp` | `ac_1_5_…`, `ac_4_5_…`, `ac_5_1_…` | Tested |
+| INV-2 legal moves         | `can_move`, `move`, `move_to`                            | step 1 `compartment.hpp`, `parcel.hpp` | `ac_5_1_…` to `ac_5_3_…`             | Tested |
+| NFR-1 no leaks            | `customer_message`                                       | step 1 `locker_bank.cpp`             | `ac_3_6_…`                             | Tested |
+| NFR-2 all or nothing      | order of steps in `deposit`, `static_assert`             | step 1 `locker_bank.cpp`             | `ac_1_3_…`, `ac_2_3_…`, `ac_2_4_…`     | Tested |
+| NFR-3 testable            | `ManualClock`, `ScriptedCodes`                           | step 1 `clock.hpp`, `codes.hpp`      | every test                             | Tested |
+| NFR-4 one thread          | no locks; stated on this page                            | none                                 | none: a statement, not a behaviour     | Stated |
+| Change: size upgrade      | `all_sizes`, `find_free` size loop, `Receipt::upgraded`  | step 2 `types.hpp`, `locker_bank.cpp` | `ac_7_1_…` to `ac_7_5_…`, `ac_1_3_…`  | Tested |
+| Change: notifications     | `LockerListener`, events, `notify`, listener list        | step 2 `events.hpp`, `locker_bank.*` | `ac_8_1_…` to `ac_8_9_…`               | Tested |
+
+## Exercise
+
+<Exercise title="Keep the last large compartment for a large parcel" level={2}>
+
+The step 2 demo shows the cost of the upgrade rule: dave's small parcel
+took the only large compartment, and erin's large parcel was refused.
+Change the rule so that a parcel smaller than large never takes the
+**last** free large compartment. Start from step 2.
+
+1. Where does the new rule go, and what does it need to know?
+2. Write it, and a test with the layout small, large, large.
+3. Run the step 2 tests. Which existing tests fail, and is that a bug?
+4. What does the new rule cost?
+
+<Fragment slot="answer">
+
+1. **In `find_free`, in the size loop.** The rule is about which sizes a
+   parcel may try, so it belongs where sizes are tried. It needs to
+   know how many large compartments are free, and `free_count` already
+   answers that.
+2. The code:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   for (const Size candidate : all_sizes) {
+       if (candidate < size) continue;  // too small for this parcel
+       // New: a parcel smaller than large may use a large compartment
+       // only if at least one other large one stays free after it.
+       if (candidate == Size::large && size != Size::large && free_count(Size::large) <= 1) {
+           continue;
+       }
+       for (Compartment& c : compartments_) {
+           if (c.size() == candidate && c.state() == CompartmentState::free) return &c;
+       }
+   }
+   return nullptr;
+   ```
+
+   And the test:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   LLD_TEST(exercise_the_last_large_compartment_is_kept_for_a_large_parcel) {
+       World w({Size::small, Size::large, Size::large});
+       static_cast<void>(w.put(Size::small));
+       const Receipt bob = w.put(Size::small, "bob");  // two large free: one may be used
+       LLD_CHECK_EQ(bob.compartment, CompartmentNumber{2});
+       LLD_CHECK(bob.upgraded);
+       // Only one large is free now, so a small parcel is refused...
+       LLD_CHECK_EQ(refusal_of(w.courier.deposit({"carol", Size::small})),
+                    DepositRefusal::no_free_compartment);
+       // ...and a large parcel still gets it.
+       LLD_CHECK_EQ(w.put(Size::large, "dave").compartment, CompartmentNumber{3});
+   }
+   ```
+
+3. **Three tests fail: `ac_1_5`, `ac_7_3`, and `ac_7_4`.** Each puts a
+   smaller parcel into the only free large compartment, which the new
+   rule forbids. That is not a bug in the new code: those tests pinned
+   the old rule, and the rule has changed on purpose. Update them to the
+   new expectation (for example, `ac_7_4` now shows the large parcel
+   getting in and the small one refused), and keep one test that shows
+   the new cost.
+4. **The cost moves, it does not vanish.** Now a small parcel is turned
+   away while a large compartment stands empty, which was the
+   complaint the upgrade rule fixed. Which refusal is worse depends on
+   how many large parcels arrive, which is a question to take back to
+   the team, with the `upgraded` counts from the log as evidence.
+
+This answer was checked in a scratch copy of step 2; it is not part of
+the example in the repository. With the change, the new test passed,
+and exactly the three tests named above failed, under GCC 11.4, Clang
+14, and GCC with AddressSanitizer and UndefinedBehaviorSanitizer.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Follow the framework: **requirements, entities, classes, code, then
+  the change.** The questions about sizes, codes, and roles decided the
+  shape before any code.
+- **Smallest fit, lowest number.** Say the tie-break, and test it.
+- Write each life cycle as **a table of legal moves**, checked in one
+  place. The missing arrow (occupied to out of service) is a rule.
+- **Inject the clock and the code source.** Tests then stand on the
+  boundary to the second and know every code.
+- **Valid up to, not at.** Decide the boundary once and test both sides.
+- **Exact reasons for the program, one message for the screen.**
+- **Build everything, then commit in one step,** and let a
+  `static_assert` guard the assumption the commit relies on.
+- Roles through **access classes** are checked by the compiler, and are
+  not authentication.
+- Observer earns its place with **several independent listeners**, and
+  brings a lifetime rule, a rule about the list, and exception handling.
+  For one listener, one callback is enough.
+
+## Related pages
+
+<RelatedPages />

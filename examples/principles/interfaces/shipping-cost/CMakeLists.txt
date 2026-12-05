@@ -1,0 +1,8 @@
+add_library(principles_shipping_lib STATIC before.cpp rates.cpp order.cpp shipping_options.cpp)
+target_include_directories(principles_shipping_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_shipping SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_shipping PRIVATE principles_shipping_lib)
+
+lld_add_test(principles_shipping_tests SOURCES test_shipping.cpp)
+target_link_libraries(principles_shipping_tests PRIVATE principles_shipping_lib)

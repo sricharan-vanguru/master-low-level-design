@@ -1,0 +1,614 @@
+---
+title: The Interface Segregation Principle
+description: Why one wide interface hurts both the classes that implement it and the code that uses it, shown with simulated device drivers in C++. Find which client uses which functions, split the interface into roles, let one class implement several roles, and avoid the opposite mistake of one interface per function.
+pageId: PRN-11
+section: principles
+difficulty: intermediate
+prerequisites: [PRN-04]
+concepts:
+  [
+    interface segregation principle,
+    fat interface,
+    role interface,
+    client-function matrix,
+    implementing several interfaces,
+    interface explosion,
+  ]
+related: [PRN-04, PRN-10, PRN-12, PRN-03, CPP-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The interface segregation principle is widely taught; it is explained here without quoting any source. The device-driver example is original (examples/principles/isp/device-driver); the drivers simulate hardware and do no real I/O. The flawed fat interface is compiled, run, and tested. The media-player exercise is a design outline, not compiled code. The concept sketch was compiled with g++ and clang++ but is not part of the example.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the **Interface Segregation Principle** (ISP) says, and the two
+  kinds of harm a **fat interface** does: to the classes that implement
+  it, and to the code that uses it.
+- How to draw a **client–function matrix** to see which client uses
+  which functions.
+- How to split a fat interface into **role interfaces**, one per kind of
+  client, and let one C++ class implement several of them.
+- How to avoid the opposite mistake, **one interface per function**.
+
+<Callout kind="prerequisite">
+
+This page builds on [composition and interfaces](/principles/composition-and-interfaces/).
+It also uses the idea of a broken contract from
+[the Liskov substitution principle](/principles/lsp/): a fat interface is
+one of the most common reasons a class ends up refusing calls it was
+forced to accept.
+
+</Callout>
+
+## The problem
+
+A lab monitors its rooms with networked devices. The monitoring program
+has two parts that talk to devices:
+
+1. **FR-1** A **dashboard** shows each device's temperature and, for
+   devices that measure it, humidity.
+2. **FR-2** A **firmware updater** installs a new firmware image on every
+   device that is not already running it.
+
+When the program was written, the lab had one kind of device, a
+**climate board** that measures both temperature and humidity and can be
+updated. One interface, `Device`, described everything a climate board
+can do.
+
+Then the lab bought cheap **temperature probes**: no humidity sensor, and
+firmware fixed at the factory. The developer added a `TempProbe` class.
+The next morning the dashboard showed an error instead of readings, and
+the nightly firmware roll-out failed halfway.
+
+## The principle
+
+The <GlossaryTerm id="interface-segregation">Interface Segregation
+Principle</GlossaryTerm> says, in our words: **code that uses an
+interface should not be forced to depend on functions it does not
+call.**
+
+A **client** is any code that uses an interface: here, the dashboard and
+the updater. ISP is the "I" in <GlossaryTerm id="solid">SOLID</GlossaryTerm>.
+
+A fat interface hurts in two directions:
+
+| Who is hurt                          | How                                                                                                                         |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| **Implementers** (`TempProbe`)       | Must implement every function, including ones they cannot honour, so they refuse at run time (an LSP violation)               |
+| **Clients** (dashboard, updater)     | Depend on functions they never call: a change to the firmware functions recompiles the dashboard; a test double for the dashboard must implement firmware functions; the type `Device&` does not say what the client really needs |
+
+The fix is not "make interfaces small". It is: **shape each interface
+around one kind of client**, so that what a client depends on is exactly
+what it uses.
+
+## Step 1: draw the client–function matrix
+
+List every function of the fat interface, and mark who uses it and who
+can provide it:
+
+<CodeFromExample example="principles/isp/device-driver" file="before.hpp" region="before" />
+
+| `Device` function         | Temperature panel | Humidity panel | Updater | Climate board can | Probe can |
+| ------------------------- | :---------------: | :------------: | :-----: | :---------------: | :-------: |
+| `id()`                    | ✓                 | ✓              | ✓       | ✓                 | ✓         |
+| `read_celsius()`          | ✓                 |                |         | ✓                 | ✓         |
+| `read_humidity_percent()` |                   | ✓              |         | ✓                 | **no**    |
+| `firmware_version()`      |                   |                | ✓       | ✓                 | **no**    |
+| `install_firmware()`      |                   |                | ✓       | ✓                 | **no**    |
+
+The matrix splits the dashboard into two clients, a temperature panel
+and a humidity panel, because FR-1 asks for humidity only from devices
+that measure it: the two panels are shown for different sets of
+devices, so they need different things.
+
+Read the matrix by columns. Each client uses a **group** of functions,
+and the groups barely overlap (only `id()` is shared). The probe can
+provide one group only. Each group is a candidate interface, a **role**:
+"something with a temperature", "something with a humidity", "something
+that can be updated".
+
+## Bad, good, great: adding the probe
+
+<Callout kind="bad-solution" title="One Device interface, and a probe that refuses what it cannot do">
+
+<CodeFromExample example="principles/isp/device-driver" file="before.cpp" region="before-impl" />
+
+`TempProbe` had to implement five functions to be a `Device`. Only `id`
+and `read_celsius` are real; `firmware_version` returns a made-up
+`"factory"`, which is worse than refusing, and the other two throw. Here
+are the two clients:
+
+<CodeFromExample example="principles/isp/device-driver" file="before.cpp" region="before-clients" />
+
+<Walkthrough title="before::dashboard_lines and before::roll_out with a probe">
+
+`main` passes both clients the same two devices, in this order: the board
+`lab-1` (version `"2.0"`) and the probe `probe-7`. The image is version
+`"2.1"`.
+
+**`dashboard_lines`:**
+
+1. `lab-1`: the line `"lab-1 21.5 C, 40.0 %"` is built and pushed into
+   `lines`.
+2. `probe-7`: `read_humidity_percent()` throws `std::logic_error`. The
+   exception leaves the loop and the function at once. The local vector
+   `lines`, which already held the board's line, is destroyed on the way
+   out, so the caller receives no lines at all. `main` catches the error
+   and prints `dashboard failed: probe-7: no humidity sensor`.
+
+**`roll_out`:**
+
+1. `lab-1`: `"2.0"` is not `"2.1"`, so the board installs the image and
+   `updated` becomes 1.
+2. `probe-7`: `"factory"` is not `"2.1"` either, so `install_firmware` is
+   called, and it throws. `++updated` is skipped and the `return` never
+   runs.
+
+So the board **is** updated, but the caller never learns the count, and
+any device after the probe in the list would not be tried. Both failures
+come from the same cause: each client was handed a `Device`, and the type
+promised functions that this device cannot provide.
+
+</Walkthrough>
+
+Both break on the probe:
+
+- the dashboard asks every device for humidity, and the probe throws;
+- the updater sees that `"factory"` is not `"2.1"`, calls
+  `install_firmware`, and the probe throws, in the middle of the
+  roll-out.
+
+There are quieter costs too. A test of the dashboard needs a fake
+`Device`, so it must implement `install_firmware`. A change to the
+firmware functions (a new image format, say) changes `Device`, so every
+file that includes it, the dashboard among them, recompiles and must be
+retested, though the dashboard never calls those functions.
+
+</Callout>
+
+<Callout kind="good-solution" title="Better: split along the obvious technical line">
+
+Split `Device` in two: `Sensor` (`id`, `read_celsius`,
+`read_humidity_percent`) and `Updatable` (`id`, `firmware_version`,
+`install_firmware`). Now the probe implements only `Sensor`, so the
+updater never sees it, and the dashboard no longer depends on the firmware
+functions.
+
+But `Sensor` still bundles temperature with humidity, and the probe
+still has to implement `read_humidity_percent` and refuse. The split
+followed what the functions **are** (sensing versus firmware), not who
+**uses** them. The matrix says the temperature panel and the humidity
+panel use different functions.
+
+</Callout>
+
+<Callout kind="great-solution" title="One role interface per kind of client">
+
+Make one interface for each column of the matrix:
+
+- `Thermometer` (`id`, `read_celsius`) for the temperature panel;
+- `Hygrometer` (`id`, `read_humidity_percent`) for the humidity panel;
+- `Updatable` (`id`, `firmware_version`, `install_firmware`) for the
+  updater.
+
+The climate board implements all three; the probe implements only
+`Thermometer`. Each client asks for exactly the role it uses, so passing
+a probe to the updater is a **compile error**, and a test double for the
+temperature panel needs two functions.
+
+</Callout>
+
+<Diagram
+  id="device-interfaces-before-after"
+  kind="before-after"
+  caption="Before, both clients and both devices depend on one five-function interface; after, each client depends on its own role, and each device implements only the roles it can play"
+  code={`flowchart TB
+  subgraph Before
+    BD["dashboard"] -.->|uses 3 of 5| BI["Device<br/>5 functions"]
+    BU["updater"] -.->|uses 3 of 5| BI
+    BB["ClimateBoard"] ==>|implements| BI
+    BP["TempProbe<br/>3 functions throw or fake"] ==>|implements| BI
+  end
+  subgraph After
+    AT["Thermometer"]
+    AH["Hygrometer"]
+    AU["Updatable"]
+    TP["temperature panel"] -.->|uses all of| AT
+    HP["humidity panel"] -.->|uses all of| AH
+    UP["updater"] -.->|uses all of| AU
+    AB["ClimateBoard"] ==>|implements| AT
+    AB ==>|implements| AH
+    AB ==>|implements| AU
+    AP["TempProbe"] ==>|implements| AT
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: the dashboard and the updater each
+have a dashed arrow labelled "uses 3 of 5" to the Device interface, which
+has five functions. ClimateBoard and TempProbe each have a thick
+"implements" arrow to Device; TempProbe's note says three of its
+functions throw or return a made-up value. After: there are three
+interfaces, Thermometer, Hygrometer, and Updatable. The temperature panel,
+the humidity panel, and the updater each have a dashed arrow labelled
+"uses all of" to one of them, in that order. ClimateBoard has thick
+"implements" arrows to all three interfaces; TempProbe has one, to
+Thermometer only. A flow arrow from the Before group to the After group
+shows the redesign.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="device-roles-after-outline"
+  caption="After: three role interfaces, a board that plays all three, and a probe that plays one"
+  code={`interface Thermometer // for the temperature panel
++ virtual std::string id() const = 0;
++ virtual double read_celsius() const = 0;
+interface Hygrometer // for the humidity panel
++ virtual std::string id() const = 0;
++ virtual double read_humidity_percent() const = 0;
+interface Updatable // for the firmware updater
++ virtual std::string id() const = 0;
++ virtual std::string firmware_version() const = 0;
++ virtual void install_firmware(const FirmwareImage& image) = 0; // throws std::invalid_argument for an empty image
+class ClimateBoard final // implements Thermometer, Hygrometer, Updatable; not copyable
+- std::string id_;
+- double celsius_;
+- double humidity_percent_;
+- std::string version_; // starts at "2.0"
++ ClimateBoard(std::string id, double celsius, double humidity_percent); // throws if id is empty
++ std::string id() const override; // one override for all three roles
++ double read_celsius() const override;
++ double read_humidity_percent() const override;
++ std::string firmware_version() const override;
++ void install_firmware(const FirmwareImage& image) override;
+class TempProbe final // implements Thermometer only; not copyable
+- std::string id_;
+- double celsius_;
++ TempProbe(std::string id, double celsius); // throws if id is empty
++ std::string id() const override;
++ double read_celsius() const override;`}
+/>
+
+The outline leaves out what every interface on this site has: a public
+virtual destructor, so an object can be deleted through a pointer to the
+interface, and protected copy operations, so an interface cannot be
+copied on its own (slicing off the device). `FirmwareImage` is a plain
+struct with a `version` string and the image `bytes`.
+
+## The new design
+
+**The roles.** Each interface has a comment saying which client it is
+for. That comment is the design: if a new function does not serve that
+client, it does not belong in that interface. `firmware_version` and
+`install_firmware` stay together because the same client always uses
+them together.
+
+<CodeFromExample example="principles/isp/device-driver" file="roles.hpp" region="roles" />
+
+The example keeps the three roles in one header so that they fit on one
+screen. In a larger program each role would get its own header, so that
+a change to `Updatable` recompiles only the files that include
+`updatable.hpp`. That is the compile-time half of ISP; keeping them
+together, as here, gives only the design half.
+
+**The devices.** A C++ class can implement several interfaces by
+deriving from each of them. Because the interfaces hold no data, this is
+the safe kind of multiple inheritance: there is no shared state to
+duplicate and no "diamond" to resolve.
+
+<CodeFromExample example="principles/isp/device-driver" file="devices.hpp" region="devices" />
+
+Look at `id()`. All three roles declare `virtual std::string id() const`,
+and `ClimateBoard` overrides it **once**. In C++, one function in the
+derived class overrides the matching virtual function in every base, so
+calling `id()` through a `Thermometer&`, a `Hygrometer&`, or an
+`Updatable&` reaches the same code.
+
+<Callout kind="advanced" title="Why not a shared Identified base for id()?">
+
+You could put `id()` in a base interface `Identified` and derive all three
+roles from it. Then `ClimateBoard` would contain **three** `Identified`
+parts (one through each role), and converting a `ClimateBoard*` to an
+`Identified*` would be ambiguous unless the roles used `virtual`
+inheritance. Repeating one pure virtual declaration in each role is
+simpler, and each role still reads as complete on its own.
+
+</Callout>
+
+The drivers delete their copy operations. Each object stands for one
+physical device; a copy would be a second object driving the same
+hardware. The clients therefore take **non-owning pointers** to devices
+that `main` owns, use them for one call, and keep nothing.
+
+**The clients.** Each asks for its role and nothing else:
+
+<CodeFromExample example="principles/isp/device-driver" file="clients.hpp" region="clients" />
+
+<CodeFromExample example="principles/isp/device-driver" file="clients.cpp" region="roll-out" />
+
+`roll_out` is the same loop as before. What changed is its parameter
+type: a `TempProbe*` cannot be put in a `std::vector<Updatable*>`, so the
+failure that happened at night now happens in the compiler.
+
+### Why each choice
+
+| Choice                                             | Why                                                                                     | What it costs                                                                       |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| One interface per client, not per device           | Clients depend on what they use; devices implement what they can do                     | Three interfaces instead of one                                                     |
+| `firmware_version` and `install_firmware` together | One client always uses both; splitting them would add a type and gain nothing            | None                                                                                |
+| `id()` repeated in each role                       | Every client needs to name a device; each role is complete on its own                    | Three declarations of one function; one override covers them                        |
+| Devices are not copyable                           | One object per physical device                                                          | Clients hold non-owning pointers; `main` must keep the devices alive               |
+| Clients take `std::vector` of role pointers        | A client can be given exactly the devices that play its role                            | The caller decides which devices go to which client (in `main` here)                |
+| Interfaces with no data                            | Multiple inheritance of interfaces stays simple: no duplicated state                     | None                                                                                |
+
+## Check
+
+<CodeFromExample example="principles/isp/device-driver" file="main.cpp" region="usage" />
+
+<ExampleOutput example="principles/isp/device-driver" />
+
+Before, both clients failed on the probe. After, the probe appears in the
+temperature panel only, and the board appears in all three. The comment
+in `main` names the call that would pass a probe to the updater; it does
+not compile (we checked by hand; no build test enforces it).
+
+<CodeFromExample example="principles/isp/device-driver" file="test_devices.cpp" region="tests" />
+
+The first test pins the old failure. The second shows the quieter benefit:
+a fake for the temperature panel is two short functions. The
+`static_assert` lines check the roles at compile time: a probe is a
+`Thermometer` and nothing else, and a board is not copyable.
+
+### Limits of the example
+
+- The drivers simulate hardware: readings are fixed numbers, and
+  "installing" firmware only records the version. A real driver talks to
+  a bus or a socket, and a reading can fail.
+- The reading functions are `const` because reading does not change what
+  the driver object represents. A real driver might cache or count
+  reads, and would mark those members `mutable` or drop the `const`; a
+  `mutable` counter also needs synchronisation if the driver is shared
+  between threads.
+- Which device goes to which client is decided by hand in `main`. A
+  program with many devices would keep a registry that knows, for each
+  device, which roles it plays.
+- `roll_out` stops at the first failed install; devices before it keep
+  the new version. A real updater would report each device's result.
+
+## Too far: one interface per function
+
+ISP tells you to split by **client**. Splitting by **function** goes too
+far:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="device-roles-over-split"
+  caption="Too far: one interface per function, so the updater needs three interfaces for one job"
+  code={`interface Named
++ virtual std::string id() const = 0;
+interface TemperatureReader
++ virtual double read_celsius() const = 0;
+interface HumidityReader
++ virtual double read_humidity_percent() const = 0;
+interface VersionReporter
++ virtual std::string firmware_version() const = 0;
+interface FirmwareInstaller
++ virtual void install_firmware(const FirmwareImage& image) = 0;`}
+/>
+
+Now every client needs several interfaces for one job. The updater needs
+`Named`, `VersionReporter`, and `FirmwareInstaller` from the **same**
+device, so it must take three parameters that must refer to the same
+object (and nothing checks that), or go back to a combined type. Five
+interfaces with one function each say nothing about who uses what.
+
+A quick test: **if every client that uses one interface also uses the
+other, from the same object, they are one role.** Merge them. If some
+clients use only one of the two, keep them apart, and let the client
+that needs both take both (or define a combined role that derives from
+the two).
+
+## ISP without virtual functions
+
+The principle is about dependencies, not only about `virtual`. The same
+question applies to:
+
+- **Function parameters.** A function that needs a timeout should take
+  the timeout, not the whole `Config` object; then it depends on one
+  value, and a test passes one value.
+- **Headers.** A header that declares everything for everyone makes each
+  includer recompile when any part changes. Split headers by who includes
+  them.
+- **Templates and concepts.** A template that only calls `read_celsius()`
+  should require only that. A C++20 concept can say so:
+
+  ```cpp
+  template <class T>
+  concept HasCelsius = requires(const T& device) {
+      { device.read_celsius() } -> std::convertible_to<double>;
+  };
+
+  template <HasCelsius Device>
+  double fahrenheit(const Device& device) {
+      return device.read_celsius() * 9.0 / 5.0 + 32.0;
+  }
+  ```
+
+  A concept that demands the whole device interface is a fat interface
+  checked at compile time. (This sketch is not part of the example; it
+  was compiled separately with g++ and clang++.)
+
+## When not to split
+
+- **One client.** If only one piece of code uses an interface, its
+  functions are, by definition, what that client uses.
+- **Every implementer can honour every function, and the clients use most
+  of it.** A wide interface that everyone implements fully and every
+  client uses is not "fat"; it is one cohesive abstraction. A `Stack`
+  interface with `push`, `pop`, `top`, `empty`, and `size` is an example:
+  every stack can do all five, and a client that pushes usually also
+  pops.
+- **The interface is not yours.** A third-party or operating-system
+  interface is what it is. Wrap it, and give your clients small roles on
+  your side of the wrapper.
+
+## Trade-offs
+
+| You gain                                                                         | You pay                                                                                     |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Implementers provide only what they can do; no refusing overrides               | More interfaces, and classes that implement several                                         |
+| Clients are edited and retested only when their own role changes                 | Someone (here `main`) must give each client the right devices                               |
+| Test doubles are small                                                           | A function that needs two roles must take both, or a combined role                          |
+| The parameter type documents what a client really uses                           | Role names must be chosen well, or the design becomes a list of fragments                  |
+
+## Common mistakes
+
+- **Splitting by function instead of by client.** See the outline above.
+- **Splitting by what the code "is" rather than who uses it.** The
+  "better" design (sensing versus firmware) was tidy and still forced the
+  probe to refuse.
+- **Keeping the fat interface "for convenience" and adding roles beside
+  it.** Clients keep asking for the convenient fat one, and nothing
+  improves. Remove it, or keep it only as a combination of roles that
+  some client really needs.
+- **Using `dynamic_cast` to discover roles.** "If this `Device*` is also
+  an `Updatable*`, update it" works, but hides from the type what the
+  client needs. Prefer giving the client the right list.
+- **Capability flags.** `bool has_humidity()` on a fat interface is the
+  run-time version of what a role interface says at compile time.
+
+## When a requirement changes
+
+**A new board also measures air pressure, and the dashboard gets a
+pressure panel.** Add a `Barometer` role for the new panel; the new board
+implements it. The temperature panel, the humidity panel, the updater,
+and `TempProbe` need no edits (and, with one header per role, do not
+recompile).
+
+**The updater must reboot a device after installing.** Add
+`virtual void reboot() = 0;` to `Updatable`, which only the updater uses
+and only updatable devices implement. The dashboard code needs no edits
+(and, with one header per role, does not recompile).
+(With the fat `Device`, the probe would have needed a fourth refusing
+function.)
+
+**Wireless probes run on batteries, and the dashboard should warn when a
+battery is low.** A new client need, so a new role: `BatteryPowered`
+(`id`, `battery_percent`). Wireless probes implement `Thermometer` and
+`BatteryPowered`; the wired probe and the board do not change.
+
+## Exercise
+
+<Exercise title="Segregate an interface for two clients" level={2}>
+
+A music app has one interface for its player:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="isp-exercise-player"
+  caption="The exercise's starting point: one interface for everything the player can do"
+  code={`interface MediaPlayer
++ virtual void play() = 0;
++ virtual void pause() = 0;
++ virtual void set_volume(int percent) = 0;
++ virtual std::string current_title() const = 0;
++ virtual std::vector<std::string> playlist() const = 0;
++ virtual void download_for_offline(std::string_view title) = 0;
++ virtual void export_listening_stats(std::ostream& out) const = 0;`}
+/>
+
+Two clients use it:
+
+- **Car mode**, a large-button screen for driving: play, pause, volume,
+  and the current title.
+- **Offline sync**, a background job: reads the playlist and downloads
+  each song for offline listening.
+
+A third implementation is planned: a **web player** that streams only and
+cannot store songs.
+
+1. Draw the client–function matrix.
+2. Design role interfaces. Which functions go where?
+3. Which function is used by neither client, and what do you do with it?
+4. Which implementations play which roles?
+
+<Fragment slot="answer">
+
+**1.** Car mode uses `play`, `pause`, `set_volume`, and `current_title`.
+Offline sync uses `playlist` and `download_for_offline`. Neither uses
+`export_listening_stats`. No function is used by both.
+
+**2.** Two roles, one per client:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="isp-exercise-answer"
+  caption="One possible answer: a role for each client"
+  code={`interface PlaybackControls // for car mode
++ virtual void play() = 0;
++ virtual void pause() = 0;
++ virtual void set_volume(int percent) = 0;
++ virtual std::string current_title() const = 0;
+interface OfflineLibrary // for offline sync
++ virtual std::vector<std::string> playlist() const = 0;
++ virtual void download_for_offline(std::string_view title) = 0;`}
+/>
+
+Not `Play`, `Pause`, and `Volume` as separate interfaces: car mode always
+needs all four from the same player, so they are one role.
+
+**3.** `export_listening_stats` has no client in this list. Do not put it
+in either role "to have it somewhere". Either a client exists that the
+question did not mention (a settings screen, say), and it gets its own
+role, or nobody uses it, and it can be removed
+([YAGNI](/principles/dry-kiss-yagni/)).
+
+**4.** The app's own player implements `PlaybackControls` and
+`OfflineLibrary`. The web player implements `PlaybackControls` only, so
+it cannot be handed to offline sync, and it never has to refuse
+`download_for_offline`. If the playlist is also needed by a screen in the
+web player, that screen's need is a new question. The playlist is then
+used by two clients, so it becomes its own small `PlaylistView` role.
+Offline sync still needs the playlist and the download from the same
+player, so `OfflineLibrary` can derive from `PlaylistView` and add
+`download_for_offline`; the web player implements `PlaylistView` and
+`PlaybackControls`.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- ISP: no client should be forced to depend on functions it does not
+  use.
+- A fat interface hurts implementers (they refuse what they cannot do)
+  and clients (they recompile, retest, and fake functions they never
+  call).
+- Draw the **client–function matrix**; each client's group of functions
+  is a candidate **role interface**.
+- One C++ class can implement several roles. With no data in the
+  interfaces, this is simple, and one override serves every role that
+  declares the function.
+- Split by **client**, not by function: if a client always needs two
+  interfaces from the same object, they are one.
+- The same idea applies to parameters, headers, and concepts: depend on
+  what you use.
+
+## Related pages
+
+<RelatedPages />

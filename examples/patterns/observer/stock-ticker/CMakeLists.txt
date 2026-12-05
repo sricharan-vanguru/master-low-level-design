@@ -1,0 +1,8 @@
+add_library(patterns_observer_lib STATIC price_update.cpp before.cpp price_feed.cpp listeners.cpp)
+target_include_directories(patterns_observer_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_observer SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_observer PRIVATE patterns_observer_lib)
+
+lld_add_test(patterns_observer_tests SOURCES test_feed.cpp)
+target_link_libraries(patterns_observer_tests PRIVATE patterns_observer_lib)

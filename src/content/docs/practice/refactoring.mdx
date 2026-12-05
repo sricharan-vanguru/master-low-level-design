@@ -1,0 +1,679 @@
+---
+title: C++ refactoring exercises
+description: Four C++ refactoring tasks of rising difficulty, each with working but badly structured start code, characterization tests that pin its behaviour, and a reference solution that passes the same tests unchanged. Extract functions from a long receipt function, add a seam so file parsing can be tested without files, replace raw owning pointers with unique_ptr, and replace a type code with std::variant. Each solution is a sequence of small safe steps, with what each test protected and when the refactoring is not worth doing.
+pageId: PRC-08
+section: practice
+difficulty: intermediate
+prerequisites: [TST-05]
+sidebar:
+  label: C++ refactoring exercises
+concepts:
+  [
+    refactoring,
+    characterization test,
+    small steps,
+    extract function,
+    seam,
+    RAII,
+    unique_ptr,
+    exception safety,
+    std::variant,
+    type code,
+  ]
+related: [TST-05, PRN-14, TST-02, CPP-06, CPP-07, ADV-02, CPP-13, PRC-06]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The four tasks, their start code, tests, and solutions are original to this site. Extract function, introduce a seam, and replace a type code are widely used refactoring names; the page uses them with the meanings of TST-05 and PRN-14. The examples are examples/practice/refactoring/receipt, sensor-file, playlist, and alerts, each with start/ and solution/. Each task's characterization tests are one source file (start/tests/characterization.cpp) built twice, against the start header and against the solution header; both builds and the solutions' extra tests pass on gcc-debug, clang-debug, and asan-ubsan. The double delete claimed for copying the start Playlist was produced on this machine by a scratch program built with GCC and AddressSanitizer, which reported a heap-use-after-free; the same program does not compile against the solution. The claim that a std::vector<Track> version fails the pointer-survival test was checked by a scratch copy of the solution changed that way, built with Clang and AddressSanitizer; the check failed, and AddressSanitizer reported a heap-use-after-free. The reference steps on the page describe a safe order; the published files are the start and the final solution, and only those were built and tested, not each intermediate step. The claim that std::is_copy_constructible_v reports true for a class whose only member is a std::vector of std::unique_ptr comes from the solution's own static_assert, which failed with GCC 11 and Clang 14 before the copy operations were deleted by hand.
+---
+
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- How to change the structure of working C++ code without changing what
+  it does, by keeping a set of tests green after every small step.
+- Four refactorings, each on a different small program: **extract
+  function**, **introduce a seam**, **replace raw owning pointers with
+  `std::unique_ptr`**, and **replace a type code with `std::variant`**.
+- For each step, which test or which compiler check would have caught a
+  mistake, so you can tell a safe step from a lucky one.
+- When each refactoring is not worth doing.
+
+This page is practice for two lessons. Read
+[Refactoring safely in small steps](/testing/refactoring/) and
+[Refactoring toward principles](/principles/refactoring-toward-principles/)
+first: their method, a test that pins the behaviour first and then one
+small step at a time, is the method here.
+
+## How to work through a task
+
+### Get the code
+
+The code for every task is in the examples project, in
+`examples/practice/refactoring/` (one folder per task, each with a
+`start` and a `solution` folder). The whole project, with its build files,
+is one download, **[lld-examples.tar](../../downloads/lld-examples.tar)**;
+[Building and running the examples yourself](/orientation/reading-examples/#building-and-running-the-examples-yourself)
+lists what it needs. Build it once, then run one task's tests by name:
+
+<div data-pagefind-ignore>
+
+```sh
+tar -xf lld-examples.tar
+cd lld-examples
+cmake --preset gcc-debug
+cmake --build --preset gcc-debug
+ctest --preset gcc-debug -R prc_refactor_receipt    # task 1; see each task for its name
+```
+
+</div>
+
+Each task has three test programs. The **start** one runs the
+characterization tests against the start code. The **solution** one runs
+the same source file, unchanged, against the reference solution. The third
+tests what the refactoring made possible. Work in the `start` folder; the
+solution is there to compare with afterwards.
+
+### The loop
+
+1. **Build the start code and run its tests.** They pass. If they did not,
+   you would not know whether a later failure came from your change.
+2. **Read the start code and the tests.** The tests are the net: what
+   they pin cannot change without a red test. Note what they do *not*
+   pin, because a step there is not protected.
+3. **Take the smallest step** that moves toward the goal: one function
+   extracted, one member's type changed, one call site switched.
+4. **Build and run the tests.** Green: take the next step. Red: undo the
+   step and take a smaller one. Debugging a step that went wrong costs more
+   than redoing it in two halves.
+5. **Never edit a characterization test to make it pass.** A test that
+   has to change means the behaviour changed, and that is a separate
+   decision, not part of a refactoring.
+
+If you use version control, commit after each green step, so undo is one
+command. Run the tests under the `asan-ubsan` preset too, at least before
+you finish. For task 3 this matters most: AddressSanitizer turns a leak or
+a double delete in a tested path into a failed test.
+
+### What may change and what may not
+
+In every task the tests use only the code's public interface: the
+functions and classes the rest of a program would call. Those keep their
+names and signatures, and for every input the tests use, they keep their
+results, their output to the character, and their exceptions. Everything
+behind them may change: new functions, new types, new files. Task 3 also
+removes two things that were broken, on purpose, and says so.
+
+### About the labels
+
+The start code is labelled **Flawed (intentional)** because it is not
+code to copy: its structure is the thing to fix, and in task 3 it also has
+two real bugs that no test reaches. Unlike most flawed code on this site,
+it is run: for the calls its characterization tests make it works, and
+those tests pass in the recorded test run. The solutions are labelled from that run too. The
+characterization tests are shown with the solution's label, because the
+same file is compiled and run against the solution.
+
+## Task 1: split a long receipt function
+
+**Difficulty:** the gentlest. **Refactoring:** extract function, then
+separate working out the numbers from formatting them. **Tests:**
+`ctest -R prc_refactor_receipt`.
+
+### Goal
+
+A shop's till prints a receipt from one function, `receipt`. It works, but
+the shop wants to test its pricing rules (3 for 2, two coupons, VAT) with
+numbers, and to add a second layout for email receipts later. Today every
+rule can only be checked by comparing a whole receipt as text, and the
+money formatting is written out five times. Split it so that each rule has
+a name and can be tested alone, and the numbers exist before any text.
+
+### The start code
+
+<CodeFromExample example="practice/refactoring/receipt/start" file="receipt.hpp" />
+
+The characterization tests compare the whole receipt text for eight
+carts: plain lines, 3 for 2 with SAVE10, the rounding of SAVE10, FIVEOFF
+on each side of 20.00, an unknown coupon (codes are case-sensitive), one
+pence digit, an empty cart, and the three refusals.
+
+<details>
+<summary>Show the characterization tests for task 1</summary>
+
+<CodeFromExample example="practice/refactoring/receipt/solution" file="../start/tests/characterization.cpp" />
+
+</details>
+
+### Constraints
+
+- `receipt(lines, coupon)` keeps its signature, its text to the
+  character, and its `std::invalid_argument` for a bad line.
+- `CartLine` keeps its fields. Anything else may be added.
+- Do not fix anything on the way. If you find something you think is
+  wrong, such as the case-sensitive coupon codes, write it down; it is a
+  separate change.
+
+<details>
+<summary>Show hints for task 1</summary>
+
+- Start with the duplication that is easiest to see: the five copies of
+  "pounds, a dot, two digits of pence". Replace one copy at a time.
+- Each rule (3 for 2, a coupon, VAT) can become a function from numbers to
+  a number. The two checks on a line belong with the line's cost.
+- The `else if` chain for coupons does two jobs: it works out the
+  discount, and it decides to print "not recognised". Those can become two
+  functions.
+- To separate the numbers from the text, you need somewhere to keep the
+  numbers between the two halves: a small struct.
+- Before you change *how* a rule is computed, check whether the tests
+  would catch a mistake there. The characterization tests only use
+  quantities 1, 2, and 7.
+
+</details>
+
+<details>
+<summary>Show the reference solution for task 1</summary>
+
+**The steps.**
+
+1. **Run the tests on the start code.** All eight pass. This shows that the
+   net works before anything has changed.
+2. **Extract `format_pence`** and replace the five copies one at a time,
+   running the tests after each. *Protected by:* every amount on every
+   receipt goes through it, and two tests pin the padding: 0.05 (one pence
+   digit) and 0.00 (the empty cart). A version that forgot the leading
+   zero fails both.
+3. **Extract `line_cost`**: move the two checks and the cost lines into
+   it, unchanged. *Protected by:* the refusal test, which also checks that
+   a bad line after a good one is still refused, and the 3-for-2 test.
+4. **Write tests for `line_cost` before changing its formula.** The
+   solution computes `unit_pence * (quantity - quantity / 3)` instead of
+   subtracting the free items. That is equal for every quantity of 1 or
+   more, but the characterization tests only try 1, 2, and 7, so they
+   would not catch every slip in a new formula. The new tests try 1, 2, 3,
+   5, and 6. Add them, see them pass against the old formula, then change
+   it. *Protected by:* the new tests, which is why they came first.
+5. **Extract `coupon_discount` and `is_known_coupon`** from the `else if`
+   chain. *Protected by:* the SAVE10 rounding test (1.99 off 19.99, not
+   2.00), the FIVEOFF test on both sides of 20.00, and the unknown-coupon
+   test, which pins both where the "not recognised" line goes and that
+   `save10` is not SAVE10.
+6. **Extract `vat_included_in`.** One line, but it gives the rule a name.
+7. **Separate the numbers from the text.** Add `PricedLine` and
+   `PricedCart`; then move the loop and the coupon logic into
+   `price_cart`, which returns a `PricedCart`, and the text into
+   `format_receipt`; `receipt` becomes the two calls. This is the largest
+   step, so do it in two: first fill the struct while the old code still
+   formats as it goes, run the tests, then move the formatting out.
+   *Protected by:* every exact-text test, including the position of the
+   coupon line, between the items and the totals.
+8. **Add the tests the split made possible** (below): each rule with
+   numbers, and `price_cart` without any text.
+
+**The result:**
+
+<CodeFromExample example="practice/refactoring/receipt/solution" file="receipt.hpp" />
+
+The new tests check each rule on its own:
+
+<CodeFromExample example="practice/refactoring/receipt/solution" file="tests/test_rules.cpp" />
+
+**Other valid solutions.** Money could become its own type with an
+`operator<<` (see [strong types](/advanced/strong-types/)); that is the
+better step if amounts start crossing many function boundaries. If the
+shop adds coupons every month, a table from code to rule would beat the
+`if` chain; with two coupons, the chain is easier to read. And if the
+email receipt never arrives, stopping after step 6 is fine: the rules have
+names and tests, and the split into numbers and text was only needed for
+a second layout.
+
+**When it is not worth doing.** If the receipt is stable, nobody needs to
+test the rules alone, and no second layout is coming, a function of about
+50 lines that exact-text tests already cover is not costing anything. Refactoring
+it "for cleanliness" is the step PRN-14 calls speculation in
+[how to choose the next step](/principles/refactoring-toward-principles/#how-to-choose-the-next-step).
+
+</details>
+
+## Task 2: test file parsing without files
+
+**Difficulty:** moderate. **Refactoring:** introduce a seam. **Tests:**
+`ctest -R prc_refactor_sensor`.
+
+### Goal
+
+A building's heating system logs sensor readings to a text file, one
+`id value` per line. Two functions read it: one summarises each sensor,
+and one prints alarms for sensors over a limit. The parsing has several
+edge cases (comments, malformed lines, a reading equal to the limit), and
+each test today has to write a real file to the temporary directory,
+give it a name that cannot clash with another test program running at the
+same time, and remove it again. Make the parsing and the report testable
+from a string, without changing what either function does with a file.
+
+### The start code
+
+<CodeFromExample example="practice/refactoring/sensor-file/start" file="readings.hpp" />
+
+The six characterization tests cover two sensors, a negative first
+reading, comments and four kinds of malformed line, a missing file, a
+report with two alarms and a skipped line, and a reading exactly at the
+limit. All but the missing-file test write a small file first. Their helper class `TempFile` creates a file and removes it in its
+destructor, so the file goes even when a check fails.
+
+<details>
+<summary>Show the characterization tests for task 2</summary>
+
+<CodeFromExample example="practice/refactoring/sensor-file/solution" file="../start/tests/characterization.cpp" />
+
+</details>
+
+### Constraints
+
+- `summarize_sensor_file(path)` and `alarm_report(path, limit)` keep
+  their signatures, their results, and their `std::runtime_error` for a
+  file that cannot be opened.
+- `SensorStats` and `ReadingSummary` keep their fields.
+- New functions may be added. The parsing rules must not change, even
+  the odd one about a `#` that is not in the first column.
+
+<details>
+<summary>Show hints for task 2</summary>
+
+- A seam is a place where a test can supply something different without
+  editing the code under test. What does the parsing need from the file?
+  Only a way to read lines.
+- The standard library already has the type for "something to read lines
+  from": `std::istream`. Both `std::ifstream` and `std::istringstream`
+  are one.
+- Keep the old functions. They can become two or three lines each that
+  open the file and hand it on.
+- The report does not need to read anything at all, if it is given a
+  summary.
+
+</details>
+
+<details>
+<summary>Show the reference solution for task 2</summary>
+
+**The steps.**
+
+1. **Run the tests on the start code.** All six pass.
+2. **Extract `summarize_readings(std::istream&)`.** Move the loop, and
+   everything in it, into the new function, unchanged; leave the opening
+   and the check for a failed open in `summarize_sensor_file`, which now
+   ends `return summarize_readings(file);`. As in
+   [TST-05's first step](/testing/refactoring/#why-the-first-step-is-the-dangerous-one),
+   only where the input comes from changes, so the diff is easy to check
+   by reading. *Protected by:* every characterization test, since they all
+   still go through the file and then through the new function; and the
+   missing-file test, which pins that the throw stayed in the wrapper.
+3. **Extract `format_alarms(const ReadingSummary&, double)`**, and make
+   `alarm_report` the two calls. *Protected by:* the two report tests,
+   including "no alarms" at exactly the limit and the skipped-lines line.
+4. **Write the tests the seam made possible**, with string streams.
+   Edge cases that each needed a file are now one line each: a line of
+   spaces, no final newline, a Windows line ending, a number in exponent
+   form. They all passed at once: they pin current behaviour, they did not
+   find a bug. `format_alarms` is tested with a summary built by hand.
+
+**The result:**
+
+<CodeFromExample example="practice/refactoring/sensor-file/solution" file="readings.hpp" region="seam" />
+
+<CodeFromExample example="practice/refactoring/sensor-file/solution" file="readings.hpp" region="report" />
+
+The stream is passed by reference and borrowed: `summarize_readings`
+reads from it during the call and keeps nothing, so the caller must keep
+the stream alive only for that call. The new tests:
+
+<CodeFromExample example="practice/refactoring/sensor-file/solution" file="tests/test_streams.cpp" />
+
+The tests name each summary before checking it. The test macro keeps a
+reference to its argument, and `summarize_text("t1 21").sensors.at("t1")`
+would be a reference into a temporary summary that is destroyed at the
+end of the line. The first version of these tests did that, and
+AddressSanitizer reported it as a heap-use-after-free.
+
+**Other valid solutions.** The seam could be a callable that returns the
+next line, or an interface such as `LineSource` with one implementation
+per source. Both work, but `std::istream` is already that interface, and
+it costs nothing to use. A function that takes the whole text as a
+`std::string` is simpler still, if files are small; it reads everything
+into memory first. The lesson on
+[seams](/testing/test-doubles-and-seams/#seams-where-a-test-can-change-the-behaviour)
+compares these kinds.
+
+**When it is not worth doing.** If the parser has one or two cases and
+temporary files are fast and reliable on every machine that runs the
+tests, file-based tests are fine. What is rarely worth it is the opposite
+extreme: a `FileSystem` interface, injected everywhere, to read one file.
+That is the [speculative generality](/practice/design-smells/) smell, and
+the `std::istream` parameter gives the same testability.
+
+</details>
+
+## Task 3: replace raw owning pointers
+
+**Difficulty:** harder. **Refactoring:** replace manual `new` and `delete`
+with `std::unique_ptr`, keeping behaviour and improving exception safety.
+**Tests:** `ctest -R prc_refactor_playlist`.
+
+### Goal
+
+A music app keeps a playlist of tracks. Callers hold `const Track*`
+pointers from `find` and `add`, and expect them to stay valid while other
+tracks are added or removed. The class owns its tracks through a
+`std::vector<Track*>` and deletes them by hand in four places. Two
+things are wrong, though no test shows them: `add` leaks a track if
+`push_back` throws, and copying a playlist compiles and deletes every track
+twice. Make ownership explicit and automatic, with no `delete` left, and
+keep everything callers rely on.
+
+### The start code
+
+<CodeFromExample example="practice/refactoring/playlist/start" file="playlist.hpp" />
+
+The double delete is real: a scratch program that copies a playlist,
+built against this header with AddressSanitizer, fails with a
+heap-use-after-free when the second copy is destroyed.
+
+The characterization tests pin order, totals, refusals that leave the
+playlist unchanged, and that a pointer from `find` survives 100 more adds
+and a remove. They never copy a playlist.
+
+<details>
+<summary>Show the characterization tests for task 3</summary>
+
+<CodeFromExample example="practice/refactoring/playlist/solution" file="../start/tests/characterization.cpp" />
+
+</details>
+
+### Constraints
+
+- The public member functions keep their signatures and results, and
+  `find` and `add` still return pointers that stay valid while other
+  tracks come and go.
+- Copying a `Playlist` may stop compiling, and moving one may start to
+  really move the tracks. In the start code both copy the pointers (it
+  declares a destructor, so it gets no move operations) and end in a
+  double delete, so no working code can depend on them. Those are the
+  intended changes.
+- No `new` or `delete` in the result.
+
+<details>
+<summary>Show hints for task 3</summary>
+
+- `std::unique_ptr<Track>` owns one `Track` and deletes it when it is
+  destroyed. A vector of them owns all the tracks.
+- The tempting simpler change, `std::vector<Track>`, breaks one of the
+  tests. Which one, and why?
+- Deal with copying first, while the code still uses raw pointers. What
+  does the compiler tell you when copying is deleted?
+- The checks in `add` do not need the new `Track`. What changes if they
+  run before it is created?
+- After changing the member's type, the compiler lists every line that
+  needs to change.
+
+</details>
+
+<details>
+<summary>Show the reference solution for task 3</summary>
+
+**The steps.**
+
+1. **Run the tests on the start code, including under `asan-ubsan`.** All
+   five pass, and the sanitizers report nothing: in the paths the tests
+   take, the manual deletes are right.
+2. **Delete the copy operations** while the pointers are still raw:
+   `Playlist(const Playlist&) = delete;` and the same for copy
+   assignment. *Protected by:* the compiler. Any code that copied a
+   playlist now fails to build and shows you where it is; the tests
+   compile, so none of them copied.
+3. **Move the checks in `add` above the allocation.** The checks read only
+   `title`, `seconds`, and the existing tracks, so reordering them changes
+   no result. Both manual deletes in `add` disappear with it.
+   *Protected by:* the refusal test, which checks each refusal throws and
+   that a duplicate does not replace the original.
+4. **Change the member to `std::vector<std::unique_ptr<Track>>`** and fix
+   what the compiler reports: `add` makes the track with
+   `std::make_unique`, keeps a non-owning pointer from `get()`, then moves
+   the owner into the vector; `find` returns `get()`; the loops take
+   `const auto&`; `remove` and `clear` only erase, because destroying a
+   `unique_ptr` deletes its track; the destructor goes. This step cannot
+   be split: the member has one type or the other. *Protected by:* the
+   compiler for every use of the member, all five tests for results, and
+   AddressSanitizer for leaks and double deletes.
+5. **Write the special members down, and test them.** The copy stays
+   deleted by hand. That is needed, not just tidy: without it a copy
+   still fails to compile when someone tries it, but with a long error
+   from inside `std::vector`, and `std::is_copy_constructible_v` still
+   says true, because `std::vector` does not tell the type traits that
+   its elements cannot be copied. The solution's `static_assert` failed
+   for exactly this reason before the lines were added. The moves are
+   defaulted and `noexcept`, and a test checks that a moved playlist
+   still hands out the same pointers.
+
+**The result:**
+
+<CodeFromExample example="practice/refactoring/playlist/solution" file="playlist.hpp" />
+
+<CodeFromExample example="practice/refactoring/playlist/solution" file="tests/test_ownership.cpp" />
+
+**What got better, exactly.** In the start code, `add` gives no
+guarantee if `push_back` throws: the new track is leaked. In the solution,
+`add` gives the **strong guarantee**: if it throws, for a refusal or for
+`std::bad_alloc`, the playlist is unchanged and nothing leaks, because the
+`unique_ptr` still owns the track until the vector has taken it. The
+lesson on [exception safety](/advanced/exception-safety/#the-three-guarantees)
+defines the guarantees. No test makes `push_back` fail, so this claim
+rests on reading the code, not on a test.
+
+**Why not `std::vector<Track>`?** When a vector of values grows, it moves
+its elements to new memory, and every pointer from `find` dangles. A
+scratch copy of the solution changed to `std::vector<Track>` fails the
+pointer-survival test, and AddressSanitizer reports a heap-use-after-free
+when the test then reads through the old pointer. The heap allocation per track is the price of stable
+pointers.
+
+**Other valid solutions.** A `std::list<Track>` also keeps pointers
+stable, with no smart pointer at all, at the cost of a node per track and
+slower walks. If callers do not need to keep pointers, a
+`std::vector<Track>` that returns copies, or an id to look a track up by,
+is simpler and faster; but that is a change of interface, and the tests
+would have to change with it. The lessons on
+[smart pointers](/cpp/smart-pointers/) and [RAII](/cpp/raii/) cover the
+alternatives.
+
+**When it is not worth doing.** Rarely. Raw owning pointers cause
+undefined behaviour, not just harder changes. The one fair reason to wait
+is code that is being deleted soon; even then, deleting the copy
+operations (step 2) is two lines and removes the worst failure.
+
+</details>
+
+## Task 4: replace a type code with std::variant
+
+**Difficulty:** the hardest. **Refactoring:** replace a type code, and the
+switches on it, with `std::variant`. **Tests:**
+`ctest -R prc_refactor_alerts`.
+
+### Goal
+
+A bank sends customers alerts: low balance, large payment, sign-in from a
+new device. Each alert is one `Alert` struct with an `AlertKind` and the
+fields of every kind, and three functions switch on the kind. The bank
+adds a new kind every few months, and each one has meant editing the
+struct, a factory, and all three switches, and checking that no function
+reads a field the kind does not set. Make each kind of alert one place in
+the code, so a new kind is one addition the compiler checks.
+
+### The start code
+
+<CodeFromExample example="practice/refactoring/alerts/start" file="alerts.hpp" />
+
+The characterization tests use only the factories and the four free
+functions; they never touch the fields of an `Alert`. They pin each
+description, a rounding quirk (50 pence overdrawn shows as a balance of
+0), the priority boundaries, the channel rule, and the channel names.
+
+<details>
+<summary>Show the characterization tests for task 4</summary>
+
+<CodeFromExample example="practice/refactoring/alerts/solution" file="../start/tests/characterization.cpp" />
+
+</details>
+
+### Constraints
+
+- The three factories, `describe`, `priority`, `channel`, and
+  `channel_name` keep their signatures and results.
+- `Alert` may become a different type. The tests do not read its fields,
+  so they still compile if it does.
+- The rounding quirk stays. Fixing it is a separate, later change.
+
+<details>
+<summary>Show hints for task 4</summary>
+
+- Give each kind its own struct with only its own fields. Then an
+  `Alert` can be "one of these three": that is `std::variant`.
+- `std::visit` calls a function with whichever alternative the variant
+  holds. If each struct has a `describe()` member, one generic lambda,
+  `[](const auto& kind) { return kind.describe(); }`, works for all.
+- One rule in `channel` is the same for every kind. Does it belong in each
+  struct, or in one place?
+- A C++20 concept can say what every kind must provide, so that a new
+  kind that forgets a rule is a compile error at the point where it is
+  used.
+
+</details>
+
+<details>
+<summary>Show the reference solution for task 4</summary>
+
+**The steps.**
+
+1. **Run the tests on the start code.** All five pass.
+2. **Add the three structs, unused**: `LowBalance`, `LargePayment`, and
+   `NewDevice`, each with its own fields and with `describe`, `priority`,
+   and `usual_channel` members whose bodies are the matching `case` of
+   each switch, copied, not rewritten. *Protected by:* nothing yet calls
+   them, so the tests cannot fail; this step is checked by reading each
+   body next to its `case`.
+3. **Switch `Alert` to the variant.** Replace the struct with
+   `using Alert = std::variant<LowBalance, LargePayment, NewDevice>;`,
+   make the factories return the structs, and make `describe`, `priority`,
+   and `channel` call `std::visit`. This is the one large step, because
+   `Alert` has one type or the other. *Protected by:* the compiler for
+   every use of `Alert`'s old fields; the description tests for the
+   copied text; the priority tests at 99,999 and 100,000 pence and on
+   either side of 0; and the channel test.
+4. **Keep the shared rule in one place.** "Urgent alerts go by text
+   message" is the same for every kind, so it stays in `channel`, before
+   the visit, and each kind gives only its *usual* channel. Copying the
+   rule into every struct would bring the duplication back.
+   *Protected by:* the channel test, which checks an urgent alert of each
+   kind.
+5. **Delete what nothing uses any more**: the `AlertKind` enum and the
+   `throw` lines that ended the old switches. Then **add the concept**
+   `AlertKind` (the name is free now), and constrain the visiting lambdas
+   with it. A new kind that forgets a rule now fails with an error that
+   names the concept. *Protected by:* the compiler, which would report any
+   remaining use of the enum.
+6. **Add the tests the split made possible**: each kind's rules without a
+   variant, and that an alert holds exactly one kind.
+
+**The result:**
+
+<CodeFromExample example="practice/refactoring/alerts/solution" file="alerts.hpp" region="kinds" />
+
+<CodeFromExample example="practice/refactoring/alerts/solution" file="alerts.hpp" region="visit" />
+
+<CodeFromExample example="practice/refactoring/alerts/solution" file="tests/test_kinds.cpp" />
+
+Adding a fourth kind is now one struct with its three rules, one name in
+the variant, and one factory, next to each other. If the struct is
+missing a rule, `describe` or `priority` does not compile. An alert also
+can no longer carry a payee and a city at once: each kind has only its
+own fields.
+
+**A more careful path for a large program.** Here, step 3 changes `Alert`
+in one go because the only callers are the tests, and they do not read
+fields. In a large program where many callers read `alert.payee`, do it
+as a parallel change: add a function that converts the old struct to the
+variant, move the free functions onto the variant one by one, move the
+callers, and delete the old struct last. More steps, each one small.
+
+**Variant, interface, or switch?** This solution organises the code by
+kind: each struct holds all the rules for its kind. That is right when
+kinds are added more often than operations, as here. The cost is the
+other direction: a new *operation*, such as "should this alert be
+batched?", now means a member in every struct. If operations are added
+more often than kinds, the switch, or a `std::visit` with one lambda per
+kind in each function, keeps each operation in one place. A virtual
+interface (`class Alert` with `describe() = 0`) fits when kinds must be
+added without recompiling this code, for example by another team's
+library; it costs a heap allocation per alert and pointer semantics. The
+lesson on
+[run-time and compile-time polymorphism](/cpp/templates-and-polymorphism/#when-to-use-which),
+and TST-05's
+[replace a conditional with polymorphism](/testing/refactoring/#step-3-replace-a-conditional-with-polymorphism),
+weigh the same choice.
+
+**When it is not worth doing.** With two kinds that have not changed in
+years, or with one switch in one function, the switch is easier to read
+than a variant and three structs. The refactoring pays when kinds keep
+arriving and the switches keep multiplying.
+
+</details>
+
+## Self-check
+
+After each task, compare your steps with the reference, not only the
+final code:
+
+- Did every step leave the tests green? If a step went red and you
+  debugged it, could it have been two smaller steps?
+- Did you edit a characterization test? If so, the behaviour changed, and
+  that was not a refactoring.
+- For each step, can you name the test, or the compiler check, that would
+  have caught a mistake in it? Where you cannot, did you add a test first,
+  as in task 1, step 4?
+- Did you mix a fix into a refactoring? The case-sensitive coupons and
+  the overdrawn rounding are tempting. TST-05's
+  [common mistakes](/testing/refactoring/#common-mistakes) explains why
+  they belong in a separate change.
+- Is your design different from the reference? That can be fine. If the
+  same tests pass, the public interface is unchanged, and you can say
+  what your design makes easier, it is a valid answer. The "other valid
+  solutions" in each answer are real alternatives, not lesser ones.
+
+This page checks nothing and records nothing: the tests in the examples
+are the only judge, and they run on your machine.
+
+## Summary
+
+- Refactoring changes structure, not behaviour. Characterization tests
+  pin the behaviour first; then each small step is checked by them.
+- Before a step in a place the tests do not cover, add a test there
+  first.
+- Extract function gives each rule a name and a test of its own (task 1).
+- A seam lets a test supply the input; often the standard library already
+  has the right type, such as `std::istream` (task 2).
+- `std::unique_ptr` makes ownership automatic, removes manual cleanup, and
+  can raise a function to the strong exception guarantee. Delete copy
+  operations by hand when a member's type traits would not (task 3).
+- `std::variant` with one struct per kind puts each kind in one place
+  when kinds change often; a switch is still fine when they do not
+  (task 4).
+- A refactoring is worth doing when it makes a change you actually need
+  easier. Otherwise working code can stay as it is.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,637 @@
+---
+title: Deadlocks and lock ordering
+description: How a C++ design that uses more than one mutex can stop forever, and how to make that impossible. Covers the four conditions a deadlock needs, std::scoped_lock for locks taken together, a written lock order for locks taken at different times, why a lock must never be held while calling unknown code, and how ThreadSanitizer finds an inverted lock order before it hangs anything. Shown with transfers between bank accounts that each have their own mutex.
+pageId: ADV-06
+section: advanced
+difficulty: advanced
+prerequisites: [ADV-05]
+concepts:
+  [
+    deadlock,
+    lock ordering,
+    lock-order graph,
+    std::scoped_lock,
+    std::lock,
+    hold and wait,
+    circular wait,
+    callback under a lock,
+    ThreadSanitizer,
+  ]
+related: [ADV-05, ADV-07, REQ-07, PAT-19, ADV-02, ADV-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and concurrency practice in our own words. The four conditions for a deadlock are a standard part of operating-systems teaching; the description of std::lock and std::scoped_lock follows the standard library's specification. The accounts, the ledger, the requirements, and the exercise are invented for teaching. The example (examples/advanced/concurrency/account-transfer) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer (Clang 14); the output shown is the example's recorded expected output, which the build compares with the program's real output. The flawed example (examples/flawed/concurrency/lock-order-deadlock) is compiled by the build but never run as a test; the hang and the ThreadSanitizer report quoted on this page come from running it by hand on one Linux machine, and are shown only as what happened in those runs. The lock-by-id snippet is illustrative and was not compiled. The exercise's starting class is illustrative and was not compiled; its answer was compiled with GCC 11.4 and Clang 14 and run under ThreadSanitizer with two threads, which reported nothing.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **deadlock** is, and the **four conditions** that must all
+  hold for one to happen.
+- How to take several mutexes **at once** with `std::scoped_lock`,
+  and what it does that two separate locks do not.
+- How to write down a **lock order** for mutexes that are taken at
+  different times, and check it with a **lock-order graph**.
+- Why a lock must never be held while calling **code you do not
+  control**, such as a callback.
+- How **ThreadSanitizer** reports an inverted lock order even in runs
+  that did not hang.
+
+<Callout kind="prerequisite">
+  This page builds on [Thread safety and
+  synchronization](/advanced/thread-safety/): data races, one mutex for one
+  invariant, `std::scoped_lock`, and thread-safety contracts. The rule
+  "claim under the lock, call outside it" first appeared in [Quality
+  constraints](/requirements/quality-constraints/).
+</Callout>
+
+## The problem
+
+A bank keeps accounts in memory and moves money between them:
+
+- **B1.** Transfers between accounts run on many threads at once.
+- **B2.** A transfer never makes or loses money. If the source holds
+  too little, the transfer is refused and nothing changes.
+- **B3.** Transfers between unrelated accounts must not wait for each
+  other. A transfer from Ana to Ben must not wait for one from Chen to
+  Dev.
+- **B4.** A statement shows an account's balance and the transfers
+  that produced it, and the two must agree.
+- **B5.** After each transfer, a listener is told about it, to send a
+  notification. The listener is code the bank does not control.
+- **B6.** The program must never stop making progress.
+
+B3 rules out the simplest design, one mutex for the whole bank, in
+which every transfer would wait for every other. So each account gets
+its own mutex, and a transfer needs **two** of them.
+
+<Callout kind="trade-off" title="One lock is simpler, and has no lock order to get wrong">
+
+With one mutex for everything, no thread ever holds one lock while
+waiting for another, so no lock-order cycle can form. A thread can
+still hang by locking that mutex twice (for example through a
+callback, as in Fix 3) or by waiting for another thread while holding
+it. But every lock-order problem on this page comes from having more
+than one. Start with one lock unless a
+requirement like B3, or a measurement, says the waiting costs too
+much. The design here pays for B3 with the rules below.
+
+</Callout>
+
+## The first version
+
+<CodeFromExample example="flawed/concurrency/lock-order-deadlock" file="lock_order_deadlock.cpp" region="flawed-transfer" />
+
+This code is compiled by the build but never run as a test.
+
+Each lock is correct on its own, and a single transfer works. Two
+transfers in opposite directions between the same two accounts, at the
+same time, can do this:
+
+1. Thread 1 runs `transfer(a, b, 1)` and locks `a`.
+2. Thread 2 runs `transfer(b, a, 1)` and locks `b`.
+3. Thread 1 tries to lock `b`, which thread 2 holds, and waits.
+4. Thread 2 tries to lock `a`, which thread 1 holds, and waits.
+
+Neither can continue, and neither will ever release what the other
+needs. That is a <GlossaryTerm id="deadlock">deadlock</GlossaryTerm>. The program does not crash or report
+anything: those two threads just stop, along with every thread that
+later needs `a` or `b`.
+
+When we ran the flawed program with two threads making 100,000 transfers
+each in opposite directions, it hung in each of three runs, and we
+stopped it after 10 seconds each time. Run with the two directions one
+after the other, which cannot deadlock, it finished.
+
+## The four conditions
+
+A deadlock needs **all four** of these at once. Removing any one makes
+it impossible:
+
+| Condition            | What it means                                                       | In the flawed transfer                        | How to remove it                                                        |
+| -------------------- | ------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------- |
+| **Mutual exclusion** | A lock can be held by only one thread.                              | That is what a mutex is for.                  | Not shared, or not changed: no lock needed at all.                       |
+| **Hold and wait**    | A thread holds one lock while it waits for another.                 | It holds `from` while it waits for `to`.      | Take every lock at once, or none: `std::scoped_lock` with all of them.  |
+| **No preemption**    | A lock cannot be taken away from the thread that holds it.          | A `std::mutex` is never taken away.           | If a lock cannot be had within a time limit, release every lock already held and start again (`try_lock_for` on a `std::timed_mutex`). This can livelock and is rarely the best fix. |
+| **Circular wait**    | A cycle of threads, each waiting for a lock the next one holds.     | Thread 1 waits for thread 2, which waits for thread 1. | Take locks in one fixed order, so a cycle cannot form.          |
+
+The two practical fixes are the middle two rows: take locks **together**
+when you can, and in a **fixed order** when you cannot.
+
+## Step 1: list every place that holds two locks
+
+Before writing the fixed version, list every function that holds more
+than one lock, which locks, and in what order. The bank has two kinds
+of mutex: one per account, and one for the ledger of all transfers.
+
+| Function      | Holds                                  | Order                                          |
+| ------------- | -------------------------------------- | ---------------------------------------------- |
+| `transfer`    | two account mutexes, then the ledger's | both accounts together, then the ledger        |
+| `statement`   | one account mutex, then the ledger's   | the account, then the ledger                   |
+| `balance`     | one account mutex                      | (one lock, nothing to order)                   |
+| `transfer_count` | the ledger's                        | (one lock, nothing to order)                   |
+| the listener  | nothing from the bank                  | (called after every lock is released)          |
+
+The table shows the whole lock-order story in one place. Every
+account-and-ledger pair is taken in the same order, account first. The
+two accounts are never ordered by hand: one `std::scoped_lock` takes
+them. If one function took the ledger first and an account second,
+the table would show it at once.
+
+<Diagram
+  id="adv-lock-order-graph"
+  kind="flowchart"
+  caption="Lock-order graphs: the flawed transfer has a cycle, the fixed bank does not"
+  code={`flowchart LR
+  subgraph flawed [Flawed: locks in argument order]
+    A1[account a] -- held while taking --> B1[account b]
+    B1 -- held while taking --> A1
+  end
+  subgraph fixed [Fixed: one order]
+    AC[two account mutexes, taken together] -- held while taking --> L[ledger mutex]
+    S[one account mutex, in statement] -- held while taking --> L
+    L -.-> N[listener: no lock held]
+  end`}
+>
+A lock-order graph has one node for each mutex, or each kind of mutex,
+and an arrow from X to Y when some code takes Y while holding X. In
+the flawed version, `transfer(a, b)` draws an arrow from account a to
+account b, and `transfer(b, a)` draws one from b back to a. The two
+arrows make a cycle, and a cycle in this graph means a deadlock is
+possible. In the fixed bank, treat the two account mutexes taken by
+one `std::scoped_lock` as a single step that the standard promises
+cannot deadlock; no arrow is drawn between them. Both `transfer` and `statement` take the ledger mutex
+while holding account mutexes, so the only arrows point from accounts
+to the ledger. Nothing is taken while the ledger mutex is held, and
+the listener runs with no lock held at all. The graph has no cycle, so
+no deadlock is possible.
+</Diagram>
+
+## Fix 1: take two locks together
+
+<CodeFromExample example="advanced/concurrency/account-transfer" file="bank.hpp" region="bank" />
+
+<CodeFromExample example="advanced/concurrency/account-transfer" file="bank.cpp" region="transfer" />
+
+<Walkthrough title="Bank::transfer: which locks are held when">
+
+Follow one call, `transfer(0, 1, 4'00)` (400 cents, from account 0 to
+account 1), through the function and watch which mutexes this thread
+holds at each point.
+
+| Step | What happens                                                        | Locks held                         |
+| ---- | ------------------------------------------------------------------- | ---------------------------------- |
+| 1    | `from == to` and `cents <= 0` are checked; both are false           | none                               |
+| 2    | `find(0)` and `find(1)` return references to the two accounts       | none                               |
+| 3    | `done` is built: `Transfer{0, 1, 400}`                              | none                               |
+| 4    | `std::scoped_lock accounts(...)` locks both account mutexes, waiting if either is busy | account 0, account 1               |
+| 5    | the balance check: if account 0 holds less than 400, `return false` | account 0, account 1               |
+| 6    | the ledger lock is taken and `done` is appended                     | account 0, account 1, ledger       |
+| 7    | the inner block ends                                                | account 0, account 1               |
+| 8    | 400 moves from account 0 to account 1                               | account 0, account 1               |
+| 9    | the outer block ends                                                | none                               |
+| 10   | the listener, if there is one, is called with `done`                | none                               |
+| 11   | `return true`                                                       | none                               |
+
+Read down the last column and the three rules from the header appear:
+
+- **Rule 2:** the two account mutexes arrive together, in step 4, and
+  leave together, in step 9.
+- **Rule 1:** the ledger mutex is only ever taken while the account
+  mutexes are already held (step 6), never the other way round.
+- **Rule 3:** the listener runs in step 10, with the column empty.
+
+Every early exit leaves nothing locked. A throw in steps 1 or 2 happens
+before any lock. `return false` in step 5, or a throw from `push_back` in
+step 6, leaves through the closing braces, and each `std::scoped_lock`
+unlocks its mutexes in its destructor. In all of those cases no balance
+has changed and nothing was recorded.
+
+</Walkthrough>
+
+- **`std::scoped_lock accounts(source.mutex, target.mutex)`** locks
+  both mutexes before the next line runs. It uses the same algorithm as
+  `std::lock`, which the standard says locks all its arguments by a
+  sequence of `lock`, `try_lock`, and `unlock` calls that does not
+  result in deadlock. A common way to do that is to lock one mutex,
+  then only **try** the other; if it is taken, release the first, and
+  start again from the one that was busy. With that algorithm the
+  thread never blocks while holding one of them, so hold and wait
+  cannot arise for this pair. The standard does not require this
+  algorithm, only that the calls do not deadlock (it does not rule out
+  livelock), and that promise is all the design relies on.
+- **The order the mutexes are named in does not matter.**
+  `transfer(a, b)` and `transfer(b, a)` name them in opposite orders,
+  and still cannot deadlock each other. The `main` program below runs
+  exactly that.
+- **A transfer to the same account is rejected first.** Passing one
+  `std::mutex` to `std::scoped_lock` twice means locking it twice from
+  one thread, which is undefined behavior. The check comes before any
+  lock.
+- **The ledger comes after the accounts (rule 1).** It is a third
+  mutex, taken inside the first lock, so its order matters too: see
+  Fix 2.
+- **The strong guarantee.** `push_back` can throw, so it runs before
+  either balance changes. If it throws, the transfer is not recorded
+  and no money has moved, and the locks are released by their
+  destructors on the way out, as in [Exception safety](/advanced/exception-safety/).
+  The guarantee covers the transfer itself. The listener runs after the
+  transfer is made and recorded, so if the listener throws, the
+  exception leaves `transfer` but the money has still moved. The header
+  says so.
+
+## Fix 2: a written order for locks taken at different times
+
+`std::scoped_lock` can take several locks together only if the code
+needs all of them from the start. `transfer` does not: it takes the
+ledger only after the balance check succeeds, so a refused transfer
+never touches it, and that makes the ledger a nested lock. Every other
+function that takes an account and the ledger, such as `statement`,
+must then follow the same nested order, account first, rather than
+mixing it with a `std::scoped_lock` whose algorithm the standard does
+not specify. For cases like these, the fix is an
+**order**: a rule that every function follows, so that a cycle cannot
+form.
+
+<CodeFromExample example="advanced/concurrency/account-transfer" file="bank.cpp" region="statement" />
+
+- **Rule 1 says accounts before the ledger.** `transfer` and
+  `statement` both follow it. If `statement` locked the ledger first
+  and then the account, then a statement holding the ledger and
+  waiting for account `a`, and a transfer holding `a` and waiting for
+  the ledger, would deadlock.
+- **The rule is written in the class's header**, where the next person
+  to add a member will see it, next to the list of which mutex guards
+  which data. A lock order that exists only in the original author's
+  head is a deadlock waiting for the next change.
+- **Holding the account lock is what makes the statement consistent**
+  (B4). Every transfer that changes this account holds its mutex, so
+  while `statement` holds it, the balance and the ledger entries for
+  this account cannot change.
+
+### Ordering by id when the set of locks is known only at run time
+
+Sometimes code must lock a **set** of objects that it learns only at
+run time, such as every account in an audit. `std::scoped_lock`
+needs its mutexes as separate arguments, so it cannot take a vector.
+Then the order is usually by a stable id:
+
+```cpp
+// Lock order for accounts locked one by one: increasing id.
+// Takes the accounts by value: this function sorts its own copy of the
+// list of pointers, not the caller's. Returns the locks, all held.
+std::vector<std::unique_lock<std::mutex>> lock_in_id_order(std::vector<Account*> accounts) {
+    // Sort the pointers by account id; the lambda says which comes first.
+    std::sort(accounts.begin(), accounts.end(),
+              [](const Account* x, const Account* y) { return x->id() < y->id(); });
+    // std::unique keeps the first of each run of equal neighbours at the
+    // front and returns the new end; what is left after it is unspecified,
+    // and erase removes it. Sorted first, so every repeat of the same
+    // account is a neighbour, and each account is left once.
+    accounts.erase(std::unique(accounts.begin(), accounts.end()), accounts.end());
+    std::vector<std::unique_lock<std::mutex>> locks;
+    for (Account* account : accounts) {
+        // Builds a std::unique_lock in the vector, which locks the mutex
+        // now and waits if another thread holds it.
+        locks.emplace_back(account->mutex);  // in increasing id order
+    }
+    // The vector, and every lock in it, is moved out to the caller.
+    return locks;  // unlocked when the vector is destroyed
+}
+```
+
+This code is illustrative and was not compiled.
+
+Removing duplicates matters for the same reason as the self-transfer
+check: one mutex locked twice is undefined behavior. If a group of
+mutexes is sometimes locked by `std::scoped_lock` and sometimes by id
+order, think about both rules together, and prefer to choose **one**
+rule for each group of mutexes; the example uses `std::scoped_lock`
+for accounts because it never needs more than two.
+
+## Fix 3: never call unknown code while holding a lock
+
+B5 says a listener hears about every transfer. `transfer` calls it at
+the very end, after both blocks have closed. Calling it inside the
+lock would look the same, and would be wrong in three ways:
+
+- **The listener may call back into the bank.** A listener that shows
+  the new balance calls `bank.balance(to)`, which locks the target
+  account's mutex. If `transfer` still held that mutex, the thread
+  would be waiting for itself: undefined behavior for a `std::mutex`,
+  and a hang in practice.
+- **The listener may take its own locks.** Then there is a new arrow
+  in the lock-order graph, from the account to the listener's mutex,
+  that nobody can see from the bank's code. If the listener's own code
+  ever calls the bank while holding its mutex, the graph has a cycle.
+- **The listener may be slow.** Sending a notification can take
+  seconds. Every transfer touching those accounts would wait (B3).
+
+So `transfer` builds the `Transfer` value first, does the work under
+the locks, releases them, then calls the listener with that value. The
+listener may be called from several transferring threads at once, so
+the header also says it must be safe for that. The test checks the first case directly:
+
+<CodeFromExample example="advanced/concurrency/account-transfer" file="tests/test_bank.cpp" region="listener-test" />
+
+If the listener ran under the account lock, this test would not fail;
+it would hang. The listener also sees the transfer already finished,
+which is what a notification should report. [Observer](/patterns/observer/)
+met the same problem from another side: a listener that detached itself
+while the subject was in the middle of notifying.
+
+<Callout kind="warning" title="std::recursive_mutex is not the fix">
+
+A `std::recursive_mutex` can be locked again by the thread that holds
+it, so the listener's call back into the bank would not hang. But the
+listener would run wherever the call sits inside `transfer`, possibly
+before the ledger and balances agree, and could see or change them in
+that state. It would also still hold up every transfer on those
+accounts, and its own locks would still add hidden arrows to the
+graph. It hides the design problem instead of fixing
+it. Release the lock before calling out.
+
+</Callout>
+
+## Running it
+
+<CodeFromExample example="advanced/concurrency/account-transfer" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/concurrency/account-transfer" />
+
+- **20,000 transfers in opposite directions** between accounts 0 and
+  1, at the same time, finish. That is the pattern that hung the
+  flawed version every time we ran it. Each direction moves one cent
+  10,000 times, so both accounts end where they started.
+- **The transfer of 150.00 is refused** (B2), because account 2 holds
+  100.00, and its statement shows no transfers and an unchanged
+  balance.
+
+## Testing
+
+<CodeFromExample example="advanced/concurrency/account-transfer" file="tests/test_bank.cpp" region="concurrent-tests" />
+
+- **Money is conserved.** Eight threads make 40,000 random transfers
+  among five accounts. Afterwards the total is what the accounts
+  opened with, no balance is negative, and the ledger holds as many
+  transfers as reported success.
+- **Every statement agrees with itself.** An auditor thread takes
+  statements while three threads transfer, and counts any whose
+  opening balance plus its entries is not its balance. It takes at
+  least one round of statements, and the test checks that it took
+  some; how many overlap the transfers depends on scheduling.
+- **A deadlock shows up as a hang.** If two transfers deadlocked,
+  joining the threads would never finish. Every test in the examples
+  has a 120-second CTest timeout, so a hang becomes a failure. It is a
+  slow and uninformative failure, but better than a test that passes.
+
+### ThreadSanitizer finds the order, not just the hang
+
+A deadlock needs an unlucky interleaving, and a test may never produce
+one. ThreadSanitizer also records, for every lock a thread takes,
+which locks that thread already holds, and reports when two mutexes are
+taken in both orders, **even if the run did not deadlock**. We ran the
+flawed program under TSan with the two directions one after the other,
+so it could not hang. It finished, and TSan reported this, shortened
+here:
+
+```text
+WARNING: ThreadSanitizer: lock-order-inversion (potential deadlock)
+  Mutex M1 acquired here while holding mutex M0 in thread T1:
+    #4 transfer(Account&, Account&, long) lock_order_deadlock.cpp:22:28
+  Mutex M0 acquired here while holding mutex M1 in thread T2:
+    #4 transfer(Account&, Account&, long) lock_order_deadlock.cpp:22:28
+```
+
+Line 22 is the second lock, `lock_to`. TSan then made the program exit
+with status 66. So a test with the same mistake fails under the `tsan`
+preset if the run finishes; if it hangs, TSan still prints the report,
+and the timeout fails the test. The examples' tests run under that
+preset, and report nothing for the fixed bank. That is evidence that
+the orders the tests took are consistent, not proof: TSan sees only
+the orders that the tests actually took.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-deadlocks-outline"
+  caption="The bank: one mutex per account, one for the ledger, and a written lock order"
+  code={`class bank::Bank // safe; lock order: accounts before ledger, two accounts together, no lock during the listener
++ explicit Bank(const std::vector<std::int64_t>& opening_cents, TransferListener listener = {});
++ bool transfer(AccountId from, AccountId to, std::int64_t cents); // strong; false if too little money
++ std::int64_t balance(AccountId id) const;
++ Statement statement(AccountId id) const; // balance and entries at one moment
++ std::size_t transfer_count() const;
+- std::deque<Account> accounts_; // fixed at construction
+- mutable std::mutex ledger_mutex_;
+- std::vector<Transfer> ledger_; // guarded by ledger_mutex_
+- const TransferListener listener_;
+class bank::Bank::Account // private
++ const std::int64_t opening_cents;
++ mutable std::mutex mutex;
++ std::int64_t balance_cents; // guarded by mutex
+class bank::Transfer // a value
++ AccountId from;
++ AccountId to;
++ std::int64_t cents;`}
+/>
+
+## When this design fits, and when it does not
+
+Several mutexes with a written order fit when:
+
+- **Independent operations must not wait for each other** (B3), and a
+  measurement or a requirement says one lock is too slow. Here B3 is
+  met only for the balances: unrelated transfers still meet briefly at
+  the ledger mutex, for one `push_back`, and every transfer waits while
+  a statement scans the ledger. If that matters, keep each account's
+  entries under that account's own mutex.
+- **The objects are fixed**, or their lifetime is managed so that no
+  thread can lock an object that is being destroyed. Here the accounts
+  are made with the bank and never removed, so finding one needs no
+  lock.
+
+Something simpler fits better when:
+
+- **One mutex is fast enough.** It has no lock order to get wrong.
+- **One thread can own the data.** If every transfer is a message to
+  one thread that owns all the accounts, there are no locks on the
+  accounts at all, and no order to keep. That is the design [Quality
+  constraints](/requirements/quality-constraints/) described.
+- **The operation spans so many objects** that locking them all costs
+  more than the work. Then the design probably needs a different
+  boundary, not a cleverer lock order.
+
+## Common mistakes
+
+- **Locking two mutexes in argument order.** Callers choose the
+  arguments, so callers choose the order. Use `std::scoped_lock` with
+  both, or order them by something stable.
+- **Two separate `std::scoped_lock`s where one would do.** Each locks
+  one mutex; together they are hold and wait again. Name both in one
+  `std::scoped_lock`.
+- **Locking the same mutex twice**, through a transfer to the same
+  account or a repeated element in a list. Check first.
+- **An order that is not written down.** The next member function
+  breaks it without knowing.
+- **Calling a callback, a virtual function on someone else's object,
+  or a logger that takes its own lock, while holding a lock.** Copy
+  what it needs, release, then call.
+- **Waiting on something else while holding a lock**: joining a
+  thread, waiting for a future, or waiting for a reply. The other side
+  may need the lock to finish.
+- **Using `std::recursive_mutex` to stop a hang.** It hides a
+  re-entrant call that sees half-finished state.
+
+## When the requirements change
+
+- **"Each transfer pays a fee to the bank's own account."** A transfer
+  now touches three accounts: `std::scoped_lock(source, target, fee)`.
+  But if the source or target is the fee account, one mutex appears
+  twice. Handle that case first, by locking only the distinct
+  accounts.
+- **"Audit the total of all accounts at one moment."** That needs
+  every account mutex at once, a set known only at run time. Lock them
+  in id order, as in the snippet above, and write that rule down;
+  every other function that holds more than one account must then
+  follow an order that cannot conflict with it. Then switch `transfer`
+  to lock its two accounts in id order too, since the order
+  `std::scoped_lock` uses is unspecified. Or, if the audit only needs
+  the total, note that transfers cannot change it (B2).
+- **"Accounts can be opened and closed while the bank runs."** The
+  container of accounts now changes, so it needs its own lock, and an
+  account must not be destroyed while a transfer holds its mutex.
+  Both questions need answers before any code: who owns an account
+  (perhaps `std::shared_ptr`, as in [Ownership graphs](/advanced/ownership-graphs/)),
+  and where the container's lock goes in the order.
+- **"Notify listeners in the order the transfers happened."** Calling
+  each listener from the thread that made the transfer does not keep
+  that order. Put each `Transfer` on a queue, under the ledger lock,
+  and let one thread deliver them. [Asynchronous work, cancellation,
+  and shutdown](/advanced/async-cancellation-shutdown/) covers that
+  thread.
+
+## Exercise
+
+<Exercise title="Fix a lock ordering" level={2}>
+
+A library guards its loans and its catalog with separate mutexes:
+
+```cpp
+class Library {
+public:
+    void borrow(MemberId member, BookId book) {
+        const std::scoped_lock members(members_mutex_);
+        check_member_may_borrow(member);  // reads loans_
+        const std::scoped_lock catalog(catalog_mutex_);
+        take_copy(book);                  // changes copies_
+        loans_[member].push_back(book);
+    }
+
+    Report report() const {
+        const std::scoped_lock catalog(catalog_mutex_);
+        Report result = count_copies();   // reads copies_
+        const std::scoped_lock members(members_mutex_);
+        result.loans = count_loans();     // reads loans_
+        return result;
+    }
+
+private:
+    mutable std::mutex members_mutex_;  // guards loans_
+    mutable std::mutex catalog_mutex_;  // guards copies_
+    std::map<MemberId, std::vector<BookId>> loans_;
+    std::map<BookId, std::size_t> copies_;
+};
+```
+
+This code is illustrative and was not compiled.
+
+1. Describe an interleaving of `borrow` and `report` that deadlocks.
+2. Draw the lock-order graph.
+3. Fix it. Then ask whether two mutexes were the right design here at
+   all.
+
+<Fragment slot="answer">
+
+**1.** Thread 1 calls `borrow` and locks `members_mutex_`. Thread 2
+calls `report` and locks `catalog_mutex_`. Thread 1 now waits for
+`catalog_mutex_`, and thread 2 for `members_mutex_`. Neither can
+continue.
+
+**2.** Two nodes, two arrows: `borrow` draws members → catalog, and
+`report` draws catalog → members. The two arrows form a cycle.
+
+**3.** Give the class one order, write it down, and make `report`
+follow it:
+
+```cpp
+// Lock order: members_mutex_ before catalog_mutex_, in every member.
+Report report() const {
+    const std::scoped_lock members(members_mutex_);  // members first, as in borrow()
+    const std::scoped_lock catalog(catalog_mutex_);
+    Report result = count_copies();
+    result.loans = count_loans();
+    return result;
+}
+```
+
+This fragment was not compiled on its own; a complete version was
+compiled, as described next. A version of this class with both members written out was compiled
+with GCC 11.4 and Clang 14 and run under ThreadSanitizer with one
+thread borrowing and one reporting; TSan reported nothing. Taking both
+mutexes in one `std::scoped_lock(members_mutex_, catalog_mutex_)` at
+the top of each function would also work.
+
+The better question is whether there should be two mutexes. Every
+book is either on the shelf or on loan, so the copies and the loans
+must **agree**: the number of copies of a book on the shelf plus the
+number on loan is always the number the library owns. That is one
+invariant across both maps, and [Thread safety](/advanced/thread-safety/)
+said one invariant needs one mutex. Here `borrow` changes both, and
+`report` reads both, so they are always locked together anyway. One
+mutex for the whole `Library` is simpler and has no lock order to get
+wrong, and
+because every operation here needs both maps, it makes no operation
+wait that does not already wait. Two mutexes make sense only when some common operations use
+one map without the other.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A **deadlock** needs mutual exclusion, hold and wait, no preemption,
+  and circular wait, all at once. Remove one and it cannot happen.
+- Take locks that are needed together **together**, with one
+  `std::scoped_lock`. The order its arguments are named in does not
+  matter.
+- For locks taken at different times, write down **one order** in the
+  class's header, and check every function that holds two locks
+  against it. A **lock-order graph** with no cycle cannot deadlock.
+- Never lock one `std::mutex` twice from one thread. Check for the
+  same object first.
+- **Never call unknown code under a lock.** Copy what it needs,
+  release, then call.
+- A deadlock in a test shows up as a **hang**. Run the tests under
+  **ThreadSanitizer**, which reports an inverted lock order even when
+  the run did not hang.
+- One mutex has no lock order to get wrong. Use more only when a
+  requirement needs it.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,143 @@
+---
+// "Mark as read" and "Bookmark" toggles for one page. State is local to this
+// browser (src/scripts/storage.ts). Without JavaScript the buttons stay hidden.
+import { withBase } from '../lib/url.ts';
+
+interface Props {
+  pageId: string;
+  title: string;
+}
+const { pageId, title } = Astro.props;
+---
+
+<lld-reader-controls data-page-id={pageId} data-title={title} hidden>
+  <div class="lld-reader-controls" role="group" aria-label="Your progress on this page">
+    <button type="button" data-kind="read" aria-pressed="false">
+      <span aria-hidden="true" class="lld-reader-controls__icon">
+        ✓
+      </span>
+      <span>Mark as read</span>
+    </button>
+    <button type="button" data-kind="bookmarks" aria-pressed="false">
+      <span aria-hidden="true" class="lld-reader-controls__icon">
+        ★
+      </span>
+      <span>Bookmark</span>
+    </button>
+    <a href={withBase('/my-progress/')}>My progress</a>
+  </div>
+  <p class="lld-reader-controls__status" role="status" aria-live="polite"></p>
+</lld-reader-controls>
+
+<script>
+  import {
+    CHANGE_EVENT,
+    getStorage,
+    isMarked,
+    loadState,
+    saveState,
+    toggle,
+    type Kind,
+  } from '../scripts/storage.ts';
+
+  class ReaderControls extends HTMLElement {
+    connectedCallback() {
+      const pageId = this.dataset.pageId ?? '';
+      const title = this.dataset.title ?? '';
+      const storage = getStorage();
+      const status = this.querySelector<HTMLElement>('[role="status"]')!;
+      const buttons = [...this.querySelectorAll<HTMLButtonElement>('button[data-kind]')];
+      this.hidden = false;
+
+      if (!storage) {
+        for (const button of buttons) button.disabled = true;
+        status.textContent =
+          'Progress and bookmarks are unavailable because this browser blocks local storage.';
+        return;
+      }
+
+      const render = () => {
+        const state = loadState(storage);
+        for (const button of buttons) {
+          const kind = button.dataset.kind as Kind;
+          const on = isMarked(state, kind, pageId);
+          button.setAttribute('aria-pressed', String(on));
+          const label = button.querySelector('span:last-child')!;
+          if (kind === 'read') label.textContent = on ? 'Read' : 'Mark as read';
+          else label.textContent = on ? 'Bookmarked' : 'Bookmark';
+        }
+      };
+
+      for (const button of buttons) {
+        button.addEventListener('click', () => {
+          const kind = button.dataset.kind as Kind;
+          const next = toggle(loadState(storage), kind, pageId, title);
+          if (!saveState(storage, next)) {
+            status.textContent = 'Could not save. Browser storage may be full or blocked.';
+            return;
+          }
+          const on = isMarked(next, kind, pageId);
+          status.textContent =
+            kind === 'read'
+              ? on
+                ? 'Marked as read.'
+                : 'No longer marked as read.'
+              : on
+                ? 'Bookmarked.'
+                : 'Bookmark removed.';
+          render();
+          window.dispatchEvent(new Event(CHANGE_EVENT));
+        });
+      }
+      window.addEventListener('storage', render);
+      render();
+    }
+  }
+  customElements.define('lld-reader-controls', ReaderControls);
+</script>
+
+<style>
+  .lld-reader-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--lld-space-2);
+  }
+  button {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--lld-space-1);
+    min-height: 2.25rem;
+    padding: 0 var(--lld-space-3);
+    border: 1px solid var(--sl-color-gray-4);
+    border-radius: 0.25rem;
+    background: transparent;
+    color: var(--sl-color-white);
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover {
+    border-color: var(--sl-color-gray-2);
+  }
+  button[aria-pressed='true'] {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent-low);
+  }
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+  .lld-reader-controls__icon {
+    opacity: 0.4;
+  }
+  button[aria-pressed='true'] .lld-reader-controls__icon {
+    opacity: 1;
+  }
+  .lld-reader-controls__status:empty {
+    display: none;
+  }
+  .lld-reader-controls__status {
+    margin: var(--lld-space-1) 0 0;
+    font-size: var(--sl-text-xs);
+  }
+</style>

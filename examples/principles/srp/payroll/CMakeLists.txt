@@ -1,0 +1,8 @@
+add_library(principles_payroll_lib STATIC before.cpp timesheet.cpp pay.cpp workload.cpp bank_export.cpp)
+target_include_directories(principles_payroll_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_payroll SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_payroll PRIVATE principles_payroll_lib)
+
+lld_add_test(principles_payroll_tests SOURCES test_payroll.cpp)
+target_link_libraries(principles_payroll_tests PRIVATE principles_payroll_lib)

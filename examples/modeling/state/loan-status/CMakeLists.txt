@@ -1,0 +1,8 @@
+add_library(modeling_state_lib STATIC loan.cpp)
+target_include_directories(modeling_state_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_state SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_state PRIVATE modeling_state_lib)
+
+lld_add_test(modeling_state_tests SOURCES test_loan.cpp)
+target_link_libraries(modeling_state_tests PRIVATE modeling_state_lib)

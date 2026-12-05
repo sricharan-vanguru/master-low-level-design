@@ -1,0 +1,784 @@
+---
+title: 'Property-based and table-driven tests'
+description: How to test a function on many inputs at once, two ways. A table lists hand-worked cases, one per line; a property states what must be true for every input and is checked on thousands of generated ones, from a fixed seed, with failures shrunk to a small example. Uses splitting a shared bill into cents, and shows a property that catches a plausible bug, one that misses it, and one that is simply false.
+pageId: TST-03
+section: testing
+difficulty: advanced
+prerequisites: [TST-01]
+concepts:
+  [
+    table-driven test,
+    property-based test,
+    invariant,
+    generator,
+    fixed seed,
+    shrinking,
+    metamorphic property,
+    test oracle,
+  ]
+related: [CS-09, TST-01, TST-02, ADV-03, TST-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from common testing practice and this site's own test harness, in our own words; no text is reproduced. Table-driven test, property-based test, shrinking, and metamorphic testing are widely used terms, and the page says which meaning it uses. The bill-splitting rules and the exercise are invented for teaching. The example (examples/testing/properties/split-money) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer and ThreadSanitizer. The demo output is the example's recorded expected output, which the build compares with the real output. The failures shown were produced on this machine by scratch programs that are not part of the example, with GCC and with Clang, which gave the same output; paths in them are shortened. The output of the earlier shrinker was produced with GCC, and reproduced with Clang during review. The scratch split avoids dividing by zero, so it has no undefined behaviour; its outputs were rerun with AddressSanitizer and UndefinedBehaviorSanitizer and did not change. The exercise answer was compiled with both compilers and run, correct and with the sort removed. RapidCheck, GoogleTest, and Catch2 are named from general knowledge and were not used. That GCC 11.4 accepts, and Clang 14 rejects, an operator<< declared after the checker's template was observed by compiling a small file with both. An independent review led to corrections in the wording of S2 (an exact share is not rounded), the compiler note on operator lookup, the scratch split's division by zero, the shrinking and old-shrinker wording, a definition of a test oracle, the reasoning about a changed tie rule, and a note that the generator never reaches the limits; the reviewer reproduced every failure output shown and the exercise answer.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to write a **table-driven test**: one row per case, each with
+  the reason it is there, so a new case is one new line.
+- How to write a <GlossaryTerm id="property-based-test">property-based
+  test</GlossaryTerm>: state what must be true for every input, then
+  check it on thousands of generated inputs.
+- Why the inputs come from a **fixed seed**, why the standard
+  library's random distributions are not used for that, and why the
+  generator should favour small and awkward values.
+- What **shrinking** is: turning a failing input with eight people and
+  a total of 999,210 cents into one with three people and 6 cents. And
+  why it finds a small example, not always the smallest.
+- What a **metamorphic property** is: a check that compares two calls,
+  for when nobody can say what the right answer is.
+- Where each kind of test is strong, and where it misses things the
+  other one catches.
+
+<Callout kind="prerequisite" title="Before you start">
+  [Testing strategy](/testing/strategy/) shows which levels of test a
+  design needs and how this site's examples run them. This page stays
+  at the unit level, on one function, and asks how to choose its
+  inputs. [Strong types and API contracts](/advanced/strong-types/)
+  keeps money as whole cents; this page assumes the same.
+</Callout>
+
+## The problem: splitting a bill
+
+An expense-sharing app splits a bill between people, either equally
+or in proportion to something: nights stayed, kilometres travelled.
+Money is whole cents, so a split rarely comes out even. Three people
+cannot each pay a third of 100.00. The rules:
+
+- **S1.** The parts add up to the total, exactly. No cent is lost or
+  made up.
+- **S2.** Each part is its exact share rounded down or rounded up
+  to the next cent. A share that is already a whole number of cents
+  is not rounded.
+- **S3.** The cents left over after rounding down go, one each, to the
+  parts that were rounded down the most. Among equal ones, they go to
+  the earliest in the list, so the same bill always splits the same
+  way.
+- **S4.** A bill with no people, a negative amount or weight, or only
+  zero weights is refused. So are amounts and weights too large to
+  multiply safely.
+
+The interface is one function, plus a shorthand for equal splits:
+
+<CodeFromExample example="testing/properties/split-money" file="split.hpp" region="api" />
+
+It works by rounding every share down, remembering how much was
+rounded away, and then handing the cents left over to the largest
+roundings first. `std::stable_sort` keeps equal ones in their original
+order, which is S3's tie rule:
+
+<CodeFromExample example="testing/properties/split-money" file="split.cpp" region="impl" />
+
+<Walkthrough title="split, step by step">
+
+1. **Refuse bad input first.** No weights, a negative total or weight,
+   numbers above the limits, or weights that add up to zero: each one
+   throws before anything is worked out. The last check also makes sure
+   the divisions below never divide by zero.
+2. **Round every share down.** For each weight, `total * weight` is the
+   exact share multiplied by `weight_sum`, so it is still a whole number.
+   Dividing it by `weight_sum` with integer division gives the share
+   rounded down, and `%` gives the remainder that was dropped. A bigger
+   remainder means the part lost more when it was rounded down.
+3. **Count what is missing.** `given` adds up the rounded-down parts, and
+   `total - given` cents are still to hand out. Each part lost less than one
+   cent, so fewer cents are missing than there are parts.
+4. **Decide who gets them.** `order` holds the indexes `0, 1, 2, ...`,
+   sorted so that the largest remainder comes first. `std::stable_sort`
+   keeps equal remainders in their original order, so a tie goes to the
+   earliest part.
+5. **Hand them out.** The last loop gives one cent to each index at the
+   front of `order` until none are left.
+
+**A worked example:** `split(11, {1, 2, 3})`. The weights add up to 6.
+
+| `i` | weight | `total * weight` | `parts[i]` (÷ 6) | `rounded_away[i]` (% 6) | exact share |
+| --- | ------ | ---------------- | ---------------- | ----------------------- | ----------- |
+| 0   | 1      | 11               | 1                | 5                       | 1.833...    |
+| 1   | 2      | 22               | 3                | 4                       | 3.666...    |
+| 2   | 3      | 33               | 5                | 3                       | 5.5         |
+
+`given` is 9, so 2 cents are left. Sorted by remainder, largest first,
+`order` is `0, 1, 2`. The two cents go to parts 0 and 1, and the answer
+is `{2, 4, 5}`, which adds up to 11. The smallest weight gets an extra
+cent, because its share lost the most (5/6 of a cent) when rounded down.
+
+**A tie:** `split(2, {1, 3})`. The weights add up to 4; `2 * 1` is 0
+remainder 2 and `2 * 3` is 6, so 1 remainder 2. One cent is left and the
+remainders are equal, so the stable sort leaves `order` as `0, 1` and the
+cent goes to part 0: `{1, 1}`. With the weights the other way round,
+`{3, 1}`, part 0 is the weight 3, which becomes 2: `{2, 0}`. Those are
+the table's two rows "tied remainders" and "same weights, other order".
+
+</Walkthrough>
+
+The demo splits three bills:
+
+<ExampleOutput example="testing/properties/split-money" />
+
+This is a small function with a lot of cases. Some of them are easy
+to get wrong: two people tied for the extra cent, a weight of zero,
+fewer cents than people, the largest allowed numbers. Writing one
+`LLD_TEST` per case would bury each case's input in boilerplate.
+There are two better ways to cover many inputs: list them, or
+describe them.
+
+## Table-driven tests: list the cases
+
+A **table-driven test** keeps the cases as data, one row each, and
+runs the same check on every row:
+
+<CodeFromExample example="testing/properties/split-money" file="tests/test_split_table.cpp" region="table" />
+
+A few choices make this work:
+
+- **Every row says why it is there.** "Tied remainders: to the
+  earliest" tells a reader which rule the row checks, and tells
+  whoever breaks it what they broke. It is printed with the failure.
+- **The expected answers are worked out by hand**, from the rules,
+  not by running the code and copying what it printed. A table
+  copied from the output checks only that the code has not changed,
+  bugs included.
+- **One failing row does not stop the others.** The test reports
+  each wrong row and goes on, so a change that breaks three rules
+  shows three lines, not one.
+- **Pairs of rows pin a rule.** "Tied remainders: to the earliest"
+  and "same weights, other order" give the same weights in both
+  orders and expect different answers. Together they say that order
+  matters, and how.
+
+Refused inputs get a table of their own, because the check is
+different: each row must throw.
+
+<CodeFromExample example="testing/properties/split-money" file="tests/test_split_table.cpp" region="error-table" />
+
+The two `std::out_of_range` cases are plain checks rather than rows:
+with two kinds of exception, the table would need a column saying
+which one to expect, which is more machinery than two lines.
+
+To see the table catch something, a scratch program, not part of the
+example, linked the same tests against a plausible but wrong
+`split`. It compiled without warnings with both compilers (its
+includes and namespace are left out here):
+
+```cpp
+// Scratch: a plausible but wrong split, linked in place of split.cpp.
+// Each part but the last is its exact share, rounded to the nearest
+// cent; the last part gets whatever is left, so the parts always add up.
+//
+// Where it goes wrong: each part is rounded on its own, with no rule for
+// who gets the extra cents, and the last part absorbs every rounding
+// error. Nothing stops "whatever is left" from being too small or even
+// negative.
+std::vector<Cents> split(Cents total, const std::vector<int>& weights) {
+    // Adds the weights as doubles: the 0.0 start value makes the sum a double.
+    const double sum = std::accumulate(weights.begin(), weights.end(), 0.0);
+    if (sum == 0) return std::vector<Cents>(weights.size(), 0);  // no checks, but no division by zero
+    std::vector<Cents> parts;
+    Cents given = 0;
+    // `i + 1 < weights.size()` stops one early: every part but the last.
+    for (std::size_t i = 0; i + 1 < weights.size(); ++i) {
+        // std::llround rounds to the nearest whole number, halves away
+        // from zero: 33.33... becomes 33 and 0.5 becomes 1.
+        parts.push_back(std::llround(static_cast<double>(total) * weights[i] / sum));
+        given += parts.back();
+    }
+    // The last part is the rest. With 2 cents and four equal weights, the
+    // first three parts round 0.5 up to 1 each, and this is 2 - 3 = -1.
+    // With 100 cents and three, it is 100 - 33 - 33 = 34: the extra cent
+    // goes to the last person, not the first.
+    parts.push_back(total - given);
+    return parts;
+}
+```
+
+The value table's two failures (paths shortened; the same with GCC
+and Clang):
+
+```text
+test_split_table.cpp:71: check failed: one cent over: to the first: got {33, 33, 34}, expected {34, 33, 33}
+test_split_table.cpp:71: check failed: fewer cents than people: got {1, 1, 1, -1}, expected {1, 1, 0, 0}
+```
+
+The scratch `split` checks nothing (it only avoids dividing by zero
+when every weight is zero), so every row of the error table failed
+as well, and so did the `split_equally` test: 10 failed
+checks in all, the other 8 not shown here. The second line above is
+the interesting one. Rounding 0.5 up, three times, gave away more
+than there was, and the last person was asked to pay minus one cent.
+The parts still add up.
+
+### When a table fits
+
+A table is the right tool when the interesting cases can be listed
+and the answers worked out by hand. It is direct: each row is an
+example a reader can check with a pencil. And it is the most direct way to
+pin a **policy**, a choice the rules make that could have been made
+differently, such as who gets the extra cent.
+
+Its limit is the person writing it. A table holds the cases someone
+thought of. The negative part above was caught because someone wrote
+the row "fewer cents than people"; nothing in a table finds the case
+nobody wrote.
+
+## Properties: describe every case
+
+A **property** is a statement that must hold for every valid input.
+S1 is one, almost word for word: for any total and any weights, the
+parts add up to the total. A property-based test generates many
+inputs and checks the statement on each. It does not need to know the
+right answer for any of them.
+
+This example's properties come straight from the rules:
+
+<CodeFromExample example="testing/properties/split-money" file="tests/test_split_properties.cpp" region="properties" />
+
+- **Parts add up** is S1, and also checks that there is one part per
+  weight.
+- **Within a cent** is S2. It works out the rounded-down share, which
+  is part of what `split` does, so it is close to repeating the code.
+  It stays useful because it checks a range, not an answer: it does
+  not say who gets the extra cents.
+- **Monotonic** says that a larger weight never gets a smaller part.
+  No rule says that in so many words; it follows from S2 and S3
+  together. A consequence of the rules is often a good property,
+  because a bug that breaks a rule tends to break its consequences
+  too.
+
+Not every property is worth the same. Against the scratch `split`
+above, **parts add up** passed: the scratch version gives the last
+person whatever is left, so its parts add up by construction, however
+wrong they are. So did the scale property below: doubling every
+weight leaves the scratch version's floating-point shares exactly the
+same, so it makes the same mistakes. One property, however true, can be satisfied by a
+wrong answer. A few, from different rules, are much harder to fool.
+
+<Callout kind="warning" title="Do not reimplement the function in the test">
+  A **test oracle** is whatever decides whether an output is right: a
+  hand-worked answer, a property, or a second implementation. The
+  tempting property is "the result equals what this other code
+  works out", where the other code is the same algorithm written
+  again. If both copies make the same mistake, the test passes. A
+  property should be simpler than the code: a range, a sum, a
+  comparison. When a second implementation really is wanted, as a
+  test oracle, make it different and obviously right, even if it is
+  slow, such as trying every way to hand out the extra cents for
+  small inputs and choosing by the rules.
+</Callout>
+
+### Where the inputs come from
+
+The inputs come from a generator, a function from a random number
+engine to an input:
+
+<CodeFromExample example="testing/properties/split-money" file="tests/split_input.hpp" region="generate" />
+
+Its numbers are small on purpose. Rounding goes wrong at ties, zero
+weights, and totals smaller than the number of people. With weights
+from 0 to a million, two people would almost never get the same
+weight, and a total of 2 cents would almost never come up. Weights
+from 0 to 5 make ties common. Half the totals are tiny for the same
+reason, and the other half are large, so the sizes in between are
+covered too. A generator that picks uniformly from everything allowed
+mostly produces cases where nothing interesting happens.
+
+What this generator never does is go near the limits: totals stop at
+1,000,000 cents and weights at 5, so the overflow boundary is covered
+only by the table's last row. That split of the work is typical: the
+table for the exact edges, the generator for the space in between. The small weights also keep the scale property below valid,
+because doubled weights must stay within `max_weight`.
+
+The engine starts from a **fixed seed**, so every run of the test
+checks the same 2,000 inputs, and a failure can be repeated. That
+needs more care than it seems:
+
+<CodeFromExample example="testing/properties/split-money" file="tests/property.hpp" region="pick" />
+
+`std::mt19937`'s output for a given seed is fixed by the standard, so
+it is the same with any compiler. The standard distributions, such as
+`std::uniform_int_distribution`, are not: each standard library may
+turn the same engine output into different numbers. A test that used
+them could generate different inputs with GCC's library than with
+another one, and a failure seen on one machine might not happen on
+another. `pick` does the mapping itself, with a modulo that is
+slightly uneven, which does not matter here.
+
+<Callout kind="trade-off" title="A fixed seed, or a new one each run">
+  A fixed seed makes the test deterministic: it passes or fails the
+  same way every time, which is what a build needs. But it checks the
+  same inputs forever, so it never finds anything new once it passes.
+  A new seed each run explores more, but the test can then fail on a
+  change that had nothing to do with it, with a bug that was always
+  there. A common compromise is a fixed seed in the normal build and,
+  separately, a longer run with fresh seeds, say every night, that
+  prints its seed so any failure can be replayed. This example uses
+  only a fixed seed. Whichever is chosen, the seed and run number
+  must be in the failure message, as they are here.
+</Callout>
+
+### Checking, and shrinking a failure
+
+The checker is short. Its interesting part is what it does after a
+failure:
+
+<CodeFromExample example="testing/properties/split-money" file="tests/property.hpp" region="check" />
+
+A random failing input is usually big and noisy. **Shrinking**
+replaces it, step by step, with a simpler input that still fails,
+until none of the simpler candidates it tries still fails. The checker only asks for candidates; the
+input type knows what simpler means:
+
+<CodeFromExample example="testing/properties/split-money" file="tests/split_input.hpp" region="shrink" />
+
+<Walkthrough title="How check and shrink work together">
+
+1. `check` makes one input with `generate` and asks `holds` about it. If
+   the property holds, it moves on to the next run.
+2. On the first input that fails, it keeps a copy, `original`, for the
+   report.
+3. It asks `shrink` for a list of simpler candidates and tries them in
+   order. The first one that **still fails** replaces `input`, and the
+   search starts again from it, with a new list of candidates.
+4. When a whole list goes by and every candidate passes, nothing simpler
+   is known to fail, so the loop stops. The checker reports both the
+   original and the shrunk input, with the seed and the run number, and
+   stops checking: one failure is enough.
+
+Shrinking always ends, because each candidate is smaller than its parent
+in one way (a smaller total, one weight fewer, or one weight lower), and
+none of those can go down for ever.
+
+**The candidates for one input.** The page's output above ended at total
+6, weights `{5, 3, 4}`. `shrink` offers, in this order:
+
+| kind                | candidates                                  |
+| ------------------- | ------------------------------------------- |
+| smaller total       | total 0, then total 3, then total 5         |
+| one weight fewer    | `{3, 4}`, then `{5, 4}`, then `{5, 3}`      |
+| one weight lowered  | `{4, 3, 4}`, then `{5, 2, 4}`, then `{5, 3, 3}` |
+
+The totals come from steps of 6, 3, and 1 (6 halved is 3, 3 halved is
+1, 1 halved is 0, which ends the loop). Every candidate keeps the other
+part of the input as it was. None of these is all zeros, so
+`std::erase_if` removes nothing. Because the checker stopped at this
+input, every one of these nine candidates passed the property.
+
+</Walkthrough>
+
+Each candidate makes one thing smaller: the total, the number of
+people, or one weight. The total is tried first in big steps, then
+smaller ones: a total of 999,210 first tries 0, then 499,605 cents
+less, and so on down to one cent less. Every candidate is still a
+valid input; a shrinker that produced an invalid one would turn a
+real failure into a different failure, about the input.
+
+The same properties, against the scratch `split` (paths shortened;
+the same with GCC and Clang):
+
+```text
+property.hpp:97: check failed: property "within a cent" failed (seed 20261119, run 0)
+    generated: total 999210, weights {5, 5, 5, 1, 3, 3, 1, 5}
+    shrunk to: total 6, weights {5, 3, 4}
+property.hpp:97: check failed: property "monotonic" failed (seed 20261119, run 56)
+    generated: total 5, weights {4, 3, 1, 1, 1, 2}
+    shrunk to: total 3, weights {1, 1, 1, 2}
+4 test(s), 2 failure(s)
+```
+
+The first input, from the first run, was too big to check by hand.
+The shrunk one is not: 6 cents for weights 5, 3, and 4 means exact
+shares of 2.5, 1.5, and 2. Rounding to the nearest gives 3 and 2,
+which leaves 1 for the last person, whose share was 2. That is the
+bug, found from a random input and explained by a small one.
+
+The second failure says something the table did not: a person with
+weight 2 paid less than people with weight 1. No row was written for
+that, because nobody thought of it.
+
+Shrinking is a search, and a greedy one: it takes the first simpler
+candidate that still fails and never looks back. An earlier version
+of this shrinker, for the total, tried only half of it and one cent
+less; it removed and lowered weights as the current one does. It
+produced this, with GCC, against the same scratch `split`:
+
+```text
+property.hpp:97: check failed: property "within a cent" failed (seed 20261119, run 0)
+    generated: total 999210, weights {5, 5, 5, 1, 3, 3, 1, 5}
+    shrunk to: total 999208, weights {5, 5, 1, 3, 1, 5}
+property.hpp:97: check failed: property "monotonic" failed (seed 20261119, run 56)
+    generated: total 5, weights {4, 3, 1, 1, 1, 2}
+    shrunk to: total 1, weights {3, 1, 1, 2}
+4 test(s), 2 failure(s)
+```
+
+For the first property, it got stuck: half of 999,208 passed, so did
+one cent less, and so did every list with one weight fewer or one
+weight lowered. For the second,
+it found a smaller total than the current shrinker does. Neither
+version is wrong; the result depends on which candidates are tried,
+and in which order. A shrinker finds a small failing input, not
+always the smallest. It is worth trying a few kinds of step, big ones
+first, and then looking at the result as a starting point for
+understanding the bug, not as a proof of minimality.
+
+## A property that is false
+
+A property can be wrong as easily as the code. This one sounds
+obviously true: reverse the list of weights, and the parts come out
+reversed. A scratch program checked it against the real `split`; it
+compiled without warnings with both compilers:
+
+```cpp
+LLD_TEST(reversing_the_weights_reverses_the_parts) {
+    prop::check("reversal", 20261119, 2000, generate, shrink, [](const SplitInput& in) {
+        // rbegin() and rend() walk the weights backwards, so this builds a
+        // reversed copy: {1, 2, 3} becomes {3, 2, 1}.
+        std::vector<int> reversed(in.weights.rbegin(), in.weights.rend());
+        std::vector<Cents> parts = split(in.total, reversed);
+        // Reverse the answer back, so part i belongs to weight i again.
+        std::reverse(parts.begin(), parts.end());
+        // The claim: the same parts as splitting the original order. It is
+        // false when there is a tie, because the tie rule depends on order.
+        return parts == split(in.total, in.weights);
+    });
+}
+```
+
+It fails on the first input (paths shortened; the same with GCC and
+Clang):
+
+```text
+property.hpp:97: check failed: property "reversal" failed (seed 20261119, run 0)
+    generated: total 999210, weights {5, 5, 5, 1, 3, 3, 1, 5}
+    shrunk to: total 1, weights {5, 5}
+1 test(s), 1 failure(s)
+```
+
+One cent, two people with the same weight. The cent goes to the
+earliest, by S3, and reversing the list changes who is earliest. The
+code is right, and the property is wrong. When a property fails, the
+first question is which of the two is mistaken; the answer here sends
+you back to the rules, not the code. The table already pins this
+behaviour with its pair of rows in both orders.
+
+The output also shows the shrinker's limit again. The simplest
+failing input is 1 cent with weights `{1, 1}`, but each of the
+shrinker's steps lowers one weight, and `{4, 5}` or `{5, 4}` pass:
+the cent then goes to the larger weight in both orders. Getting from
+`{5, 5}` to `{1, 1}` needs both weights lowered together. A candidate
+that divides every weight by their greatest common divisor would find
+it.
+
+## Metamorphic properties: compare two calls
+
+Sometimes nobody can say what the right answer is, only how two
+answers relate. Doubling every weight describes the same proportions,
+so it must give exactly the same parts:
+
+<CodeFromExample example="testing/properties/split-money" file="tests/test_split_properties.cpp" region="metamorphic" />
+
+That is a **metamorphic property**: change the input in a way whose
+effect you know, and check that the output changes in that way, or
+not at all. It needs no knowledge of the right parts. It is often how search, image filters, compilers, and
+simulations are tested,
+where computing the expected answer is as hard as writing the code:
+adding a filter never returns more results; translating a shape moves
+its bounding box by the same amount. The reversal property above was
+also metamorphic, and wrong; a metamorphic property is a claim about
+the rules like any other.
+
+<Callout kind="advanced" title="Property-testing libraries">
+  This example's checker fits in one short header so that nothing is
+  hidden. Libraries do much more: generators for standard types that
+  can be combined, shrinking that comes with them, recording of
+  failing seeds, and reports. RapidCheck is a C++ library in the
+  style of Haskell's QuickCheck, which made the idea popular. For
+  table-driven tests, GoogleTest's value-parameterised tests and
+  Catch2's `GENERATE` run one test body once for each value in a
+  list. The ideas on this page carry over:
+  the library generates and shrinks, but choosing properties, and
+  making the generator favour the awkward cases, is still the test
+  writer's job.
+</Callout>
+
+## Running them
+
+Both kinds are ordinary unit tests in the build. The example gives
+them different labels, so they can be run apart:
+
+```sh
+ctest -L unit       # the table tests, among others
+ctest -L property   # the property tests
+```
+
+On this machine, the four property tests, 8,000 inputs in all, take
+a few hundredths of a second, so there is no reason to keep them out
+of the normal build. A property test that takes minutes, because its
+inputs are big or the code is slow, is a candidate for the separate
+long run described in the trade-off above.
+
+## When this approach fits, and when it does not
+
+Tables and properties fit pure functions with many cases: rounding,
+parsing, formatting, sorting, scheduling rules, conversions. They
+also fit any pair of functions that undo each other, such as encode
+and decode, save and load: "decoding what was encoded gives back the
+original" is one of the most useful properties there is.
+
+They fit less well when:
+
+- **There are a handful of cases.** Three hand-written tests are
+  clearer than a table with three rows and a loop.
+- **No property is simpler than the code.** If the only way to state
+  what is right is to compute it, the test becomes a second copy of
+  the code. Use examples, a slow but obviously correct oracle, or a
+  metamorphic property instead.
+- **The input is hard to generate validly.** A generator for valid
+  programs, valid documents, or connected graphs can be bigger than
+  the code under test. Generated inputs that are mostly invalid test
+  the input checks and nothing else.
+- **The code talks to the world.** A property over a database or a
+  network inherits their slowness and nondeterminism. Test the rules
+  behind a port, as in [Test doubles and
+  seams](/testing/test-doubles-and-seams/), and keep the properties
+  for the rules.
+
+The two kinds work best together. The table pins the policies and the
+known awkward cases with exact answers; the properties sweep the
+space between them for anything nobody listed.
+
+## Common mistakes
+
+- **Expected answers copied from the output.** The table then checks
+  that nothing changed, bugs included. Work them out from the rules.
+- **Rows with no reason.** Six months later, nobody knows whether a
+  row can be deleted, or what it meant when it fails.
+- **A generator that never makes the awkward cases.** Uniform values
+  over the whole allowed range rarely produce ties, zeros, or empty
+  lists. Bias towards small numbers and short lists.
+- **The standard distributions with a fixed seed.** The same seed can
+  give different inputs with a different standard library. Map the
+  engine's output yourself, or use a library that does.
+- **A failure message without the seed.** A failure that cannot be
+  repeated cannot be fixed with confidence.
+- **Believing a shrunk input is the smallest.** It is small, and
+  usually enough. If it is not, add another kind of shrinking step.
+- **Properties that are true of wrong answers.** "The parts add up"
+  alone is satisfied by a split that charges someone minus one cent.
+  Check several properties from different rules.
+- **Fixing the code when the property was wrong.** Read the rules
+  first.
+
+## When the requirements change
+
+- **"The extra cents go to whoever paid least last time."** S3
+  changes, so the table rows that pin it change, and the reversal
+  property stays false. The parts must still add up. Within a cent
+  still holds only if the new rule chooses among the parts that were
+  rounded down; if it could give a cent to someone whose share was
+  exact, or whose weight is zero, S2 itself has changed, and the
+  property with it. Monotonic may
+  no longer hold, because a heavier weight could now lose the extra
+  cent to a lighter one; the rules, not the test, decide whether that
+  is acceptable.
+- **"Split in whole units for cash payments."** The unit of rounding
+  changes from a cent to 100 cents, and a total that is not a whole
+  number of units must be refused, or rounded first, which is a new
+  rule and a new table row. S1 still holds for the totals allowed. S2
+  becomes "within one unit", so that property's arithmetic changes,
+  and the generator must now make whole-unit totals most of the
+  time, or most of its inputs would be refused.
+- **"Support percentages that must add up to 100."** A new kind of
+  input with its own validity rule. The generator must produce valid
+  percentages most of the time, and the error table gains a row for
+  percentages that do not add up.
+
+## Exercise
+
+<Exercise title="State a property for an algorithm" level={2}>
+
+A tagging feature stores each item's tags as a list. Before saving,
+it calls this function, declared as in the file the answer's test
+was compiled from:
+
+```cpp
+// The distinct tags, in sorted order.
+std::vector<std::string> unique_sorted(std::vector<std::string> tags);
+```
+
+1. State properties that, together, describe exactly what a correct
+   `unique_sorted` returns, for any list of tags. Try not to describe
+   how it works.
+2. Is "the result is no longer than the input" a good property? Why,
+   or why not?
+3. Describe a generator for the inputs: what should it favour, and
+   why?
+4. Optional: write the property test with this page's `prop::check`.
+
+<Fragment slot="answer">
+
+1. Two properties are enough, together:
+   - **Strictly increasing:** each tag in the result is less than the
+     next. This says both "sorted" and "no tag twice" at once.
+   - **The same tags:** every tag in the input appears in the result,
+     and every tag in the result appears in the input.
+
+   There is only one strictly increasing list of a given set of tags,
+   so these two pin the answer exactly, without saying how to compute
+   it. Others are true, and can be handy: running it twice gives the
+   same as running it once (idempotent), and shuffling the input does
+   not change the result (a metamorphic property). Both follow from
+   the first two, so they add no strength here, but they are easy to
+   state when the first two are hard to check.
+
+2. It is true, but weak. An empty result satisfies it for every
+   input. A property that a function returning nothing would pass is
+   at most a sanity check, worth having only next to stronger ones.
+
+3. Draw tags from a small pool, such as `"a"`, `"b"`, and `"ab"`, so
+   that repeats are common, and include the empty list. Tags that
+   share a prefix, like `"a"` and `"ab"`, check that the order is
+   string order. With a large pool of random strings, a repeat would
+   almost never be generated, and the "unique" part would hardly be
+   tested. Shrinking can simply remove one tag at a time.
+
+4. One way. This is the test part of a file that was compiled with
+   both of this site's compilers and run with a correct
+   `unique_sorted`, where it passed; the includes, `unique_sorted`
+   itself, and the unnamed namespace around the helpers are left out:
+
+```cpp
+// A wrapper around the list, so that it has its own operator<< that
+// prop::check can find (the text below the code explains why).
+struct Tags {
+    std::vector<std::string> list;
+};
+
+std::ostream& operator<<(std::ostream& out, const Tags& tags) {
+    out << '{';
+    for (std::size_t i = 0; i < tags.list.size(); ++i) {
+        out << (i == 0 ? "" : ", ") << '"' << tags.list[i] << '"';
+    }
+    return out << '}';
+}
+
+// Up to six tags from a pool of three, so repeats are common, and
+// sometimes none at all.
+Tags generate(std::mt19937& rng) {
+    // `static`: the pool is made once and shared by every call.
+    static const char* const pool[] = {"a", "b", "ab"};
+    Tags tags;
+    // 0 to 6 tags, each one of the three pool entries, chosen by index 0 to 2.
+    const auto count = prop::pick(rng, 0, 6);
+    for (std::int64_t i = 0; i < count; ++i) tags.list.emplace_back(pool[prop::pick(rng, 0, 2)]);
+    return tags;
+}
+
+// One tag fewer, each way.
+std::vector<Tags> shrink(const Tags& tags) {
+    std::vector<Tags> out;
+    for (std::size_t i = 0; i < tags.list.size(); ++i) {
+        Tags fewer = tags;
+        fewer.list.erase(fewer.list.begin() + static_cast<std::ptrdiff_t>(i));
+        out.push_back(std::move(fewer));
+    }
+    return out;
+}
+
+// True if `tag` is somewhere in `list`; std::find returns end() if not.
+bool contains(const std::vector<std::string>& list, const std::string& tag) {
+    return std::find(list.begin(), list.end(), tag) != list.end();
+}
+
+LLD_TEST(unique_sorted_keeps_each_tag_once_in_order) {
+    prop::check("unique and sorted", 7, 500, generate, shrink, [](const Tags& in) {
+        const std::vector<std::string> out = unique_sorted(in.list);
+        // 1. Strictly increasing: sorted, and no tag twice.
+        // std::adjacent_find returns the first neighbour pair for which
+        // the test is true; here the test is "left >= right", which a
+        // strictly increasing list never has, so the answer is end().
+        const bool increasing =
+            std::adjacent_find(out.begin(), out.end(), std::greater_equal<>{}) == out.end();
+        // 2. The same tags: none lost, none added.
+        // std::all_of is true if the lambda is true for every element (and
+        // for an empty range). [&] lets the lambdas read `out` and `in`.
+        const bool same_tags =
+            std::all_of(in.list.begin(), in.list.end(),
+                        [&](const std::string& tag) { return contains(out, tag); }) &&
+            std::all_of(out.begin(), out.end(),
+                        [&](const std::string& tag) { return contains(in.list, tag); });
+        return increasing && same_tags;
+    });
+}
+```
+
+`Tags` wraps the list so that `prop::check` can find its `operator<<`.
+An `operator<<` for `std::vector<std::string>` itself, declared after
+including `property.hpp`, would not be found from inside the
+checker's template: the template's ordinary lookup happens where it
+is defined, and the lookup at the call, argument-dependent lookup,
+searches only namespace `std`, where `vector` and `string` live.
+Clang 14 rejects such an `operator<<`, as the standard requires. GCC
+11.4 accepts it, so code that relies on it compiles with one compiler
+and not another. Declaring it before the include works, but then
+depends on the order of includes; wrapping the list works everywhere.
+
+With the `std::sort` call removed from `unique_sorted`, the same test
+reports (path shortened; the same with GCC and Clang):
+
+```text
+property.hpp:97: check failed: property "unique and sorted" failed (seed 7, run 0)
+    generated: {"a", "b", "b", "a", "ab"}
+    shrunk to: {"b", "ab"}
+1 test(s), 1 failure(s)
+```
+
+Two tags, out of order: the smallest input that shows the bug.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A table-driven test lists cases as rows, each with its reason and
+  an answer worked out by hand. It is the way to pin policies and
+  known awkward cases, but it holds only what someone thought of.
+- A property states what must hold for every valid input and is
+  checked on many generated ones. Take properties from the rules and
+  their consequences, keep them simpler than the code, and use
+  several, because one can be satisfied by a wrong answer.
+- Generate from a fixed seed, map the engine's output yourself rather
+  than trusting the standard distributions to be portable, and favour
+  small and awkward values. Put the seed and run in the failure.
+- Shrinking turns a random failure into a small one that explains the
+  bug. It is greedy, so the result is small, not always the smallest.
+- A metamorphic property compares two calls, for when the right
+  answer cannot be computed independently.
+- A failing property means the code or the property is wrong. Check
+  the rules before fixing either.
+
+## Related pages
+
+<RelatedPages />

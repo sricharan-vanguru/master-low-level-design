@@ -1,0 +1,8 @@
+add_library(modeling_sequence_lib STATIC kiosk.cpp)
+target_include_directories(modeling_sequence_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_sequence SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_sequence PRIVATE modeling_sequence_lib)
+
+lld_add_test(modeling_sequence_tests SOURCES test_kiosk.cpp)
+target_link_libraries(modeling_sequence_tests PRIVATE modeling_sequence_lib)

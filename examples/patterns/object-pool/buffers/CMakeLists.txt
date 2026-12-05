@@ -1,0 +1,8 @@
+add_library(patterns_object_pool_lib STATIC buffer_pool.cpp)
+target_include_directories(patterns_object_pool_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_object_pool SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_object_pool PRIVATE patterns_object_pool_lib)
+
+lld_add_test(patterns_object_pool_tests SOURCES test_buffer_pool.cpp)
+target_link_libraries(patterns_object_pool_tests PRIVATE patterns_object_pool_lib)

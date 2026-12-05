@@ -1,0 +1,548 @@
+---
+title: 'Drawing class designs: outlines and entity sketches'
+description: The two drawings this site uses for class designs (an entity sketch for what exists and who owns whom, and a class outline for what each class remembers and can do), how each arrow and line maps to C++, how to choose the level of detail, how to keep drawings in step with the code, and how to read UML class diagrams when someone uses them.
+pageId: MOD-08
+section: modeling
+difficulty: beginner
+prerequisites: [MOD-04]
+concepts:
+  [
+    entity sketch,
+    class outline,
+    data member,
+    member function,
+    ownership arrow,
+    multiplicity,
+    level of detail,
+    UML class diagram,
+    diagrams as code,
+  ]
+related: [MOD-09, MOD-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The entity-sketch and class-outline notation is this site's own (docs/decisions.md D-014), adopted at the user's request after consulting the plain box-and-arrow style of hellointerview.com's low-level design guide as a structural reference (2026-11-17); no text or figures were copied. The UML section describes a subset of UML class-diagram notation, as drawn by Mermaid's classDiagram syntax, from general knowledge, without quoting the UML specification or Mermaid's documentation. Every diagram is parsed by the site's diagram check. Examples reuse examples/modeling/relationships/course-catalog and examples/modeling/responsibilities/library-loans.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+
+## What you will learn on this page
+
+- The two drawings used for class designs on every page of this site: the
+  **entity sketch** and the **class outline**, and which question each one
+  answers.
+- What each arrow in a sketch means in C++, and how to read ownership from
+  the types in an outline.
+- How to choose the level of detail for the reader and the question.
+- How to keep drawings from drifting away from the code.
+- How to read a UML class diagram when a book, a team, or an interviewer uses
+  one.
+
+## Two questions, two drawings
+
+When you design classes, two questions come up again and again:
+
+1. **What exists, and how is it connected?** Which classes are there, which
+   one owns which, and which only uses another?
+2. **What does each class remember, and what can it do?** Its data members
+   and its member functions.
+
+This site answers each with its own drawing.
+
+| Drawing           | Answers                                | Looks like                                                 | Use it                                               |
+| ----------------- | -------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------- |
+| **Entity sketch** | What exists, and who owns or uses whom | Boxes with class names, joined by arrows labelled in words | Early, before the members are decided                |
+| **Class outline** | What each class remembers and can do   | One box per class, listing C++ declarations                | Once the classes are chosen, before or with the code |
+
+Neither drawing shows what happens **when the program runs**: the order of
+calls, or how an object changes over time. A numbered trace or a sequence
+diagram shows the order of calls (the next lesson), and a state diagram shows
+how one object changes (the lesson after).
+
+<Callout kind="trade-off" title="Why not UML class diagrams everywhere?">
+  UML (the Unified Modeling Language) is the most widely known standard for class diagrams. Its
+  symbols (filled and hollow diamonds, hollow triangles, dashed and solid lines) are compact, but
+  they must be memorised before a diagram can be read, and they do not show C++ types such as
+  `std::unique_ptr` or `const&`. Words on arrows can be read at once, and C++ declarations in an
+  outline say exactly what the header says. This site therefore uses sketches and outlines, and
+  teaches UML once, at the end of this page, so that you can read it when someone else uses it.
+</Callout>
+
+## Entity sketches
+
+An entity sketch is a set of boxes, one per class, joined by arrows. Each
+arrow has a **label in words** that says how the two classes are connected,
+and the **style** of the arrow says whether one owns the other.
+
+| Arrow             | Label examples                 | Means                                                                | Typical C++ in the class at the tail                        |
+| ----------------- | ------------------------------ | -------------------------------------------------------------------- | ----------------------------------------------------------- |
+| solid `A --> B`   | "owns", "owns 0..\*", "stores" | B is held inside A and destroyed with A                              | a member object, a container of values, a `std::unique_ptr` |
+| dashed `A -.-> B` | "knows 1", "lists 0..\*"       | A remembers B, but does not own it; B must outlive A                 | a reference, a raw pointer, or an ID member                 |
+| dashed `A -.-> B` | "uses", "creates", "notifies"  | A works with B during a call, but does not store it (or hands it on) | a parameter, a local variable, a return value               |
+| thick `A ==> B`   | "is a", "implements"           | A is a kind of B                                                     | `class A : public B`                                        |
+
+Numbers in a label say **how many B's each A has**: "owns 1", "owns 0..\*"
+(any number, including none), "knows 0..1" (at most one; may be none). When
+the other direction matters too (how many A's can share one B), say it in the
+text, or add a second arrow.
+
+Here is the course catalog from the relationships lesson as an entity sketch.
+
+<Diagram
+  id="course-catalog-sketch"
+  kind="flowchart"
+  caption="Entity sketch of the course catalog: a course owns its sessions and assessments, knows its lead, and is listed by departments"
+  code={`flowchart LR
+  Department -.->|"lists 0..*"| Course
+  Course -.->|knows 1 lead| Instructor
+  Course -->|"owns 0..*"| Session
+  Course -->|"owns 0..*"| Assessment
+  Exam ==>|is a| Assessment
+  Project ==>|is a| Assessment`}
+>
+  Seven boxes. A dashed arrow labelled "lists 0..\*" goes from Department to Course: a department
+  lists any number of courses without owning them. A dashed arrow labelled "knows 1 lead" goes from
+  Course to Instructor: each course knows exactly one lead instructor, who must outlive it. Solid
+  arrows labelled "owns 0..\*" go from Course to Session and from Course to Assessment: a course
+  holds any number of each and destroys them with itself. Thick arrows labelled "is a" go from Exam
+  to Assessment and from Project to Assessment: both are kinds of assessment.
+</Diagram>
+
+Read it aloud and it is almost a paragraph: _"A department lists courses. A
+course knows its lead instructor, and owns its sessions and assessments. An
+exam is an assessment, and so is a project."_ That is the test of a good
+sketch: every arrow is a sentence someone who knows the domain can confirm or
+correct.
+
+Three habits keep sketches useful:
+
+- **One sketch, one question.** Draw the five classes involved in a checkout,
+  not all forty in the program.
+- **Leave out the standard library.** `std::vector<Session>` is drawn as
+  "owns 0..\*" to `Session`, not as a box called `vector`.
+- **Every arrow must exist in the code** (or be planned): an "owns" or
+  "knows" arrow is a data member; a "uses" arrow is a parameter or a local.
+  If you cannot say which member or parameter an arrow is, the arrow is a
+  guess.
+
+## Class outlines
+
+A class outline is one plain box per class. Each box lists:
+
+- the **data members**, written as C++ declarations (in the outline's
+  source, these lines start with `-`);
+- the **member functions**, also as C++ declarations (lines starting with
+  `+`);
+- a short note after any line that needs one.
+
+An `enum class` box lists its values instead. A box labelled **interface
+(abstract class)** is a class with only pure virtual functions, which stands
+for "something that can do this" without saying how.
+
+Here is the same course catalog as an outline. The code it describes is the
+relationships lesson's `course.hpp`:
+
+<CodeFromExample
+  example="modeling/relationships/course-catalog"
+  file="course.hpp"
+  region="course"
+/>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="course-catalog-outline"
+  caption="Class outline of the course catalog: the types of the data members show who owns what"
+  code={`
+class Course // a course in the catalog
+- std::string code_;
+- std::string title_;
+- const Instructor* lead_; // never null; not owned
+- std::vector<Session> sessions_; // owned, by value
+- std::vector<std::unique_ptr<Assessment>> assessments_; // owned, through pointers
++ Course(std::string code, std::string title, const Instructor& lead);
++ const Instructor& lead() const;
++ void change_lead(const Instructor& lead);
++ void add_session(Session session);
++ void add_assessment(std::unique_ptr<Assessment> assessment);
++ int total_weight_percent() const;
+
+interface Assessment // exams, projects, and any later kind
+- virtual int weight_percent() const = 0;
+- virtual std::string describe() const = 0;
+
+struct Session // a plain value: no rules of its own
+- std::string weekday;
+- int start_hour = 9;
+- std::string room;
+
+class Department
+- std::string name_;
+- std::vector<const Course*> courses_; // never null; not owned
++ void list(const Course& course);
++ void print_timetable(std::ostream& out) const;
+`}
+/>
+
+### Reading ownership from the types
+
+The sketch said _who owns whom_ with arrow styles. The outline says the same
+thing with C++ types, which is more precise:
+
+| Data member type                             | Means                                                                | Sketch arrow                                |
+| -------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------- |
+| `T` or `std::vector<T>`                      | owned, stored inside, destroyed with the owner                       | solid, "owns"                               |
+| `std::unique_ptr<T>`, or a container of them | owned, stored elsewhere (often because `T` is a base class)          | solid, "owns"                               |
+| `std::optional<T>`                           | owned when present; may be empty                                     | solid, "owns 0..1"                          |
+| `const T*` or `T*`                           | not owned; may be changed to point elsewhere; must outlive the owner | dashed, "knows"                             |
+| `T&` or `const T&` member                    | not owned; fixed for the owner's whole life                          | dashed, "knows"                             |
+| `std::shared_ptr<T>`                         | ownership shared with others; destroyed with the last owner          | solid, "shares", and say who else shares it |
+| `std::weak_ptr<T>`                           | not owned; may have been destroyed, so check before use              | dashed, "knows 0..1"                        |
+| `TId` (an ID such as `std::string`)          | not owned; looked up elsewhere when needed                           | dashed, "knows"                             |
+| a parameter, not a data member               | used during one call only                                            | dashed, "uses"                              |
+
+This is why the outline writes the real types, not "a list of sessions".
+`std::vector<Session>` and `std::vector<const Course*>` are both "a list", but
+the first destroys its sessions and the second must never outlive its
+courses. In C++ that difference is the one most likely to cause a bug.
+
+### What to leave out
+
+An outline is a design document, not a copy of the header. Leave out what
+does not help the reader decide whether the design is right:
+
+- **Getters and trivial helpers** (`code()`, `title()`, `sessions()`), unless
+  the question is about the class's public interface as a whole.
+- **Copy and move declarations** (`Course(const Course&) = delete;`), unless
+  copying is the point being discussed.
+- **Private helper functions.** If one matters, add a note:
+  `// private: shared by both checks`.
+- **`[[nodiscard]]`, `noexcept`, and `override`**, which matter in the code
+  but not usually in a design discussion.
+
+Include **constructors** when they establish an invariant or receive an owned
+or borrowed object, as `Course`'s does: it shows that a course cannot exist
+without a lead.
+
+<Callout kind="warning" title="The - and + marks are not visibility">
+  In UML, `-` means private and `+` means public. In this site's outlines, `-` marks a data member
+  and `+` a member function. In most designs here the two readings agree, because data members are
+  private and the listed functions are the public interface. When a listed function is private or
+  protected, its note says so.
+</Callout>
+
+## The sketch and the outline together
+
+The two drawings describe the same design, so they must agree. Check them
+against each other:
+
+| Sketch arrow                       | Where it is in the outline                                     |
+| ---------------------------------- | -------------------------------------------------------------- |
+| Course **owns 0..\*** Session      | `std::vector<Session> sessions_`                               |
+| Course **owns 0..\*** Assessment   | `std::vector<std::unique_ptr<Assessment>> assessments_`        |
+| Course **knows 1** Instructor      | `const Instructor* lead_` (never null), set in the constructor |
+| Department **lists 0..\*** Course  | `std::vector<const Course*> courses_`                          |
+| Exam, Project **is an** Assessment | not in the outline: `class Exam final : public Assessment`     |
+
+Every "owns" or "knows" arrow is a data member (or a base class), every
+"uses" arrow is a parameter, return type, or local variable, and every data
+member that refers to another class is an arrow. If a member has no arrow, the sketch is missing a
+connection; if an arrow has no member, the outline is missing data, or the
+arrow is wrong.
+
+The outline also shows what the sketch cannot: `Department` never changes a
+course, because it holds `const Course*`; and `Session` is a plain `struct`,
+so it has no rules to protect.
+
+## Choosing the level of detail
+
+Choose by asking **who will read this, and which question does it answer?**
+
+- **Domain sketch** (early, with people who know the domain): an entity
+  sketch with names and words only. No C++. The question: "have we got the
+  concepts and their connections right?"
+- **Design outline** (before or during implementation): the sketch plus
+  outlines with the data members and the member functions that matter. The
+  question: "who is responsible for what, and who owns whom?"
+- **The header file** (when every detail matters): the code itself. An
+  outline that lists every member is a worse copy of the header.
+
+Most drawings on this site are design outlines.
+
+Every drawing on this site also has a **text equivalent**: a paragraph that
+says the same thing in words, for readers who cannot see the picture.
+(Outlines are text already.) Writing it is a good test of the drawing: if it
+is hard to describe, it may be trying to show too much.
+
+## Keeping drawings in step with the code
+
+A drawing that disagrees with the code is worse than none: readers trust it,
+and it is wrong. Some habits help:
+
+- **Store drawings as text, next to what they describe.** This site keeps
+  each sketch (as Mermaid text) and each outline in the page that explains
+  the code, so a change to the example and to its drawing can be reviewed
+  together.
+- **Check them automatically.** The site's checks parse every sketch and every
+  outline on every build, so a syntax mistake fails the build. No check can
+  tell whether a drawing matches the code; that is a review question.
+- **Draw less.** Every member in an outline is one more thing that can go out
+  of date. Outlines that leave out getters and private helpers survive most
+  changes to private code.
+- **Review the drawing when ownership or the public interface changes**, not
+  when any line changes. Adding a private helper does not touch the drawing.
+  Changing `const Instructor*` to `std::unique_ptr<Instructor>` turns a
+  dashed "knows" arrow into a solid "owns" arrow, and that is exactly the kind
+  of change a reviewer should see.
+- **Delete drawings no one needs**, such as an early domain sketch once the
+  design outline exists.
+
+Tools exist that draw class diagrams from source code. They are always up to
+date, but they show everything, including what this page recommends leaving
+out, and they cannot know intent: a `const Course*` member could mean "knows
+one course" or "is one of many that list this course"; only the design says
+which. They are most useful for exploring an unfamiliar code base.
+
+<Callout kind="trade-off" title="When to skip the drawing">
+  For three classes that a reader can see in one header file, a drawing adds little. Drawings pay
+  off when the classes are spread across many files, when the connections are the point (as in
+  reviews and design discussions), or when the reader does not read C++. Draw one when it answers a
+  question faster than the code does.
+</Callout>
+
+## If someone asks for UML
+
+Books, teams, and some interviewers use UML class diagrams. Here is the course
+catalog in UML, so that you can see what each symbol corresponds to.
+
+<Diagram
+  id="course-catalog-uml"
+  kind="uml-class"
+  caption="The course catalog as a UML class diagram, for comparison with the sketch and outline above"
+  code={`classDiagram
+  class Department {
+    -name_ string
+    +list(course)
+    +print_timetable(out)
+  }
+  class Course {
+    -code_ string
+    -lead_ Instructor ptr
+    +change_lead(instructor)
+    +add_session(session)
+    +add_assessment(assessment)
+    +total_weight_percent() int
+  }
+  class Instructor
+  class Session
+  class Assessment {
+    <<interface>>
+    +weight_percent() int*
+    +describe() string*
+  }
+  class Exam
+  class Project
+  Department "0..*" o-- "0..*" Course : lists
+  Course "0..*" --> "1" Instructor : lead
+  Course "1" *-- "0..*" Session
+  Course "1" *-- "0..*" Assessment
+  Assessment <|.. Exam
+  Assessment <|.. Project`}
+>
+  Seven class boxes. `Department` has a private attribute `name_` and public operations `list` and
+  `print_timetable`. `Course` has private attributes `code_` and `lead_` (a pointer to an
+  instructor) and public operations `change_lead`, `add_session`, `add_assessment`, and
+  `total_weight_percent`. `Assessment` is marked as an interface, with abstract operations
+  `weight_percent` and `describe`. A line with a hollow diamond at Department, labelled "lists",
+  with 0..\* at both ends, joins Department and Course. A solid arrow labelled "lead" goes from
+  Course (0..\*) to Instructor (1). Lines with filled diamonds at Course join it to Session and to
+  Assessment, each with 1 at Course and 0..\* at the other end. Dashed lines with hollow triangles
+  at Assessment come from Exam and Project.
+</Diagram>
+
+| UML symbol                                    | Name                                  | This site's sketch                | Typical C++                                      |
+| --------------------------------------------- | ------------------------------------- | --------------------------------- | ------------------------------------------------ |
+| solid line, filled diamond at the owner       | composition                           | solid arrow, "owns"               | member object, container of values, `unique_ptr` |
+| solid line, hollow diamond at the group       | aggregation                           | dashed arrow, "lists" or "groups" | container of non-owning pointers or IDs          |
+| solid arrow towards the known class           | association                           | dashed arrow, "knows"             | pointer, reference, or ID member                 |
+| plain line, no arrowhead                      | association, both ways or not decided | two dashed arrows, or a note      | members on both sides                            |
+| dashed arrow                                  | dependency                            | dashed arrow, "uses"              | parameter, local variable, return type           |
+| solid line, hollow triangle at the base       | inheritance                           | thick arrow, "is a"               | `class B : public A`                             |
+| dashed line, hollow triangle at the interface | realization                           | thick arrow, "implements"         | `class B : public A`, A has only pure virtuals   |
+| `+` / `-` / `#` before a member               | public / private / protected          | the outline's notes               | `public:` / `private:` / `protected:`            |
+| `*` after an operation (italic)               | abstract                              | `= 0` in the outline              | pure virtual function                            |
+| `$` after a member (underlined)               | static                                | `static` in the outline           | `static` member                                  |
+| `<<interface>>`, `<<abstract>>`               | stereotype                            | the box's kind label              | an abstract class                                |
+
+Three details trip people up when reading UML:
+
+- **Diamonds go at the whole**, the owner or the group, never at the part.
+- **Multiplicity is written at both ends.** `Course "0..*" --> "1" Instructor`
+  reads: each course has exactly one lead; each instructor leads zero or more
+  courses.
+- **UML types are language-neutral.** `lead_ Instructor ptr` does not say
+  whether the pointer owns. In C++ that is the question that matters most,
+  which is one reason this site prefers outlines with real C++ types.
+- **Two styles are used for an abstract base class.** Some teams draw it
+  with `<<interface>>` and dashed realization lines, as here, because it has
+  only pure virtual functions; others call it `<<abstract>>` and use solid
+  inheritance lines. Either is fine if the drawing says which it means.
+- **The name comes before the type** in Mermaid's notation (`-code_ string`),
+  the opposite of a C++ declaration (`std::string code_;`).
+
+## Common mistakes
+
+- **Drawing everything.** Every class, every member, every `std::string`. The
+  question the drawing was meant to answer is lost.
+- **"Has" for every arrow.** "Has" does not say whether one destroys the
+  other. Use "owns" or "knows", with the matching arrow style.
+- **An outline without types.** `lead_` alone says nothing about ownership;
+  `const Instructor* lead_; // not owned` says everything.
+- **Arrows that are not in the code.** A sketch that shows "Course knows
+  Department" when no member exists misleads every reader.
+- **Inheritance for "uses".** A thick "is a" arrow means "is a kind of",
+  nothing else.
+- **Drawings that are never updated.** If no one will keep it in step with
+  the code, a short paragraph may serve better.
+
+<Exercise title="Sketch and outline a design from C++ code" level={2}>
+
+The responsibilities lesson wrote a library checkout as four classes. Here are
+the parts that matter:
+
+<CodeFromExample
+  example="modeling/responsibilities/library-loans"
+  file="catalog.hpp"
+  region="catalog"
+/>
+
+<CodeFromExample
+  example="modeling/responsibilities/library-loans"
+  file="loan_ledger.hpp"
+  region="ledger"
+/>
+
+<CodeFromExample
+  example="modeling/responsibilities/library-loans"
+  file="loan_desk.hpp"
+  region="desk"
+/>
+
+`MemberAccount` has a constructor taking a member ID and a loan limit, the
+data members `std::string member_id_`, `int loan_limit_`, and
+`bool blocked_`, and the public functions `id()`, `may_hold(loans_held)`,
+`block()`, and `unblock()`.
+
+1. Draw an **entity sketch** of the four classes and the two record types
+   (`Copy`, `Loan`). Choose the style and label of each arrow, and say which
+   member or parameter it is.
+2. Write a **class outline** for `LoanDesk`, `Catalog`, and `LoanLedger`, at
+   design level.
+3. What does the sketch show about coupling that the code does not make
+   obvious?
+
+<Fragment slot="answer">
+
+**1. Entity sketch.**
+
+<Diagram
+  id="library-loans-sketch"
+  kind="flowchart"
+  caption="Entity sketch of the library checkout: the desk knows the catalog and ledger, and uses a member account during a checkout"
+  code={`flowchart LR
+  LoanDesk -.->|knows 1| Catalog
+  LoanDesk -.->|knows 1| LoanLedger
+  LoanDesk -.->|uses during check_out| MemberAccount
+  Catalog -->|"owns 0..*, by copy ID"| Copy
+  LoanLedger -->|"owns 0..* open loans, by copy ID"| Loan`}
+>
+  Six boxes. Dashed arrows labelled "knows 1" go from LoanDesk to Catalog and from LoanDesk to
+  LoanLedger: the desk remembers one of each, without owning them. A dashed arrow labelled "uses
+  during check_out" goes from LoanDesk to MemberAccount: the account is a parameter, not stored. A
+  solid arrow labelled "owns 0..\*, by copy ID" goes from Catalog to Copy, and a solid arrow
+  labelled "owns 0..\* open loans, by copy ID" goes from LoanLedger to Loan. There are no arrows
+  between Catalog, LoanLedger, and MemberAccount.
+</Diagram>
+
+- **Desk knows catalog and ledger** (dashed): the members `Catalog& catalog_`
+  and `LoanLedger& ledger_`. They are references, so the desk does not own
+  them, they must outlive it, and it can never be switched to another catalog.
+- **Desk uses member account** (dashed): the parameter
+  `const MemberAccount& member` of `check_out`. It is not stored.
+- **Catalog owns copies, ledger owns loans** (solid): the members
+  `std::map<std::string, Copy, std::less<>> copies_` and
+  `std::map<std::string, Loan, std::less<>> by_copy_`. The values are inside
+  the maps and are destroyed with them. The map is not drawn; the label says
+  what the key is.
+
+**2. Class outline.**
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="library-loans-outline"
+  caption="Class outline of the library checkout at design level"
+  code={`
+class LoanDesk // the only place that combines catalog, ledger, and member
+- Catalog& catalog_; // not owned; must outlive the desk
+- LoanLedger& ledger_; // not owned; must outlive the desk
+- int loan_days_;
++ LoanDesk(Catalog& catalog, LoanLedger& ledger, int loan_days);
++ CheckoutResult check_out(const MemberAccount& member, const std::string& copy_id, int today);
++ bool check_in(const std::string& copy_id);
+
+class Catalog // which copies exist, and which are on the shelf
+- std::map<std::string, Copy, std::less<>> copies_; // keyed by copy ID
++ bool add(std::string copy_id, std::string title);
++ bool owns(const std::string& copy_id) const;
++ bool is_on_shelf(const std::string& copy_id) const;
++ void mark_lent(const std::string& copy_id);
++ void mark_returned(const std::string& copy_id);
+
+class LoanLedger // the open loans
+- std::map<std::string, Loan, std::less<>> by_copy_; // keyed by copy ID
++ bool open(Loan loan);
++ std::optional<Loan> close(const std::string& copy_id);
++ int count_for(const std::string& member_id) const;
+`}
+/>
+
+Left out: `MemberAccount::id()` (a getter), the fields of `Copy` and `Loan`
+(they are plain records), and the values of `CheckoutResult`. None of them
+changes the answer to "who knows whom, and who owns what?" The constructor of
+`LoanDesk` is kept, because it is where the desk receives the objects it
+borrows.
+
+**3. Coupling.** Every arrow between the main classes leaves the desk.
+`Catalog`, `LoanLedger`, and `MemberAccount` know nothing about each other,
+which is the low coupling the responsibilities lesson aimed for: any one of
+them can change without touching the other two, and the desk is the only
+class that must know all three.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- An **entity sketch** answers "what exists, and who owns or uses whom?" with
+  boxes and arrows labelled in words: solid for owns, dashed for knows or
+  uses, thick for is a. Numbers in a label say how many.
+- A **class outline** answers "what does each class remember, and what can it
+  do?" with real C++ declarations, so the types show ownership.
+- The two must agree: every owning or knowing arrow is a data member, and
+  every member that refers to another class is an arrow.
+- Choose the level of detail for the reader and the question; leave out
+  getters, copy declarations, and private helpers.
+- Keep drawings as text next to the code, check them automatically, draw less,
+  and review them when ownership or the public interface changes.
+- UML class diagrams express the same ideas with diamonds and triangles; read
+  them with the table on this page.
+
+## Related pages
+
+<RelatedPages />

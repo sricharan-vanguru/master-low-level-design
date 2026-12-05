@@ -1,0 +1,627 @@
+---
+title: From classes to components
+description: What application architecture decides that class design does not, how a module differs from a component, why a set of distributed microservices is not the default answer to a low-level design problem, and how to find module candidates in a working program by asking what changes for different reasons. Introduces the course-enrollment application used throughout the Architecture section.
+pageId: ARC-01
+section: architecture
+difficulty: intermediate
+prerequisites: [PRN-12, REQ-07]
+sidebar:
+  label: From classes to components
+concepts:
+  [
+    application architecture,
+    module,
+    component,
+    dependency direction,
+    module candidates,
+    reasons to change,
+    microservices,
+    running application,
+  ]
+related: [ORI-02, ARC-02, ARC-03, ARC-15, PAT-33]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software architecture practice in our own words. The definitions of module and component are the ones this site uses; the industry uses both words in several ways, as the page says. The course-enrollment application, its requirements, and its scale are invented for teaching (docs/running-example-course-enrollment.md). The example is original (examples/architecture/enrollment/v0-single-module), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The split into candidate modules and the sequence diagram describe a design, not compiled code; the layered example on the next page implements one version of it.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What **application architecture** decides that the design of single
+  classes does not.
+- The difference between a **module** and a **component**, as this
+  site uses the words.
+- The **running application** of this section: course enrollment, with
+  seats, waitlists, and notifications.
+- How to find **module candidates** in a working program, by asking
+  what changes for different reasons.
+- Why a set of **distributed microservices** is not the default answer
+  to a low-level design problem.
+
+<Callout kind="prerequisite">
+  This page uses the [Dependency Inversion
+  Principle](/principles/dip/), which says which way dependencies
+  should point, and [quality constraints](/requirements/quality-constraints/),
+  which turn scale and consistency needs into design decisions. The
+  page on [architectural patterns](/patterns/architectural-patterns/)
+  explains how architecture differs from design patterns and idioms.
+</Callout>
+
+## What application architecture decides
+
+Class design decides what one class knows and does. **Application
+architecture** decides the same things one level up, for groups of
+classes:
+
+- **The parts.** Which groups of classes belong together, and what
+  each group is responsible for.
+- **Dependency direction.** Which parts may know about which. If the
+  enrollment rules include the email code, every change to email can
+  break enrollment.
+- **Where state lives.** Which part owns the courses and the waitlists,
+  and which parts only read them.
+- **How the parts talk.** A function call in the same program, an event
+  that someone handles later, or a message over a network.
+- **Where a change is committed.** Which code decides that a seat and a
+  waitlist change together, or not at all.
+- **Where tests can cut.** Which parts can be tested without the
+  others, and with what in their place. These are the **testing
+  seams**.
+- **Where failures are handled.** Which part notices that email is
+  down, and what the student sees.
+
+What these decisions share is **how much code depends on them**. A
+private member function can be renamed in a minute. A rule such as
+"the enrollment rules never include storage code" shapes every file
+written after it, and undoing it later means touching all of them.
+That is why architecture is decided early, but **only as much as the
+requirements justify**: each decision costs effort today and pays only
+if the change it prepares for actually comes.
+
+<Callout kind="trade-off" title="Architecture is a bet on change">
+  Every boundary is a bet that the two sides will change separately. A
+  boundary between the rules and storage pays when the storage changes;
+  if it never does, the boundary was a cost with no return. The
+  requirements and the questions asked about them are the evidence for
+  each bet. Without them, a boundary is guesswork.
+</Callout>
+
+## Modules and components
+
+The two words are used in several ways in the industry, and some
+writers use them as synonyms. This site uses them like this:
+
+| Term          | What it is                                                                                                | What it has                                                    | In C++, usually                                                                |
+| ------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| **Module**    | A unit of **source code** with one responsibility and a public interface; the rest of it is hidden        | A public interface, private details, and a list of what it may depend on | A namespace with its headers and sources, often its own library target in the build |
+| **Component** | A unit that can be **replaced or deployed** as a whole, behind interfaces it provides and interfaces it needs | Provided and required interfaces; its own build output        | A library or an executable; sometimes a separate process                       |
+
+The difference is in the question each answers. A module answers
+"where does this code belong, and what may it use?" A component
+answers "what can be swapped or shipped on its own?" Most modules in a
+small program are never shipped on their own, so they never become
+components. A component usually contains one or more modules. A
+static library made only to enforce a module's dependencies is still a
+module; it becomes a component when it is meant to be replaced or
+shipped separately.
+
+<Callout kind="advanced" title="C++20 modules are a different thing">
+  C++20 adds a language feature called modules (`export module`,
+  `import`), which can replace textual `#include` for the code that uses
+  it. It is one way to write a module in the sense above, but not the
+  only one. The compilers this site targets, GCC 11 and Clang 14,
+  support the feature only partially and experimentally (GCC 11 needs
+  `-fmodules-ts`), and CMake supports it only from version 3.28, so the
+  examples use headers,
+  namespaces, and one library target per module instead.
+</Callout>
+
+## The running application: course enrollment
+
+The rest of the Architecture section uses one application, so that
+each style can be compared on the same problem. The registrar's office
+asks for this:
+
+> "Students enroll in courses with limited seats. When a course is
+> full they should be able to wait for a seat, and we should tell them
+> when they get one."
+
+After the questions from the [Requirements
+section](/requirements/workflow/), the requirements used by the
+examples are:
+
+| ID  | Requirement                                                                                                    |
+| --- | -------------------------------------------------------------------------------------------------------------- |
+| E1  | A course has a code (`CS101`), a title, and a capacity of at least 1 seat.                                     |
+| E2  | A student has an id (`S1`) and a name, and is registered before enrolling.                                     |
+| E3  | Enrolling takes a free seat if there is one; otherwise the student joins the end of the course's waitlist.     |
+| E4  | A student cannot hold a seat and a waitlist place, or two of either, in the same course; the request is refused with a reason. |
+| E5  | When a seated student drops, the first student on the waitlist takes the seat. A waitlisted student who drops just leaves the list. |
+| E6  | Students are told when they get a seat, at once or from the waitlist, and when they join a waitlist, with their position. |
+| E7  | A course report shows seats taken and capacity, the seated students in order, and the waitlist in order.      |
+| E8  | Unknown students and courses, and malformed commands, are refused with a reason; nothing changes.             |
+
+The assumed scale is small: about 2,000 students, 150 courses, at most
+300 seats per course, one office, and one team maintaining the
+program. One quality constraint matters more than speed: **a course's
+seats and its waitlist must always change together**. A student who
+drops must never leave a free seat while someone is still waiting.
+
+The program is driven by a registrar's console, one command per line:
+
+```text
+course CS101 2 Software Design
+student S1 Ada Lovelace
+enroll S1 CS101
+drop S1 CS101
+report CS101
+```
+
+Real email would make the examples hard to run and test, so every
+version writes its notifications to a stream instead. Each version on
+the following pages runs **the same script and prints the same text**,
+and the build checks that they do. Only the structure differs.
+
+## Version 0: one class does everything
+
+The first version is the program most people would write first, and
+for a program this size it is not a bad one. One class, `Registrar`,
+reads each command, applies the rules, keeps the data in maps, and
+writes the notifications:
+
+<CodeFromExample
+  example="architecture/enrollment/v0-single-module"
+  file="registrar.hpp"
+  region="registrar"
+/>
+
+`run` turns a line into words and dispatches on the first one:
+
+<CodeFromExample
+  example="architecture/enrollment/v0-single-module"
+  file="registrar.cpp"
+  region="run"
+/>
+
+The interesting function is `enroll`. Read the comments: it parses,
+looks up, applies the rules, changes the data, and formats an email,
+in one function body.
+
+<CodeFromExample
+  example="architecture/enrollment/v0-single-module"
+  file="registrar.cpp"
+  region="enroll"
+/>
+
+<Walkthrough title="One enroll command through version 0">
+
+Follow the line `enroll S3 CS101` from the script. Every step happens
+inside the one `Registrar` object, which owns all the data.
+
+1. **`main` calls `registrar.run(line)`.** The line is passed as a
+   `std::string_view`, so `run` reads the script's text without copying
+   it.
+2. **`run` splits and dispatches.** `split` turns the line into the words
+   `{"enroll", "S3", "CS101"}`. The first word is `"enroll"`, so `run`
+   calls `enroll(words)` and returns whatever `enroll` returns.
+3. **`enroll` reads the command.** There are exactly three words, so the
+   usage check passes, and `student` and `code` become names for
+   `words[1]` and `words[2]`.
+4. **`enroll` finds the data.** S3 is in `students_`, and
+   `courses_.find("CS101")` finds the course. `course` is a reference to
+   the `Course` stored in the map, so changing it changes the stored data.
+5. **`enroll` applies the rules.** S3 is not already seated or waiting.
+   The course holds two seats, and S1 and S2 already have them, so
+   `std::ssize(course.seated) < course.capacity` is `2 < 2`, which is
+   false.
+6. **`enroll` changes the data and tells the student.** S3 is pushed onto
+   the back of the waitlist, which now has one entry, so the position is
+   `"1"`. The notification goes to the stream given to the constructor,
+   then the reply string goes back through `run` to `main`, which prints
+   it. That is why the `notify` line appears before the `ok:` line in the
+   output.
+
+The same function, for the first six enroll commands of the script
+(capacity 2):
+
+| Command           | Seated before | Waiting before | Result                                       |
+| ----------------- | ------------- | -------------- | -------------------------------------------- |
+| `enroll S1 CS101` | none          | none           | seated; reply `ok: S1 enrolled in CS101`     |
+| `enroll S2 CS101` | S1            | none           | seated (1 is less than 2)                    |
+| `enroll S3 CS101` | S1, S2        | none           | waitlisted, position 1 (2 is not less than 2) |
+| `enroll S4 CS101` | S1, S2        | S3             | waitlisted, position 2                       |
+| `enroll S3 CS101` | S1, S2        | S3, S4         | refused: already on the waitlist             |
+| `enroll S9 CS101` | S1, S2        | S3, S4         | refused: no student S9                       |
+
+The two refusals return before anything changes, so the course is the
+same after them as before. Notice that the parsing (step 3), the lookup
+(step 4), the rule (step 5), and the email text (step 6) are all in one
+function body. Those are the seams the next pages pull apart.
+
+</Walkthrough>
+
+The program runs a fixed script. Notification lines start with
+`notify`, replies with `ok:` or `refused:`:
+
+<CodeFromExample
+  example="architecture/enrollment/v0-single-module"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/enrollment/v0-single-module" />
+
+Two lines are worth checking against the requirements. After
+`drop S1 CS101`, S3, first on the waitlist, gets the seat and a
+notification (E5, E6). After `drop S4 CS101`, S4 just leaves the
+waitlist and nobody is told anything: E6 asks for no message when
+positions move, and here nobody was behind S4.
+
+### What version 0 does well, and where it strains
+
+It is short, and everything about a command is in one place. Every
+rule is checked, by these tests or by the recorded output, but only
+through text:
+
+<CodeFromExample
+  example="architecture/enrollment/v0-single-module"
+  file="test_registrar.cpp"
+  region="tests"
+/>
+
+The strain shows when you ask what **one** change would touch:
+
+- **To test the waitlist rule**, a test must write a command, parse a
+  reply, and read the email text. A change to the reply wording breaks
+  rule tests that have nothing to do with wording.
+- **To keep the data after a restart**, the maps must be replaced by a
+  database, inside the class that also parses commands and formats
+  email.
+- **To replace the console with a web form**, the parsing must be
+  separated from the rules it is mixed with in every function.
+- **To send real email**, which can fail or be slow, the code that
+  changes the seats must decide what to do when the email does not
+  go out.
+
+None of these is a reason to restructure version 0 **today**. Each is a
+reason **when the change is actually requested**. The point of this
+page is to see where the seams would go.
+
+## Finding module candidates
+
+A module candidate is a group of code that **changes for its own
+reasons, at the request of its own people**. That is the [Single
+Responsibility Principle](/principles/srp/) applied to groups of
+classes instead of one class. To find candidates, list each concern in
+the program, where it lives, and who would ask for it to change:
+
+| Concern                         | Where it is in version 0                                   | Who asks for a change      | Likely change                         |
+| ------------------------------- | ---------------------------------------------------------- | -------------------------- | ------------------------------------- |
+| Reading commands, writing replies | `split`, the checks at the top of each function, the reply strings | Office staff, user interface work | A web form instead of the console     |
+| Enrollment rules                | The capacity, duplicate, and waitlist checks in `enroll` and `drop` | The registrar              | New rules: prerequisites, priority    |
+| Keeping the data                | The `courses_` and `students_` maps                        | IT                          | A database; survive restarts          |
+| Telling students                | The `notifications_ <<` lines                              | Office staff, IT            | Email and SMS, sent without delay     |
+| Running one request             | The order of steps in each function                        | Whoever adds a feature      | Changes with each new use case        |
+
+That gives four clear candidates and one that appears only when the
+others are separated. Running one request, the last row, is the code
+that finds the data, asks the rules, and tells the students. It
+becomes its own part, the **application** part, once there is
+something to coordinate.
+
+Notice what is **not** a candidate: "students" and "courses". Splitting
+by nouns gives a `StudentModule` and a `CourseModule`, but the
+enrollment rules need both, so most rule changes touch both. Group
+by **reason to change**, not by noun.
+
+The candidates, and which may depend on which:
+
+<Diagram
+  id="arc-module-candidates"
+  kind="component"
+  caption="Module candidates found in version 0: the rules depend on nothing; the use cases still depend directly on storage and notifications"
+  code={`flowchart TB
+  Console["Console<br/>reads commands, writes replies"]
+  App["Enrollment use cases<br/>runs one request"]
+  Rules["Enrollment rules<br/>Course: seats, waitlist"]
+  Store["Storage<br/>courses and students"]
+  Mail["Notifications<br/>tells students"]
+  Console -->|calls| App
+  App -->|asks| Rules
+  App -->|reads and saves through| Store
+  App -->|sends through| Mail
+  Store -->|stores| Rules`}
+>
+A component diagram of five module candidates. The Console calls the
+Enrollment use cases. The use cases ask the Enrollment rules, read and
+save through Storage, and send through Notifications. Storage stores
+the rule objects, so it depends on the rules. The Enrollment rules have
+no outgoing arrows: they depend on nothing. Nothing depends on the
+Console.
+</Diagram>
+
+The arrows are **dependencies**: "this part's code mentions that
+part". The most important property of the diagram is the box with no
+outgoing arrows. The **rules depend on nothing**, so they can be tested
+alone and kept when the console, the storage, or the email changes.
+This is the direction the [Dependency Inversion
+Principle](/principles/dip/) asks for: policy should not depend on
+details. Here only part of it is in place. Storage depends on the
+rules, but the use cases still depend on the concrete storage and
+notifications. Interfaces owned by the use cases, on the [hexagonal
+architecture page](/architecture/hexagonal/), finish the job.
+
+<Callout kind="warning" title="Dependency arrows are not calls">
+  A dependency diagram says who **knows about** whom. It does not say
+  what happens when the program runs, in what order, or how data
+  flows back. A sequence diagram shows that. Many architecture
+  diagrams mix the two and become impossible to read; draw them
+  separately.
+</Callout>
+
+### One request at run time
+
+The same candidates, now showing what happens at run time for
+`drop S1 CS101` when S3 is waiting. Control goes down and back; data
+comes back as results:
+
+<Diagram
+  id="arc-drop-sequence"
+  kind="sequence"
+  caption="At run time, one drop command: the use case finds the course, the rules decide, then the student who got the seat is told"
+  code={`sequenceDiagram
+  participant C as Console
+  participant A as Enrollment use cases
+  participant S as Storage
+  participant R as Course (rules)
+  participant M as Notifications
+  C->>A: drop S1 from CS101
+  A->>S: find course CS101
+  S-->>A: the course
+  A->>R: drop S1
+  R-->>A: left a seat, S3 promoted
+  A->>S: save CS101
+  A->>M: tell S3 a seat opened
+  A-->>C: dropped, S3 promoted
+  Note over C: formats the reply text`}
+>
+A sequence diagram for one drop command. The Console asks the
+Enrollment use cases to drop S1 from CS101. The use cases ask Storage
+for course CS101 and get it back. They ask the Course to drop S1; the
+Course answers that S1 left a seat and S3 was promoted. The use cases
+save the course through Storage, then ask Notifications to tell S3 that a seat opened, then return "dropped,
+S3 promoted" to the Console, which formats the reply text.
+</Diagram>
+
+Two things are visible here that the dependency diagram hides. The
+**rules decide before anyone is told**: the email is sent only after
+the course has changed. And the **failure path** has a question in it:
+if telling S3 fails, should the drop stand? Version 0 never asks: it ignores whether the write to the stream
+succeeded.
+With real email it must be answered, and the page on [transaction and
+persistence boundaries](/architecture/transaction-boundaries/) answers
+it.
+
+## Why not microservices?
+
+A common answer to "design a course-enrollment system" is a set of
+services: an enrollment service, a waitlist service, a notification
+service, each with its own database, talking over the network. For a
+low-level design problem, and for this application, that is almost
+always the wrong starting point. Each boundary between processes turns
+a function call into a network call, and that brings costs a function
+call does not have:
+
+- **Partial failure.** A function call either returns or throws. A
+  network call can time out with no way to know whether the other side
+  did the work. Every call needs a timeout, a retry rule, and a way to
+  make retries safe.
+- **Consistency across stores.** Seats and the waitlist must change
+  together. In one process with one store, that is one transaction. In
+  two services with two databases, it needs a protocol: two-phase
+  commit, which blocks if the coordinator fails, or a saga with
+  compensating steps, which accepts a period in which the two
+  disagree.
+- **Latency.** Each hop adds network time and serialization to every
+  request.
+- **Operations.** Each service needs deployment, monitoring, logging,
+  versioned interfaces, and someone on call.
+- **Testing.** A test of one enrollment must start, or fake, several
+  services.
+
+Those costs buy real things: teams that release independently, parts
+that scale separately, and faults that stay in one process. Those are
+**organizational and operational** needs. Here there is one team, one
+office, 2,000 students, and a strong consistency need, so none of them
+applies.
+
+<Callout kind="bad-solution" title="Bad: five services for one office">
+  Students, courses, enrollment, waitlist, and notifications each run
+  as a service with a database. The seat-and-waitlist rule now spans
+  two services, so a dropped seat and a promoted student are two
+  network calls that can half succeed. The design solves scaling
+  problems the office does not have and creates a consistency problem
+  it did not have.
+</Callout>
+
+<Callout kind="good-solution" title="Good: one program, clear modules">
+  One process, one store, one transaction per request. The code is
+  split into modules with one-way dependencies: console, use cases,
+  rules, storage, notifications. The rules can be tested alone, and the
+  storage or the console can be replaced without touching them.
+</Callout>
+
+<Callout kind="great-solution" title="Great: modules that could be split later">
+  The good solution, plus boundaries kept clean enough that one module
+  could become a separate component if a real need appears: for
+  example, notifications moved to a separate worker when email volume
+  makes enrollment slow. The decision to split is made when the
+  requirement exists, and it is cheaper because the module boundary was
+  already there. The [modular monolith page](/architecture/modular-monolith/) shows how to keep those
+  boundaries enforced.
+</Callout>
+
+## When version 0 is enough
+
+Keep the single class while all of these hold:
+
+- One person or a small team reads all of it.
+- The data does not need to survive a restart, or a file written at
+  exit is enough.
+- There is one way in, such as the console, and no plan for another.
+- The tests through text commands are fast and easy to read.
+
+A teaching tool used for one afternoon, or a prototype to find out what
+the registrar really wants, is better as version 0 than as four
+layers.
+
+## Common mistakes
+
+- **Drawing boxes before reading the requirements.** Architecture
+  answers questions such as "must the data survive a restart?" and
+  "will there be a web form?" Boxes drawn without those answers are
+  guesses.
+- **Splitting by nouns.** A `StudentModule` and a `CourseModule` both
+  change for every enrollment rule. Split by reason to change.
+- **One module per class.** A module with one small class has an
+  interface as large as its contents and hides nothing.
+- **Mixing dependency and run-time arrows in one diagram.** Draw "who
+  knows whom" and "what happens when" separately.
+- **Starting with services.** Network boundaries cost on every request
+  and are hard to move. Start with modules in one program; split only
+  for a requirement that needs it.
+
+## When the requirements change
+
+- **Data must survive a restart**: the storage candidate becomes a real
+  module with an interface the use cases call, and the question of who
+  commits a change appears. [Repository and Unit of
+  Work](/architecture/repository-and-unit-of-work/) answer it.
+- **A web form is added**: a second presentation part calls the same
+  use cases. If the rules were mixed into the console, they would be
+  copied into the web code.
+- **Email must not slow enrollment**: notifications are sent after the
+  change is saved, perhaps by a separate worker. That is the first
+  requirement in this application that could justify a separate
+  process, and the event-driven components page covers it.
+- **Each department adds its own rules**: the rules module needs
+  extension points, and the [modular
+  monolith](/architecture/modular-monolith/) and [plugin
+  architecture](/architecture/plugins/) pages apply.
+
+## The rest of this section
+
+The next page, [Layered architecture](/architecture/layered/), turns
+the candidates into four layers and runs the same script.
+[Modular monolith](/architecture/modular-monolith/) splits it by
+feature instead, and
+[Hexagonal architecture](/architecture/hexagonal/) puts the rules in a
+core behind ports it owns, and
+[Clean architecture concepts](/architecture/clean-architecture/)
+names the rule they share and splits the core into use cases.
+[Dependency injection and composition
+roots](/architecture/composition-root/) shows how `main` builds and
+owns the object graph. [DDD building
+blocks](/architecture/ddd-building-blocks/) draws aggregate boundaries
+from the rules, and [Repository and Unit of
+Work](/architecture/repository-and-unit-of-work/) puts them behind
+storage. [DTOs, domain objects, and persistence
+records](/architecture/dtos-and-domain-objects/) gives each boundary
+its own data shape, and [API contracts and validation
+placement](/architecture/api-contracts-and-validation/) decides where
+each check on incoming data belongs. [Transaction and persistence
+boundaries](/architecture/transaction-boundaries/) decides which
+changes are kept together, and who commits them. [MVC, MVP, and
+MVVM](/architecture/mvc-mvp-mvvm/) separates a user interface from the
+model it shows, and [Event-driven application
+components](/architecture/event-driven/) lets components react to
+each other's events. [Plugin architecture](/architecture/plugins/)
+lets other people add features through a versioned interface.
+[Choosing an architecture from
+requirements](/architecture/choosing/) closes the section: it maps
+each requirement signal to the choice it justifies, and shows how to
+record each decision.
+
+<Exercise title="Find the module candidates" level={2}>
+
+A library's loan desk uses one class, `LoanDesk`. Its `run` function
+reads commands such as `lend B12 M7` and `return B12`. It checks that
+member `M7` has fewer than five books and no unpaid fines, records the
+loan in a `std::map`, prints a receipt, and every night writes a list
+of overdue books to a file that a printer picks up. The library plans
+a self-service kiosk next year and wants fines to be calculated by a
+new rule from the finance office.
+
+1. List the module candidates, and for each, who would ask for it to
+   change.
+2. Draw, in words, which candidates may depend on which. Which one
+   should depend on nothing?
+3. Which planned change touches which candidates?
+4. The library has one branch and one developer. Someone proposes a
+   loan service, a member service, and a fines service. Give two
+   reasons against it, from this description.
+
+<Fragment slot="answer">
+
+1. **Candidates.** Commands and receipts: the desk staff and the
+   kiosk project. Loan rules (the five-book limit, no lending with
+   unpaid fines, and fines once finance's rule arrives): the library's
+   policy, and the finance office for fines. Keeping loans and members:
+   IT. The nightly overdue list: the staff who use it, and whoever
+   runs the printer. Coordinating one request: whoever adds a feature.
+   "Books" and "members" are nouns, not candidates.
+2. **Dependencies.** Commands call the use cases. The use cases ask
+   the loan rules, read and save through storage, and produce the
+   overdue list through the report writer. Storage stores the rule
+   objects. The **loan rules depend on nothing**: they are the policy
+   both the desk and the kiosk must share.
+3. **Changes.** The kiosk adds a second presentation part that calls
+   the same use cases; the rules do not change. The new fine rule
+   changes mainly the loan rules, plus storage if the rule needs data
+   not kept today, such as payments, and the receipt if fines are
+   printed on it.
+4. **Against three services**, any two of: a loan needs the member's
+   fines and loan count at the moment of lending, so it would cross
+   two services, and a network failure could lend a book to a member
+   who owes money; one developer must then deploy and monitor three
+   services; nothing in the description needs independent scaling or
+   release. Separate modules in one program give the same separation
+   of code without those costs.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **Application architecture** decides the parts of a program, which
+  way their dependencies point, where state and transactions live, how
+  the parts talk, and where tests and failures are handled. It is
+  decided early, but only as far as the requirements justify.
+- A **module** is a unit of source code with a public interface; a
+  **component** is a unit that can be replaced or deployed on its own.
+- The **course-enrollment** application, with seats, waitlists, and
+  notifications, runs through this section; every version prints the
+  same output.
+- Find **module candidates** by asking what changes for different
+  reasons, and who asks. Do not split by nouns.
+- The **rules should depend on nothing**. Storage and the user
+  interface depend on the rules or the use cases; for now the use cases
+  depend directly on storage and notifications, which later pages
+  remove.
+- **Distributed microservices** add partial failure, cross-store
+  consistency, latency, and operations cost. Start with modules in one
+  program, and split only for a requirement that needs it.
+
+## Related pages
+
+<RelatedPages />

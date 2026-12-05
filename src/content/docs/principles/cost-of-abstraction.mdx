@@ -1,0 +1,617 @@
+---
+title: The cost of unnecessary abstraction
+description: Interfaces, factories, and configuration objects are not free. See what they cost in reading, debugging, and changing code, with one small C++ feature built twice, a set of questions that tell an abstraction that pays from one that does not, and how to remove one safely.
+pageId: PRN-13
+section: principles
+difficulty: intermediate
+prerequisites: [PRN-04, PRN-05]
+concepts:
+  [
+    speculative generality,
+    indirection without variation,
+    interface per class,
+    cost of abstraction,
+    removing an abstraction,
+  ]
+related: [PRN-05, PRN-04, PRN-12, PRN-14, PAT-34]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Speculative generality and over-engineering are widely discussed ideas, explained here without quoting any source. The greeting example is original (examples/principles/overengineering/greeting); both versions are compiled, run, and compared by a test. Line counts leave out blank and comment-only lines and were taken with a script; type counts were taken by hand. The Spanish-language sketch was compiled and run with g++ and clang++, but is not part of the example. The exercise answer is a design outline, not compiled code.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What an unnecessary abstraction **costs**: in reading time, in
+  debugging, and in the effort of every later change.
+- How to recognise the common forms: **speculative generality**,
+  **indirection without variation**, and an **interface for every
+  class**.
+- Four questions that tell an abstraction that pays for itself from one
+  that does not.
+- How to remove an abstraction safely, and when building one up front
+  is the right call.
+
+<Callout kind="prerequisite">
+
+This page builds on [composition and
+interfaces](/principles/composition-and-interfaces/), which showed what
+an interface is for, and on [DRY, KISS, and
+YAGNI](/principles/dry-kiss-yagni/), which argued against building
+features nobody asked for. Here the same argument is applied to
+**structure**: interfaces, factories, and layers that nobody needs yet.
+
+</Callout>
+
+## The problem
+
+A web service is adding sign-up. One small part of it:
+
+1. **FR-1** After sign-up, the new user is sent a welcome message that
+   names them and says how long their free trial lasts:
+   `Welcome, Kim! Your free trial lasts 14 days.`
+2. **FR-2** A one-day trial says `1 day`, not `1 days`.
+3. **FR-3** A user who gave no name gets `Welcome!` with no name.
+4. **FR-4** A trial shorter than one day is a programming error and must
+   be refused. The trial length comes from sign-up code that another team
+   owns, so the function throws an exception rather than trusting an
+   `assert` that release builds remove.
+
+A developer who has just learned about interfaces and factories wants
+to "do it properly" and writes the version below. It compiles, it is
+tested, and it produces exactly the right text. Nothing about it is
+**wrong**. The question this page asks is what it **costs**.
+
+## What abstraction costs, and what it buys
+
+Every abstraction is a trade. It **buys** a place where things can vary
+without the callers changing. It **costs** something every time anyone
+reads, debugs, or changes the code, whether or not anything ever varies.
+
+| Cost                      | What it looks like                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| **Reading**               | To find what the code does, you follow calls through interfaces, factories, and wrappers before you reach the line that does the work |
+| **Debugging**             | "Go to definition" on a virtual call lands on the interface, not the code; stack traces are deeper; you must find which implementation is live |
+| **Changing**              | A change to what the code does touches the interface, the implementation, the factory, and the tests of each                    |
+| **Naming and concepts**   | Every type is a name a reader must learn; invented names (`NameProvider`) say less than plain code (`user.name`)               |
+| **Testing**               | More objects to build in each test; tests of plumbing (does the factory return the right type?) instead of behaviour           |
+
+When the variation is real, the trade is good: the cost is paid once,
+and every new variant is cheap. When the variation never arrives, you
+pay the cost forever and get nothing for it. That is
+<GlossaryTerm id="speculative-generality">speculative
+generality</GlossaryTerm>: abstraction built for a future that has not
+been asked for.
+
+## The over-built version
+
+<CodeFromExample example="principles/overengineering/greeting" file="overbuilt.hpp" region="overbuilt" />
+
+<CodeFromExample example="principles/overengineering/greeting" file="overbuilt.cpp" region="overbuilt-format" />
+
+<Walkthrough title="One greeting through the over-built version">
+
+The other functions live in `overbuilt.cpp` but are not shown above. This
+is what happens, in order, when `main` greets Kim with a 14-day trial.
+
+**Building the service (once).** `make_default_greeting_service()`:
+
+1. creates a `UserNameProvider` with `std::make_unique`, which returns a
+   `std::unique_ptr` that owns it;
+2. calls `GreetingFormatterFactory::create(FormatterKind::standard,
+   GreetingConfig{})`. The factory's `switch` has one `case`, so it always
+   creates a `DefaultGreetingFormatter` holding the default options
+   (`"Welcome"`, `"!"`, no shouting);
+3. passes both pointers to the `GreetingService` constructor, which moves
+   them into its members and throws `std::invalid_argument` if either is
+   null. The service now owns both parts, and they are destroyed with it.
+
+**Greeting one user.** `service.greet({"Kim", 14})`:
+
+1. `greet` calls `names_->name_of(user)`, a virtual call that reaches
+   `UserNameProvider::name_of`, which returns `"Kim"`.
+2. `greet` then calls `formatter_->format("Kim", 14)`, a second virtual
+   call that reaches `DefaultGreetingFormatter::format`, the code shown
+   above.
+3. `format` checks the trial, then builds the text:
+
+| Step                      | `text` afterwards                                  |
+| ------------------------- | -------------------------------------------------- |
+| start with the salutation | `Welcome`                                          |
+| the name is not empty     | `Welcome, Kim`                                     |
+| punctuation and the trial | `Welcome, Kim! Your free trial lasts 14 days.`     |
+| `shout` is false          | unchanged                                          |
+
+Five functions and two virtual calls to produce one sentence. The
+right-sized version below does the same work in one function.
+
+</Walkthrough>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="greeting-overbuilt-outline"
+  caption="Before: two interfaces with one implementation each, a one-kind factory, unused options, and a service that only forwards"
+  code={`struct User
+- std::string name;
+- int trial_days;
+interface NameProvider // one implementation, no test double
++ virtual std::string name_of(const User& user) const = 0;
+class UserNameProvider final // implements NameProvider; returns user.name
++ std::string name_of(const User& user) const override;
+struct GreetingConfig // nobody sets these
+- std::string salutation; // "Welcome"
+- std::string punctuation; // "!"
+- bool shout; // false
+interface GreetingFormatter // one implementation, no test double
++ virtual std::string format(const std::string& name, int trial_days) const = 0;
+class DefaultGreetingFormatter final // implements GreetingFormatter; the only real behaviour
+- GreetingConfig config_;
++ std::string format(const std::string& name, int trial_days) const override;
+enum class FormatterKind // one value
+standard
+class GreetingFormatterFactory final // creates the one kind
++ static std::unique_ptr<GreetingFormatter> create(FormatterKind kind, GreetingConfig config);
+class GreetingService final // forwards to the two interfaces
+- std::unique_ptr<NameProvider> names_;
+- std::unique_ptr<GreetingFormatter> formatter_;
++ std::string greet(const User& user) const;`}
+/>
+
+The outline leaves out the constructors, the free function
+`make_default_greeting_service()`, and the interfaces' virtual
+destructors and protected copy operations.
+
+## Step 1: question each abstraction
+
+For each type that exists to **abstract** (not to hold data), ask four
+questions:
+
+1. **Variation:** how many implementations exist **today**, counting
+   test doubles?
+2. **Boundary:** does it hide something external or volatile: a file, a
+   network, a device, the clock, a third-party library?
+3. **Concept:** does it name something from the requirements or the
+   domain?
+4. **Inlining:** if you replaced it with the code it hides, would the
+   caller become harder to read?
+
+The four answers do not all justify the same thing. An **interface or
+an extra layer** (a factory, a service, a provider) needs a "yes" to
+Variation (two or more implementations today, and a test fake counts)
+or to Boundary. A "yes" to Concept or to Inlining justifies a **type or
+a function** that names an idea, not a layer of indirection in front of
+it. Here is the over-built version, type by type:
+
+| Type                                 | Variation    | Boundary | Concept                         | Inlining hurts?           | Verdict   |
+| ------------------------------------ | :----------: | :------: | ------------------------------- | ------------------------- | --------- |
+| `NameProvider`, `UserNameProvider`   | 1, no fake   |    no    | no ("provider" of a field)      | no: it is `user.name`     | remove    |
+| `GreetingFormatter`                  | 1, no fake   |    no    | no                              | no                        | remove    |
+| `DefaultGreetingFormatter`           | (the one)    |    no    | yes: "the welcome message"      | it **is** the behaviour   | keep the code, as a function |
+| `GreetingConfig`                     | never set    |    no    | no requirement mentions it      | no                        | remove    |
+| `FormatterKind`, the factory         | 1 kind       |    no    | no                              | no: `make_unique` would do | remove    |
+| `GreetingService`                    | 1            |    no    | no                              | no: it only forwards      | remove    |
+| `User`                               | (data)       |   n/a    | yes: the new user               | n/a                       | keep      |
+
+Notice what the questions do **not** ask: "might we need this one day?"
+Almost anything might be needed one day. The questions ask about today,
+and about what the code hides.
+
+## Bad, good, great: the welcome message
+
+<Callout kind="bad-solution" title="Every step behind an interface, just in case">
+
+The version above. Count what it takes to answer "where does the text
+`Your free trial lasts` come from?" Starting from `main`, you read
+`make_default_greeting_service`, then `GreetingFormatterFactory::create`
+to learn which formatter is made, then `GreetingService::greet`, which
+calls two virtual functions; you must find out which class implements
+each, and only then reach `DefaultGreetingFormatter::format`.
+
+Its options make it worse, not better: `shout` and `salutation` are code
+paths that no requirement asked for, so either they are tested (cost) or
+they are not (risk).
+
+</Callout>
+
+<Callout kind="good-solution" title="A middle step: one class, no interfaces">
+
+Delete the interfaces, the factory, the configuration, and the service,
+and keep a single class:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="greeting-one-class-outline"
+  caption="A middle step: one class with no data and one function"
+  code={`class Greeter final
++ std::string greet(const NewUser& user) const;`}
+/>
+
+The reader now finds the text in one hop. But a class with no data and
+one function is a function in disguise: callers must create a `Greeter`
+to call it, and the name `Greeter` adds nothing that the function name
+would not say.
+
+</Callout>
+
+<Callout kind="great-solution" title="A struct and a function, and one interface where it pays">
+
+The data is a struct. The behaviour is one free function. The only
+interface in the program is the one in front of something external: the
+channel that sends the message.
+
+</Callout>
+
+<Diagram
+  id="greeting-call-path-before-after"
+  kind="before-after"
+  caption="Before, main builds the service through a factory function and a factory, then calls greet, which makes two virtual calls to reach the text; after, main calls one function"
+  code={`flowchart TB
+  subgraph Before
+    BM["main"] --> BF["make_default_greeting_service()"]
+    BF --> BK["GreetingFormatterFactory::create<br/>FormatterKind::standard"]
+    BM --> BS["GreetingService::greet"]
+    BS -.->|virtual| BN["NameProvider::name_of<br/>UserNameProvider: user.name"]
+    BS -.->|virtual| BG["GreetingFormatter::format<br/>DefaultGreetingFormatter"]
+    BG --> BT["the message text"]
+  end
+  subgraph After
+    AM["main"] --> AW["welcome_message(user)"]
+    AW --> AT["the message text"]
+  end
+  Before --> After`}
+>
+Two parts, before and after. Before: main has two flow arrows. One goes
+to make_default_greeting_service, which leads to
+GreetingFormatterFactory::create with FormatterKind::standard. The other
+goes to GreetingService::greet. GreetingService::greet has two dashed arrows
+labelled "virtual": one to NameProvider::name_of, implemented by
+UserNameProvider, which returns user.name; and one to
+GreetingFormatter::format, implemented by DefaultGreetingFormatter, which
+leads to the message text. After: main has a flow arrow to
+welcome_message(user), which leads to the message text. A flow arrow from
+the Before group to the After group shows the redesign.
+</Diagram>
+
+## The right-sized version
+
+<CodeFromExample example="principles/overengineering/greeting" file="greeting.hpp" region="greeting" />
+
+<CodeFromExample example="principles/overengineering/greeting" file="greeting.cpp" region="greeting-impl" />
+
+Every requirement is visible in the function: FR-4 is the check, FR-3 is
+`who`, FR-2 is `days`, FR-1 is the return statement. A reader can check
+the code against the requirements in a few seconds.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="greeting-right-sized-outline"
+  caption="After: a struct for the data and one interface in front of the sending channel; the behaviour is in two free functions"
+  code={`struct NewUser
+- std::string name; // may be empty
+- int trial_days; // at least 1
+interface MessageSender // hides email, SMS, or a queue; faked in the tests
++ virtual void send(std::string_view address, std::string_view text) = 0;`}
+/>
+
+The two free functions are `welcome_message(const NewUser&)`, which
+throws `std::invalid_argument` for a trial below one day, and
+`send_welcome(user, address, sender)`, which also refuses an empty
+address.
+
+### The abstraction that earns its place
+
+<CodeFromExample example="principles/overengineering/greeting" file="sender.hpp" region="sender" />
+
+Run the four questions on `MessageSender`. **Variation:** two today, the
+terminal sender in `main` and the recording fake in the tests.
+**Boundary:** yes, it hides the channel that leaves the program.
+**Concept:** "send a message" is in the requirement. It passes on three
+counts. The difference from `NameProvider` is not the number of lines;
+it is that this interface hides something that really varies and really
+needs replacing in a test.
+
+### Measured, not guessed
+
+Counted from the example files, leaving out blank lines and lines that
+hold only a comment (the files also carry explanatory comments for this
+site, which would distort the comparison):
+
+| Version      | Files                            | Lines | Types                    | Functions to read to understand the message |
+| ------------ | -------------------------------- | ----: | ------------------------ | :----------------------------------------------: |
+| Over-built   | `overbuilt.hpp`, `overbuilt.cpp` |   109 | 9                        |                        5                         |
+| Right-sized  | `greeting.hpp`, `greeting.cpp`   |    17 | 1 (`NewUser`)            |                        1                         |
+
+The five functions are the ones listed in the bad solution above:
+`make_default_greeting_service`, `GreetingFormatterFactory::create`,
+`GreetingService::greet`, `UserNameProvider::name_of`, and
+`DefaultGreetingFormatter::format`. Constructors are not counted, so the
+real number for the over-built version is higher: `GreetingService` has
+a constructor that checks its two pointers. `sender.hpp` and
+`sender.cpp` (the message channel) are left out of both rows, because
+both designs would need them and only the right-sized program includes
+them. The line count is the least
+important column. The last one is what every reader pays, every time.
+
+## Check
+
+<CodeFromExample example="principles/overengineering/greeting" file="main.cpp" region="usage" />
+
+<ExampleOutput example="principles/overengineering/greeting" />
+
+The `sent:` lines come from the end of `main`, after the region shown.
+It passes the first user to `send_welcome` with a `TerminalSender`, a
+`MessageSender` that prints to the terminal in place of an email client.
+
+<CodeFromExample example="principles/overengineering/greeting" file="test_greeting.cpp" region="tests" />
+
+`both_versions_say_the_same_thing` is the honest comparison: the
+over-built version is not buggy. Everything it adds is cost without
+behaviour.
+
+### Limits of the example
+
+- The feature is deliberately small, so the over-built version looks
+  absurd. In real code the same pattern hides inside larger features,
+  where it is harder to see: one interface per class "for testing" that
+  no test ever fakes, or a factory that only ever makes one thing.
+- The right-sized function builds strings with `+`. That is fine for one
+  message; code that builds many large strings would reserve space or
+  use a stream.
+
+## When a requirement changes
+
+The real test of a design is the next change. Here are three.
+
+**Spanish-speaking users get the message in Spanish.** The over-built
+version "was ready" for other formats: add a `SpanishGreetingFormatter`
+and `FormatterKind::spanish`. But the factory picks **one** formatter
+when the service is built, and the language is chosen **per user**. The
+speculative abstraction guessed the wrong axis of variation, and now it
+is in the way: you need either a service per language or a new parameter
+through every layer. The right-sized version grows the data and the
+function:
+
+```cpp
+enum class Language { english, spanish };
+
+struct NewUser {
+    std::string name;  // may be empty
+    int trial_days;    // at least 1
+    // A default member value: code that does not mention the language, such
+    // as NewUser{"Kim", 14}, still compiles and gets English.
+    Language language = Language::english;
+};
+
+// The language is chosen per user, by the data, so one function covers
+// both. The parts that do not depend on the language are worked out once.
+
+std::string welcome_message(const NewUser& user) {
+    if (user.trial_days < 1) {
+        throw std::invalid_argument{"a trial lasts at least 1 day"};
+    }
+    const std::string count = std::to_string(user.trial_days);
+    const bool one = user.trial_days == 1;
+    switch (user.language) {
+        case Language::english:
+            return "Welcome" + (user.name.empty() ? "" : ", " + user.name) +
+                   "! Your free trial lasts " + count + (one ? " day." : " days.");
+        case Language::spanish:
+            return "¡Te damos la bienvenida" + (user.name.empty() ? "" : ", " + user.name) +
+                   "! Tu prueba gratuita dura " + count + (one ? " día." : " días.");
+    }
+    throw std::invalid_argument{"unknown language"};
+}
+```
+
+(A sketch, compiled and run separately with GCC and Clang; not part of
+the example. The source file must be saved as UTF-8; MSVC also needs
+`/utf-8`.) The default for `language` keeps existing code such as
+`NewUser{"Kim", 14}` working. With
+two languages, a `switch` is the simplest correct design. With twenty
+languages maintained by translators, the right design is different
+again: message templates loaded as **data**, not one class per language.
+Neither is what the over-built version prepared for.
+
+**Messages can also go by SMS.** This is the variation `MessageSender`
+was built for: add an `SmsSender` that implements it. Nothing else
+changes.
+
+**The marketing team wants to shout at users.** Now, and only now,
+`shout` has a requirement. Add it then, to the code that exists then.
+
+## When building the abstraction up front is right
+
+Sometimes the second implementation is not speculative:
+
+- **The requirements already name it.** "Payments by card now, by bank
+  transfer next quarter" is a requirement, not a guess.
+- **It is a boundary.** Files, networks, devices, time, and randomness
+  almost always need a seam for tests; see [dependency
+  direction](/principles/dependency-injection/) and [dependency
+  inversion](/principles/dip/).
+- **Other teams or programs plug into it.** A plugin interface or a
+  library's public API is hard to change later, so it is designed first.
+  Changing a C++ library's public types can break every program built
+  against it; see [PImpl, ABI, versioning, and compatibility](/advanced/pimpl-abi-versioning/).
+- **It is a cheap type, not a layer.** A value type such as `Money` or
+  `OrderId` is an abstraction that costs almost nothing to read, and it
+  catches mistakes at compile time. The costs on this page come from
+  **indirection** (calls through layers), not from types that name
+  things.
+
+## How to remove an unnecessary abstraction
+
+Removing one is a refactoring: small steps, tests green after each.
+
+1. **Check the facts.** Search for every implementation of the interface
+   and every caller of the factory. Check that no caller sets the
+   options you are about to delete.
+2. **Write or keep a test of the behaviour** (here,
+   `both_versions_say_the_same_thing`) before changing anything.
+3. **Inline the single implementation.** Replace calls through the
+   interface with calls to the concrete class, then delete the
+   interface.
+4. **Replace the factory** with a direct constructor call or
+   `std::make_unique`, then delete the factory and the one-value enum.
+5. **Collapse forwarding layers.** A class whose functions only call
+   another object's functions can usually be deleted; its callers call
+   the real code.
+6. **Turn a data-less class with one function into a free function.**
+
+[The page on refactoring toward principles](/principles/refactoring-toward-principles/) shows this way of working, in steps, on a larger example.
+
+## C++ notes
+
+- **A virtual call usually prevents inlining** unless the compiler can
+  work out the real type (for example, because the class is `final` or
+  with link-time optimisation), and it hides the callee from "go to
+  definition". The human cost is usually much larger than the machine
+  cost; measure before using performance as an argument either way.
+- **`std::unique_ptr` chains add allocations and null states.**
+  `GreetingService` has to check its two pointers for null in its
+  constructor; a function has nothing to check.
+- **Templates are abstraction too.** A function template with five
+  policy parameters, used with one set of arguments, has the same
+  reading and changing costs as an interface with one implementation,
+  without the virtual calls or the allocations, but with longer compile
+  times and harder error messages.
+- **Free functions are fine in C++.** Not everything has to be a class.
+  A function in a namespace, taking a struct, is often the clearest
+  design.
+
+## Trade-offs
+
+| Keeping it simple gains                                            | It risks                                                                                                |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| Code a reader can check against the requirements quickly           | When a real variation arrives, someone has to add the abstraction then (usually a small, safe change)   |
+| Changes touch one place                                            | Teams that equate "more classes" with "more professional" may push back                                 |
+| Tests test behaviour, not plumbing                                 | A boundary left without a seam is hard to test; do not apply this page to I/O                           |
+| The abstraction you add later fits the variation that really came  | None of the above is a reason to skip validation, tests, or clear names                                 |
+
+## Common mistakes
+
+- **One interface per class "for testing"** when no test ever uses a
+  fake. If the class has no external dependency, test it directly.
+- **A factory with one product**, or an enum with one value "for later".
+- **Configuration for options nobody asked for.** Each option is a code
+  path to test and document.
+- **Manager, Helper, Provider, Handler layers** that only forward calls.
+- **Using a pattern because it is a pattern.** A pattern is a solution
+  to a problem; with no problem, it is only cost. The patterns section
+  shows each pattern with the problem that justifies it.
+- **Swinging too far the other way:** removing the seam in front of a
+  database or a clock because "abstraction is bad". The four questions
+  keep those.
+
+## Exercise
+
+<Exercise title="Simplify an over-engineered design" level={2}>
+
+A weather app shows the current temperature in °C or °F, as the user
+prefers. The temperature comes from a sensor driver. Someone designed
+this:
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="cost-exercise-before"
+  caption="The exercise's starting point: an over-built unit conversion"
+  code={`interface Converter
++ virtual double convert(double value) const = 0;
+class CelsiusToFahrenheit final // implements Converter
++ double convert(double value) const override;
+class CelsiusToCelsius final // implements Converter
++ double convert(double value) const override; // returns value unchanged
+class ConverterFactory final
++ static std::unique_ptr<Converter> create(std::string_view unit_name); // "C" or "F"
+class ConverterRegistry final // a global singleton holding the factory
++ static ConverterRegistry& instance();
++ const ConverterFactory& factory() const;
+interface TemperatureSource // implemented by the sensor driver and a test fake
++ virtual double read_celsius() const = 0;
+class DisplayService final
+- const TemperatureSource& source_;
+- std::string unit_name_;
++ std::string text() const; // e.g. "21.5 °C"`}
+/>
+
+1. Run the four questions on each abstraction. Which earn their place?
+2. Sketch the simpler design.
+3. One requirement you might hear next is "also show Kelvin". How much
+   of your design changes?
+
+<Fragment slot="answer">
+
+**1.** `TemperatureSource` passes: it hides a device (a boundary) and has
+two implementations today, the driver and the fake. Everything else
+fails as a layer. `DisplayService` has data and one function, but its
+only job is to produce a string, so it becomes a plain function that
+takes the source and the unit. `Converter` has two implementations, but one does nothing, and
+both exist only because of the interface. The factory makes one of two
+things from a string, so a typo is found only at run time. The registry
+is a global that exists only to hold the factory. The unit is a string,
+which the compiler cannot check.
+
+**2.**
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="cost-exercise-answer"
+  caption="One possible answer: an enum, two functions, and the one interface that hides the device"
+  code={`enum class Unit
+celsius
+fahrenheit
+namespace weather // the app's own namespace
++ double from_celsius(double celsius, Unit unit); // a switch
++ std::string temperature_text(double celsius, Unit unit); // e.g. "21.5 °C"
+interface TemperatureSource // kept: hides the sensor
++ virtual double read_celsius() const = 0;`}
+/>
+
+The display code reads the source and calls `temperature_text`. The
+user's preference is stored as a `Unit`, not a string, and the place
+that reads the preference (a settings file, say) converts it once and
+refuses unknown values there.
+
+**3.** Add `kelvin` to `Unit`, one `case` to `from_celsius`, one to the
+unit symbol in `temperature_text`, and one to the code that reads the
+stored preference into a `Unit`. With `-Wall` (and no `default:` label),
+GCC and Clang warn at every `switch` over `Unit` that misses `kelvin`,
+which finds the first three places for you.
+That is a smaller change than adding a class, a factory branch, and a
+registry entry.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Abstraction buys a place for variation and costs reading, debugging,
+  and change effort, whether or not the variation ever comes.
+- **Speculative generality** is abstraction for a future nobody asked
+  for: interfaces with one implementation and no fake, factories with
+  one product, options nobody sets, layers that forward.
+- Ask four questions: variation today, a boundary, a real concept, and
+  whether inlining would hurt. An interface or layer needs variation or
+  a boundary; a concept or readability justifies only a type or a
+  function.
+- Keep the seams in front of I/O, devices, time, and third-party code;
+  keep cheap value types that name things.
+- When a real variation arrives, add the abstraction then. It will fit
+  the variation that really came, which a guess often does not.
+
+## Related pages
+
+<RelatedPages />

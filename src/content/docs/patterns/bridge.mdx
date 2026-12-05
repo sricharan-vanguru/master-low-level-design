@@ -1,0 +1,867 @@
+---
+title: Bridge
+description: How the Bridge pattern splits a design that varies in two independent ways into two class hierarchies joined by one interface, so that adding to either side does not multiply the classes. Shown with a C++ program that draws shapes as SVG and as plain text, and compared with the PImpl idiom.
+pageId: PAT-07
+section: patterns
+difficulty: advanced
+prerequisites: [PAT-06]
+concepts:
+  [
+    bridge pattern,
+    abstraction and implementation,
+    implementor interface,
+    class explosion,
+    PImpl idiom,
+    compilation firewall,
+  ]
+related: [PAT-25, ADV-14, PAT-06, PAT-21, PAT-02, PRN-04]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Bridge is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The shape example is original (examples/patterns/bridge/shape-renderer). The one-class-per-shape-per-format version, the Shape and Canvas hierarchies, and their tests are compiled, run, and tested. These claims were checked in scratch programs in /tmp, not in the examples - the PImpl Report class compiles and works with its destructor and moves defaulted in the .cpp file; without the declared destructor, GCC 11.4 and Clang 14 both reject a program that creates a Report, with an error about applying sizeof to the incomplete type Report::Impl; with a declared destructor but no declared move operations, both compilers reject moving the object, because the copy constructor it falls back to is deleted. The exercise answer (BoundsCanvas) was compiled and run against the example's shapes with GCC 11.4 and Clang 14 under AddressSanitizer and UndefinedBehaviorSanitizer, and gave the bounds 0,0 to 61,20.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Bridge pattern is for: a design that varies in **two
+  independent ways**, where one class per combination would multiply
+  the classes.
+- How to split such a design into two hierarchies, the
+  **abstraction** and the **implementation**, joined by one interface.
+- Why the hard part is designing that interface, and what it costs when
+  one side needs something the interface does not offer.
+- The two ways to join the sides in C++: an implementation passed to
+  each call, or one stored in the object.
+- How the **PImpl idiom** relates to Bridge, and the C++ rule it
+  depends on.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read [Adapter](/patterns/adapter/), the
+first structural pattern, and know how a class implements an interface
+with virtual functions. The [PImpl section](#bridge-and-the-pimpl-idiom)
+also uses `std::unique_ptr`; see
+[smart pointers](/cpp/smart-pointers/).
+
+</Callout>
+
+## The problem
+
+A small diagram tool draws boxes, labelled badges, and the lines that
+connect them.
+
+1. **FR-1** Draw three kinds of shape: a **rectangle**, a **badge** (a
+   circle with a label in the middle), and a **connector** (a line with
+   a dot at each end).
+2. **FR-2** Write any drawing in two formats: **SVG**, for the web
+   page, and **plain text**, one line per drawing step, for logs and
+   for readers using a screen reader.
+3. **FR-3** More of both are planned: a PDF format and a PNG format,
+   and shapes such as arrows and diamonds. Adding one must not mean
+   changing every existing class.
+4. **FR-4** The geometry of each shape must be testable without
+   parsing SVG.
+
+Two things vary here, and they vary **independently**: which shape it
+is, and which format it is written in. Any shape can be written in any
+format.
+
+## The straightforward solution
+
+Write one class for each shape in each format, all derived from a
+common `Figure` base with a `render()` function:
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="before.cpp" region="before-impl" />
+
+The badges and connectors follow the same plan: `SvgBadge`, `TextBadge`,
+`SvgConnector`, and `TextConnector`.
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="main.cpp" region="before-usage" />
+
+For two shapes and one format, this would be fine. Here it is already
+six classes, and the problems are visible:
+
+- **The classes multiply.** Three shapes in two formats need
+  3 × 2 = 6 classes. FR-3's two new formats and two new shapes make
+  5 × 4 = 20.
+- **Each class knows two things.** `SvgRectangle` knows what a
+  rectangle is (its four corners) and how SVG is written. So does every
+  other class, for its own pair.
+- **Knowledge is repeated.** The corners of a rectangle are worked out
+  in `SvgRectangle` and again in `TextRectangle`. A change to the
+  geometry must be made once per format.
+- **Fixes are repeated too, and get missed.** SVG needs `&` and `<`
+  escaped inside text (`>` is usually escaped too). Every SVG class that writes text must do
+  that itself, and `SvgBadge` does not, so a label such as `A&B` makes
+  invalid SVG. The test below shows it:
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="test_shapes.cpp" region="before-tests" />
+
+FR-4 fails as well: the only way to test a rectangle's corners is to
+search its SVG or text output.
+
+## Step 1: sort the data and the functions
+
+Ask, for each piece of data and each job, **which of the two things it
+is about**:
+
+| Data or job                                             | About                | Where it goes                                       |
+| ------------------------------------------------------- | -------------------- | --------------------------------------------------- |
+| a rectangle's corner, width, and height                 | what the shape is    | `Rectangle`                                         |
+| a badge's centre, radius, and label                     | what the shape is    | `Badge`                                             |
+| a connector's two ends                                  | what the shape is    | `Connector`                                         |
+| "a rectangle is four lines; a badge is a circle and text" | what the shape is  | each shape's `draw`                                 |
+| how a line, circle, or text is written in SVG, and the escaping | the format   | `SvgCanvas`                                         |
+| how a line, circle, or text is written as plain text    | the format           | `TextCanvas`                                        |
+| the operations every format offers: line, circle, text  | **both**: the join   | the interface `Canvas`                              |
+
+Every row except the last belongs to exactly one side. The last row is
+the only thing the two sides share: a short list of drawing operations
+that every shape can be described with and every format can carry out.
+That list becomes an interface, and it is the bridge.
+
+## The pattern
+
+<GlossaryTerm id="bridge-pattern">Bridge</GlossaryTerm> separates an
+abstraction from its implementation so that the two can vary
+independently. Instead of one class hierarchy for every combination,
+there are two hierarchies, and objects on one side use the other side
+only through an interface.
+
+The words have a narrower meaning here than usual. The
+**abstraction** is the side the program's other code works with: here,
+shapes. The **implementation** is the side that does the low-level
+work: here, output formats. Both sides are ordinary classes with
+virtual functions.
+
+It has four participants:
+
+- The **abstraction**: the interface the rest of the program uses.
+  Here, `Shape`.
+- The **refined abstractions**: its variants. Here, `Rectangle`,
+  `Badge`, and `Connector`.
+- The **implementor**: the interface of low-level operations that the
+  abstraction is written in. Here, `Canvas`.
+- The **concrete implementors**: one per platform, device, or format.
+  Here, `SvgCanvas` and `TextCanvas`.
+
+<Diagram
+  id="bridge-shapes-classes"
+  kind="uml-class"
+  caption="Two hierarchies: shapes draw using only Canvas, and each canvas writes one format"
+  code={`classDiagram
+  class Shape {
+    <<interface>>
+    +draw(Canvas&) void*
+  }
+  class Rectangle {
+    -Point top_left_
+    -int width_
+    -int height_
+    +draw(Canvas&) void
+  }
+  class Badge {
+    -Point centre_
+    -int radius_
+    -string label_
+    +draw(Canvas&) void
+  }
+  class Connector {
+    -Point from_
+    -Point to_
+    +draw(Canvas&) void
+  }
+  class Canvas {
+    <<interface>>
+    +line(Point, Point) void*
+    +circle(Point, int) void*
+    +text(Point, string_view) void*
+  }
+  class SvgCanvas {
+    -string elements_
+    +document() string
+  }
+  class TextCanvas {
+    -string out_
+    +str() string
+  }
+  Shape <|.. Rectangle
+  Shape <|.. Badge
+  Shape <|.. Connector
+  Canvas <|.. SvgCanvas
+  Canvas <|.. TextCanvas
+  Shape ..> Canvas : draws on`}
+>
+A class diagram with two hierarchies. On the left, Shape is an
+interface with one pure virtual function, draw, which takes a Canvas
+reference. Rectangle, holding a top-left point, a width, and a height;
+Badge, holding a centre, a radius, and a label; and Connector, holding
+two points, each implement Shape. On the right, Canvas is an interface
+with three pure virtual functions: line, taking two points; circle,
+taking a centre and a radius; and text, taking a point and the words.
+SvgCanvas, which collects SVG elements and has a document function,
+and TextCanvas, which collects lines of text and has a str function,
+each implement Canvas. A dashed arrow from Shape to Canvas, labelled
+"draws on", is the only connection between the two hierarchies: no
+shape knows any canvas class, and no canvas knows any shape.
+</Diagram>
+
+The one arrow between the two hierarchies, labelled "draws on", is the
+bridge. A new shape is added on the left
+and a new format on the right, and neither side changes:
+
+| Shapes | Formats | Concrete classes, one per combination | Concrete classes with Bridge |
+| ------ | ------- | ------------------------------------- | ---------------------------- |
+| 3      | 2       | 6                            | 3 + 2 = 5           |
+| 5      | 4       | 20                           | 5 + 4 = 9           |
+| 10     | 5       | 50                           | 10 + 5 = 15         |
+
+For this page's three shapes and two formats, Bridge saves one concrete
+class but adds a second interface (`Shape` and `Canvas`, where the
+before-version had only `Figure`), so there is no saving at all. The
+saving is not the main reason to use the pattern; FR-3 is. The
+pattern is worth its cost when **both** sides are expected to grow.
+
+<Diagram
+  id="bridge-shapes-before-after"
+  kind="before-after"
+  caption="Before: one class per shape per format. After: one class per shape and one per format"
+  code={`flowchart LR
+  subgraph Before
+    direction TB
+    B1[SvgRectangle] ~~~ B2[TextRectangle]
+    B3[SvgBadge] ~~~ B4[TextBadge]
+    B5[SvgConnector] ~~~ B6[TextConnector]
+  end
+  subgraph After
+    direction TB
+    R[Rectangle] -. draws on .-> C[Canvas interface]
+    G[Badge] -. draws on .-> C
+    N[Connector] -. draws on .-> C
+    S[SvgCanvas] -. implements .-> C
+    T[TextCanvas] -. implements .-> C
+  end
+  Before --> After`}
+>
+Before: six classes, SvgRectangle, TextRectangle, SvgBadge, TextBadge,
+SvgConnector, and TextConnector, each knowing one shape and one format.
+After: five classes. Rectangle, Badge, and Connector use the Canvas
+interface to draw, and SvgCanvas and TextCanvas implement it. Each
+class knows only one shape or only one format. The arrow from Before to
+After shows the refactoring on this page.
+</Diagram>
+
+## The C++ implementation
+
+### The implementor: Canvas
+
+The implementor lists the operations that shapes are drawn with:
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="canvas.hpp" region="canvas" />
+
+This interface is **the most important design decision on the page**.
+It must be:
+
+- **Enough for every shape.** A rectangle is four lines, a badge is a
+  circle and some text, and a connector is a line and two small
+  circles. All three can be described with `line`, `circle`, and
+  `text`.
+- **Possible in every format.** SVG has elements for all three, and
+  plain text can describe all three in words. A planned PDF or PNG
+  format can draw them too.
+- **About drawing, not about shapes.** There is no `rectangle` or
+  `badge` function. If there were, every canvas would need a function
+  for every shape, and the multiplication would be back inside
+  `Canvas`.
+
+The copy operations are `protected`, as on every interface on this
+site, so that a `Canvas&` cannot be copied and sliced, while derived
+classes stay copyable.
+
+### The concrete implementors: one per format
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="canvas.hpp" region="canvases" />
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="canvas.cpp" region="svg-impl" />
+
+`SvgCanvas::text` escapes the words, **once**, for every shape that
+will ever write text. In the before-version, each SVG class had to
+remember it. `TextCanvas` is written the same way, with one line of
+plain text per call.
+
+Each canvas collects its output in a `std::string` and hands it out at
+the end (`document()` or `str()`). These functions are not in the
+`Canvas` interface: shapes do not read output, and each format's result
+has its own type (a PNG canvas would produce bytes, not text), so only the code that created the canvas asks for
+it.
+
+### The abstraction: Shape
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="shapes.hpp" region="shape" />
+
+`draw` is `const`: drawing a shape does not change it. The canvas is
+not `const`, because drawing writes to it.
+
+### The refined abstractions: one per shape
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="shapes.hpp" region="shapes" />
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="shapes.cpp" region="shapes-impl" />
+
+<Walkthrough title="draw_all and the two virtual calls">
+
+Drawing one picture crosses the bridge once per drawing operation. Each
+crossing is a **virtual call**: the code calls a function through a
+reference or pointer to a base class, and the program runs the version
+belonging to the real object behind it.
+
+1. **`draw_all(shapes, svg)`** receives the vector of shapes by `const`
+   reference and the canvas as a plain `Canvas&`. It does not know that
+   the canvas is an `SvgCanvas`.
+2. **The first virtual call: `shape->draw(canvas)`.** Each element is a
+   `std::unique_ptr<Shape>`, so the loop only knows it has "some shape".
+   The call runs `Rectangle::draw`, `Badge::draw`, or `Connector::draw`,
+   whichever the pointer really owns. This is what lets one loop handle
+   every shape.
+3. **The second virtual call: `canvas.line(...)`**, `canvas.circle(...)`,
+   or `canvas.text(...)`. Inside a shape's `draw`, the canvas is still
+   only a `Canvas&`, so the call runs `SvgCanvas::line` or
+   `TextCanvas::line`, whichever canvas was passed in. The shape decides
+   **what** is drawn; the canvas decides **how** it is written.
+4. **Nothing is copied or handed over.** The shapes stay owned by the
+   vector, and the canvas stays owned by the code that created it. Both
+   are only borrowed for the length of the call, so `draw_all` has no
+   lifetime to manage.
+
+**A worked example.** The three shapes from `main`, drawn on an
+`SvgCanvas`:
+
+| Shape (from `main`)                       | Calls its `draw` makes, in order                                           | Added to `elements_`                                     |
+| ----------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `Rectangle` at (0, 0), 40 × 20            | `line` (0,0) to (40,0); (40,0) to (40,20); (40,20) to (0,20); (0,20) to (0,0) | four `<line>` elements                                   |
+| `Badge` at (20, 10), radius 6, label A&B  | `circle` at (20,10), radius 6; `text` "A&B" at (20,10)                     | a `<circle>`, then `<text x="20" y="10">A&amp;B</text>` |
+| `Connector` from (40, 10) to (60, 10)     | `line` (40,10) to (60,10); `circle` at (40,10), radius 1; `circle` at (60,10), radius 1 | a `<line>` and two `<circle>` elements                   |
+
+`svg.document()` then wraps those nine elements in one `<svg>` element.
+Drawing the same vector on a `TextCanvas` makes exactly the same nine
+calls, in the same order; only the text each call adds is different.
+Both results are shown under [Check](#check).
+
+</Walkthrough>
+
+The rectangle's corners are worked out **once**, in `Rectangle::draw`,
+for every format. The constructors check their arguments, so a shape
+that exists can always be drawn: a rectangle with no width, or a badge
+with no radius, is refused when it is made, not when it is written.
+
+`draw_all` is a free function: it needs nothing private from any class,
+and it is the code a caller uses to draw a whole picture.
+
+<Callout kind="trade-off">
+
+**Pass the implementation to each call, or store it?** In the classic
+form of Bridge, the abstraction **holds** a pointer to its implementor,
+set when it is constructed: a `Window` object holds the
+platform-specific window code it was created with, and uses it for its
+whole life. This page passes the canvas to each `draw` call instead.
+
+- **Pass it** when the same abstraction objects are used with several
+  implementations, as here: the same three shapes are drawn on an SVG
+  canvas and then on a text canvas. A shape has no reason to remember
+  which canvas it was last drawn on, and no lifetime to manage.
+- **Store it** when each object belongs to one implementation for its
+  whole life, and many of its functions use it, so passing it to every
+  call would be noise. Then the object must not outlive the
+  implementor, and that rule must be stated and kept (see
+  [Ownership and lifetime](#ownership-and-lifetime)).
+
+Both forms are a Bridge: two hierarchies, joined by one interface that
+neither side's variants appear in.
+
+</Callout>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="bridge-shapes-outline"
+  caption="The shape renderer: the Shape abstraction and its shapes, and the Canvas implementation interface and its canvases"
+  code={`interface Canvas // the implementor
++ virtual void line(Point from, Point to) = 0;
++ virtual void circle(Point centre, int radius) = 0;
++ virtual void text(Point at, std::string_view words) = 0;
+class SvgCanvas final // a concrete implementor: SVG
+- std::string elements_;
++ std::string document() const; // the elements inside an <svg> element
+class TextCanvas final // a concrete implementor: plain text
+- std::string out_;
++ const std::string& str() const;
+interface Shape // the abstraction
++ virtual void draw(Canvas& canvas) const = 0;
+class Rectangle final // a refined abstraction
+- Point top_left_;
+- int width_;
+- int height_;
++ Rectangle(Point top_left, int width, int height); // throws unless both are positive
+class Badge final // a refined abstraction
+- Point centre_;
+- int radius_;
+- std::string label_;
++ Badge(Point centre, int radius, std::string label); // throws unless radius is positive
+class Connector final // a refined abstraction
+- Point from_;
+- Point to_;
++ Connector(Point from, Point to);
+namespace global // not a real namespace: free functions at file scope
++ void draw_all(const std::vector<std::unique_ptr<Shape>>& shapes, Canvas& canvas);`}
+/>
+
+The outline leaves out `Point`, a plain struct of two `int`s, and the
+`draw` and canvas overrides, which repeat the interfaces above.
+
+## Ownership and lifetime
+
+- **The caller owns the shapes**, in a
+  `std::vector<std::unique_ptr<Shape>>`. A picture's shapes are of
+  different classes, so they are held through the base class, and the
+  vector destroys them.
+- **The caller owns each canvas**, as an ordinary local variable.
+- **A shape borrows a canvas only during `draw`.** It takes a
+  `Canvas&`, uses it, and keeps nothing. So there is no lifetime rule
+  to state: when `draw` returns, the shape and the canvas are
+  independent again.
+- **In the stored form, there is a rule.** If `Shape` held a
+  `Canvas*`, every shape would have to be destroyed, or never used
+  again, before its canvas. The usual way to keep that rule is to
+  create the implementor first and the abstraction objects after it,
+  in the same scope, so they are destroyed in the reverse order. If an
+  abstraction owns its implementor outright, hold it in a
+  `std::unique_ptr` and the question disappears.
+- **Threads:** drawing does not change a shape, so the same shapes can
+  be drawn from several threads, each with **its own** canvas, as long as no thread changes the shapes
+or the vector at the same time. A canvas
+  is not safe to share: each call appends to its string.
+
+## Check
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/bridge/shape-renderer" />
+
+Read the output against the requirements:
+
+- The same three shapes are written as SVG and as plain text (FR-1,
+  FR-2), from one `vector` of shapes and two canvases.
+- The first four `<line>` elements inside the `<svg>` element after
+  "after, SVG:" are the same as the four lines after "before, SVG:",
+  and the same is true
+  for the text format, so the refactoring changed no output for the
+  rectangle.
+- The badge's label `A&B` comes out as `A&amp;B` in SVG and unchanged
+  in plain text. The escaping lives in `SvgCanvas`, so no shape can
+  forget it.
+
+FR-4 is met with a third canvas, written only for the tests. It records
+each call, so a test can check a shape's geometry without any real
+format:
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="test_shapes.cpp" region="recording" />
+
+<CodeFromExample example="patterns/bridge/shape-renderer" file="test_shapes.cpp" region="tests" />
+
+- The first two tests check each shape's drawing steps through the
+  recording canvas, in the order they are made.
+- `the_svg_canvas_escapes_text_for_every_shape` checks the escaping
+  once, on the canvas, rather than once per shape.
+- `both_canvases_draw_the_same_shapes` draws one connector on both
+  real canvases from the same vector.
+- `the_after_version_matches_the_before_version` draws a rectangle on
+  both real canvases and compares the result with the before-version's
+  output, so the refactoring is checked by a test as well as by reading
+  the output.
+- `shapes_refuse_sizes_that_cannot_be_drawn` checks the constructors.
+- The `static_assert` checks that both `Shape` and `Canvas` are
+  abstract.
+
+That the tests can use a recording canvas at all is a sign that the
+split is right: the shapes really do depend only on `Canvas`.
+
+### Limits of the example
+
+The SVG is minimal: it has no stroke colours, line widths, or fonts.
+Without a `stroke` attribute, a browser draws the lines invisibly and
+the circles as filled black discs. No canvas measures text, and the SVG
+label starts at the badge's centre rather than being centred on it;
+centring needs `text-anchor="middle"`, which `Canvas::text` cannot ask
+for. Positions are whole numbers. A real renderer would need more in
+`Canvas`, such as a style for each line, and every new operation is a
+cost on the implementation side (see [Costs](#costs)).
+
+## Bridge and the PImpl idiom
+
+C++ programmers often meet a one-sided version of this idea first, as
+the **PImpl idiom** ("pointer to implementation"). A class keeps all
+its data members in a separate struct that only its `.cpp` file
+defines, and holds a pointer to it:
+
+```cpp
+// report.hpp
+#include <memory>
+#include <string>
+#include <string_view>
+
+// A report made of lines of text. Users see only these functions; the
+// data members live in Impl, which this header only names. Report owns
+// its Impl through a unique_ptr, so it can be moved but not copied (the
+// copy operations are not declared, and unique_ptr cannot be copied).
+class Report final {
+public:
+    Report();                              // creates an empty Impl
+    ~Report();                             // defined where Impl is complete
+    // Move constructor and move assignment (the && means "from an object
+    // that is being moved from"). Only declared here, for the same reason
+    // as the destructor. A moved-from Report holds a null impl_, so the
+    // only safe things to do with it are to destroy it or assign to it.
+    Report(Report&&) noexcept;
+    Report& operator=(Report&&) noexcept;
+
+    void add_line(std::string_view line);  // stores a copy of the line
+    std::string str() const;               // every line, each ending "\n"
+
+private:
+    // A forward declaration: "a struct called Impl exists". Its members are
+    // unknown here (an incomplete type), but a pointer to it is allowed.
+    struct Impl;                           // defined only in report.cpp
+    std::unique_ptr<Impl> impl_;           // owns the Impl; deletes it
+};
+```
+
+```cpp
+// report.cpp
+#include "report.hpp"
+
+#include <string>
+#include <vector>
+
+// The real data. Only this file sees it, so only this file needs
+// <vector>, and only this file is recompiled when the members change.
+struct Report::Impl {
+    std::vector<std::string> lines;
+};
+
+// Each Report allocates its own Impl on the heap.
+Report::Report() : impl_{std::make_unique<Impl>()} {}
+// "= default" asks the compiler to write the usual body. Written here,
+// where Impl is complete, the generated code can call Impl's destructor
+// through unique_ptr. A move just hands the Impl pointer over to the new
+// Report; no lines are copied.
+Report::~Report() = default;
+Report::Report(Report&&) noexcept = default;
+Report& Report::operator=(Report&&) noexcept = default;
+
+// impl_-> reaches the Impl the pointer owns. emplace_back(line) builds a
+// new std::string from the string_view, directly at the end of the vector.
+void Report::add_line(std::string_view line) { impl_->lines.emplace_back(line); }
+
+// Joins the lines, adding a newline after each one.
+std::string Report::str() const {
+    std::string out;
+    for (const std::string& line : impl_->lines) {
+        out += line + "\n";
+    }
+    return out;
+}
+```
+
+Code that includes `report.hpp` never sees `Impl`, so it does not need
+`<vector>`, and a change to `Impl`'s members recompiles only
+`report.cpp`. This is often called a **compilation firewall**.
+
+**How it relates to Bridge.** The structure is the same: the class
+people use holds a pointer to a separate implementation. The purpose is
+different:
+
+| Question               | Bridge                                          | PImpl                                                 |
+| ---------------------- | ----------------------------------------------- | ----------------------------------------------------- |
+| How many implementations? | several, chosen by the caller                | exactly one, hidden                                   |
+| Is there an interface? | yes, with virtual functions                     | no: `Impl` is a plain struct                          |
+| Why use it?            | two things vary independently                   | hide private details from the header: shorter builds, fewer recompiles |
+| Who can add a variant? | anyone, by implementing the interface           | nobody outside `report.cpp`                           |
+
+The classic description of Bridge treats this as a **degenerate
+Bridge**: one implementation, no implementor interface, kept separate
+so that changing it does not affect the class's users. It is still
+worth keeping the two ideas apart: a full Bridge is about two things
+varying, and PImpl is about build times and hiding details. Use it for a class that is included in many files
+and whose private members change often. Do not use it to make a class
+"more designed": it costs a heap allocation per object and an extra
+indirection on every call.
+
+<Callout kind="warning">
+
+**Declare the destructor in the header, and define it in the `.cpp`
+file.** `std::unique_ptr<Impl>`'s destructor needs `Impl` to be a
+complete type. If `Report` declares no destructor, the compiler writes
+one inline, in every file that destroys a `Report`, where `Impl` is
+incomplete. In a scratch program without the `~Report();` line, both
+GCC and Clang refused to compile the code that created a `Report`, with
+an error about applying `sizeof` to the incomplete type `Report::Impl`.
+The same applies to the move operations, which is why they are also
+declared in the header and defaulted in the `.cpp` file. They must be
+declared at all because declaring a destructor stops the compiler from
+generating move operations, and `std::unique_ptr` already prevents
+copying: without these declarations, `Report` could be neither copied
+nor moved.
+
+</Callout>
+
+Three more points if you write one:
+
+- **Copying is not automatic.** `std::unique_ptr` cannot be copied, so
+  `Report` is move-only. If it must be copyable, write a copy
+  constructor and a copy assignment operator, both in the `.cpp` file,
+  that make a new `Impl` from `*other.impl_`.
+- **A moved-from object has no `Impl`.** After a move, `impl_` is null,
+  so calling `add_line` or `str` on the moved-from `Report` is
+  undefined behaviour unless those functions check for null. Treat a
+  moved-from `Report` as usable only for assignment or destruction.
+- **`const` does not reach the `Impl`.** In `str() const`, the pointer
+  `impl_` is `const`, but the `Impl` it points to is not, so
+  `impl_->lines.clear()` would compile. The compiler will not catch
+  that mistake; review `const` member functions with care.
+
+[PImpl, ABI, versioning, and compatibility](/advanced/pimpl-abi-versioning/) shows why it
+matters for shared libraries.
+
+## When to use it
+
+- **The design varies in two independent ways**, and both are expected
+  to grow: shapes and formats, messages and delivery channels, reports
+  and storage back ends, controls and operating systems.
+- **The low-level side must be swappable** at run time or per object,
+  such as drawing the same picture on the screen and to a file.
+- **The low-level side must be testable on its own**, or the high-level
+  side must be testable without it, as the recording canvas shows.
+- **The implementor interface is clear**: a small set of operations
+  that every implementation can provide and every abstraction can be
+  written with.
+
+## When not to use it
+
+- **Only one thing varies.** If there will only ever be one format, a
+  `Shape` hierarchy that writes SVG directly is simpler. If there is
+  only one shape and many formats, a plain interface for the format,
+  with no abstraction hierarchy, is enough. That is closer to
+  [Strategy](/patterns/strategy/).
+- **No common operations exist.** If each format needs to know which
+  shape it is drawing, for example because PDF has a native rectangle
+  that must be used, the implementor interface turns into one function
+  per shape, and the split buys nothing.
+- **The classes already exist and do not fit.** Joining two existing
+  interfaces after the fact is [Adapter](/patterns/adapter/). Bridge is
+  designed in, usually before both sides are fully written.
+- **Speculatively.** "There might be a second format one day" is not
+  FR-3. Two hierarchies and an interface for one shape and one format
+  is [unnecessary abstraction](/principles/cost-of-abstraction/).
+
+## Costs
+
+- **Two hierarchies and an interface**, which a reader must hold in
+  their head together. A reader of `Rectangle::draw` cannot see what
+  the output looks like without reading a canvas.
+- **The implementor interface is the narrowest point.** Everything the
+  shapes can express must go through it. A format's special abilities,
+  such as SVG's rounded corners or PDF's native rectangles, are not
+  used unless the interface grows.
+- **Growing the implementor interface touches every implementation.**
+  A new `Canvas` function, such as `curve`, must be written in every
+  canvas, including the test ones. A default implementation in `Canvas`
+  (drawing a curve as short lines, say) softens this, but only if the
+  default is acceptable for every format.
+- **A virtual call per drawing step.** For a diagram tool this is too
+  small to measure; for drawing millions of points it may matter, and
+  should be measured.
+
+## Common misuse
+
+- **An implementor interface named after the abstractions.** A
+  `Canvas` with `draw_rectangle`, `draw_badge`, and `draw_connector`
+  puts every shape into every canvas: the class explosion has moved,
+  not gone.
+- **Each side knowing the other's variants.** A shape that checks
+  `dynamic_cast<SvgCanvas*>` to use an SVG feature joins the
+  hierarchies again. If the feature matters, add it to `Canvas` with a
+  sensible default.
+- **Bridge for one dimension.** Two hierarchies where one has a single
+  class are an interface with extra steps.
+- **Expecting PImpl to give Bridge's flexibility.** PImpl hides one
+  implementation to speed up builds; it does not let anything vary.
+
+## When the requirements change
+
+- **"Add a PDF format."** Write `PdfCanvas`, implementing `Canvas`. No
+  shape changes, and every shape, including ones written later, can be
+  drawn in PDF.
+- **"Add an arrow shape."** Write `Arrow`, implementing `Shape` in
+  terms of `line`. No canvas changes, and the arrow can be drawn in
+  every format.
+- **"Add rounded rectangles."** If they can be drawn with the existing
+  operations, only a new shape is needed. If they need a new operation,
+  such as an arc, `Canvas` grows, and so does every canvas: the cost
+  described above.
+- **"Group shapes so they move together."** A group of shapes that is
+  itself a shape is the [Composite pattern](/patterns/composite/). It fits
+  on the abstraction side, and the canvases do not change.
+
+## Exercise
+
+<Exercise title="Add a renderer without adding classes per shape">
+
+The diagram tool needs to know how much room a picture takes before it
+lays out the page: the smallest box, with sides parallel to the axes,
+that contains everything drawn.
+
+1. Add this without changing `Shape`, `Rectangle`, `Badge`,
+   `Connector`, or `draw_all`. Return no box when nothing has been
+   drawn.
+2. What do the three shapes from `main` give?
+3. How many classes would the one-class-per-combination design need to
+   add for the same feature, and what would each repeat?
+4. What is your answer's weakest part?
+
+<Fragment slot="answer">
+
+**1.** The bounds are a new **implementation**: a canvas that, instead
+of writing output, widens a box to include each point drawn.
+
+```cpp
+// A box with sides parallel to the axes: min is its top-left corner (the
+// smallest x and y), max its bottom-right corner (the largest x and y).
+struct Box {
+    Point min;
+    Point max;
+};
+
+// A canvas that writes nothing. Each drawing call only grows a box so that
+// it contains the points drawn. The shapes cannot tell the difference: to
+// them it is just another Canvas.
+class BoundsCanvas final : public Canvas {
+public:
+    // A straight line between two points stays inside any box that holds
+    // both ends, so the ends are enough.
+    void line(Point from, Point to) override {
+        include(from);
+        include(to);
+    }
+    // The smallest box round a circle has corners at centre - radius and
+    // centre + radius on both axes. `{x, y}` builds the Point argument.
+    void circle(Point centre, int radius) override {
+        include({centre.x - radius, centre.y - radius});
+        include({centre.x + radius, centre.y + radius});
+    }
+    // The words have no name: this canvas does not use them.
+    void text(Point at, std::string_view) override { include(at); }  // a point only: no font sizes
+
+    // A copy of the box, or an empty optional if nothing was drawn.
+    std::optional<Box> bounds() const { return box_; }
+
+private:
+    // Grows the box, if needed, so that it contains the point.
+    void include(Point p) {
+        // No box yet: the first point is the whole box, both corners at it.
+        if (!box_) {
+            box_ = Box{p, p};
+            return;
+        }
+        // Otherwise widen each side the point lies beyond. box_-> reaches the
+        // Box inside the optional; it is safe because box_ was just checked.
+        box_->min = {std::min(box_->min.x, p.x), std::min(box_->min.y, p.y)};
+        box_->max = {std::max(box_->max.x, p.x), std::max(box_->max.y, p.y)};
+    }
+
+    std::optional<Box> box_;  // starts empty: "nothing drawn yet"
+};
+```
+
+Use it like any other canvas: `BoundsCanvas bounds; draw_all(shapes,
+bounds);`, then read `bounds.bounds()`. `std::optional` says "no box
+yet" without inventing a special value.
+
+**2.** From 0,0 to 61,20. The rectangle covers 0,0 to 40,20; the badge,
+centre 20,10 and radius 6, stays inside it; the connector's dot at
+60,10 has radius 1, so it reaches x = 61. (This answer was compiled and
+run against the example's shapes with GCC and Clang.)
+
+**3.** Three: `BoundsRectangle`, `BoundsBadge`, and `BoundsConnector`,
+each working out its shape's geometry yet again, so a rectangle's
+corners would then be in three places. With Bridge, it is one class,
+and every future shape gets bounds for free.
+
+**4.** Text. The canvas includes only the point where the text starts,
+because `Canvas::text` gives no font or size, so a long label that
+sticks out of its badge is not counted. Fixing it needs more
+information through the implementor interface, such as a font size,
+which every canvas would then receive: the cost of a narrow interface,
+seen from the other side.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Adapter** makes an existing class fit an interface it was not
+  written for, after the fact; Bridge separates two hierarchies on
+  purpose, before they grow. See [Adapter](/patterns/adapter/) and
+  [Adapter vs Bridge](/patterns/compare-adapter-bridge/).
+- **Strategy** also passes an object behind an interface, and a
+  single canvas passed to one function looks like a Strategy. The
+  difference is the second hierarchy: Strategy swaps one algorithm
+  inside one class, while Bridge lets a whole family of abstractions
+  use a whole family of implementations. See
+  [Strategy](/patterns/strategy/).
+- **Abstract Factory** can create the right implementor for a
+  platform, once, at start-up. Its concrete products are one class per
+  kind per family, the same grid Bridge avoids; when the products can
+  be written with a common set of low-level operations, Bridge can
+  replace that grid. See
+  [Abstract Factory](/patterns/abstract-factory/).
+- **Composite** would add groups of shapes on the abstraction side. See
+  [Composite](/patterns/composite/).
+- **PImpl** uses Bridge's shape, with one hidden implementation, to
+  shorten builds. See [above](#bridge-and-the-pimpl-idiom); a full page
+  is planned.
+
+## Summary
+
+- Use Bridge when a design varies in **two independent ways**, and one
+  class per combination would multiply the classes and repeat their
+  knowledge.
+- Split it into an **abstraction** hierarchy and an **implementation**
+  hierarchy. The abstraction is written only in terms of the
+  **implementor interface**.
+- Design that interface carefully: small, possible for every
+  implementation, enough for every abstraction, and named after
+  operations, not after the abstractions.
+- In C++, pass the implementor to each call when the same objects are
+  used with several implementations; store it when each object belongs
+  to one implementation, and state the lifetime rule.
+- PImpl has the same shape for a different reason: hiding one
+  implementation from the header. Declare its destructor in the header
+  and define it in the `.cpp` file.
+
+## Related pages
+
+<RelatedPages />

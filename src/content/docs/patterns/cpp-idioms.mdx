@@ -1,0 +1,668 @@
+---
+title: C++ idioms alongside patterns - RAII, PImpl, type erasure, policy-based design
+description: An idiom is a recurring way of writing something in one language, using that language's rules; a design pattern is a recurring arrangement of collaborating classes that works in many languages. This page builds four C++ idioms in one small report program, RAII, PImpl, type erasure, and policy-based design, says what problem each solves, which pattern it resembles and how it differs, what it costs, and where to read more.
+pageId: PAT-31
+section: patterns
+difficulty: intermediate
+prerequisites: [CPP-06, CPP-13]
+concepts:
+  [
+    idiom,
+    RAII,
+    PImpl,
+    type erasure,
+    policy-based design,
+    concepts,
+    value semantics,
+  ]
+related: [ADV-12, ADV-13, ADV-14, PAT-07, PAT-21]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ practice in our own words. The example is original (examples/patterns/idioms/overview), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer. The output shown is the example's recorded expected output, which the build compares against the program's real output. The note on the order of the CellValue concept's checks comes from compiling a scratch copy with the checks reversed, which GCC 11.4 accepted and Clang 14 rejected with a recursive constraint error. The exercise's scenarios are described in prose and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What an **idiom** is, and how it differs from a **design pattern**.
+- Four C++ idioms you will meet inside almost every pattern written in
+  C++: **RAII**, **PImpl**, **type erasure**, and **policy-based
+  design**.
+- For each one: the problem it solves, how it works in a small
+  compiled example, which pattern it resembles and why it is not that
+  pattern, and what it costs.
+- How to choose between them and the simpler tools around them.
+
+<Callout kind="prerequisite">
+  This page assumes [RAII and resource management](/cpp/raii/) and
+  [templates and compile-time polymorphism](/cpp/templates-and-polymorphism/),
+  including concepts. Each idiom here is a short introduction; the
+  sections say where the full treatment is.
+</Callout>
+
+## Idioms and patterns
+
+A **design pattern** names a recurring arrangement of collaborating
+roles: an interface and its implementations, a subject and its
+observers, a context and its strategy. It is described in terms of
+classes and objects, so the same pattern can be written in C++, Java,
+or C#, with the same roles.
+
+An **idiom** is a recurring way of writing something **in one
+language**, using rules that language has. RAII depends on C++
+destructors running at a known point. PImpl depends on C++ incomplete
+types and header files. Type erasure and policy-based design depend on
+C++ templates. Move the code to a language without those rules and the
+idiom either disappears or turns into something else.
+
+The difference matters for design discussions:
+
+- Idioms are **smaller**. A pattern shapes how several classes work
+  together; an idiom shapes how one class or one function is written.
+- Idioms are often **how a pattern is implemented** in C++. An
+  Observer's subscription can be an RAII handle; a Strategy can be a
+  template policy; a Command can be stored through type erasure, in
+  `std::function`.
+- Calling an idiom a pattern, or the other way round, leads to
+  comparing the wrong things. "Should we use PImpl or Bridge?" mixes a
+  build-time technique with a design decision about two things that
+  vary.
+
+The [patterns overview](/patterns/) places idioms below the classic
+patterns for this reason: the patterns lean on them for ownership,
+lifetime, and genericity.
+
+## The idiom map
+
+<Diagram
+  id="cpp-idioms-map"
+  kind="flowchart"
+  caption="Each idiom answers one C++ problem, appears in the standard library or widely used libraries, and resembles one pattern without being it"
+  code={`flowchart LR
+  P1["A resource must be released<br/>on every path out of a scope"] --> RAII["RAII"]
+  P2["Private members in a header<br/>force recompiles and expose details"] --> PIMPL["PImpl"]
+  P3["Unrelated types must be stored<br/>and used as one type, by value"] --> TE["Type erasure"]
+  P4["A class's behaviour must be<br/>chosen when the code is compiled"] --> PBD["Policy-based design"]
+  RAII --> S1["std::unique_ptr, std::lock_guard,<br/>std::fstream, std::vector"]
+  PIMPL --> S2["common in library classes<br/>that keep a stable binary interface"]
+  TE --> S3["std::function, std::any"]
+  PBD --> S4["unique_ptr's deleter, std::map's comparison,<br/>allocators, std::char_traits"]
+  RAII -.->|"no close pattern"| G1["none"]
+  PIMPL -.->|"resembles"| G2["Bridge, with one hidden implementation"]
+  TE -.->|"is built from"| G3["an interface, an Adapter per type,<br/>and Prototype's clone"]
+  PBD -.->|"resembles"| G4["Strategy, chosen at compile time"]`}
+>
+A flowchart with four rows, one per idiom. Row one: the problem "a
+resource must be released on every path out of a scope" leads to RAII,
+which the standard library uses in std::unique_ptr, std::lock_guard,
+std::fstream, and std::vector; RAII has no close pattern. Row two: "private members in a
+header force recompiles and expose details" leads to PImpl, common in
+library classes that keep a stable binary interface; PImpl resembles
+Bridge with one hidden implementation. Row three: "unrelated types
+must be stored and used as one type, by value" leads to type erasure,
+used in std::function and std::any; it is built from an interface, an
+Adapter per type, and Prototype's clone. Row four: "a class's
+behaviour must be chosen when the code is compiled" leads to
+policy-based design, used in unique_ptr's deleter, std::map's
+comparison, allocators, and std::char_traits; it resembles Strategy
+chosen at compile time.
+</Diagram>
+
+## The example
+
+One small report program uses all four. It builds rows of cells of
+different types, writes them as CSV and as plain text, aligns them in
+a table, and saves the CSV to a temporary file:
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="main.cpp"
+  region="cells"
+/>
+
+Each idiom has one class: `TempFile` (RAII), `TableFormatter` (PImpl),
+`Cell` (type erasure), and `RowWriter` (policy-based design).
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="cpp-idioms-outline"
+  caption="One class per idiom, with what each owns"
+  code={`class TempFile // RAII: owns one open C file; move-only
+- std::unique_ptr<std::FILE, Close> file_; // owned; closed by the deleter
++ TempFile(); // opens; throws std::runtime_error
++ void write(std::string_view text);
++ std::string read_all();
+class TableFormatter // PImpl: the header shows only a pointer; move-only
+- std::unique_ptr<Impl> impl_; // owned; Impl is defined in table.cpp
++ TableFormatter();
++ ~TableFormatter(); // defined where Impl is complete
++ void add_row(std::vector<std::string> row); // throws std::invalid_argument
++ std::string render() const;
+class Cell // type erasure: any CellValue, held by value; copyable
+- std::unique_ptr<Concept> self_; // owned; points at a Model<T>
++ Cell(T value); // template, for any CellValue T
++ Cell(const Cell& other); // deep copy through clone
++ std::string text() const;
+class RowWriter<Format> // policy-based design: Format chosen at compile time
+- std::string text_; // owned
++ void add(const std::vector<Cell>& cells);
++ const std::string& text() const;`}
+/>
+
+## RAII: release on every path
+
+### The problem
+
+A C library gives you a `std::FILE*` from `std::tmpfile()` and expects
+you to call `std::fclose` exactly once. Every early `return`, every
+exception, and every forgotten branch is a chance to leak the handle
+or close it twice.
+
+### The idiom
+
+**Resource Acquisition Is Initialization**: an object acquires the
+resource in its constructor and releases it in its destructor. C++
+runs the destructor of every fully constructed local object when its
+scope ends, by `return`, by exception, or by reaching the closing
+brace, so the release cannot be skipped, provided the exception is
+caught somewhere; an uncaught exception, `std::exit`, or `std::abort`
+may end the program without running destructors.
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="raii.hpp"
+  region="raii"
+/>
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="raii.cpp"
+  region="raii-impl"
+/>
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="main.cpp"
+  region="raii-usage"
+/>
+
+- **The class writes no destructor.** The `std::unique_ptr` member
+  with a `Close` deleter does the release, so `TempFile` follows the
+  rule of zero: the compiler's destructor and moves are correct, and
+  the copy operations are deleted because `std::unique_ptr` cannot be
+  copied. Two copies would close one file twice.
+- **The constructor throws if it cannot acquire.** A `TempFile` that
+  exists always holds an open file, so its member functions do not
+  check for a null handle. The one exception is a moved-from
+  `TempFile`, which may only be assigned to or destroyed.
+- **`read_all` is not `const`.** Reading moves the file position, so
+  the function changes the object's state and says so. `write` seeks
+  back to the end before it appends, because C requires a seek between
+  reading and writing the same stream.
+
+### Not a pattern, and what it costs
+
+RAII has no roles, no interface, and no collaborating classes; it is a
+rule about one object's lifetime. That is why it is an idiom. It is
+also the foundation that makes the patterns' ownership safe in C++:
+the [Object Pool's lease](/patterns/null-object-and-object-pool/#the-c-implementation)
+and an Observer's subscription handle are both RAII.
+
+It costs almost nothing at run time. Its main limit is that **a
+destructor should not throw**, so errors during release are lost:
+`std::fclose` can fail when it flushes buffered data, and `Close`
+ignores the result. A class whose release can fail in a way the caller
+must hear about should also offer an explicit `close()` that reports
+the error, and keep the destructor as the backstop. The [RAII
+page](/cpp/raii/) covers the idiom in depth.
+
+## PImpl: keep private members out of the header
+
+### The problem
+
+Every file that includes a class's header sees its private members,
+and must be recompiled when they change, even though it cannot use
+them. For a class included in hundreds of files, or shipped in a
+library whose users should not have to recompile, that is a real cost.
+
+### The idiom
+
+**Pointer to implementation**: the class holds only a pointer to a
+struct that its header declares but does not define:
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="table.hpp"
+  region="pimpl"
+/>
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="table.cpp"
+  region="pimpl-impl"
+/>
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="main.cpp"
+  region="pimpl-usage"
+/>
+
+<Walkthrough title="TableFormatter::add_row">
+
+`add_row` keeps one number per column, `widths`: the length of the
+longest text seen so far in that column. It works on a copy of
+`widths` and changes the table only at the end, so a row that throws
+changes nothing.
+
+1. **Check.** An empty row is refused. Once the table has a row, a row
+   with a different number of columns is refused too.
+2. **Copy and grow.** For the first row, the copy is empty, and
+   `resize` gives it one 0 per column. Later rows already have the right
+   size.
+3. **Widen.** Each column takes the larger of its old width and this
+   row's entry.
+4. **Store.** The row and the new widths are moved into the `Impl`.
+
+With the three rows from `main.cpp` (lengths counted in characters):
+
+| Row added                      | Entry lengths | `widths` after |
+| ------------------------------ | ------------- | -------------- |
+| `item`, `price`, `change`      | 4, 5, 6       | 4, 5, 6        |
+| `kettle`, `24.99`, `+5%`       | 6, 5, 3       | 6, 5, 6        |
+| `lamp, desk`, `12.50`, `-10%`  | 10, 5, 4      | 10, 5, 6       |
+
+`render` (in `table.cpp`, not shown) then writes each entry, and after
+every entry except the last in a row, `width - length + 2` spaces. So
+`item` is followed by 10 - 4 + 2 = 8 spaces, and `kettle` by 6, which
+lines up `price`, `24.99`, and `12.50` in the output below.
+
+</Walkthrough>
+
+- **The destructor and moves are declared in the header and defaulted
+  in the `.cpp` file**, where `Impl` is complete. Declaring the
+  destructor stops the compiler generating moves, so they must be
+  declared too. `std::unique_ptr`
+  needs the complete type to delete it. The [Bridge
+  page](/patterns/bridge/#bridge-and-the-pimpl-idiom) shows what goes
+  wrong otherwise.
+- **The class is move-only.** Declaring the move operations stops the
+  compiler from generating copies. Write the copies by hand, in the
+  `.cpp` file, if the class must be copyable.
+- **A moved-from object has no `Impl`.** Use it only to assign to or
+  destroy.
+- **`const` does not reach the `Impl`.** In `render() const`, the
+  pointer is `const` but the `Impl` is not, so the compiler would
+  accept a change to `impl_->rows`. Review `const` functions by hand,
+  or wrap the pointer in a wrapper that passes `const` through, such as
+  the experimental `std::experimental::propagate_const`.
+
+### Resembles Bridge, but is not Bridge
+
+The shape is Bridge's: a class people use, holding a pointer to a
+separate implementation. The purpose is different. Bridge separates
+two things that **vary independently**, behind an interface with
+several implementations. PImpl has **exactly one** implementation, no
+interface, and no variation; it exists to hide details and shorten
+builds. The classic description of Bridge calls this one-implementation
+form a degenerate Bridge; it is still worth keeping apart, because
+PImpl's purpose is build times and hiding details, not two things that
+vary.
+
+It costs a heap allocation per object, an extra indirection on every
+call, and functions the compiler cannot inline across the boundary (without
+link-time optimization).
+Use it for classes included in many files whose private members
+change often, or for a library that must keep its binary interface
+stable. Do not use it for small value types or classes used in one
+place. [PImpl, ABI, versioning, and compatibility](/advanced/pimpl-abi-versioning/)
+covers the binary-interface side.
+
+## Type erasure: unrelated types, one value type
+
+### The problem
+
+A report row holds a price, a percentage, and a label. These are
+unrelated value types:
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="cell.hpp"
+  region="values"
+/>
+
+The classic answer is a base class `CellBase` with a virtual `text()`,
+and a `std::vector<std::unique_ptr<CellBase>>`. That forces every value
+type to inherit from the report's base class, turns values into
+pointers that cannot be copied without a `clone`, and puts a
+`std::make_unique` in every row.
+
+### The idiom
+
+**Type erasure** keeps the types unrelated and hides the inheritance
+inside one class:
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="cell.hpp"
+  region="cell"
+/>
+
+- **`Concept`** is a private interface: the operations every stored
+  type must support.
+- **`Model<T>`** is a private class template the compiler instantiates
+  once for each stored type. It holds the value and implements
+  `Concept` by calling `to_text(value)`, so `Money` needs no base class
+  and no virtual function.
+- **`Cell`** is what callers see: an ordinary value type, which can be
+  copied, assigned, and stored in a `std::vector` by value. The
+  constructor is a template that accepts any `CellValue`, and is not
+  `explicit`, so a `Money` converts to a `Cell` where one is expected,
+  as `std::function` accepts any callable.
+- **Copying is deep.** The copy constructor calls `clone`, so each
+  `Cell` owns its own value:
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="main.cpp"
+  region="value-semantics"
+/>
+
+<Walkthrough title="Cell">
+
+A `Cell` holds one pointer, `self_`, to a `Concept`. What it really
+points at is a `Model<T>` for whichever type was stored. Here is what
+each line of the snippet above does:
+
+1. **`const Cell price = Money{2499};`** The template constructor runs
+   with `T = Money`. It allocates a `Model<Money>` holding `Money{2499}`
+   and stores its address in `price.self_`. From here on, nothing in
+   `price`'s type mentions `Money`.
+2. **`Cell copy = price;`** The copy constructor calls
+   `price.self_->clone()`. That is a virtual call, so it runs
+   `Model<Money>::clone`, which allocates a second `Model<Money>` with a
+   copy of the value. Now there are two `Money` objects, one in each
+   cell.
+3. **`copy = Percent{5};`** The right side is not a `Cell`, so the
+   compiler first builds a temporary `Cell` from it, which allocates a
+   `Model<Percent>`. That temporary is moved into `copy`: `copy.self_`
+   takes the new pointer, and the old `Model<Money>` it held is deleted.
+   `price` still points at its own `Model<Money>`.
+4. **`text()`** on each cell is a virtual call through `self_`:
+   `price.text()` reaches `Model<Money>::text`, which calls
+   `to_text(Money)` and returns `"24.99"`; `copy.text()` reaches
+   `Model<Percent>::text` and returns `"+5%"`.
+
+Copy assignment between two cells, as in `a = b` in the tests, works
+the same way as step 2: `b`'s model is cloned first, and only then is
+`a`'s old model deleted, so a failed clone leaves `a` unchanged and
+`a = a` is safe.
+
+</Walkthrough>
+
+<Callout kind="warning" title="Order the concept's checks with care">
+  `CellValue` checks for `to_text` **before** it checks
+  `std::copy_constructible`. When a `Cell` is copied, the compiler
+  considers the template constructor with `T = Cell` and checks
+  `CellValue<Cell>`. With `to_text` first, that check fails at once,
+  because there is no `to_text(Cell)`. With the copyable check first,
+  checking whether `Cell` is copyable considers the same template
+  constructor again. A scratch copy with the order reversed compiled
+  with GCC 11.4, but Clang 14 rejected it with a recursive constraint
+  error. A constrained constructor template that could match its own
+  class needs this kind of care. A sturdier fix is to exclude the class
+  itself first: `!std::same_as<std::remove_cvref_t<T>, Cell>`.
+</Callout>
+
+### Built from patterns, but not one of them
+
+Inside, type erasure is an interface (`Concept`), an Adapter for each
+stored type (`Model<T>` adapts `to_text` to the interface), and
+Prototype's `clone` for copying. What makes it an idiom is the C++
+part: the compiler writes the adapters from a template, and the
+inheritance never appears in the public interface.
+
+It costs one heap allocation per `Cell` here, and a virtual call per
+`text()`. Library versions such as `std::function` often avoid the
+allocation for small objects by storing them inside the object, but
+the standard does not require it. A moved-from `Cell` holds nothing,
+so it may only be assigned to or destroyed.
+
+Prefer a simpler tool when one fits:
+
+- If **you own every type** and the set is fixed, a
+  `std::variant<Money, Percent, Label>` with `std::visit` needs no
+  allocation and no virtual call.
+- If the types already share **an interface you control**, ordinary
+  inheritance is clearer.
+- If you only need **one callable**, `std::function` is type erasure
+  already written for you.
+
+[Type erasure](/advanced/type-erasure/) goes further: small-buffer
+storage, non-owning views, the strong guarantee for copying, and when
+a move-only wrapper fits.
+
+## Policy-based design: behaviour chosen at compile time
+
+### The problem
+
+The report can be written as CSV, which must quote fields that hold a
+comma, or as plain text separated by bars. The writer's loop is the
+same; only the separator and the field escaping differ, and each
+program knows which format it wants when it is compiled.
+
+### The idiom
+
+A **policy** is a small class that supplies one piece of behaviour,
+passed to a class template as a template parameter. A concept states
+what every policy must provide:
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="row_format.hpp"
+  region="policies"
+/>
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="row_format.hpp"
+  region="row-writer"
+/>
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="main.cpp"
+  region="policy-usage"
+/>
+
+- **The policies hold no per-object state and have no virtual
+  functions.** `RowWriter<CsvFormat>` calls `CsvFormat::field`
+  directly, with no virtual dispatch. `PlainFormat::field` is defined
+  in the header, so the compiler can inline it; `CsvFormat::field`
+  lives in `row_format.cpp`, so only link-time optimization could
+  inline it.
+- **The concept checks the policy where it is named.**
+  `RowWriter<int>` does not compile, and the error names `RowFormat`,
+  not a line deep inside `add`.
+- **Each choice is a different type.** `RowWriter<CsvFormat>` and
+  `RowWriter<PlainFormat>` share no base class and cannot go in one
+  `std::vector`.
+
+The standard library uses policies throughout: `std::unique_ptr`'s
+deleter (the `Close` in `TempFile` is one), `std::map`'s comparison,
+`std::unordered_map`'s hash, allocators, and `std::char_traits` for
+`std::basic_string`. Classic policy-based design combines several
+independent policies in one class template, such as a format, an
+error-handling rule, and a locking rule; this example has one.
+
+### Resembles Strategy, chosen at compile time
+
+A policy is a Strategy fixed when the code is compiled. The [Strategy
+page](/patterns/strategy/) shows both forms. Choose a policy when the
+choice is known at compile time and the call is frequent enough that
+a virtual call or the loss of inlining matters. Choose a run-time
+Strategy when the choice comes from configuration or user input, when
+several choices must be stored together, or when compile times and
+code size matter more: each policy instantiates the whole template
+again. [Generic programming: templates, concepts, and policies](/advanced/generic-programming/) goes further.
+
+## Running the example
+
+<ExampleOutput example="patterns/idioms/overview" />
+
+- The **CSV** policy quotes `"lamp, desk"` because it holds a comma;
+  the **plain** policy does not.
+- The **aligned** table pads the first column to its widest entry,
+  `lamp, desk`, and the second to `price`, with two spaces between
+  columns.
+- The **temporary file** reads back the CSV text exactly; the file is
+  closed, and so removed, when the block ends.
+- The **copied cell** holds a percentage after assignment, and the
+  original still holds its price.
+
+The tests check each idiom's rules: formatting at the edges, deep
+copies and assignment between stored types, CSV quoting, row-size
+checks and moves for the table, and that the file reads back what was
+written:
+
+<CodeFromExample
+  example="patterns/idioms/overview"
+  file="test_idioms.cpp"
+  region="tests"
+/>
+
+## Summary table
+
+| Idiom               | Solves                                             | Resembles                         | Costs                                               | Simpler alternative                          |
+| ------------------- | -------------------------------------------------- | --------------------------------- | --------------------------------------------------- | -------------------------------------------- |
+| RAII                | release on every path, including exceptions        | no pattern                        | almost none; release errors are lost in destructors | none: use it for every resource              |
+| PImpl               | private members in headers, recompiles, ABI breaks | Bridge, with one implementation   | an allocation per object, an indirection per call   | an ordinary class, or a header-only struct   |
+| Type erasure        | unrelated types used as one value type             | interface + Adapter + Prototype   | usually an allocation and a virtual call            | `std::variant`, inheritance, `std::function` |
+| Policy-based design | behaviour fixed at compile time, without overhead  | Strategy, chosen at compile time  | one instantiation per policy; no run-time choice    | a function parameter or a run-time Strategy  |
+
+## Common mistakes
+
+- **A copyable RAII class with a raw handle.** The compiler's copy
+  constructor copies the handle, and both copies release it. Hold the
+  handle in a `std::unique_ptr` with a deleter, or delete the copies.
+- **Throwing from a destructor.** Destructors are `noexcept` unless
+  declared `noexcept(false)`, or a member or base destructor may throw,
+  so an exception that leaves one ends the
+  program. Report release errors from an explicit function instead.
+- **Defaulting a PImpl destructor in the header.** It fails to compile
+  where `Impl` is incomplete. Declare it in the header; default it in
+  the `.cpp` file.
+- **PImpl everywhere.** It slows every object down to speed up builds;
+  use it where the build or binary-interface problem is real.
+- **Type erasure for a closed set of types.** If you own all the types,
+  `std::variant` is simpler and faster.
+- **Calling a moved-from erased or PImpl object.** Both hold a null
+  pointer after a move.
+- **A policy for a choice made at run time.** Then every use needs a
+  `switch` over the policies, which is a Strategy written the hard way.
+
+## When the requirements change
+
+- **Write errors must reach the caller**: add `TempFile::close()`,
+  which flushes, closes, and throws on failure; the destructor still
+  closes if `close` was never called.
+- **`TableFormatter` must be copyable**: write a copy constructor and
+  copy assignment in `table.cpp` that make a new `Impl` from
+  `*other.impl_`.
+- **Cells must be compared or sorted**: add a function to `Concept`
+  and `Model`, and to the `CellValue` concept. Every stored type must
+  then provide it, which is the price of a single interface. Comparing
+  two different stored types needs a rule for mixed types; the simplest
+  is to compare a common key, such as the text.
+- **The format must come from a command-line flag**: keep the policies
+  for the inner loop, and choose between `RowWriter<CsvFormat>` and
+  `RowWriter<PlainFormat>` once at the top, or switch to a run-time
+  Strategy if the choice is made in many places.
+
+<Callout kind="later-standard" title="Later standards">
+  C++23 adds `std::move_only_function`, type erasure for callables that
+  cannot be copied. C++26 adds `std::function_ref`, a non-owning
+  type-erased reference to a callable. Neither is part of C++20, the
+  standard this site targets, and neither is used in the example.
+</Callout>
+
+<Exercise title="Match the idiom to the problem" level={2}>
+
+For each problem, name the idiom that fits, or say that none is
+needed, and give one reason.
+
+1. A class wraps a POSIX file descriptor, an `int` that must be passed
+   to `close` exactly once.
+2. A widely used `Image` class in a shared library adds a private
+   cache member, and every program that uses the library has to be
+   rebuilt.
+3. A plug-in system stores callbacks of many different lambda types in
+   one container and calls them all later.
+4. A hash table class lets its users choose the hash function. The
+   choice is always known when the code is written, and lookups are
+   in a hot loop.
+5. A UI library stores widgets of types written by its users, which
+   all derive from the library's `Widget` base class.
+6. A geometry module has exactly three shape types, all written by the
+   same team, and needs to compute their areas.
+7. A mutex must be unlocked on every path out of a function.
+
+<Fragment slot="answer">
+
+1. **RAII.** A small class that owns the descriptor, closes it in its
+   destructor, and is move-only, so it can never be closed twice.
+   Mark the moved-from state with an invalid descriptor such as `-1`.
+2. **PImpl.** Moving the private members into an `Impl` defined in the
+   library's `.cpp` files lets the members change without changing the
+   class's size or layout, so programs need not be rebuilt for that
+   kind of change. Switching `Image` to PImpl is itself one last ABI
+   break; after that, private members can change freely.
+3. **Type erasure**, already written: `std::function` (or, from C++23,
+   `std::move_only_function` for callables that cannot be copied).
+4. **Policy-based design**, as the standard library does with
+   `std::unordered_map`'s hash parameter. The choice is known at
+   compile time and the call is hot.
+5. **None needed.** The types already share an interface the library
+   controls, so ordinary inheritance and `std::unique_ptr<Widget>` are
+   the clear choice.
+6. **None of the four.** A closed set owned by one team fits
+   `std::variant` and `std::visit`, or even three overloads of `area`.
+7. **RAII, already written:** `std::lock_guard` or
+   `std::scoped_lock`.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A **pattern** is a language-independent arrangement of collaborating
+  roles; an **idiom** is a recurring way of writing something in one
+  language. Idioms are smaller, and in C++ they are often how patterns
+  are implemented.
+- **RAII** releases a resource in a destructor, so it is released on
+  every path. Hold the resource in a member that already does this,
+  such as a `std::unique_ptr` with a deleter.
+- **PImpl** moves private members behind a pointer to an incomplete
+  type, to shorten builds and keep a binary interface stable. It looks
+  like Bridge but has one implementation and no variation.
+- **Type erasure** lets unrelated types be used as one value type,
+  through a private interface and a generated adapter per type. Prefer
+  `std::variant` when you own a fixed set of types.
+- **Policy-based design** chooses behaviour through template
+  parameters at compile time. It is Strategy without the run-time
+  choice or the virtual call.
+
+## Related pages
+
+<RelatedPages />

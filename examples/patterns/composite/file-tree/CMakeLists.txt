@@ -1,0 +1,8 @@
+add_library(patterns_composite_lib STATIC tree.cpp before.cpp)
+target_include_directories(patterns_composite_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_composite SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_composite PRIVATE patterns_composite_lib)
+
+lld_add_test(patterns_composite_tests SOURCES test_tree.cpp)
+target_link_libraries(patterns_composite_tests PRIVATE patterns_composite_lib)

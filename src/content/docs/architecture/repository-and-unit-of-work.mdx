@@ -1,0 +1,835 @@
+---
+title: Repository and Unit of Work
+description: Putting the aggregates of the DDD page behind storage in C++. Covers repositories as collection-like interfaces in the domain's terms that hand out copies, a unit of work that tracks changes to two aggregates and keeps all of them or none, in-memory and file-backed implementations that share one unit of work, writing a file through a temporary file and a rename, rebuilding aggregates through their roots when reading, one contract test for both stores, events published only after a commit, and what the pattern costs, including the lost update it does not prevent.
+pageId: ARC-10
+section: architecture
+difficulty: intermediate
+prerequisites: [ARC-09, PRN-12]
+concepts:
+  [
+    repository,
+    unit of work,
+    collection-like interface,
+    atomic commit,
+    contract test,
+    rehydration,
+    lost update,
+    optimistic concurrency,
+  ]
+related: [ARC-09, ARC-04, ARC-13, PRN-12, TST-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The names Repository and Unit of Work are commonly associated with Martin Fowler's Patterns of Enterprise Application Architecture (2002) and, for Repository, also with Eric Evans's Domain-Driven Design (2003); no text from either is reproduced, and the names are used as common vocabulary. The example is original (examples/architecture/enrollment/repository), reuses the domain library of examples/architecture/enrollment/aggregate unchanged, and is compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer, on Linux. The output shown is the example's recorded expected output, which the build compares with the program's real output. The statement that rename replaces a file in one step is POSIX's guarantee for rename on one file system; it was not tested by crashing the program, and the page says what it does not cover (flushing to disk, other systems). The lost-update and concurrency limits are described, not demonstrated by a test. The exercise's query is invented; the answer is a judgement, not a measurement.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **repository** is: an interface that looks like a collection
+  of one kind of aggregate and hides how it is stored.
+- What a **unit of work** is: one business transaction that tracks the
+  changes made through its repositories and keeps all of them or none.
+- How to give both an **in-memory** and a **file-backed**
+  implementation, and test them with **one contract test**.
+- How to write a file so a reader never sees half of it, and how to
+  rebuild aggregates so a bad file is refused.
+- What the pattern costs, and what it does not solve: two transactions
+  that overwrite each other.
+
+<Callout kind="prerequisite">
+  This page continues [DDD building blocks](/architecture/ddd-building-blocks/):
+  the courses, the student loads, and the domain service are that page's
+  code, unchanged. It also uses the [dependency inversion
+  principle](/principles/dip/): the application owns the storage
+  interfaces, and storage code implements them.
+</Callout>
+
+## The problem: the maps must become storage
+
+On the DDD page, the `Registry` kept every course and student load in
+two `std::map`s, and committed a command by moving two copies into
+them. That has three limits:
+
+- **Nothing survives a restart.** The registrar wants the term's
+  enrollments kept in a file, and later perhaps a database.
+- **The application code names the maps.** Changing to a file means
+  editing every use case.
+- **"Both or neither" is done by hand** in each command, with two
+  moves that only work for memory. A file or a database needs a
+  different way to keep two changes together.
+
+Two patterns split the work. A **repository** answers "where are the
+courses?" with an interface that looks like a collection. A **unit of
+work** answers "which changes belong together?" and keeps them in one
+step. The names are commonly associated with Martin Fowler's _Patterns
+of Enterprise Application Architecture_ (2002), and Repository also
+with Eric Evans's _Domain-Driven Design_ (2003).
+
+## Step 1: classify the classes
+
+| Class                       | Kind                        | Owns                                     | Knows about         |
+| --------------------------- | --------------------------- | ---------------------------------------- | ------------------- |
+| `CourseRepository`          | interface (port)            | nothing                                  | the domain          |
+| `LoadRepository`            | interface (port)            | nothing                                  | the domain          |
+| `UnitOfWork`                | interface (port)            | nothing                                  | the two repositories |
+| `Storage`                   | interface (port), a factory | nothing                                  | units of work       |
+| `StagedUnitOfWork`          | adapter, shared             | the pending changes, its two repositories | the storage's tables |
+| `MemoryStorage`             | adapter                     | the tables                               | nothing else        |
+| `FileStorage`               | adapter                     | a copy of the file's tables, the path    | the file format     |
+| `Registry`                  | application                 | nothing; refers to a `Storage`           | the ports, the domain |
+
+The data members follow from the "owns" column. The application has no
+data members that hold aggregates at all, only non-owning pointers to
+the storage and the notification stream it was given. The adapters hold the aggregates, and only the adapters
+know whether they are in memory or in a file.
+
+<Diagram
+  id="arc-repo-structure"
+  kind="component"
+  caption="The application uses only the storage ports; both adapters implement them and share one unit-of-work class"
+  code={`flowchart LR
+  subgraph App["application"]
+    Registry["Registry"]
+  end
+  subgraph Ports["store, the ports"]
+    Storage["Storage<br/>begin"]
+    Work["UnitOfWork<br/>courses, loads, commit"]
+    Repos["CourseRepository and<br/>LoadRepository, find and add"]
+  end
+  subgraph Adapters["adapters"]
+    Staged["StagedUnitOfWork"]
+    Memory["MemoryStorage"]
+    File["FileStorage"]
+    Format["file format<br/>write and read"]
+  end
+  Disk[("enrollment_store.txt")]
+  Domain["domain<br/>Course, StudentLoad, enroll"]
+  Registry --> Storage
+  Registry --> Work
+  Registry --> Repos
+  Registry --> Domain
+  Staged -.->|implements| Work
+  Staged -.->|implements| Repos
+  Memory -.->|implements| Storage
+  File -.->|implements| Storage
+  Memory --> Staged
+  File --> Staged
+  File --> Format
+  Format --> Disk
+  Ports --> Domain`}
+>
+Three groups. The application group holds the Registry. The ports
+group holds three interfaces: Storage with begin, UnitOfWork with
+courses, loads, and commit, and the two repositories with find and
+add. The adapters group holds StagedUnitOfWork, MemoryStorage,
+FileStorage, and the file format. The Registry uses Storage,
+UnitOfWork, the two repositories, and the domain. StagedUnitOfWork implements UnitOfWork and
+the two repositories. MemoryStorage and FileStorage implement Storage
+and both create StagedUnitOfWork objects. FileStorage uses the file
+format, which reads and writes the file enrollment_store.txt. The
+ports refer to the domain types. No arrow goes from the application to
+an adapter.
+</Diagram>
+
+## The repositories
+
+A repository is written in the **domain's terms**: find a course by
+its code, add a course. It does not say "row", "file", or "query".
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="store/repositories.hpp"
+  region="repositories"
+/>
+
+Two decisions shape this interface:
+
+- **`find` returns a copy**, in a `std::optional`. A file or a database
+  has no object to point into, so a copy is the simplest answer every
+  storage can give. The caller changes the copy and gives it back with
+  `add`. The [hexagonal page](/architecture/hexagonal/)'s `CourseStore`
+  port made the same choice, for the same reason; it was already a
+  small repository.
+- **There is one repository per aggregate root**, not per class.
+  There is no `SeatRepository`, because seats are inside a course and
+  are reached only through it. Saving a course saves its seats and
+  waitlist.
+
+<Callout kind="trade-off" title="Copies, or references to tracked objects">
+
+Some designs let `find` return a reference to an object that the unit
+of work keeps, and the unit of work notices what changed. Callers then
+change the object in place and never call `add`. That saves a line
+per change and a copy per find, and it is what many object-relational
+mappers in other languages do.
+
+In C++ it adds a lifetime rule: every reference is valid only while
+the unit of work lives, and using one after the command ends is
+undefined behaviour that no compiler error reports. Copies have no
+such rule, and the `add` call makes every change visible in the code.
+For aggregates as small as these, copies are the simpler choice.
+
+</Callout>
+
+## The unit of work
+
+The repositories belong to a unit of work, and changes reach storage
+only when it commits:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="store/repositories.hpp"
+  region="unit-of-work"
+/>
+
+`Storage::begin` returns the unit of work by `std::unique_ptr`, so the
+caller owns it and it ends when the command ends. The rule "destroyed
+without commit keeps nothing" makes the common path safe: a command
+that returns early, or throws before committing, keeps nothing. This is the same idea as
+the copies on the DDD page, but behind an interface that a file or a
+database can implement.
+
+`Storage` is a factory interface, as on the [composition root
+page](/architecture/composition-root/): the `Registry` is given one
+long-lived storage, and asks it for a short-lived unit of work per
+command.
+
+## One unit of work for both stores
+
+Both adapters keep their data in the same shape, a map per aggregate
+type, so they can share one unit-of-work class:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/tables.hpp"
+  region="tables"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/staged_unit_of_work.hpp"
+  region="staged"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/staged_unit_of_work.cpp"
+  region="staged-rules"
+/>
+
+<Walkthrough title="What a StagedUnitOfWork sees, keeps, and drops">
+
+**Who owns what.** The storage owns `tables_`, the committed data. The
+caller of `begin` owns the unit of work through a `std::unique_ptr`.
+The unit of work owns `changes_` and its two repository objects, and
+only points at the storage's tables through `committed_`. The
+repositories own nothing; each points back at the unit of work that
+contains it.
+
+**A worked example.** The storage holds CS101, which has 2 seats, with
+S1 and S2 seated. One command begins a unit of work and enrolls S3:
+
+1. `courses().find(CS101)` calls `look_up`. `changes_` has no CS101, so
+   it returns a copy of the committed CS101: S1 and S2 seated.
+2. The command waitlists S3 on its copy and calls `courses().add(copy)`.
+   `insert_or_assign` puts a copy into `changes_`. The storage still
+   holds the old CS101.
+3. A second `find(CS101)` in the same unit of work now finds the entry
+   in `changes_` first and returns S1 and S2 seated, S3 waiting. Any
+   other unit of work still sees only the committed version.
+4. `commit()` calls `keep_(changes_)`. Then one of two things happens:
+   - `keep_` returns: the storage now holds the new CS101, and
+     `changes_` is cleared;
+   - `keep_` throws: the storage holds the old CS101, the exception
+     leaves `commit` before `changes_` is cleared, and the staged CS101
+     is still in `changes_`.
+5. When the unit of work is destroyed, `changes_` is destroyed with it.
+   After a successful commit it is empty, so nothing is lost; after a
+   failed commit or no commit at all, the staged changes are discarded.
+   Nothing is ever written back on destruction: the destructor does no
+   work of its own, which is what "destroyed without commit keeps
+   nothing" means in code.
+
+</Walkthrough>
+
+How the members are chosen:
+
+- **`changes_`** is the unit of work's own data: what was added and not
+  yet kept. Reads look there first, so a command sees its own changes.
+- **`committed_`** is a pointer to the storage's tables, not a copy.
+  Starting a unit of work copies nothing; the storage must outlive it,
+  which the interface states.
+- **`keep_`** is how the storage keeps the changes. A `std::function`
+  lets each storage pass a lambda instead of writing another class.
+- **The two repositories are member objects** that point back at the
+  unit of work. Because of those pointers the class deletes its copy
+  operations, which also prevents moving it: a copied repository would
+  still point at the original.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-repo-outline"
+  caption="The storage adapters: the shared unit of work and the two storages; nested repository classes are summarized"
+  code={`class adapters::StagedUnitOfWork // implements store::UnitOfWork
++ StagedUnitOfWork(const Tables& committed, Keep keep); // committed must outlive this
++ StagedUnitOfWork(const StagedUnitOfWork&) = delete; // and copy assignment; no move either
+- const Tables* committed_; // non-owning, the storage's data
+- Tables changes_; // added since the start or the last commit
+- std::function<void(const Tables&)> keep_; // all or nothing, or throws
+- Courses courses_; // a CourseRepository that points back here
+- Loads loads_; // a LoadRepository that points back here
++ store::CourseRepository& courses() override;
++ store::LoadRepository& loads() override;
++ void commit() override;
+class adapters::MemoryStorage // implements store::Storage
+- Tables tables_;
++ std::unique_ptr<store::UnitOfWork> begin() override;
+class adapters::FileStorage // implements store::Storage
+- std::filesystem::path path_;
+- Tables tables_; // the file's content, as last read or written
++ explicit FileStorage(std::filesystem::path path);
++ std::unique_ptr<store::UnitOfWork> begin() override;
+- void keep(const Tables& changes);`}
+/>
+
+## The in-memory storage
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/memory_storage.hpp"
+  region="memory"
+/>
+
+Its `begin` passes a lambda that does `tables_ = merged(tables_,
+changes)`. `merged` takes its first argument by value, so it builds
+the new tables in a copy; if that throws, `tables_` is untouched. The
+move assignment into `tables_` cannot throw, which a `static_assert`
+in `memory_storage.cpp` checks. The cost is a copy of every stored
+aggregate per commit: fine for tests and small programs, and the first
+thing to change if the in-memory store held many thousands of
+courses.
+
+## The file storage
+
+A text file cannot have one line replaced in place, so every commit
+writes the whole content again:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/file_storage.hpp"
+  region="file"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/file_storage.cpp"
+  region="keep"
+/>
+
+<Walkthrough title="What is left after each failure in FileStorage::keep">
+
+A commit reaches `keep` through the lambda that `begin` gave the unit of
+work: `Registry::enroll` calls `work->commit()`, `commit` calls `keep_`,
+and `keep_` calls `FileStorage::keep`. If any step in `keep` throws, the
+exception travels back up the same path: `commit` skips clearing
+`changes_`, `Registry::enroll` skips `publish`, and the unit of work is
+destroyed as the exception leaves `enroll`, discarding its changes.
+
+| Step that fails                                         | `enrollment_store.txt`  | `.tmp` file                         | `tables_` in memory |
+| ------------------------------------------------------- | ----------------------- | ----------------------------------- | ------------------- |
+| 1. `merged` runs out of memory                          | old content             | not touched                         | old content         |
+| 2. opening, writing, or closing the temporary file      | old content             | missing or incomplete               | old content         |
+| 3. `rename`                                             | old content             | complete, left behind               | old content         |
+| none: `keep` returns                                    | new content             | gone (it became the real file)      | new content         |
+
+In every failure row the real file and the copy in memory agree with
+each other, so the next unit of work reads the same data that is on
+disk. Only the last row changes anything a reader can see, and the
+rename is the single moment where that happens.
+
+</Walkthrough>
+
+The order of steps is what makes it all or nothing:
+
+1. Build the merged tables in memory. Nothing has changed yet.
+2. Write them to `enrollment_store.txt.tmp`, and check the stream after
+   closing it. A full disk or a missing directory throws here, and the
+   real file is untouched.
+3. Rename the temporary file over the real one. POSIX guarantees that
+   `rename` on one file system replaces the target in one step, so
+   another reader sees the old file or the new one.
+4. Only then update the copy in memory.
+
+<Callout kind="warning" title="What the rename does not promise">
+
+The rename makes the replacement **atomic** for running programs: no
+reader sees half a file. It is not **crash-safe**: after a power cut
+the file may hold the old content, the new content, or an empty or
+partial new file, because the system may not yet have written the new
+data to disk. Programs that need durability call POSIX `fsync` on the
+temporary file before the rename and on the directory after it;
+standard C++ offers neither. On systems other than POSIX, `std::filesystem::rename`
+over an existing file may not be atomic. A failed write also leaves the
+`.tmp` file behind; the next commit overwrites it. A real store is
+usually a database, which handles all of this.
+
+</Callout>
+
+### The format, and reading through the roots
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/file_format.hpp"
+  region="format"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="adapters/file_format.cpp"
+  region="read"
+/>
+
+<Walkthrough title="read_tables, line by line">
+
+`read_tables` keeps two things between lines: the `Tables` it is
+building, and `current`, a pointer to the course read most recently.
+Each line is split into words, and the first word decides what the
+line is. Any problem calls `refuse`, which throws, so the half-built
+`Tables` is destroyed and never returned.
+
+**A worked example.** This is the file the program below writes after
+its first script:
+
+| Line | Text                             | What happens                                                                                   |
+| ---- | -------------------------------- | ---------------------------------------------------------------------------------------------- |
+| 1    | `course CS101 2 Software Design` | CS101 is created with capacity 2 and the title from position 15 on; `current` points at it     |
+| 2    | `seated S1 S2`                   | `enroll(S1)` and `enroll(S2)` must both answer `seated`, and they do; the two events are taken |
+| 3    | `waiting S3`                     | both seats are taken, so `enroll(S3)` answers `waitlisted`, as required                        |
+| 4    | `course MA101 30 Linear Algebra` | MA101 is created; `current` now points at MA101                                                |
+| 5    | `seated S3`                      | S3 is seated in MA101                                                                          |
+| 6    | `waiting`                        | no ids, so the loop does not run: MA101 has an empty waitlist                                  |
+| 7–9  | `load S1 CS101` and so on        | each load is rebuilt by `join`, one course at a time, and stored                               |
+
+`current` stays valid while more courses are added, because a
+`std::map` never moves an entry it already holds.
+
+**When the file is wrong.** With a one-seat CS101 and the line
+`seated S1 S2`, `enroll(S2)` answers `waitlisted`, not `seated`, so
+line 2 is refused with `line 2: breaks the course's rules`. The same
+check refuses a `waiting` line while a seat is free, and a student
+listed twice. A `seated` line before any `course` line is "not
+understood", because `current` is still `nullptr`.
+
+</Walkthrough>
+
+Building an object from stored data is often called **rehydration**.
+The reader does not set `seated_` and `waitlist_` directly; it cannot,
+because they are private. It replays the enrollments through
+`Course::enroll`, in the stored order. Seats fill first and the
+waitlist after, so the root rebuilds the same state, and it checks
+every rule while doing so: a file with two students in a one-seat
+course is refused, with the line number. The replay records events,
+which the reader takes and throws away, because rebuilding a course is
+not news.
+
+Replaying is cheap here and needs no new code in the domain. If replay
+were slow or the domain's functions had side effects, the usual
+alternative is a constructor or factory function that takes the whole
+state and checks the invariants once, written for this purpose.
+
+The reader checks each aggregate on its own. It does not check that
+the courses and the loads agree with each other, for example that S3's
+load lists CS101 exactly when CS101 holds S3. The program keeps them in
+step by committing both together; a hand-edited file could break that
+and would not be refused.
+
+## The application, now with storage
+
+The `Registry` has no maps any more, only the storage it was given:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="app/registry.hpp"
+  region="registry"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="app/registry.cpp"
+  region="enroll"
+/>
+
+<Walkthrough title="One enroll command through the layers, with storage">
+
+Follow `enroll S3 CS101` from the first script.
+
+1. **`main`** passes the line to `run_command`, which calls
+   `registry.enroll("S3", "CS101")`.
+2. **`Registry::enroll`** (application) parses both ids. It owns
+   nothing long-lived: it points at the storage and the stream it was
+   given.
+3. **`storage_->begin()`** returns a new `StagedUnitOfWork`. The local
+   `work` owns it for the rest of the function.
+4. **`find`** on each repository returns copies of the stored load and
+   course. The local optionals `load` and `target` own those copies.
+5. **`domain::enroll(*load, *target)`** (domain) changes the copies:
+   S3's load gains CS101, and S3 joins the CS101 waitlist.
+6. The events are taken from the course copy, both copies are **added**
+   to the unit of work (which stores its own copies in `changes_`), and
+   **`commit`** asks the storage to keep them, which for a file store
+   rewrites the file.
+7. **`publish`** prints the notification, the reply is returned, and
+   `work` is destroyed at the closing brace of `enroll`.
+
+**What is left after each kind of ending:**
+
+| How the command ends                                          | Storage (file and memory)  | Printed                     |
+| ------------------------------------------------------------- | -------------------------- | --------------------------- |
+| Malformed id (step 2)                                         | unchanged; no unit of work | only the `refused:` reply   |
+| Unknown student or course (step 4)                            | unchanged; the unit of work is dropped unused | only the `refused:` reply |
+| Domain refusal (step 5)                                       | unchanged; nothing was added or committed | only the `refused:` reply |
+| `commit` throws (step 6)                                      | unchanged; the staged changes die with `work` | nothing; `enroll` throws |
+| Success                                                       | both aggregates changed together | the notifications, then the reply |
+
+The exception in the fourth row is not caught by `Registry`, by
+`run_command`, or by `main`, so in the example program it would end
+the program; the test below catches it with `LLD_CHECK_THROWS`.
+
+</Walkthrough>
+
+Three details matter:
+
+- **The events are taken before the course is added back.** `add`
+  stores a copy of the course; if that copy still held the events, both
+  stores would keep it in memory (the file store until a restart), and
+  the next command that found the course would publish them again.
+- **A refusal commits nothing.** The unit of work is destroyed at the
+  end of the function, and its rule says that keeps nothing. A file
+  store does not rewrite the file for a refused command.
+- **The events are published after `commit` returns.** If the commit
+  throws, nobody is told. If publishing fails after the commit, the
+  change is kept and the notice is lost; the [DDD
+  page](/architecture/ddd-building-blocks/)'s outbox note applies.
+
+Queries use the same interfaces and never commit:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="app/registry.cpp"
+  region="queries"
+/>
+
+<Diagram
+  id="arc-repo-enroll-sequence"
+  kind="sequence"
+  caption="One enroll command with a file store: find copies, let the domain decide, add the changed aggregates, commit by writing a temporary file and renaming it, then publish"
+  code={`sequenceDiagram
+  participant R as Registry
+  participant S as FileStorage
+  participant W as StagedUnitOfWork
+  participant D as domain enroll
+  participant F as file system
+  R->>S: begin
+  S-->>R: a new unit of work
+  R->>W: find the load and the course
+  W-->>R: copies, own changes first
+  R->>D: enroll the load into the course
+  D-->>R: waitlisted
+  R->>R: take the events from the course copy
+  R->>W: add the load and the course
+  R->>W: commit
+  W->>S: keep the changes
+  S->>F: write the temporary file
+  S->>F: rename it over the store file
+  S-->>W: kept
+  W-->>R: committed
+  R->>R: publish the events, word the reply
+  R->>W: destroy at the end of the command`}
+>
+A sequence diagram for one enroll command with a file store. The
+Registry asks the FileStorage to begin, and gets a new unit of work.
+It asks the StagedUnitOfWork to find the load and the course, and gets
+copies, with the unit's own changes taking priority. It asks the
+domain service to enroll the load into the course, and the answer is
+waitlisted. The Registry takes the events from the course copy, then
+adds the load and the course to the unit of work and commits. The unit
+of work asks the storage to keep the changes. The storage writes the
+temporary file, renames it over the store file, and reports that the
+changes are kept, and the unit of work reports the commit. The Registry
+publishes the events and words the reply. The unit of work is
+destroyed when the command ends.
+</Diagram>
+
+## Running it
+
+The program runs a first script against a file store, prints the
+file, then starts a new storage from the same file and runs a second
+script, as a restarted program would:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/enrollment/repository" />
+
+The second storage knows nothing the first one did not write to the
+file, yet it reports S3 on the waitlist, promotes S3 when S1 drops, and
+refuses `enroll S3 CS101` because S3 is already in it. The domain code
+is the DDD page's, unchanged: only the storage moved.
+
+## Testing
+
+**One contract, two storages.** The rules of the interfaces are written
+once, as a function that takes any `Storage`, and run against both
+adapters:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="tests/test_storage_contract.cpp"
+  region="contract"
+/>
+
+A third storage, for example one for a database, would add a
+three-line test that calls the same function.
+
+**What only the file storage does**: read back what another storage
+object wrote, read a stored file back through the roots, refuse a file
+that breaks a rule, and keep nothing when a write fails:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="tests/test_file_storage.cpp"
+  region="file-tests"
+/>
+
+**The application with a storage that fails.** A small wrapper whose
+`commit` throws shows that the registry publishes nothing for a change
+that was not kept, and that a refusal never reaches `commit`, whether
+the command is refused before the domain decides or by the domain:
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="tests/test_registry.cpp"
+  region="registry-tests"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/repository"
+  file="CMakeLists.txt"
+  lang="cmake"
+/>
+
+The CMake libraries set the direction: `arch_repo_app` links only the
+ports, so the adapters' include directory is not on its include path,
+and an application file that included `file_storage.hpp` would not
+build. No test checks that here; the [clean architecture
+page](/architecture/clean-architecture/) shows such a check. Only
+`main` and the tests link the adapters.
+
+## What it does not solve: the lost update
+
+Each unit of work reads, decides, and writes back whole aggregates.
+If two units of work are open at the same time, for example in two
+threads or two processes sharing the file, both can read the same
+course, both can add a student, and the second commit replaces the
+first one's course with its own copy. One enrollment is lost, and no
+error is reported. This example's `Registry` opens one unit of work at
+a time, so it cannot happen here, and its adapters do not detect it.
+
+The adapters are also not safe for other uses. They are not
+thread-safe: two threads using one storage would be a data race, which
+is undefined behaviour. With two processes, each `FileStorage` writes
+the whole file from the copy it read at start-up, so one process's
+commit discards everything the other committed in the meantime, even
+for unrelated courses. Both would also write the same `.tmp` file, so
+the rename would no longer protect readers.
+
+Stores that allow several writers usually prevent it in one of two
+ways:
+
+- **Optimistic concurrency**: each aggregate carries a version number.
+  A commit succeeds only if the stored version is still the one that
+  was read, and otherwise fails so the command can be retried.
+- **Locking**: a unit of work locks what it reads until it commits,
+  which is simpler to reason about and makes other writers wait.
+
+Either belongs in the storage adapter and the unit of work, not in the
+application or the domain.
+
+<Callout kind="bad-solution" title="Bad: a repository that leaks its storage">
+
+A `CourseRepository` with `std::vector<Row> query(const std::string&
+sql)`, or one that returns the adapter's `std::map` by reference, makes
+every caller depend on the storage it was meant to hide. A change from
+a file to a database then means changing every caller, and the
+in-memory version cannot be written at all.
+
+</Callout>
+
+<Callout kind="bad-solution" title="Bad: saving each aggregate as you go">
+
+If each repository wrote to storage as soon as `add` was called, the
+enroll command would save the load, and a failure while saving the
+course would leave a student counted in a course they are not in. The
+unit of work exists so that two saves become one.
+
+</Callout>
+
+<Callout kind="good-solution" title="Good: repositories per root, one unit of work per command">
+
+The repositories speak the domain's language and hand out copies; the
+unit of work keeps every change of one command, or none; the
+application begins one unit of work per command and commits only when
+something changed. Storage can then change without the application or
+the domain changing.
+
+</Callout>
+
+## When the pattern fits
+
+It pays for itself when:
+
+- the domain has **aggregates with rules**, and storage is a detail
+  the rules should not see;
+- a command changes **more than one aggregate**, and the changes must
+  be kept together;
+- the program needs **more than one storage**: memory for tests, a file
+  or a database in production.
+
+It costs more than it returns when:
+
+- the program is mostly **reading and showing records**: a query that
+  returns plain structs straight from storage is shorter, and
+  aggregates are for changes;
+- there is **one table and simple rules**: a single store interface,
+  like the hexagonal page's `CourseStore`, is enough;
+- the storage library already gives **transactions and change
+  tracking** that the team uses well: wrapping it in a second unit of
+  work adds a layer and no protection.
+
+## Common mistakes
+
+- **A generic `Repository<T>`** with the same functions for every
+  type. Aggregates need different lookups; a course is found by code,
+  and perhaps listed by department. One interface per root, with the
+  functions the application needs, says more.
+- **Repositories for objects inside an aggregate.** A seat repository
+  lets callers change seats without the course, which breaks the
+  course's rules.
+- **Committing inside the repository**, or in the domain. The
+  application decides what one business transaction is.
+- **Keeping a unit of work open across commands.** It then holds stale
+  copies, and other writers' changes are hidden from it or overwritten.
+  Begin one per command.
+- **Forgetting that `find` returns a copy.** Changing the copy and not
+  adding it back keeps nothing, without any error. The return type
+  guarantees a copy; the contract test's last check documents that
+  changing one changes nothing stored.
+- **Taking the events after `add`.** The stored copy would carry them,
+  and they would be published twice.
+
+## When the requirements change
+
+- **A database replaces the file.** Write `DatabaseStorage` and a unit
+  of work over a database transaction: `find` reads rows into an
+  aggregate, `add` writes them inside the transaction, and `commit`
+  commits it. Run the contract test against it. The application, the
+  domain, and the other adapters do not change; `main` chooses which
+  storage to build.
+- **Two registrars work at once.** Add a version number to each stored
+  aggregate, and have `commit` fail when a version has changed. The
+  application catches that failure and retries the command with a new
+  unit of work. For the file store, `commit` must also lock the file,
+  read it again, and compare versions, because its tables are a cached
+  copy.
+- **A new aggregate, such as rooms**, gets its own repository, a
+  `rooms()` function on the unit of work, and a map in `Tables`.
+- **Billing needs the enrollment history.** That is a new read model,
+  often fed from the events, not a reason to add billing fields to
+  `Course`; see the bounded contexts section of the DDD page.
+
+## Exercise
+
+<Exercise title="Add a query without leaking storage" level={3}>
+
+The registrar wants a new command, `waitlists`, that lists every
+course that has a waitlist, with the number of students waiting, such
+as `CS101: 3 waiting`. Design the change.
+
+- Where does the new function go, and what does it return?
+- How does each storage implement it?
+- How do you test it?
+- What would be wrong with adding `const Tables& all() const` to
+  `Storage` so the registry can loop over every course itself?
+
+<Fragment slot="answer">
+
+One reasonable design:
+
+- **A query function on the course repository**, in the domain's
+  terms: `std::vector<WaitlistSummary> with_waitlists() const`, where
+  `WaitlistSummary` is a plain struct holding a `CourseCode` and a
+  count. It returns small values, not courses, because the caller only
+  shows them. The registry formats the lines; the repository does not
+  know the text.
+- **Each storage implements it the way it can do best.** The shared
+  `StagedUnitOfWork` walks the stored courses, using its own pending
+  copy of a course in place of the stored one, as `look_up` does, and
+  builds the summaries. Otherwise a course whose waitlist was emptied
+  in this unit would still be listed. A database storage would run one query that counts
+  waitlist rows per course, without rebuilding every course.
+- **Add it to the contract test**: store two courses, one with a
+  waitlist, and check that only that one is listed, with its count; and
+  check that a course added but not committed in the same unit of work
+  is included, because the unit sees its own changes, and that a course
+  whose waitlist was emptied in this unit is not listed.
+- **`all()` leaks the storage**: it ties the registry to the `Tables`
+  type, which a database storage does not have, and it makes every
+  query load every course. `Tables` also lives in `adapters`, so the
+  ports would depend on an adapter. The contract would no longer be
+  the interface; the data layout would be.
+
+A smaller design that is also defensible: if listing is rare and the
+store is small, `std::vector<CourseCode> codes() const` plus a `find`
+for each one keeps the repository minimal, at the cost of loading every
+course. The point is that the query stays in domain terms, behind the
+interface.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A **repository** is a collection-like interface for one aggregate
+  root, written in the domain's terms. Here it hands out copies.
+- A **unit of work** tracks the changes of one business transaction
+  and keeps all of them or none. Begin one per command; commit only
+  when something changed.
+- The application uses only the interfaces; **adapters** decide where
+  the data lives. One unit-of-work class can serve several storages.
+- A file store keeps a commit all or nothing by **writing a temporary
+  file and renaming it**; that is atomic on POSIX, not durable without
+  flushing to disk.
+- **Rebuild aggregates through their roots**, so stored data that
+  breaks a rule is refused.
+- One **contract test** run against every storage keeps them
+  interchangeable.
+- The pattern does not prevent **lost updates** between concurrent
+  units of work; version numbers or locks do.
+
+## Related pages
+
+<RelatedPages />

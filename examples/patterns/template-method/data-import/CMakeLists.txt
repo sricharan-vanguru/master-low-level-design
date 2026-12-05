@@ -1,0 +1,9 @@
+add_library(patterns_template_method_lib STATIC
+    member.cpp text.cpp before.cpp importer.cpp formats.cpp)
+target_include_directories(patterns_template_method_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_template_method SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_template_method PRIVATE patterns_template_method_lib)
+
+lld_add_test(patterns_template_method_tests SOURCES test_import.cpp)
+target_link_libraries(patterns_template_method_tests PRIVATE patterns_template_method_lib)

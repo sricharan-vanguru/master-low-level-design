@@ -1,0 +1,8 @@
+add_library(smart_loan_registry_lib STATIC registry.cpp)
+target_include_directories(smart_loan_registry_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(smart_loan_registry SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(smart_loan_registry PRIVATE smart_loan_registry_lib)
+
+lld_add_test(smart_loan_registry_tests SOURCES test_registry.cpp)
+target_link_libraries(smart_loan_registry_tests PRIVATE smart_loan_registry_lib)

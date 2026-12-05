@@ -1,0 +1,8 @@
+add_library(patterns_decorator_lib STATIC decorators.cpp codec.cpp before.cpp)
+target_include_directories(patterns_decorator_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_decorator SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_decorator PRIVATE patterns_decorator_lib)
+
+lld_add_test(patterns_decorator_tests SOURCES test_stream.cpp)
+target_link_libraries(patterns_decorator_tests PRIVATE patterns_decorator_lib)

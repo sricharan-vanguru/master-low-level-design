@@ -1,0 +1,9 @@
+add_library(patterns_factory_method_lib STATIC
+  exporters.cpp before.cpp make_exporter.cpp registry.cpp export_file.cpp classic.cpp)
+target_include_directories(patterns_factory_method_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_factory_method SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_factory_method PRIVATE patterns_factory_method_lib)
+
+lld_add_test(patterns_factory_method_tests SOURCES test_export.cpp)
+target_link_libraries(patterns_factory_method_tests PRIVATE patterns_factory_method_lib)

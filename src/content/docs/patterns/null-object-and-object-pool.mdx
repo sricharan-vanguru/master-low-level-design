@@ -1,0 +1,889 @@
+---
+title: Null Object and Object Pool
+description: Two patterns that are not in the original Gang of Four catalogue but are often grouped with it. A Null Object is a real object whose behaviour is "do nothing", so callers need no null checks; it fits only when doing nothing is a correct answer, and it hides failures when it is not. An Object Pool lends out objects that are expensive to create and takes them back when a handle ends; it fits only when measurement shows that creating them matters. This page builds both in C++ and shows how to decide.
+pageId: PAT-32
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, CPP-07]
+concepts:
+  [
+    null object,
+    std::optional,
+    hidden failure,
+    object pool,
+    lease handle,
+    move-only types,
+    measuring allocation,
+  ]
+related: [ADV-11, PAT-30, CPP-06, PAT-11, PAT-21]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The two examples are original (examples/patterns/null-object/logger and examples/patterns/object-pool/buffers), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer. The output shown is each example's recorded expected output, which the build compares against the program's real output. The page reports no timings or memory figures; the numbers in the exercise are stated as assumptions, not measurements. The exercise's scenarios are described in prose and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **Null Object** is: an object that implements an interface by
+  doing nothing, so that code which uses the interface needs no null
+  checks.
+- When a Null Object is **correct**, and when it **hides a failure**
+  that the caller needed to see, and why `std::optional` is the better
+  answer then.
+- What an **Object Pool** is: a set of objects created once and lent
+  out again and again, instead of being created and destroyed for each
+  use.
+- Why a pool is justified **only when measurement shows** that
+  creating the objects costs enough to matter, and how to measure that.
+- How to give a pool safe ownership in C++: a **move-only lease**
+  that gives its object back when it ends, and the lifetime rules the
+  pool and its leases must follow.
+
+<Callout kind="prerequisite">
+  This page assumes you know [smart pointers and
+  ownership](/cpp/smart-pointers/) and [RAII](/cpp/raii/): an object that
+  releases what it holds in its destructor. The pool's lease is a small
+  RAII type. It also uses `std::optional`, which the [errors and
+  contracts](/cpp/errors-and-contracts/) page introduces.
+</Callout>
+
+Neither pattern is in the original catalogue of 23. Both are common
+enough that you will meet them in code and in design discussions, and
+both are easy to use where they do not fit. The page treats them
+together because they share one question: **is the problem this
+pattern solves really there?**
+
+## Part 1: Null Object
+
+### The problem
+
+An order importer reads lines such as `ana,2000` (a customer id and an
+amount in cents), looks up each customer, applies their discount, and
+returns the orders. A line that does not parse, or that names an
+unknown customer, is skipped. The importer can also say _why_ it
+skipped each line, which is useful in a command-line tool and noise in
+a nightly batch job.
+
+The customer directory and the result types:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="customers.hpp"
+  region="customers"
+/>
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="import.hpp"
+  region="import"
+/>
+
+`find` returns `std::optional<Customer>`: "no such customer" is an
+answer the importer must act on, by skipping the line. Keep that in
+mind; it comes back in the section on hidden failures.
+
+### The straightforward solution: an optional pointer
+
+The obvious way to make logging optional is a pointer that may be
+null:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="import.hpp"
+  region="before"
+/>
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="import.cpp"
+  region="before-impl"
+/>
+
+This works, and the example's tests check that it gives the same
+orders as the version below. But look at what it costs:
+
+- **Three checks for one decision.** The caller decided once whether
+  it wants messages; the importer asks again at every place it logs.
+- **One missed check is a crash.** A fourth `log->log(...)` added
+  later without the check is undefined behaviour when the caller
+  passed `nullptr`, and a test that always passes a logger never finds
+  it.
+- **The type says less.** `Logger*` could mean "optional", "borrowed",
+  or "owned"; the comment has to say which.
+
+### The pattern
+
+A **Null Object** is an object that implements the interface and does
+nothing. The caller who wants no messages passes one, and the code
+that logs never has to ask:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="logger.hpp"
+  region="logger"
+/>
+
+<Diagram
+  id="null-object-logger-classes"
+  kind="uml-class"
+  caption="The importer depends only on the Logger interface; NullLogger is one more implementation, whose log does nothing"
+  code={`classDiagram
+  class Logger {
+    <<interface>>
+    +log(string_view message)*
+  }
+  class NullLogger {
+    +log(string_view message)
+  }
+  class MemoryLogger {
+    -vector~string~ messages_
+    +log(string_view message)
+    +messages() const vector~string~&
+  }
+  class StreamLogger {
+    -ostream* out_
+    -string prefix_
+    +StreamLogger(ostream&, string prefix)
+    +log(string_view message)
+  }
+  class import_orders {
+    <<function>>
+    +import_orders(lines, customers, Logger&) ImportResult
+  }
+  Logger <|.. NullLogger
+  Logger <|.. MemoryLogger
+  Logger <|.. StreamLogger
+  StreamLogger --> ostream : out_ (borrowed)
+  import_orders ..> Logger : uses`}
+>
+A class diagram. Logger is an interface with one pure virtual function,
+log, which takes a string_view. Three classes implement it. NullLogger
+has no data members, and its log does nothing. MemoryLogger holds a
+vector of strings, and has log and a messages function that returns a
+constant reference to that vector. StreamLogger holds a pointer to an
+ostream, which it borrows, and a prefix string; its constructor takes
+an ostream reference and a prefix. The function import_orders takes a
+Logger reference and uses only the interface; it does not know which
+of the three it was given.
+</Diagram>
+
+The importer now takes `Logger&`. A reference cannot be null, so there
+is nothing to check:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="import.cpp"
+  region="import-impl"
+/>
+
+<Walkthrough title="import_orders">
+
+Each line goes through two gates. A line that fails either gate is
+counted in `skipped`, its reason is logged, and `continue` moves on to
+the next line. A line that passes both becomes an `Order`.
+
+1. **Parse.** `parse_line` returns a `std::variant` holding either a
+   `ParsedLine` or a `std::string` with the reason. `std::get_if`
+   asks "is it the string?": it returns a pointer to the string, or
+   `nullptr`. So the first `if` runs only for a line that did not
+   parse.
+2. **Look up.** After the first `if`, the variant must hold a
+   `ParsedLine`, so `std::get` is safe. `find` returns an empty
+   `std::optional` for an unknown id, and the second `if` skips that
+   line.
+3. **Charge.** Only now does the code use `*customer`. `charge`
+   computes `amount * (100 - discount) / 100`; integer division
+   rounds down.
+4. **Summary.** After the loop, one last message reports both counts.
+
+Notice that `log.log(...)` appears three times and is never guarded.
+With `NullLogger` each call does nothing, and every other line runs
+exactly as with `StreamLogger`.
+
+With the five lines from `main.cpp`, where `ana` has 10 percent off
+and `raj` none:
+
+| Line | Text       | What happens                                       | Logged                                   |
+| ---- | ---------- | -------------------------------------------------- | ---------------------------------------- |
+| 1    | `ana,2000` | parses; `ana` found; 2000 × 90 / 100 = 1800         | nothing                                  |
+| 2    | `bo,1500`  | parses; `find("bo")` is empty: skipped             | `line 2: unknown customer "bo"`          |
+| 3    | `raj,12x`  | `12x` is not a whole number: skipped               | `line 3: bad amount "12x"`               |
+| 4    | `raj,999`  | parses; `raj` found; no discount, so 999           | nothing                                  |
+| 5    | `ana`      | no comma: skipped                                  | `line 5: expected "customer,amount_cents"` |
+
+The result is two orders and three skipped lines, and the summary is
+`imported 2, skipped 3`, as in the program's output below.
+
+</Walkthrough>
+
+The caller chooses once:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="main.cpp"
+  region="usage"
+/>
+
+Reading the classes by role:
+
+- **`Logger`** is the interface. Its destructor is virtual because a
+  caller may own a logger through a `std::unique_ptr<Logger>`, which
+  deletes it through the base. Its copy operations are `protected`, so
+  code cannot assign one logger to another through base references
+  (`a = b` on two `Logger&`), which would copy only the `Logger` part.
+- **`NullLogger`** is the Null Object. It has **no data members** and
+  no state, so every `NullLogger` behaves the same, and there is
+  nothing to get wrong. It is `final` because there is nothing to
+  extend.
+- **`MemoryLogger`** and **`StreamLogger`** are ordinary
+  implementations. `MemoryLogger` owns its messages. `StreamLogger`
+  **borrows** the stream through a pointer that is never null; the
+  stream must outlive it.
+
+### Why it fits here
+
+A Null Object is correct when **doing nothing is a complete and
+correct answer for every caller**. For this logger, it is:
+
+- `log` returns nothing, so the Null Object does not have to invent a
+  result.
+- No caller depends on a message having been written. The orders are
+  the same either way, and the example's first test checks exactly
+  that.
+- "Discard the messages" is a real choice a caller makes on purpose,
+  not a mistake.
+
+When all three hold, the Null Object removes the checks without
+removing any information.
+
+### When a Null Object hides a failure
+
+The same idea applied to the customer lookup goes wrong. Suppose
+someone wants to remove the `if (!customer)` check from the importer
+too, and returns a "null customer" for an unknown id:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="customers.hpp"
+  region="null-customer"
+/>
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="import.cpp"
+  region="flawed-use"
+/>
+
+<Callout kind="flawed-example" title="A null customer turns a typo into an order">
+  The line `bo,1500` names a customer who does not exist. The correct
+  importer skips it and logs `unknown customer "bo"`. With the null
+  customer, the importer creates an order for a customer with an empty
+  id, charges the full 15.00 because the null customer has no discount,
+  and logs nothing about it. The program's last two lines show it: 3
+  orders instead of 2, and one of them for no one.
+</Callout>
+
+The difference from the logger is the first two conditions above:
+`find` returns a value, so a Null Object must invent one, and the
+caller depends on knowing whether the customer exists. For a lookup,
+"there is no such customer" **is information the caller must act
+on**: skip the line, ask the user, or stop. A Null Object answers
+for the caller, with a made-up name and a made-up discount, and every
+later step treats the made-up answer as real.
+
+Use `std::optional` (or an error) whenever the absence changes what
+the caller should do. `find` already returns `std::optional<Customer>`:
+the type tells the caller the value may be missing, and the caller
+cannot use it as a `Customer` without unwrapping it. Unwrapping with
+`*` or `->` when it is empty is undefined behaviour, so test it with
+`if (customer)`, as the importer does, or use `value()`, which throws.
+
+| You have                                                           | Use                                                                   | Why                                                    |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------- | ------------------------------------------------------ |
+| An action whose "do nothing" form is correct for every caller      | A Null Object                                                         | Removes the checks and loses no information            |
+| A query that may have no answer, and the caller must decide        | `std::optional<T>`                                                    | The caller has to unwrap it, which makes the absence visible |
+| An operation that can fail for a reason the caller needs           | An exception, or a result type that carries the reason                | "Absent" alone does not say what went wrong            |
+| A borrowed object that may legitimately be missing, rarely checked | A pointer that may be null, with a comment saying so (`std::optional` cannot hold a reference) | Honest when the checks really are rare |
+
+### Warning signs
+
+You are probably hiding a failure when the Null Object:
+
+- **Returns a value** that it had to invent: a price of 0, an empty
+  name, a "guest" user, a default exchange rate. Each invented value
+  is a guess about what every caller wants.
+- **Is compared against**. Code such as
+  `if (customer.name == "(unknown)")` is a null check written the long
+  way.
+- **Appears in production for something that must be configured.** A
+  `NullPaymentGateway` that silently "succeeds" turns a missing
+  setting into lost money. In a test, the same class can be fine,
+  because there the test chose it on purpose.
+
+### Testing it
+
+The tests check the one thing that makes this Null Object correct: it
+changes nothing except whether the messages are kept. They also check
+that the null-check version agrees, and that `find` says when a
+customer is missing:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="test_null_object.cpp"
+  region="tests"
+/>
+
+The flawed version has its own test, which records what goes wrong
+rather than what should happen:
+
+<CodeFromExample
+  example="patterns/null-object/logger"
+  file="test_null_object.cpp"
+  region="flawed-tests"
+/>
+
+### Running the Null Object example
+
+<ExampleOutput example="patterns/null-object/logger" />
+
+- The first four lines are the console logger's messages: three
+  reasons and a summary.
+- The `NullLogger` import prints nothing and gives the same orders.
+- The null-check version agrees, and with a `MemoryLogger` it kept the
+  same four messages.
+- The last two lines are the flawed importer: three orders, one of
+  them for no customer, at full price.
+
+### Simpler forms of the same idea
+
+You do not always need a class. If the interface is a single function,
+a `std::function<void(std::string_view)>` parameter whose default is
+a lambda that does nothing is the same idea with less code. If most
+callers want no messages, an overload of `import_orders` without the
+logger parameter can create a local `NullLogger` and call the full
+version, so only the callers who care mention logging at all.
+
+## Part 2: Object Pool
+
+### The problem
+
+Some objects are expensive to **create**: a large buffer, a database
+connection that needs a network handshake, a thread, a GPU texture. A
+program that creates one, uses it briefly, and destroys it, many times
+a second, may spend a noticeable part of its time on creation and
+destruction rather than on the work.
+
+An **Object Pool** creates a fixed set of these objects once, lends
+one out when asked, and takes it back when the borrower is finished,
+so the next borrower reuses it.
+
+Two warnings come before any code:
+
+- **Ordinary allocation in C++ is often not the bottleneck.** The
+  general-purpose allocator is designed for frequent small
+  allocations. Do not assume a program needs a pool because it
+  allocates a lot; measure it.
+- **Most reuse needs no pool at all.** The simplest form keeps one
+  object alive across a loop:
+
+<CodeFromExample
+  example="patterns/object-pool/buffers"
+  file="main.cpp"
+  region="reuse"
+/>
+
+`std::string::clear()` empties the string. The standard does not
+promise that it keeps the capacity, but the major standard libraries
+do, so later iterations reuse the memory. (These two short lines fit
+in the string's small built-in buffer anyway; the reuse matters for
+longer lines.) `std::vector::clear()` does keep its capacity, and
+`reserve` sets it up front. Reach for a pool only when the objects
+must be **handed out to different owners** and come back.
+
+### The pattern
+
+The example pool holds equal-sized byte buffers, for a program that
+fills a buffer with a message, sends it, and then needs the buffer
+again:
+
+<CodeFromExample
+  example="patterns/object-pool/buffers"
+  file="buffer_pool.hpp"
+  region="pool"
+/>
+
+<Diagram
+  id="object-pool-buffer-classes"
+  kind="uml-class"
+  caption="The pool owns every buffer; a Lease borrows the pool and has the use of one buffer until it ends"
+  code={`classDiagram
+  class BufferPool {
+    -vector~vector~char~~ buffers_
+    -vector~size_t~ free_
+    +BufferPool(size_t count, size_t size)
+    +try_acquire() optional~Lease~
+    +available() const size_t
+    +buffer_size() const size_t
+    -give_back(size_t index)
+  }
+  class Lease {
+    -BufferPool* pool_
+    -size_t index_
+    +Lease(Lease&&)
+    +operator=(Lease&&) Lease&
+    +bytes() const span~char~
+    -release()
+  }
+  class buffer {
+    <<vector of char>>
+  }
+  BufferPool *-- "1..*" buffer : buffers_ (owns)
+  Lease --> BufferPool : pool_ (borrows)
+  Lease ..> buffer : uses one, by index_`}
+>
+A class diagram with two classes and the buffers they manage.
+BufferPool holds a vector of buffers, each a vector of char, and a
+vector of the indices of the free buffers. Its public functions are a
+constructor taking a count and a size, try_acquire, which returns an
+optional Lease, available, and buffer_size; give_back, which takes an
+index, is private. Lease holds a pointer to the pool and the index of
+its buffer. It has a move constructor and a move assignment, and
+bytes, which returns a span of char; release is private. A
+filled-diamond line shows that the pool owns one or more buffers. A
+plain arrow shows that a Lease borrows the pool, and a dashed arrow
+shows that it uses one buffer, chosen by its index.
+</Diagram>
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="object-pool-buffer-outline"
+  caption="The buffer pool and its lease, by role: who owns what, and which functions change state"
+  code={`class BufferPool // owns every buffer; not copyable or movable: leases point at it
+- std::vector<std::vector<char>> buffers_; // owned; never resized after construction
+- std::vector<std::size_t> free_; // indices of free buffers; capacity reserved for all
++ BufferPool(std::size_t count, std::size_t size); // allocates once; throws std::invalid_argument for 0
++ ~BufferPool(); // every lease must have ended
++ std::optional<Lease> try_acquire(); // std::nullopt when all are lent out
++ std::size_t available() const;
++ std::size_t buffer_size() const;
++ void give_back(std::size_t index) noexcept; // private: wipes the buffer and records it as free; never allocates
+class BufferPool::Lease // the one owner of a lent buffer: move-only RAII handle
+- BufferPool* pool_; // borrowed; null after a move
+- std::size_t index_; // which buffer
++ Lease(Lease&& other) noexcept; // other no longer holds the buffer
++ Lease& operator=(Lease&& other) noexcept; // gives back its own buffer first
++ ~Lease(); // wipes the buffer and gives it back
++ std::span<char> bytes() const; // valid while this lease holds the buffer
++ void release() noexcept; // private: gives the buffer back once; does nothing after a move`}
+/>
+
+### The C++ implementation
+
+The pool allocates every buffer in its constructor and never again.
+Giving a buffer back wipes it and records its index as free:
+
+<CodeFromExample
+  example="patterns/object-pool/buffers"
+  file="buffer_pool.cpp"
+  region="pool-impl"
+/>
+
+The details that matter:
+
+- **`try_acquire` returns `std::optional<Lease>`.** An empty pool is a
+  normal situation the caller must handle: wait, drop the message, or
+  create a buffer outside the pool. This is Part 1's rule again: the
+  pool does not hand out a "null buffer", because "there is none" is
+  information the caller needs.
+- **`free_` reserves room for every index** in the constructor, so
+  `give_back` never allocates and cannot throw. That is what makes
+  `noexcept` on it honest, and it matters because `give_back` runs
+  from a destructor.
+- **The buffer is wiped on return.** Without that, the next borrower
+  could read the previous one's data: a bug at best and a leak of
+  private data at worst. Wiping costs one pass over the buffer per
+  return; a pool of buffers that hold nothing sensitive could skip it,
+  but then every borrower must overwrite before reading.
+- **The free list is a stack.** The buffer given back last is lent
+  first, so a buffer that was just used, and may still be in the CPU
+  cache, is reused.
+
+The lease is a move-only handle that gives the buffer back when it
+ends:
+
+<CodeFromExample
+  example="patterns/object-pool/buffers"
+  file="buffer_pool.cpp"
+  region="lease-impl"
+/>
+
+<Walkthrough title="BufferPool::Lease">
+
+A lease is either **holding** a buffer (`pool_` points at the pool) or
+**empty** (`pool_` is `nullptr`). Every function keeps to that one rule.
+
+1. **Created by the pool.** `try_acquire` pops an index off `free_` and
+   calls the private constructor, which stores the pool's address and
+   the index. The lease is now holding.
+2. **Move construction**, as in `Lease moved = std::move(lease)`.
+   `std::exchange(other.pool_, nullptr)` hands the pool pointer to the
+   new lease and leaves `nullptr` behind in one step. Now only the new
+   lease is holding; the old one is empty.
+3. **Move assignment**, as in `a = std::move(b)`, when `a` is already
+   holding a buffer. First `a.release()` gives `a`'s own buffer back.
+   Then `a` takes `b`'s pointer and index, and `b` is left empty. If
+   the first step were missing, `a`'s old buffer would never return
+   to `free_`, and the pool would have one buffer fewer for the rest of
+   its life.
+4. **The end.** The destructor calls `release`. For a holding lease,
+   that calls `give_back`, which wipes the bytes and pushes the index
+   onto `free_`, then sets `pool_` to `nullptr`. For an empty lease it
+   does nothing.
+5. **`bytes`.** A holding lease returns a span over its buffer; an
+   empty one returns an empty span, so a caller who uses a moved-from
+   lease gets zero bytes rather than a crash.
+
+</Walkthrough>
+
+- **Only the pool can create a lease.** The constructor is private and
+  `BufferPool` is a friend, so no code can make a lease for a buffer
+  it was not given.
+- **Moving transfers the one owner.** `std::exchange` leaves the
+  moved-from lease with a null pool pointer, so its destructor does
+  nothing, and `bytes` on it returns an empty span instead of reading
+  through a null pointer.
+- **Move assignment gives back its own buffer first.** Otherwise the
+  lease it held would be lost, and the pool would shrink by one each
+  time. The `this != &other` check stops a lease moved into itself from
+  giving its buffer back and ending up empty.
+- **No copies.** Two leases on one buffer would give it back twice:
+  its index would be in the free list twice, so two later borrowers
+  would get the same buffer, and the second `give_back` would go past
+  the reserved room and allocate inside a `noexcept` function.
+
+### Ownership and lifetime
+
+- **The pool owns every buffer** for its whole life. A lease never
+  owns memory; it has exclusive _use_ of one buffer until it ends.
+- **The pool must outlive every lease.** A lease holds a pointer to
+  its pool, and its destructor calls `give_back` through it. The
+  pool's destructor checks that every buffer is back with `assert`,
+  which catches the mistake in debug builds only. In a release build,
+  a lease that outlives its pool is undefined behaviour.
+- **The pool cannot be copied or moved.** Leases point at it, so it
+  must stay where it is. Deleting the copy operations also stops the
+  compiler from generating move operations, which is what we want here.
+- **A span from `bytes` is a borrow of a borrow.** It is valid only
+  while the lease that returned it still holds the buffer: not after
+  the lease ends, and not after it is moved from.
+- **The pool is not thread-safe.** Two threads calling `try_acquire`
+  at once would race on `free_`. Use it from one thread, give each
+  thread its own pool, or guard it with a mutex, and measure again,
+  because a contended lock can cost more than the allocation it
+  replaced.
+
+### Running the Object Pool example
+
+<CodeFromExample
+  example="patterns/object-pool/buffers"
+  file="main.cpp"
+  region="usage"
+/>
+
+<ExampleOutput example="patterns/object-pool/buffers" />
+
+- The first two lines come from the string-reuse loop.
+- The pool lends both of its buffers, and a third request gets
+  `std::nullopt`.
+- When the block ends, the leases' destructors give both buffers back.
+- The next lease gets the buffer that was lent first, and it has been
+  wiped. The leases end in reverse order, so the first lease gives its
+  buffer back last, and the stack of free buffers lends it first.
+
+The tests check the same rules, including that a moved-from lease
+gives nothing back and that move assignment returns the buffer it
+held:
+
+<CodeFromExample
+  example="patterns/object-pool/buffers"
+  file="test_buffer_pool.cpp"
+  region="tests"
+/>
+
+<Walkthrough title="moving_a_lease_moves_the_one_owner">
+
+The pool has two buffers, 0 and 1. The constructor pushes the indices
+in reverse, so `free_` starts as `[1, 0]`, and the back of the vector,
+0, is lent first.
+
+| Step                                | `first` | `moved` | `second` | `kept[0]` | `free_`  | `available()` |
+| ----------------------------------- | ------- | ------- | -------- | --------- | -------- | ------------- |
+| start                               | none    | none    | none     | none      | `[1, 0]` | 2             |
+| `first = pool.try_acquire()`        | 0       | none    | none     | none      | `[1]`    | 1             |
+| `moved = std::move(*first)`         | empty   | 0       | none     | none      | `[1]`    | 1             |
+| `first.reset()`                     | none    | 0       | none     | none      | `[1]`    | 1             |
+| `second = pool.try_acquire()`       | none    | 0       | 1        | none      | `[]`     | 0             |
+| `moved = std::move(*second)`        | none    | 1       | empty    | none      | `[0]`    | 1             |
+| `kept.push_back(std::move(moved))`  | none    | empty   | empty    | 1         | `[0]`    | 1             |
+| `kept.clear()`                      | none    | empty   | empty    | none      | `[0, 1]` | 2             |
+| `second.reset()`                    | none    | empty   | none     | none      | `[0, 1]` | 2             |
+
+"Empty" is a lease that has been moved from; "none" is an optional or
+vector slot with no lease in it. Two rows carry the test's point. At
+`first.reset()`, the moved-from lease gives nothing back, so
+`available()` stays 1. At `moved = std::move(*second)`, `moved`
+returns buffer 0 before it takes buffer 1, so `available()` goes from 0
+to 1. At the end both buffers are back, each exactly once.
+
+</Walkthrough>
+
+### Is a pool justified? Measure first
+
+This page reports no timings, because a timing from one machine and
+one workload says little about yours. What it can give you is a way to
+find out:
+
+1. **Measure the real program first**, built with optimisation on
+   (for example `-O2`), on realistic input. A debug build or a
+   two-line test tells you nothing about allocation cost.
+2. **Find where the time goes** with a profiler, such as `perf` on
+   Linux. A pool is worth considering only if creating and destroying
+   these objects, including `malloc`, `free`, and the constructor's
+   own work, is a large share of the time.
+3. **Count allocations** with a heap profiler (for example `heaptrack`,
+   or Valgrind's `massif` for memory use). Many allocations per
+   request is a hint; it is not proof of a cost.
+4. **Try the cheaper fixes first**: reuse one object across a loop,
+   `reserve` the containers, or pass a buffer in from the caller.
+5. **Build the pool, then measure again** with the same input,
+   several runs each. Keep it only if the difference is clear and
+   matters for the program's goals, such as throughput or the slowest
+   requests.
+
+If the object is expensive for a reason other than memory, such as a
+network handshake or starting a thread, the cost is usually easy to
+see and the case for a pool is stronger. Connection pools and thread
+pools are common for that reason.
+
+### What a pool costs
+
+- **Memory held forever.** The pool keeps every buffer allocated even
+  when the program is idle.
+- **A fixed shape.** Every buffer here has one size. Messages that are
+  sometimes 10 bytes and sometimes 10 MB do not fit one pool.
+- **A new failure mode.** An empty pool is a situation the caller must
+  handle, which a plain `std::vector<char>` never had.
+- **Lifetime rules.** The pool must outlive every lease, and spans
+  must not outlive their lease, which plain values do not need.
+- **Weaker tools.** AddressSanitizer reports use of memory after it is
+  freed, but a pooled buffer is never freed: code that keeps using a
+  buffer after its lease ends reads valid memory that now belongs to
+    someone else, and the sanitizer has nothing to report, unless the
+  pool marks returned buffers as off-limits with AddressSanitizer's
+  manual poisoning interface. Wiping on return makes such a bug more
+  likely to show up, but does not guarantee it.
+
+<Callout kind="trade-off" title="Allocation cost has standard answers too">
+  If the problem is the cost of allocation itself rather than of
+  creating a particular object, the standard library has
+  memory resources in `<memory_resource>` (C++17), such as
+  `std::pmr::monotonic_buffer_resource`, which hands out memory from a
+  block and frees it all at once, and
+  `std::pmr::unsynchronized_pool_resource`. They change where
+  containers get memory without changing how the rest of the code
+  owns objects. [Performance: allocation, locality, and data
+  layout](/advanced/performance/) uses a monotonic buffer resource as a
+  per-frame arena, with a compiled example.
+</Callout>
+
+## When to use them
+
+**Null Object**
+
+- An interface whose operations are **actions** (log, notify, record a
+  metric) and where "do nothing" is correct for every caller.
+- To remove repeated null checks for a dependency that is optional by
+  design.
+- In tests, as a stand-in for a dependency the test does not care
+  about.
+
+**Object Pool**
+
+- Objects that are **expensive to create** compared with the work done
+  with them, created and destroyed often, where measurement confirms
+  the cost.
+- A **fixed limit** is useful in itself: at most 20 database
+  connections, at most 8 buffers in flight. A pool enforces the limit
+  as well as saving work.
+
+## When not to use them
+
+**Null Object**
+
+- When **absence is information**: a lookup that may not find
+  anything, a configuration that may be missing, a user who may not be
+  logged in. Use `std::optional` or an error.
+- When the interface **returns values**, and the null version would
+  have to invent them.
+
+**Object Pool**
+
+- When **no one has measured** a problem. "Allocation is slow" is not
+  a measurement.
+- For **small, cheap objects**, where the allocator is already fast
+  and the pool's lifetime rules cost more than they save.
+- When one long-lived object, a `reserve`, or a memory resource would
+  do.
+
+## Common mistakes
+
+- **A Null Object for a query.** Returning a "null customer", "null
+  price", or "guest user" turns "not found" into a believable wrong
+  answer.
+- **Using a Null Object for a required dependency.** If the program
+  cannot do its job without the real object, failing early is better
+  than doing nothing quietly.
+- **Comparing against the Null Object.** If code checks "is this the
+  null one?", the pattern has not removed any checks.
+- **A pool without a handle.** A pool whose callers must call
+  `release(buffer)` by hand leaks a buffer on every early `return` and
+  every exception. The lease's destructor is what makes the pool safe.
+- **Copyable handles.** A handle that can be copied returns its object
+  twice.
+- **Not resetting returned objects.** The next borrower sees the last
+  borrower's data or state.
+- **A pool destroyed before its leases.** Destroying the pool while
+  leases are alive leaves them pointing at freed memory.
+- **Adding a pool "for performance" with no before-and-after
+  measurement**, and so never learning whether it helped.
+
+## When the requirements change
+
+- **The logger needs a level** ("only warnings"): add a `level` to the
+  real loggers, or a filtering logger that wraps another. The Null
+  Object still discards everything and needs no level.
+- **A caller needs to know whether logging is on**, to skip building an
+  expensive message: an `enabled()` function on the interface, where
+  the Null Object returns `false`, is still honest, because `false` is
+  the true answer.
+- **The pool must be used from several threads**: give each thread its
+  own pool, or add a mutex to `try_acquire` and `give_back`, and
+  measure the contention. A lease may then end on a different thread
+  from the one that acquired it.
+- **Messages vary in size**: several pools of different sizes, or a
+  memory resource, rather than one pool of the largest size.
+- **Callers must wait for a buffer** instead of getting `std::nullopt`:
+  a blocking `acquire` with a condition variable and a timeout. That is
+  a concurrency design, covered by the planned pages on thread safety
+  and bounded queues.
+
+## C++ notes
+
+- `std::optional<Lease>` works with a move-only `Lease`. Returning
+  `Lease{*this, index}` from `try_acquire` constructs the optional from
+  the temporary by moving it.
+- A move-only type can be stored in a `std::vector`, as the third
+  test shows. Its move constructor is `noexcept`, which lets the
+  vector keep its strong exception guarantee when it grows.
+- A common alternative handle is `std::unique_ptr<T, Deleter>`, whose
+  deleter returns the object to the pool instead of deleting it. It
+    gives the same move-only ownership with less code. The differences:
+  the object must be reachable as a `T*`, and `unique_ptr::release()`
+  lets a caller take the object out of the pool's control by mistake,
+  which a `Lease` does not offer.
+- `assert` is removed when `NDEBUG` is defined, as it usually is in
+  release builds. Do not rely on it for checks that must always run.
+
+<Exercise title="Pool, Null Object, or neither?" level={3}>
+
+For each situation, decide whether a pool, a Null Object, both, or
+neither is justified, and what you would check or measure first. The
+numbers are assumptions for the exercise, not measurements.
+
+1. A game creates about 2,000 small `Bullet` objects a second and
+   destroys them a moment later. A profiler on the release build shows
+   about 1% of frame time in allocation.
+2. A server receives messages into freshly allocated 64 KB buffers,
+   thousands a second. A profiler on the release build, under a
+   realistic load, shows about a third of the time in allocating,
+   zeroing, and freeing them.
+3. A web service opens a database connection for every request. Each
+   connection takes a network round trip and a login to open.
+4. A parser builds a new `std::string` for every token of a large file.
+5. A report generator has an optional `ProgressListener` that is
+   called after each page. Most callers pass none.
+6. A checkout service has a `NullPaymentGateway` that returns "paid"
+   and is used when no gateway is configured.
+
+<Fragment slot="answer">
+
+1. **Neither, for now.** 1% of frame time is not where the time goes.
+   If the cost grows, first try keeping the bullets by value in one
+   `std::vector` and reusing its slots: a simple form of pooling with
+   no handles and no separate allocations.
+2. **A pool is plausible.** The allocation share is large, and the
+   buffers are big and all the same size. Before building it, find out
+   how much of that third is zeroing. If the code fills each buffer
+   anyway, `std::make_unique_for_overwrite<char[]>(n)` (C++20) skips
+   the zeroing without a pool. A pool that wipes on return, like this
+   page's, keeps that cost, so decide whether these buffers need
+   wiping. Also try one buffer per connection, reused across
+   messages. If you build the pool, measure again under the same load,
+   and decide what an empty pool means: wait, drop, or allocate.
+3. **A pool, a connection pool.** The cost is the handshake, not
+   memory, so it is visible in the time per request without a
+   profiler. The pool also limits how many connections the service
+   holds, which the database may require. Returned connections must be
+   reset, for example by ending any open transaction.
+4. **Neither, and measure first.** Tokens shorter than about 15
+   characters fit in the small-string buffer of the major standard
+   libraries, so they allocate nothing. If longer tokens do cost
+   time, and each token is used before the next is read, reuse one
+   string with `clear()`; or, if tokens are only read, return `std::string_view` into the file's
+   text, which needs no allocation per token, provided the text
+   outlives the views.
+5. **A Null Object fits.** Progress reports are actions, and "report
+   nothing" is correct for every caller who passes none. A
+   `std::function` parameter with a do-nothing default is a smaller
+   form of the same idea.
+6. **No Null Object.** A missing gateway is a configuration error,
+   and "paid" is an invented answer that loses money. Refuse to start,
+   or fail each checkout with an error that names the missing setting.
+   A fake gateway that returns "paid" is fine **in a test** that chose
+   it on purpose.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A **Null Object** implements an interface by doing nothing, so code
+  that uses the interface needs no null checks. It is correct only
+  when doing nothing is the right answer for every caller, typically
+  for actions such as logging.
+- When absence is **information** the caller must act on, a Null
+  Object hides a failure. Use `std::optional` or an error instead.
+- An **Object Pool** creates expensive objects once and lends them out.
+  It is justified only when measurement shows that creating them
+  matters, or when a fixed limit is useful in itself.
+- In C++, a pool should lend objects through a **move-only handle**
+  that gives the object back in its destructor, and the pool must
+  outlive every handle.
+- A pool keeps memory, adds a failure mode, and hides use-after-return
+  bugs from sanitizers unless it poisons returned buffers. Try simpler reuse first, and measure before and
+  after.
+
+## Related pages
+
+<RelatedPages />

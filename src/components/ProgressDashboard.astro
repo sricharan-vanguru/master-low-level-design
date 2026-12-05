@@ -1,0 +1,181 @@
+---
+// "My progress" (SUP-03): read pages per section, bookmarks, and reset.
+// Reads the same browser-local state as ReaderControls.astro.
+import { buildGroups } from '../lib/navigation.ts';
+import { loadNavPages, navOptions } from '../lib/pages.ts';
+
+const pages = await loadNavPages();
+// Curriculum sections only; supporting pages are not tracked.
+const groups = buildGroups(pages, navOptions).filter((g) => g.section !== 'support');
+const index = groups.map((g) => ({
+  section: g.label,
+  pages: g.links.map((l) => ({ pageId: l.pageId, title: l.label, href: l.href })),
+}));
+---
+
+<lld-progress-dashboard data-index={JSON.stringify(index)}>
+  <noscript>
+    <p>This page needs JavaScript to read the progress stored in your browser.</p>
+  </noscript>
+  <p class="lld-progress__unavailable" role="status" hidden>
+    Progress and bookmarks are unavailable because this browser blocks local storage (for example,
+    in some private-browsing modes or with site data disabled).
+  </p>
+
+  <div class="lld-progress" hidden>
+    <h2 id="bookmarks">Bookmarks</h2>
+    <p data-empty="bookmarks" hidden>
+      No bookmarks yet. Use the “Bookmark” button at the top of any lesson.
+    </p>
+    <ul data-list="bookmarks"></ul>
+
+    <h2 id="reading-progress">Reading progress</h2>
+    <p data-summary></p>
+    <p data-empty="sections" hidden>
+      No lessons are published yet. Progress will appear here as sections are added.
+    </p>
+    <div data-sections></div>
+
+    <h2 id="reset">Reset</h2>
+    <p>
+      Removes all read marks, bookmarks, saved quiz answers, and checklist marks stored by this site
+      in this browser.
+    </p>
+    <button type="button" data-reset>
+      Reset all progress, bookmarks, quiz answers, and checklist marks
+    </button>
+    <p role="status" aria-live="polite" data-status></p>
+  </div>
+</lld-progress-dashboard>
+
+<script>
+  import {
+    CHANGE_EVENT,
+    getStorage,
+    loadState,
+    resetState,
+    type ReaderState,
+  } from '../scripts/storage.ts';
+  import { resetAllQuizzes } from '../scripts/quiz-storage.ts';
+  import { resetAllChecklists } from '../scripts/checklist-storage.ts';
+
+  interface IndexSection {
+    section: string;
+    pages: { pageId: string; title: string; href: string }[];
+  }
+
+  function link(href: string, text: string): HTMLAnchorElement {
+    const a = document.createElement('a');
+    a.href = href;
+    a.textContent = text;
+    return a;
+  }
+
+  class ProgressDashboard extends HTMLElement {
+    connectedCallback() {
+      const storage = getStorage();
+      if (!storage) {
+        this.querySelector<HTMLElement>('.lld-progress__unavailable')!.hidden = false;
+        return;
+      }
+      const index = JSON.parse(this.dataset.index ?? '[]') as IndexSection[];
+      const hrefOf = new Map(index.flatMap((s) => s.pages.map((p) => [p.pageId, p.href])));
+      this.querySelector<HTMLElement>('.lld-progress')!.hidden = false;
+
+      const render = (state: ReaderState) => {
+        const list = this.querySelector('[data-list="bookmarks"]')!;
+        list.replaceChildren();
+        const bookmarks = Object.entries(state.bookmarks).sort(([, a], [, b]) =>
+          b.at.localeCompare(a.at),
+        );
+        for (const [pageId, ref] of bookmarks) {
+          const li = document.createElement('li');
+          const href = hrefOf.get(pageId);
+          // Bookmarked pages that are no longer published are shown as text.
+          if (href) li.append(link(href, ref.title));
+          else li.append(`${ref.title} (no longer available)`);
+          list.append(li);
+        }
+        this.querySelector<HTMLElement>('[data-empty="bookmarks"]')!.hidden = bookmarks.length > 0;
+
+        const total = index.reduce((n, s) => n + s.pages.length, 0);
+        const read = index.reduce(
+          (n, s) => n + s.pages.filter((p) => Object.hasOwn(state.read, p.pageId)).length,
+          0,
+        );
+        this.querySelector('[data-summary]')!.textContent =
+          total > 0 ? `You have marked ${read} of ${total} published lessons as read.` : '';
+        this.querySelector<HTMLElement>('[data-empty="sections"]')!.hidden = total > 0;
+
+        const sections = this.querySelector('[data-sections]')!;
+        sections.replaceChildren();
+        for (const s of index) {
+          const done = s.pages.filter((p) => Object.hasOwn(state.read, p.pageId)).length;
+          const details = document.createElement('details');
+          const summary = document.createElement('summary');
+          summary.textContent = `${s.section}: ${done} of ${s.pages.length} read`;
+          const progress = document.createElement('progress');
+          progress.max = s.pages.length;
+          progress.value = done;
+          progress.setAttribute('aria-label', `${s.section} progress`);
+          const ul = document.createElement('ul');
+          for (const p of s.pages) {
+            const li = document.createElement('li');
+            li.append(link(p.href, p.title));
+            li.append(Object.hasOwn(state.read, p.pageId) ? ' — read' : ' — not read');
+            ul.append(li);
+          }
+          details.append(summary, progress, ul);
+          sections.append(details);
+        }
+      };
+
+      const status = this.querySelector('[data-status]')!;
+      this.querySelector('[data-reset]')!.addEventListener('click', () => {
+        if (
+          !window.confirm(
+            'Remove all read marks, bookmarks, quiz answers, and checklist marks from this browser?',
+          )
+        ) {
+          return;
+        }
+        const readerReset = resetState(storage);
+        const quizReset = resetAllQuizzes(storage);
+        const checklistReset = resetAllChecklists(storage);
+        status.textContent =
+          readerReset && quizReset && checklistReset
+            ? 'All progress, bookmarks, quiz answers, and checklist marks were removed.'
+            : 'Could not reset. Browser storage may be blocked.';
+        render(loadState(storage));
+        window.dispatchEvent(new Event(CHANGE_EVENT));
+      });
+      window.addEventListener('storage', () => render(loadState(storage)));
+      render(loadState(storage));
+    }
+  }
+  customElements.define('lld-progress-dashboard', ProgressDashboard);
+</script>
+
+<style>
+  button {
+    min-height: 2.5rem;
+    padding: 0 var(--lld-space-4);
+    border: 1px solid var(--sl-color-red);
+    border-radius: 0.25rem;
+    background: transparent;
+    color: var(--sl-color-white);
+    font: inherit;
+    cursor: pointer;
+  }
+  .lld-progress :global(details) {
+    margin-top: var(--lld-space-2);
+  }
+  .lld-progress :global(summary) {
+    cursor: pointer;
+  }
+  .lld-progress :global(progress) {
+    display: block;
+    width: 100%;
+    max-width: 20rem;
+  }
+</style>

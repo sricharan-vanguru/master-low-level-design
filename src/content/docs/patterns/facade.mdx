@@ -1,0 +1,599 @@
+---
+title: Facade
+description: How the Facade pattern gives a group of classes one small, focused interface for the jobs most callers need, without taking the classes away from callers who need more. Shown with a C++ cinema room of five devices that must be switched on in the right order, and the class that does it for every client.
+pageId: PAT-10
+section: patterns
+difficulty: beginner
+prerequisites: [PAT-00]
+concepts: [facade pattern, subsystem, focused interface, coordination, facade scope]
+related: [ARC-02, PAT-06, PAT-17, PAT-05, PRN-12]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Facade is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The cinema-room example is original (examples/patterns/facade/home-theater); the devices are simple classes written for the example and control no hardware. The two before-version clients, the HomeTheater facade, and their tests are compiled, run, and tested. The exercise answer is reasoning about the example's design and contains no new code.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Facade pattern is for: giving a group of classes that must
+  be used together one **small interface** for the jobs most callers
+  need.
+- How to write a facade in C++: a class that borrows the objects it
+  coordinates and knows the order of the steps.
+- Why a good facade **does not hide** the classes behind it, and how to
+  decide what belongs in it and what does not.
+- When a facade is just an extra class, and when it turns into a class
+  that does too much.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read
+[how to study design patterns](/patterns/) and know how to write a
+class with member functions. It uses references and pointers to objects
+the class does not own; see
+[references, pointers, and ownership](/cpp/references-pointers-ownership/).
+
+</Callout>
+
+## The problem
+
+A house has a cinema room with five devices: lights, a projection
+screen that rolls down, a projector, an amplifier for the sound, and a
+film player. Two programs control the room: a remote-control app on a
+phone, and a voice assistant.
+
+1. **FR-1** "Watch a film": one action, from either program, sets up
+   the whole room and starts the film.
+2. **FR-2** "Finish": one action returns every device to rest.
+3. **FR-3** People can still adjust single devices during the film,
+   such as the volume or the lights.
+4. **FR-4** Asking for a film the player does not have must leave the
+   room as it was, not half switched on.
+5. **C-1** (constraint) The device classes are already used on their
+   own, for example by the house's lighting app, and must not change.
+
+### The devices
+
+Each device is a small class with its own rules:
+
+<CodeFromExample example="patterns/facade/home-theater" file="devices.hpp" region="devices" />
+
+Some of the rules are about **order** and some about **values**. The
+devices enforce them by throwing: `std::logic_error` for a command in
+the wrong order, `std::out_of_range` for a value outside 0 to 100, and
+`std::invalid_argument` for a title the player does not have (the last
+two are kinds of `std::logic_error`):
+
+| Device      | Rule                                                                    |
+| ----------- | ----------------------------------------------------------------------- |
+| `Projector` | the input can be chosen only while it is on                             |
+| `Amplifier` | the input and volume can be set only while it is on; volume is 0 to 100 |
+| `Player`    | it can play only while it is on, and only a title in its library        |
+| `Lights`    | the level is 0 to 100 percent                                           |
+
+And one rule is not enforced by any device, because no single device
+knows it: **for sound, the amplifier's input must be the player.**
+Forget that step and the film plays in silence.
+
+## The straightforward solution
+
+Each program drives the devices itself. The remote-control app's
+"watch" button was written first, carefully; the voice assistant's was
+written later, by someone else, from memory:
+
+<CodeFromExample example="patterns/facade/home-theater" file="before.cpp" region="before-impl" />
+
+<Walkthrough title="voice_watch, step by step">
+
+Follow `voice_watch` twice, from a room at rest (lights 100%, screen up,
+everything off, both inputs on `tv`).
+
+**With "Night Train", a title the player has.** Every call is accepted,
+so nothing throws:
+
+1. `player.power_on()`, then `player.play("Night Train")`: the film
+   starts.
+2. The lights go to 10% and the screen comes down.
+3. The projector is switched on and its input set to `player`: the
+   picture appears.
+4. The amplifier is switched on and its volume set to 35. Its input is
+   never set, so it stays `tv`, its starting value. The film plays with
+   no sound, and no device complains, because no device knows the rule
+   "for sound, the amplifier's input must be the player".
+
+**With "Unknown Film".** Step 1 switches the player on, then `play`
+throws `std::invalid_argument`. The exception leaves the function at
+once, so the other steps never run, but the player stays on. The
+caller is left with a room that is neither at rest nor ready.
+
+`remote_watch` has the steps in a working order, but it also calls
+`play` last, so with an unknown title it would throw after changing the
+other four devices and switching the player on. Both bugs come from the same place: each client
+has to know, and get right, the whole procedure.
+
+</Walkthrough>
+
+<CodeFromExample example="patterns/facade/home-theater" file="main.cpp" region="before-usage" />
+
+The first line of the output below shows the result: the voice
+assistant's film is playing, the picture is on the screen, and the
+amplifier is still on its `tv` input, so there is no sound.
+
+The problems:
+
+- **Every client must know the whole procedure.** Nine steps, in the
+  right order, with the right values, repeated in each program. A third
+  program (a wall panel, say) would repeat them again.
+- **Copies drift.** The voice assistant's version forgot
+  `amplifier.set_input(Source::player)`. Nothing failed; it was simply
+  wrong.
+- **The order of checks matters, and is easy to get wrong.** The voice
+  version starts the player first, so an unknown title throws with the
+  player already on (FR-4 fails).
+- **"Finish" does not exist.** Each client would have to write its own,
+  and each could leave a different device on.
+- **Every client depends on all five devices**, so a change to any
+  device, such as a new projector that needs a warm-up step, means
+  changing every client.
+
+The tests show the two bugs:
+
+<CodeFromExample
+  example="patterns/facade/home-theater"
+  file="test_theater.cpp"
+  region="before-tests"
+/>
+
+## Step 1: sort the data and the functions
+
+Ask, for each job, **how many devices it involves**:
+
+| Job                                          | Devices involved                  | Where it goes                              |
+| -------------------------------------------- | --------------------------------- | ------------------------------------------ |
+| set a light level; lower or raise the screen | one                               | stays on `Lights`, `Screen`                |
+| switch the projector on; choose its input    | one                               | stays on `Projector`                       |
+| set the volume                               | one                               | stays on `Amplifier` (FR-3)                |
+| "watch a film": the nine steps, in order     | all five                          | one function in a new class: `watch`       |
+| check the title **before** changing anything | the player, before the other four | `watch`, as its first step (FR-4)          |
+| "finish": every device back to rest          | all five                          | one function in the same class: `finish`   |
+| the light level and volume to use for a film | data for `watch`                  | a small `Settings` struct in the new class |
+
+The jobs that involve **one** device stay on that device; nothing is
+gained by repeating them. The jobs that involve **several** devices,
+and the knowledge of their order, go in one new class. That class is
+the facade.
+
+## The pattern
+
+<GlossaryTerm id="facade-pattern">Facade</GlossaryTerm> provides one simpler interface to a set of
+classes, a **subsystem**, for the jobs most callers need. The facade knows which classes to call, in
+which order, with which values. Callers who need only those jobs know only the facade; callers who
+need more still use the classes.
+
+It has three participants:
+
+- The **facade**: the class with the simple interface. Here,
+  `HomeTheater`.
+- The **subsystem classes**: the classes that do the work. Here, the
+  five devices. They do not know the facade exists.
+- The **clients**: the code that uses the facade. Here, the
+  remote-control app and the voice assistant.
+
+<Diagram
+  id="facade-theater-components"
+  kind="component"
+  caption="The clients call the facade; the facade calls the devices; a client that needs one device still uses it directly"
+  code={`flowchart LR
+  Remote([remote-control app]) -.->|watch, finish| HT[HomeTheater facade]
+  Voice([voice assistant]) -.->|watch, finish| HT
+  subgraph Devices [the devices, unchanged]
+    L[Lights]
+    S[Screen]
+    P[Projector]
+    A[Amplifier]
+    Pl[Player]
+  end
+  HT -.-> L
+  HT -.-> S
+  HT -.-> P
+  HT -.-> A
+  HT -.-> Pl
+  Remote -.->|volume| A
+  LightApp([lighting app]) -.->|level| L`}
+>
+  A component diagram. The remote-control app and the voice assistant each call the HomeTheater
+  facade, using watch and finish. The facade calls all five devices: Lights, Screen, Projector,
+  Amplifier, and Player, which are grouped together and unchanged. The arrows are dashed because
+  nothing here owns anything: every arrow is a call through a reference or pointer. Two arrows go
+  around the facade: the remote-control app sets the volume on the Amplifier directly, and the
+  house's lighting app sets the level on the Lights directly. The devices have no arrows back to the
+  facade or to the clients.
+</Diagram>
+
+Two things in the diagram matter more than the facade itself:
+
+- **The arrows only go one way.** The devices do not know about the
+  facade. They can still be used, tested, and changed on their own.
+- **Some arrows go around the facade.** A facade is a convenience, not
+  a wall. A client that needs finer control uses the device directly.
+
+## The C++ implementation
+
+### The facade
+
+<CodeFromExample example="patterns/facade/home-theater" file="theater.hpp" region="facade" />
+
+- **It borrows the devices.** The constructor takes references and
+  stores pointers. The devices exist before the facade, are used by
+  other code too (C-1, FR-3), and outlive it.
+- **Its interface is two functions**, named after what people want, not
+  after the devices: `watch` and `finish`.
+- **Settings are data, given once.** The light level and volume for a
+  film are in a `Settings` struct with sensible defaults, so the
+  facade's functions do not need them as parameters.
+- **No interfaces, no virtual functions.** Nothing here needs to
+  replace the facade, so it is a plain concrete class. If a client must be tested without the
+  facade, that is a different need (see
+  [When the requirements change](#when-the-requirements-change)).
+
+### The procedure
+
+<CodeFromExample example="patterns/facade/home-theater" file="theater.cpp" region="facade-impl" />
+
+<Walkthrough title="HomeTheater::watch and finish">
+
+`watch` has two halves: **check**, then **change**.
+
+1. **Check.** `player_->has(title)` is the only question that can make
+   the procedure fail, so it is asked before any device is touched. If
+   the answer is no, `watch` throws and the room is exactly as it was.
+2. **Change.** The nine device calls run in an order every device
+   accepts. The settings were checked when the facade was made, so
+   `set_level` and `set_volume` get valid values.
+
+Here is the room after each step of `watch("Night Train")` with the
+default settings, starting from rest. A dash means "unchanged".
+
+| Step                            | Lights | Screen | Projector    | Amplifier            | Player              |
+| ------------------------------- | ------ | ------ | ------------ | -------------------- | ------------------- |
+| start                           | 100%   | up     | off, `tv`    | off, `tv`, volume 20 | off                 |
+| `has("Night Train")` is true    | -      | -      | -            | -                    | -                   |
+| `lights_->set_level(10)`        | 10%    | -      | -            | -                    | -                   |
+| `screen_->lower()`              | -      | down   | -            | -                    | -                   |
+| `projector_->power_on()`        | -      | -      | on, `tv`     | -                    | -                   |
+| `projector_->set_input(player)` | -      | -      | on, `player` | -                    | -                   |
+| `amplifier_->power_on()`        | -      | -      | -            | on, `tv`, volume 20  | -                   |
+| `amplifier_->set_input(player)` | -      | -      | -            | on, `player`, 20     | -                   |
+| `amplifier_->set_volume(35)`    | -      | -      | -            | on, `player`, 35     | -                   |
+| `player_->power_on()`           | -      | -      | -            | -                    | on                  |
+| `player_->play("Night Train")`  | -      | -      | -            | -                    | playing Night Train |
+
+The room after the last row is the line the test `watch_sets_up_every_device` expects:
+`lights 10%, screen down, projector on player, amplifier on player
+volume 35, playing Night Train`.
+
+**`finish`** undoes it: the player off (which also stops the film), the
+amplifier off, the projector off (which also puts its input back to
+`tv`), the screen up, and the lights to 100%. None of these calls has a
+rule that can be broken, so `finish` works in any state. One detail:
+switching the amplifier off keeps its input and volume. The status line
+shows only `amplifier off` for an amplifier that is off, so it still
+matches the at-rest line, and the next `watch` sets both again anyway.
+
+</Walkthrough>
+
+- **The constructor checks the settings**, so a bad volume is refused
+  when the facade is made, not half way through a film.
+- **`watch` checks the title first.** If the player does not have it,
+  `watch` throws before any device has changed (FR-4). After that
+  check, the steps run in an order every device accepts, and the
+  settings are already known to be valid, so no device rejects a
+  command (only running out of memory could still interrupt it).
+- **The order is written once.** Projector on before its input;
+  amplifier on before its input and volume; the amplifier's input set
+  to the player, the step the voice version forgot.
+- **`finish` is safe to call at any time**, even twice or before any
+  film: each device's off and raise functions do nothing harmful when
+  the device is already at rest. (It does set the lights to 100%,
+  whatever they were.)
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="facade-theater-outline"
+  caption="The cinema room: the five devices, and the HomeTheater facade that borrows them"
+  code={`class HomeTheater final // the facade: coordinates the devices it borrows
+- Lights* lights_; // borrowed: must outlive the facade
+- Screen* screen_;
+- Projector* projector_;
+- Amplifier* amplifier_;
+- Player* player_;
+- Settings settings_; // struct Settings { int light_level = 10; int volume = 35; }, checked in the constructor
++ HomeTheater(Lights&, Screen&, Projector&, Amplifier&, Player&, Settings); // throws std::out_of_range for bad settings
++ void watch(const std::string& title); // throws std::invalid_argument, changing nothing, for an unknown title
++ void finish();
+class Amplifier final // a subsystem class, unchanged; the others are similar small classes
+- bool on_;
+- Source input_;
+- int volume_;
++ void power_on();
++ void power_off();
++ void set_input(Source source); // only while on
++ void set_volume(int volume); // only while on; 0 to 100
++ bool is_on() const;
++ Source input() const;
++ int volume() const;
+namespace global // not a real namespace: free functions at file scope
++ std::string status(const Lights&, const Screen&, const Projector&, const Amplifier&, const Player&); // for the example's output`}
+/>
+
+The outline shows one device as an example; the other four are similar
+small classes, each with its own functions and rules.
+
+## Ownership and lifetime
+
+- **Something outside the facade owns the devices.** In the example it
+  is `main`, which creates them as local variables before the facade.
+  In a real house controller it would be the object that starts the
+  program and connects to the hardware.
+- **The facade borrows all five**, through pointers set in its
+  constructor. The rule is that every device must outlive the facade.
+  Creating the devices first and the facade after them, in the same
+  scope, keeps the rule, because local variables are destroyed in the
+  reverse order.
+- **The constructor takes references**, so a null device cannot be
+  passed, and stores pointers, so the facade can still be
+  copy-assigned. (A copy is a second facade for the same room, which is
+  harmless here.)
+- **Why not own the devices?** If the facade owned them, the lighting
+  app and the volume control would have to go through it, or ask it for
+  references, and the facade would grow a function for every device
+  operation. Owning is right when **no other code** needs the subsystem
+  objects, as with a library's entry class that creates its own
+  parts; the facade then also decides their lifetime, and callers can
+  no longer go around it.
+- **Threads:** the facade adds no locking. If the remote app and the
+  voice assistant can run at the same time, two calls at once would be
+  a data race on the devices (undefined behaviour), not just steps in
+  a mixed-up order. A real controller would run all commands on one
+  thread, or protect the devices with one lock that the facade and
+  every direct caller use.
+
+## Check
+
+<CodeFromExample example="patterns/facade/home-theater" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/facade/home-theater" />
+
+Read the output against the requirements:
+
+- **`before:`** is the voice assistant's version: everything is on, but
+  the amplifier's input is `tv`.
+- **`watch:`** is the facade: the same devices, and the amplifier's
+  input is `player` (FR-1).
+- **`louder:`** shows the volume changed through the amplifier
+  directly, while the film plays (FR-3). The facade did not need a
+  `set_volume` function.
+- **`finish:`** shows every device at rest (FR-2).
+- **`refused:`** and **`after:`**: an unknown title is refused, and the
+  room is exactly as it was (FR-4).
+
+<CodeFromExample example="patterns/facade/home-theater" file="test_theater.cpp" region="tests" />
+
+- The tests use the real devices. They are plain in-memory classes, so
+  there is nothing to fake, and testing the facade with them checks the
+  thing that matters: that the devices accept the facade's order.
+- `an_unknown_title_changes_nothing` compares the whole room's status
+  with the status at rest, so a step taken too early would fail it.
+- `finish_returns_every_device_to_rest` also calls `finish` twice.
+- `the_devices_stay_usable_directly` and
+  `the_devices_reject_commands_in_the_wrong_order` check the two things
+  the facade relies on: the devices still work alone, and they enforce
+  their own rules.
+
+### Limits of the example
+
+Real devices fail in ways these classes cannot: a projector lamp that
+does not start, or an amplifier that does not answer. Then `watch`
+could fail after some devices have changed. A real facade would have to
+choose what to do, such as calling `finish` to return the room to rest
+before reporting the failure. That choice belongs in the facade,
+because only the facade knows the whole procedure.
+
+## Deciding what goes in a facade
+
+The hardest part of a facade is its **scope**: which functions it has.
+Use these questions for each candidate:
+
+1. **Does it involve more than one subsystem class, or a fixed order
+   of steps?** Then it is a candidate for the facade. "Watch" and "finish" do.
+2. **Is it one call to one class?** Then leave it on that class.
+   "Set the volume" is one call; a `HomeTheater::set_volume` that only
+   calls `amplifier_->set_volume` adds a function and saves nothing.
+3. **Is it a job most clients need?** A facade is for the common case.
+   A rare job that involves several devices, such as a calibration
+   routine used once a year, may belong in its own function or class.
+4. **Would putting it in the facade stop someone doing something they
+   need?** Then do not put it there **instead of** the classes: offer
+   it **as well as** them.
+
+A facade with many functions that are one call to one class is
+becoming a **pass-through**, and one that collects every job in the system is
+becoming a god class. Both are covered under
+[Common misuse](#common-misuse).
+
+## When to use it
+
+- **Several classes must be used together, in an order**, and many
+  callers need the same few jobs from them.
+- **A library or subsystem is complicated**, and most of your code
+  needs only a small part of it. A facade gives that part a name and a
+  small interface.
+- **Callers should not depend on the subsystem's details.** If the
+  projector is replaced by one that needs a warm-up step, only the
+  facade changes.
+- **Between layers of a program**, as the one entry point the layer
+  above uses. A page on layered architecture is planned.
+
+## When not to use it
+
+- **There is only one caller.** A function in that caller, with a good
+  name, does the same job.
+- **The subsystem is already simple.** One class with a clear interface
+  needs no facade.
+- **The interfaces do not fit.** If the problem is that one class has
+  the wrong interface for its callers, that is
+  [Adapter](/patterns/adapter/). A facade simplifies; it does not
+  translate one interface into another.
+- **You need the classes to coordinate with each other**, both ways, as
+  they change. A facade is called by clients; the devices never call
+  it. Two-way coordination between peers is
+  [Mediator](/patterns/mediator/).
+
+## Costs
+
+- **One more class** for readers to find, and one more place where the
+  order of steps lives. This is the point, but it is still a class.
+- **Callers can still go around it.** The facade cannot stop a client
+  setting the amplifier's input back to `tv`. It makes the right thing
+  easy, not the wrong thing impossible.
+- **It tends to grow.** Every new request ("can it also…?") lands in
+  the facade, because it is the obvious place. Keep applying the scope
+  questions above.
+
+## Common misuse
+
+- **A pass-through facade.** `set_volume`, `set_light_level`,
+  `lower_screen`, and so on, each forwarding one call. The facade now
+  has the whole subsystem's interface, and is no simpler.
+- **A god facade.** Every job in the house in one class: films, music,
+  heating, alarms. Split it by job: a cinema-room facade, a heating
+  facade.
+- **Hiding what callers need.** Making the devices private to the
+  facade, so that the volume can only be set through it, forces either
+  a pass-through function for every operation or callers who cannot do
+  their job.
+- **A singleton facade.** A facade is often the one obvious object, so
+  it is tempting to make it a global. Create it in `main` and pass it to
+  the clients instead; see [Singleton](/patterns/singleton/).
+- **Business rules hidden in it** that callers going around it do not
+  get. If "the volume must never exceed 80" is a rule, it belongs in
+  the amplifier, or in whatever every caller uses, not only in
+  `watch`.
+
+## When the requirements change
+
+- **"The new projector needs 20 seconds to warm up before its input
+  can be set."** Only `watch` changes (and the projector class). The
+  clients do not.
+- **"Add a music mode: the player on, the amplifier on, the projector
+  off, and the lights at 60%."** Several devices, in an order, used by
+  several clients: add `listen(const std::string& album)` to the
+  facade.
+- **"Test the voice assistant without the real facade."** Then the
+  voice assistant needs an interface it depends on, such as
+  `CinemaRoom` with `watch` and `finish`, which `HomeTheater`
+  implements. That is ordinary
+  [dependency inversion](/principles/dip/), added when a test needs it,
+  not before.
+- **"A second cinema room."** Create a second set of devices and a
+  second `HomeTheater` for them. Because the facade borrows its devices
+  and is not a global, nothing else changes.
+
+## Exercise
+
+<Exercise title="Decide the facade's scope">
+
+The household asks for five more features. For each one, decide: does
+it go in `HomeTheater`, on a device, or somewhere else? Give the reason.
+
+1. Pause and resume the film (suppose `Player` gains `pause()` and
+   `resume()`).
+2. A "night mode" that keeps the volume at 25 or below, however it is
+   set, after 10 p.m.
+3. A query that says whether the room is in use, for the house's
+   heating to use.
+4. "Intermission": pause the film and raise the lights to 50%, then
+   undo both when the film continues.
+5. "Set the volume to 40."
+
+<Fragment slot="answer">
+
+**1. On the player.** One call to one device. A
+`HomeTheater::pause` that only calls `player_->pause()` would be a
+pass-through. Clients call `player.pause()` directly.
+
+**2. Not in the facade.** "However it is set" includes clients that go
+around the facade, so the facade cannot enforce it. A rule that must
+always hold belongs with the thing it protects: in the amplifier (if
+you can change it, which C-1 does not allow here), or in a class that
+**owns** the amplifier and is the only way to reach it. That class
+would not be a facade any more; it would be a wrapper that every
+caller must use. The facade can still choose a lower `volume` in its
+`Settings` at night, but that only affects `watch`.
+
+**3. In the facade, as a `const` member function**, such as
+`bool in_use() const`. It reads several devices (is the player playing,
+is the projector on?) and its meaning, "in use as a cinema", is the
+facade's idea, not any single device's.
+
+**4. In the facade.** It involves two devices, in an order, and its
+"undo" must remember the light level before the intermission. That
+remembered level is new state for `HomeTheater`, which is fine: it is
+state about the procedure, and only the facade has it.
+
+**5. On the amplifier.** One call to one device, as in the example's
+"louder" line.
+
+The pattern in the answers: **several classes, or a procedure, go in
+the facade; one call stays on its class; a rule that must always hold
+cannot live in a facade, because a facade can be gone around.**
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Adapter** changes one class's interface into the one callers
+  expect; Facade gives several classes one simpler interface. A facade
+  can use adapters inside it, to talk to classes with awkward
+  interfaces. See [Adapter](/patterns/adapter/).
+- **Mediator** also sits among several classes, but they know it and
+  call it, and it coordinates them in both directions. A facade's
+  classes do not know it exists. See [Mediator](/patterns/mediator/).
+- **Singleton** is often combined with Facade, and usually should not
+  be; see [Singleton](/patterns/singleton/).
+- **Layered architecture** uses facades as the entry point to each
+  layer. A page is planned.
+
+## Summary
+
+- A facade gives a subsystem one small interface for the jobs most
+  callers need, and holds the knowledge of which classes to call, in
+  which order.
+- Put in it what involves **several classes or a fixed procedure**.
+  Leave single calls on their classes.
+- Do not hide the subsystem: callers who need finer control use the
+  classes directly. A facade is a convenience, not a wall, so it cannot
+  enforce rules on its own.
+- When other code also uses the subsystem objects, a facade
+  **borrows** them, and the objects must outlive it. Check what can fail before changing
+  anything, so a refused request leaves no half-finished state.
+- A facade with a function for every subsystem operation, or with every
+  job in the program, has lost its purpose.
+
+## Related pages
+
+<RelatedPages />

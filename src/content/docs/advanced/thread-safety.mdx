@@ -1,0 +1,789 @@
+---
+title: Thread safety and synchronization
+description: How to design a C++ class that several threads use at once. Explains data races and why they are undefined behavior, the difference between a data race and a broken invariant, when one std::atomic is enough and when several values need one mutex, how std::scoped_lock and std::condition_variable are used, why a thread-safe class returns copies, and how to write a thread-safety contract for a type. Shown with request statistics that many request handlers record at once and a dashboard reads.
+pageId: ADV-05
+section: advanced
+difficulty: advanced
+prerequisites: [CPP-06, REQ-07]
+concepts:
+  [
+    data race,
+    race condition,
+    std::atomic,
+    std::mutex,
+    std::scoped_lock,
+    std::condition_variable,
+    invariant,
+    thread-safety contract,
+    ThreadSanitizer,
+  ]
+related: [ADV-06, ADV-07, ADV-08, REQ-07, CPP-04, CPP-06, ADV-04, ADV-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and concurrency practice in our own words. The definition of a data race follows the C++ standard's memory model, and the condition-variable rules follow the standard library's specification; the request statistics, their requirements, and the exercise are invented for teaching. The example (examples/advanced/concurrency/counter) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer (Clang 14); the output shown is the example's recorded expected output, which the build compares with the program's real output. The flawed example (examples/flawed/concurrency/racy-counter) is compiled by the build but never run as a test; the counts and the ThreadSanitizer report quoted on this page come from running it by hand on one 16-thread Linux machine, and are shown only as what happened in those runs; the three lost-update counts come from the unoptimized gcc-debug build, and the exact 4,000,000 from a GCC 11.4 build with -O2, run three times. The check-then-act snippet and the snippet in exercise question 3 are illustrative and were not compiled. The exercise's starting class is illustrative and was not compiled; its answer was compiled with GCC 11.4 and Clang 14 and run under ThreadSanitizer with three threads, which reported nothing.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **data race** is, why C++ makes it undefined behavior, and
+  why "it only loses a few counts" is the wrong way to think about it.
+- The difference between a data race and a **broken invariant**: code
+  can be free of data races and still show readers values that never
+  existed together.
+- How to **classify shared state**: which values are independent
+  (one `std::atomic` each), which must agree (one mutex for all of
+  them), and which should not be shared at all.
+- How to use `std::scoped_lock` and `std::condition_variable`, and why
+  a thread-safe class returns **copies**, not references.
+- How to write a **thread-safety contract** for a type, so that its
+  users know what they may do from several threads.
+
+<Callout kind="prerequisite">
+  Locks on this page are released by destructors, as in [RAII and resource
+  management](/cpp/raii/). The questions "which events happen at once, and
+  what do they share?" come from [Quality
+  constraints](/requirements/quality-constraints/). [Const
+  correctness](/cpp/const-correctness/) explained why a `mutable` member
+  breaks the usual promise that `const` calls are safe from several threads;
+  this page shows how to keep that promise.
+</Callout>
+
+The concurrency pages answer three questions a design must answer when
+threads share work. This page and the page on [deadlocks](/advanced/deadlocks/)
+cover **correctness**: shared state stays consistent. [Asynchronous
+work, cancellation, and shutdown](/advanced/async-cancellation-shutdown/)
+covers **coordination**, and [Backpressure and bounded
+queues](/advanced/backpressure/) covers **scarcity**.
+
+## The problem
+
+A web service handles requests on a pool of 8 threads. It keeps
+statistics about them:
+
+- **T1.** Every request handler records its request: the endpoint, how
+  long it took, and whether it failed. All 8 threads do this at once.
+- **T2.** A dashboard thread reads the totals and the per-endpoint
+  figures every second. What it shows must be **consistent**: the
+  totals must equal the sum of the endpoints, and it must never show
+  more failures than requests.
+- **T3.** A page-view counter goes up on every request. It is read
+  alone, now and then.
+- **T4.** Tests, and the code that drains the service before shutdown,
+  must be able to wait until a given number of requests has been
+  recorded, without polling.
+- **T5.** Recording must be cheap. Nothing slow, such as writing to a
+  log or a socket, may happen while other threads are kept waiting.
+
+## The first version: a plain counter
+
+The page-view counter started like this:
+
+<CodeFromExample example="flawed/concurrency/racy-counter" file="racy_counter.cpp" region="racy" />
+
+This code is compiled by the build but never run as a test.
+
+`++hits_` looks like one step. It is three: read `hits_`, add one,
+write the result back. Two threads can interleave those steps:
+
+<Diagram
+  id="adv-racy-counter-interleaving"
+  kind="sequence"
+  caption="One interleaving of two threads that both increment a plain counter"
+  code={`sequenceDiagram
+  participant A as Thread A
+  participant H as hits_
+  participant B as Thread B
+  A->>H: read 41
+  B->>H: read 41
+  A->>A: add one, 42
+  B->>B: add one, 42
+  A->>H: write 42
+  B->>H: write 42
+  Note over A,B: Two increments, but hits_ grew by one`}
+>
+Thread A reads 41 from `hits_`. Before it writes, thread B also reads
+41. Each adds one and gets 42. A writes 42, then B writes 42. Two
+increments happened, but `hits_` grew by only one. This picture is a
+way to see the problem; the C++ rules below say that once two threads
+touch the counter like this, the program has no defined behavior at
+all.
+</Diagram>
+
+When we ran the flawed program on a 16-thread machine, four threads
+each called `record()` one million times. Three runs printed
+1,151,269, then 1,649,323, then 1,746,502, out of 4,000,000. Every run
+was different, and none was right. Those runs used the unoptimized
+`gcc-debug` build. An optimized (`-O2`) build of the same code printed
+exactly 4,000,000 in our runs, because the compiler combined each
+thread's increments. A correct-looking answer does not make the
+program correct.
+
+The loss is not the real problem. The C++ standard calls this a
+<GlossaryTerm id="data-race">data race</GlossaryTerm>: two threads
+access the same memory location, at least one access is a write, at
+least one is not atomic, and nothing orders one before the other. A
+program with a data race has **undefined behavior**. The compiler is
+allowed to assume that no other thread changes `hits_` while this
+thread uses it, so it may keep the value in a register, combine
+increments, or move them; the result can be any number, a value that
+was never written, or something stranger. "It loses a few counts" is
+what one compiler did on one machine, not a promise.
+
+### Finding it with ThreadSanitizer
+
+ThreadSanitizer (TSan) is a compiler option, `-fsanitize=thread`,
+that watches every memory access while the program runs and reports
+data races. The examples are built with it as one of their presets.
+Run under TSan, the flawed program printed this report, shortened
+here:
+
+```text
+WARNING: ThreadSanitizer: data race
+  Write of size 8 at 0x7ffecc069e00 by thread T2:
+    #0 RacyCounter::record() racy_counter.cpp:14:21
+  Previous write of size 8 at 0x7ffecc069e00 by thread T1:
+    #0 RacyCounter::record() racy_counter.cpp:14:21
+SUMMARY: ThreadSanitizer: data race racy_counter.cpp:14:21 in RacyCounter::record()
+```
+
+Line 14 is `++hits_`. TSan then made the program exit with status 66
+instead of 0, so a test run under TSan fails when a race happens.
+
+### Making each number atomic is not enough
+
+The obvious fix is to make every counter a `std::atomic`. The request
+totals were changed that way:
+
+<CodeFromExample example="flawed/concurrency/racy-counter" file="racy_counter.cpp" region="torn" />
+
+`fetch_add` on a `std::atomic` is one indivisible step, so no update
+is lost, and there is no data race: TSan reported nothing for this
+class. But T2 is still broken. `record()` changes two values, and a
+reader that loads them one after the other sees each at a **different
+moment**. In the flawed program, every request fails, so at any single
+moment the two numbers are equal or one apart. A reader loaded
+`requests`, then `failures`, one million times while a writer
+recorded. In one run, 50,605 of those pairs of reads saw **more failures than
+requests**, a pair of values that never existed together. ("At any
+single moment" makes sense here because these atomics use the default
+`std::memory_order_seq_cst`, under which all threads agree on one order
+of the operations.) Swapping the two loads would hide this one symptom,
+but no load order can make the totals agree with every endpoint.
+
+That is a <GlossaryTerm id="race-condition">race condition</GlossaryTerm> without a data race: every access is
+safe, and the result is still wrong, because the rule that matters
+spans two values. TSan finds data races; it does not know your
+invariants, so it cannot find this.
+
+## Step 1: classify the shared state
+
+Before choosing any tool, list what is shared, who writes it, who
+reads it, and **what it must agree with**:
+
+| Data                                   | Written by       | Read by                 | Must agree with                         | Protection                         |
+| -------------------------------------- | ---------------- | ----------------------- | --------------------------------------- | ---------------------------------- |
+| page views                             | every handler    | anyone, now and then    | nothing                                 | one `std::atomic`                  |
+| total requests, total failures         | every handler    | the dashboard, tests    | each other, and every endpoint's figures | one mutex for all of them         |
+| each endpoint's requests, failures, latency | every handler | the dashboard, tests    | the totals                              | the same mutex                     |
+| a snapshot the dashboard is drawing    | nobody, after it is made | one thread       | itself only                             | none: it is not shared             |
+
+- **A value that must agree with nothing** can be one `std::atomic`.
+- **Values that must agree with each other** need one lock that covers
+  every read and every write of all of them. One mutex per value would
+  be the atomic mistake again, with more steps.
+- **Data that is not shared needs no protection.** The best way to make
+  something thread safe is to stop sharing it: give each thread its
+  own copy, or give the data to one thread and send it messages.
+
+The rule behind the table: **one mutex guards one invariant**. The
+invariant decides which data goes under which lock.
+
+## One independent number: `std::atomic`
+
+<CodeFromExample example="advanced/concurrency/counter" file="request_stats.hpp" region="hit-counter" />
+
+- **`fetch_add(1)`** reads, adds, and writes as one indivisible step.
+  No other thread can come between the read and the write, so nothing
+  is lost.
+- **`load()`** reads the current value. It is always a value that the
+  counter really held.
+- **This is enough only because nothing else depends on the number.**
+  The moment a second value has to agree with it, an atomic stops
+  being the right tool.
+
+<Callout kind="advanced" title="Memory orders">
+
+`fetch_add` and `load` take an optional memory order. The default,
+`std::memory_order_seq_cst`, is the strongest and easiest to reason
+about: all threads agree on one order of all such operations. For a
+counter that nothing else depends on, `std::memory_order_relaxed`
+would also be correct, because the count itself still cannot be lost.
+
+The weaker orders become dangerous the moment an atomic is used to say
+"the other data is ready", because then the order of the other writes
+matters. Use the default unless you have measured a cost and can
+explain why the weaker order is enough. This site does not go further
+into the memory model.
+
+</Callout>
+
+## Values that must agree: one mutex
+
+<CodeFromExample example="advanced/concurrency/counter" file="request_stats.hpp" region="summary" />
+
+<CodeFromExample example="advanced/concurrency/counter" file="request_stats.hpp" region="request-stats" />
+
+The header says three things a user of the class needs to know: it is
+safe to use from any number of threads, which mutex guards which data,
+and the invariant that mutex protects.
+
+- **`mutable std::mutex mutex_`.** `snapshot()` is `const`: it does
+  not change the statistics. It still has to lock the mutex, and
+  locking changes the mutex. `mutable` says that the mutex is not
+  part of the object's value, which is exactly what [Const
+  correctness](/cpp/const-correctness/) said `mutable` is for. The
+  condition variable is `mutable` for the same reason.
+- **"Guarded by `mutex_`"** is a comment, but it is the most
+  important line in the class. Every member function that touches the
+  guarded data must hold that mutex while it does.
+
+### Recording
+
+<CodeFromExample example="advanced/concurrency/counter" file="request_stats.cpp" region="record" />
+
+- **`std::scoped_lock`** locks the mutex in its constructor and
+  unlocks it in its destructor, so the mutex is unlocked on every path
+  out of the block, including an exception. Calling `lock()` and
+  `unlock()` by hand is the manual resource management that
+  [RAII](/cpp/raii/) replaces.
+- **The whole update is under the lock.** Another thread can lock the
+  mutex only before the update starts or after it ends, so no thread
+  ever sees half of a `record()`. That is T2.
+- **The step that can throw comes first.** Adding a new endpoint
+  allocates and can throw; it happens before any number changes. So if
+  `record()` throws, nothing was recorded, which is the strong
+  guarantee from [Exception safety](/advanced/exception-safety/). An
+  exception would also unlock the mutex on the way out.
+- **The block ends before `notify_all()`.** Waking the waiting
+  threads after unlocking means they do not wake up only to wait for
+  the mutex this thread still holds. Notifying while holding the lock
+  would also be correct, and can be slightly slower. One exception: if
+  a waiter may destroy the object as soon as it sees the condition,
+  notify while still holding the lock. Here `RequestStats` outlives
+  every waiter.
+- **The lock is held only for a few additions and one map lookup**
+  and, the first time an endpoint is seen, one insertion that
+  allocates.
+  Nothing slow happens inside it (T5). If recording also had to write
+  a log line, that line would be built and written after the block
+  ends.
+
+### Reading: return a copy
+
+<CodeFromExample example="advanced/concurrency/counter" file="request_stats.cpp" region="snapshot" />
+
+`snapshot()` copies everything while holding the lock and returns the
+copy. The dashboard can then take as long as it likes to draw it,
+without holding up any handler, and it never sees a half-made update.
+
+Returning a **reference** to the map instead would be a bug that no
+lock can fix. The lock would be released when `snapshot()` returns,
+and the caller would read the map later, while handlers change it: a
+data race again. A thread-safe class must never let a pointer or
+reference to its guarded data escape from inside the lock.
+
+<Callout kind="trade-off" title="Copying under the lock, or holding the lock longer">
+
+The copy costs time, and the handlers wait while it is made. For a few
+dozen endpoints read once a second, that is a small cost (this page
+has not measured it). If the copy became a problem, there are other
+designs, each with its own cost:
+
+- A `std::shared_mutex` lets several readers hold the lock at once,
+  but writers still wait for every reader to finish.
+- Each handler thread can keep its own statistics, guarded by its own
+  mutex that is almost never contended. The dashboard locks each one in
+  turn to add them up. Recording is then cheap, and reading touches
+  every thread's figures.
+- One thread can own the statistics, with the handlers sending it
+  records through a queue, as [Quality
+  constraints](/requirements/quality-constraints/) described. Nothing
+  else needs a lock, and the queue needs one instead.
+
+Start with one mutex. Change it when a measurement says so.
+
+</Callout>
+
+## Waiting for something to happen: `std::condition_variable`
+
+T4 asks for a thread that waits until enough requests have been
+recorded. Checking in a loop, with a sleep, wastes time and wakes up
+late. A **condition variable** lets a thread sleep until another
+thread says that something changed:
+
+<CodeFromExample example="advanced/concurrency/counter" file="request_stats.cpp" region="wait" />
+
+- **`std::unique_lock`**, not `std::scoped_lock`, because `wait()`
+  needs to unlock and lock again while it sleeps. A `scoped_lock` can
+  only unlock when it is destroyed.
+- **`wait(lock, condition)`** checks the condition first, and returns
+  at once if it is already true. Otherwise it unlocks the mutex and
+  starts sleeping as one step, so no thread that changes the data
+  under the mutex can do so between the check and the sleep. When woken, it
+  locks the mutex again and checks the condition again.
+- **It checks again because a thread can wake for no reason.** The
+  standard allows these **spurious wakeups**, and a notification can
+  also arrive after another change that does not meet this waiter's
+  condition. Always wait with a condition, never with a bare
+  `wait(lock)`.
+- **The data is changed under the same mutex.** If `record()` changed
+  `requests_` without holding `mutex_`, it could change it after the
+  waiter checked the condition and before it slept, and the waiter
+  would sleep through the change it was waiting for. Holding the mutex
+  while changing the data is what prevents that. Since `requests_` is
+  a plain integer, an unlocked change would also be a data race.
+- **This waits forever if the count is never reached.** There is no
+  way to give up or be cancelled. [Asynchronous work, cancellation,
+  and shutdown](/advanced/async-cancellation-shutdown/) covers waits
+  that can be stopped.
+
+## Thread-safety contracts
+
+A user of a type cannot see its locks. The type's header has to say
+what is allowed. Three answers cover most types:
+
+| Contract                    | What callers may do                                                                                                             | Examples on this site                                                                                                                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Safe**                    | Any members, from any number of threads at once.                                                                                | `HitCounter` and `RequestStats` on this page.                                                                                                                                              |
+| **Safe for `const` use**    | Any number of threads may call `const` members at once. Any other call needs every other thread kept away, by a lock the caller holds. | The standard containers promise this. So do value types with no `mutable` members, no shared state behind pointers, and no statics, such as `Money` and the ID types in [Strong types](/advanced/strong-types/). |
+| **Not safe, even for `const`** | One thread at a time, for every call.                                                                                         | The catalog with a `mutable` cache in [Const correctness](/cpp/const-correctness/).                                                                                                 |
+
+Most classes should be **safe for `const` use** and leave locking to
+their users. A class that locks inside every member pays for locks in
+every program, including single-threaded ones, and its users usually
+need a lock around several calls anyway. A class should be **safe**,
+with its own mutex, when its whole purpose is to be shared, like the
+statistics here, and when its invariant is something the users should
+not have to know about.
+
+What to write in the header of a type that is safe:
+
+- the contract, in one line;
+- which mutex guards which members;
+- the invariant each mutex protects;
+- which members can block, and for how long;
+- what is **not** promised, such as sequences of calls.
+
+### A sequence of safe calls is not safe
+
+Each member of `RequestStats` is safe on its own. Two of them in a row
+are not one step:
+
+```cpp
+// Record a failure only while fewer than 100 have been recorded.
+if (stats.snapshot().failures < 100) {   // another thread can record here,
+    stats.record("/orders", latency, true);  // so the limit can be passed
+}
+```
+
+This code is illustrative and was not compiled.
+
+Between the check and the action, other threads can record failures,
+so the limit can be exceeded. This is **check then act**, a very
+common race condition in code whose every call is "thread safe". A
+caller's own lock fixes it only if every other caller takes the same
+lock, and the class cannot make them. So if callers need that operation, the class has to offer it as **one
+member** that checks and records under one lock, such as a
+`record_unless_failures_reach(limit, ...)`. Designing the class's
+interface around the operations its users must do in one step is part
+of making it thread safe.
+
+## Running it
+
+The example starts four handler threads that record 1,000 requests
+each, half to each of two endpoints, with one in every hundred
+failing. The main thread waits for all 4,000, then reads:
+
+<CodeFromExample example="advanced/concurrency/counter" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/concurrency/counter" />
+
+- **`std::jthread`** joins its thread in its destructor, so leaving
+  the block waits for every handler to finish. A plain `std::thread`
+  that is destroyed while it can still be joined calls
+  `std::terminate()`. [Asynchronous work, cancellation, and
+  shutdown](/advanced/async-cancellation-shutdown/) covers
+  `std::jthread`'s stop tokens.
+- **The order in which threads record changes from run to run.** The
+  output does not, because it shows only totals, which do not depend
+  on the order. A program whose output depends on the interleaving
+  cannot have a fixed expected output.
+- **`page_views.hits()` is read after the join**, when no thread is
+  recording. Read earlier, it could show any number up to 4,000.
+
+## Testing
+
+Tests of concurrent code run the same operations from several threads
+at once and then check what must be true whatever the interleaving
+was. The test harness is not thread safe, so the threads only record
+what they saw; every check runs on the main thread after they have
+joined.
+
+<CodeFromExample example="advanced/concurrency/counter" file="tests/test_stats.cpp" region="concurrent-tests" />
+
+<Walkthrough title="The snapshot test: who starts and stops when">
+
+The second test has three kinds of thread, and the order in which they
+start and stop is what makes it a fair test.
+
+1. **The reader starts first.** Constructing `reader` starts its thread.
+   The main thread then calls `reader_started.wait()`, which blocks until
+   the reader has called `count_down()`. So by the time any writer exists,
+   the reader is already running its loop.
+2. **The reader loops.** Each pass takes one snapshot (a copy made under
+   `mutex_`), adds up that copy's endpoints with no lock, and compares the
+   sums with the copy's totals. A mismatch adds one to `inconsistent`.
+   Every pass adds one to `snapshots`.
+3. **Four writers record.** Each writer makes 5,000 calls to `record()`,
+   even-numbered writers to `"/a"` and odd-numbered ones to `"/b"`. Each
+   call holds `mutex_` for the whole update, so a snapshot is taken
+   either before a given update or after it, never during it.
+4. **The inner block ends.** The `writers` vector is destroyed, and each
+   `std::jthread` in it joins its thread: the main thread waits until all
+   20,000 records are done. The reader is still looping.
+5. **The outer block ends.** Now `reader` is destroyed. A `std::jthread`
+   destructor first calls `request_stop()`, which makes
+   `stop.stop_requested()` return `true`, and then joins. The reader
+   finishes its current pass, sees the request at the `while`, and leaves
+   the loop.
+6. **The checks run on the main thread**, after every other thread has
+   finished, because the test harness is not thread safe.
+
+`snapshots.load() > 0` can never fail, because a `do ... while` loop runs
+its body at least once. What the test cannot control is how many of those
+snapshots were taken while a writer was busy: that is up to the scheduler.
+
+</Walkthrough>
+
+- **No record is lost**: 8 threads × 5,000 records give exactly 40,000.
+  With the flawed counter this check would usually fail.
+- **Every snapshot is consistent**: a reader thread takes snapshots as
+  fast as it can while 4 threads write, and counts any snapshot whose
+  totals disagree with its endpoints. A `std::latch` makes sure the
+  reader has started before the writers do; how many of its snapshots
+  overlap a write is still up to the scheduler. If the statistics used one
+  atomic per number, as `TornStats` did, this is the check that could
+  catch it.
+- **The reader is a `std::jthread`** that loops until it is asked to
+  stop. Its destructor asks it to stop, through the `std::stop_token`
+  it was given, and then joins it.
+
+<CodeFromExample example="advanced/concurrency/counter" file="tests/test_stats.cpp" region="wait-test" />
+
+<Walkthrough title="One run of the wait test, step by step">
+
+This is the order the sleep is there to produce: the waiter goes to sleep
+before any request is recorded. The values come from the test.
+
+| Step | Waiter thread                                                                | Main thread                                     | `requests_` |
+| ---- | ---------------------------------------------------------------------------- | ----------------------------------------------- | ----------- |
+| 1    | `wait_for_requests(100)` locks `mutex_`                                      | sleeps for 20 ms                                | 0           |
+| 2    | `wait` checks `requests_ >= 100`: false. It unlocks `mutex_` and sleeps, as one step | sleeping                                | 0           |
+| 3    | asleep                                                                       | `record()` number 1 locks, adds, unlocks, then calls `notify_all()` | 1 |
+| 4    | may be woken; locks `mutex_` again, finds `requests_` still below 100, unlocks and sleeps again | records 2, 3, ... (each one may wake the waiter, which checks and sleeps again) | 2 to 99 |
+| 5    | asleep or checking                                                           | `record()` number 100, then `notify_all()`     | 100         |
+| 6    | woken; locks `mutex_`, checks `100 >= 100`: true. `wait` returns with `mutex_` locked, and `wait_for_requests` unlocks it on the way out | leaves the loop and reaches the end of the block, where `waiter` joins | 100 |
+| 7    | `snapshot()` copies the stats; `seen` becomes 100; `woke` becomes `true`     | waiting in the join                             | 100         |
+| 8    | finished                                                                     | the join returns; both checks pass              | 100         |
+
+Two details matter:
+
+- **Step 2 is one step.** If `wait` unlocked and then, separately, went
+  to sleep, a `record()` and its `notify_all()` could run in the gap. The
+  waiter would then sleep through the only notification it was going to
+  get for that change. Unlocking and sleeping together, while `record()`
+  must hold the same mutex to change `requests_`, closes that gap.
+- **Step 4 may happen any number of times**, including zero, and a
+  waiter may also wake with no notification at all (a spurious wakeup).
+  That is harmless, because `wait` checks the condition again every time
+  it wakes and goes back to sleep while it is false.
+
+If the waiter were slower to start than 20 ms, some records would
+already have happened by step 2. If all 100 had, its first check would
+be true and `wait` would return at once without sleeping. The test
+would still pass, but it would not have tested the wakeup.
+
+</Walkthrough>
+
+If the waiter never woke, the test would hang until its 120-second
+CTest timeout failed it. That is how a lost wakeup shows up in a test
+run: as a test that does not finish. The sleep makes it likely, not
+certain, that the waiter is already asleep when the 100th record
+arrives. Without it, the waiter usually finds the count already
+reached and never sleeps, so a missing `notify_all()` would go
+unnoticed.
+
+What these tests cannot do:
+
+- **A passing run does not prove there is no race.** A race happens
+  only in some interleavings, and a run may never produce them. The
+  flawed counter would pass a test that ran one thread at a time.
+- **TSan finds only the data races that happen in that run.** The
+  examples are built and tested under the `tsan` preset as well as the
+  others, so every test above also runs under TSan, and it reports
+  nothing. That is evidence, not proof.
+- **TSan cannot find a broken invariant**, as `TornStats` showed. Only
+  a test that checks the invariant, like the snapshot test, can.
+
+The page on [testing concurrent code](/testing/concurrency-testing/)
+goes further.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-thread-safety-outline"
+  caption="Request statistics shared by many threads"
+  code={`class stats::HitCounter // safe: one independent number
++ void record() noexcept;
++ std::int64_t hits() const noexcept;
+- std::atomic<std::int64_t> hits_;
+class stats::RequestStats // safe: one mutex guards one invariant
++ void record(std::string_view endpoint, std::chrono::microseconds latency, bool failed); // strong
++ Snapshot snapshot() const; // a consistent copy
++ void wait_for_requests(std::int64_t count) const; // blocks until reached
+- mutable std::mutex mutex_;
+- mutable std::condition_variable recorded_;
+- std::int64_t requests_; // guarded by mutex_
+- std::int64_t failures_; // guarded by mutex_
+- std::map<std::string, EndpointSummary, std::less<>> endpoints_; // guarded by mutex_
+class stats::Snapshot // a value: shares nothing, needs no lock
++ std::int64_t requests;
++ std::int64_t failures;
++ std::map<std::string, EndpointSummary, std::less<>> endpoints;`}
+/>
+
+## When this design fits, and when it does not
+
+A mutex inside the class fits when:
+
+- **The object exists to be shared**, like statistics, a cache, or a
+  registry, and every user would otherwise need the same lock.
+- **Its invariant spans several members** that every operation must
+  keep in step.
+- **The operations are short**, so holding the lock for each one costs
+  little.
+
+Something else fits better when:
+
+- **The data does not need to be shared.** Give each thread its own,
+  or hand it from thread to thread, so that only one has it at a time.
+  No lock is the cheapest lock.
+- **The data never changes after it is made.** An object that is fully
+  built before the threads start, and is only read afterwards, can be
+  read by every thread with no lock, because reads alone do not race.
+- **Many events must be applied in order.** One thread that owns the
+  state and takes events from a queue keeps the domain classes
+  single-threaded, as [Quality
+  constraints](/requirements/quality-constraints/) described, and
+  [State machines](/advanced/state-machines/) suggested for its
+  connection.
+- **An operation must call slow or unknown code.** Holding a lock
+  while doing so blocks every other thread, and can deadlock. The page
+  on [deadlocks](/advanced/deadlocks/) shows how to call out after
+  unlocking.
+
+## Common mistakes
+
+- **"It is only a counter, a race is harmless."** A data race is
+  undefined behavior, not a small inaccuracy. Use a `std::atomic`.
+- **One atomic per value when the values must agree.** No data race,
+  and readers still see combinations that never existed.
+- **Locking the writes but not the reads.** A read with no lock while
+  another thread writes is a data race too.
+- **Returning a reference or pointer to guarded data.** The lock ends
+  when the function returns; the reference does not.
+- **Different mutexes for data in one invariant.** A reader holding
+  one of them can still see the other data half changed.
+- **Waiting on a condition variable without a condition**, or changing
+  the condition's data without the mutex. The first can miss a
+  notification sent before it waited, or return when nothing changed.
+  The second can sleep through the very change it waits for.
+- **Doing slow work while holding the lock**: logging, I/O, calling a
+  callback. Every other thread waits for it.
+- **Calling a thread-safe class's members in a sequence** and assuming
+  the sequence is one step. Offer the combined operation as a member.
+
+## When the requirements change
+
+- **"Show requests per minute, not since start."** The statistics gain
+  a current minute and a list of past ones. They are still one
+  invariant, so they stay under the same mutex; `record()` moves to a
+  new minute when the clock says so.
+- **"Ten dashboards, each reading ten times a second."** Snapshots now
+  hold up handlers more often. Build one snapshot and keep it in a
+  `std::shared_ptr<const Snapshot>`, rebuilt at most a few times a
+  second. A reader locks the mutex only long enough to copy that
+  pointer, then reads the shared, immutable snapshot with no lock. The
+  pointer itself still changes, so copying it and replacing it must
+  both happen under the mutex.
+- **"Recording is slow on a 64-core machine."** Every handler
+  competes for one mutex. Give each thread its own statistics, each
+  with its own mutex, and add them up when reading, after measuring that the lock is the cause.
+- **"Shutdown must not wait forever."** `wait_for_requests` needs a
+  way to give up, such as a time limit or a stop request. The planned
+  page on asynchronous work, cancellation, and shutdown covers it.
+
+## Exercise
+
+<Exercise title="Document a thread-safety contract" level={2}>
+
+A search page keeps the last 10 search terms:
+
+```cpp
+// Keeps the last 10 search terms, newest first.
+class RecentSearches {
+public:
+    void add(std::string term);
+    const std::vector<std::string>& terms() const { return terms_; }
+    // Cached until the next add().
+    const std::string& most_common() const;
+
+private:
+    std::vector<std::string> terms_;
+    mutable std::optional<std::string> most_common_;  // the cache
+};
+```
+
+This code is illustrative and was not compiled.
+
+1. What thread-safety contract does this class have now? Write it as
+   the one-line comment its header should carry, and say why.
+2. The class is to be shared by every request handler. Change it so
+   that its contract is **safe**. Which members change, and why?
+3. A handler does this. Is it still a race condition after your
+   change?
+
+   ```cpp
+   if (searches.terms().empty()) {
+       searches.add("welcome");
+   }
+   ```
+
+   This code is illustrative and was not compiled.
+
+<Fragment slot="answer">
+
+**1.** "Thread safety: not safe, even for `const` use; one thread at a
+time." Without the cache it would be safe for `const` use, like a
+`std::vector`. But `most_common()` is `const` and writes the
+`mutable` cache, so two threads that both call it can write
+`most_common_` at the same time: a data race, from two callers who
+only read. A `mutable` member that `const` members write without a
+mutex (or an atomic) takes away the `const` promise.
+
+**2.**
+
+```cpp
+// Thread safety: safe. Any number of threads may call any member at the
+// same time. Members return copies, never references into the guarded data.
+class RecentSearches {
+public:
+    // Adds the newest term at the front and keeps at most 10. The whole
+    // change, including clearing the cache, happens under one lock.
+    void add(std::string term) {
+        const std::scoped_lock lock(mutex_);
+        terms_.insert(terms_.begin(), std::move(term));  // newest first
+        if (terms_.size() > 10) {
+            terms_.pop_back();  // drop the oldest, now the 11th
+        }
+        most_common_.reset();  // the cache no longer matches the terms
+    }
+
+    // Returns a copy, made while locked: the caller's vector is its own.
+    std::vector<std::string> terms() const {
+        const std::scoped_lock lock(mutex_);
+        return terms_;
+    }
+
+    // Fills the cache on first use after an add(), then returns a copy of
+    // it. Checking and filling the cache under one lock means two callers
+    // cannot both fill it at the same time.
+    std::string most_common() const {
+        const std::scoped_lock lock(mutex_);
+        if (!most_common_) {  // true when the optional is empty
+            most_common_ = compute_most_common();  // still under the lock
+        }
+        return *most_common_;  // copies the cached string out
+    }
+
+private:
+    std::string compute_most_common() const;  // expects mutex_ to be held
+
+    mutable std::mutex mutex_;
+    std::vector<std::string> terms_;                  // guarded by mutex_
+    mutable std::optional<std::string> most_common_;  // guarded by mutex_
+};
+```
+
+This class, with a body for `compute_most_common` and a `main` that
+used it from three threads at once, was compiled with GCC 11.4 and
+Clang 14 and run under ThreadSanitizer, which reported nothing.
+
+- **One mutex guards both members**, because the cache must agree with
+  the terms. Clearing the cache in `add()` and filling it in
+  `most_common()` both happen under it.
+- **`terms()` and `most_common()` return copies.** Returning
+  references would let callers read the vector and the string after the
+  lock was released, while `add()` changes them.
+- **The mutex is `mutable`**, so the `const` members can lock it.
+
+**3.** Yes. It is no longer a data race, but it is still a race
+condition: each call is safe, but two threads can both see an empty
+list, and both add "welcome". That is check then act. If it matters,
+the class needs one member that checks and adds under one lock, such
+as `add_if_empty(std::string term)`.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A **data race** is two threads touching the same memory, at least
+  one writing, at least one not atomic, with nothing ordering them. It is undefined behavior,
+  not just lost updates.
+- **Classify the shared state** first. A value that must agree with
+  nothing can be one `std::atomic`. Values that must agree need one
+  mutex that covers every read and write of all of them. Data that is
+  not shared needs nothing.
+- Use **`std::scoped_lock`** so that the mutex is always unlocked, and
+  keep slow work outside the lock.
+- **Return copies** from a thread-safe class. A reference outlives the
+  lock that protected it.
+- Wait on a **condition variable** with a condition, and change the
+  condition's data under the same mutex.
+- Write a **thread-safety contract** in every shared type's header:
+  safe, safe for `const` use, or not safe. A sequence of safe calls is
+  not safe; offer combined operations as members.
+- **Test** by running operations from several threads and checking
+  what must hold afterwards, and run the tests under **ThreadSanitizer**.
+  Neither proves the absence of races, and neither knows your
+  invariants unless a test checks them.
+
+## Related pages
+
+<RelatedPages />

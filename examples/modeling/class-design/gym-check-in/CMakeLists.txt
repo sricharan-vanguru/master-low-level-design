@@ -1,0 +1,8 @@
+add_library(modeling_gym_check_in_lib STATIC membership.cpp member.cpp gym.cpp)
+target_include_directories(modeling_gym_check_in_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_gym_check_in SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_gym_check_in PRIVATE modeling_gym_check_in_lib)
+
+lld_add_test(modeling_gym_check_in_tests SOURCES test_gym_check_in.cpp)
+target_link_libraries(modeling_gym_check_in_tests PRIVATE modeling_gym_check_in_lib)

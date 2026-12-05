@@ -1,0 +1,965 @@
+---
+title: Hexagonal architecture (ports and adapters)
+description: The course-enrollment program rebuilt as a core that owns its ports and a ring of adapters that plug into them. Covers driving and driven ports, adapters on each side, why the storage port trades in copies, per-port CMake libraries that stop a driving adapter from seeing the domain, testing the core with in-memory adapters and a recording notifier, a contract test for every storage adapter, testing the console with a fake core, and when the extra interfaces are worth their cost.
+pageId: ARC-04
+section: architecture
+difficulty: intermediate
+prerequisites: [ARC-02, PRN-12, PAT-06]
+concepts:
+  [
+    hexagonal architecture,
+    ports and adapters,
+    driving port,
+    driven port,
+    adapter,
+    core,
+    contract test,
+    composition root,
+  ]
+related: [ARC-05, TST-02, ARC-03, ARC-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software architecture practice in our own words. The name ports and adapters, and the hexagon drawing, are commonly attributed to Alistair Cockburn; no text from any source is reproduced. The example is original (examples/architecture/enrollment/hexagonal), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output, and a separate test checks that it is identical to version 0's. The claim that a driving adapter cannot include the domain header is checked by a CTest test that builds such a file with only the driving port and expects "No such file or directory" (GCC) or "file not found" (Clang). The dangling-reference trap described on this page was found by AddressSanitizer (stack-use-after-scope) in an earlier draft of the contract test. The exercise answer's CLI adapter is part of the example and is compiled and tested; the persistent store it mentions is described, not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What **hexagonal architecture**, also called **ports and adapters**,
+  is: a **core** that holds the rules and the use cases, and
+  **adapters** around it that connect it to people and technology.
+- The difference between a **driving port**, through which the
+  outside world asks the core to do something, and a **driven port**,
+  through which the core asks the outside world for something.
+- Why the **core owns its ports**, and why they are written in the
+  core's terms rather than a technology's.
+- Why the storage port here hands out **copies** (find, change, save),
+  what that costs, and one C++ lifetime trap it brings.
+- How **one CMake library per port** stops a driving adapter from
+  seeing the domain at all, and how a test proves it.
+- How to test the **core with in-memory adapters**, every storage
+  adapter with **one contract test**, and the console with a **fake
+  core**.
+- When the extra interfaces pay for themselves, and when they do not.
+
+<Callout kind="prerequisite">
+  Read [Layered architecture](/architecture/layered/) first; this page
+  starts from its version of the course-enrollment program. It also
+  uses [the dependency inversion principle](/principles/dip/) and
+  [the Adapter pattern](/patterns/adapter/).
+</Callout>
+
+## The problem the layered version left
+
+The layered version moved the rules into a domain layer and the use
+cases into an application layer. One coupling was left: the
+application's `EnrollmentService` holds pointers to `MemoryStore` and
+`MailOutbox`, two **concrete infrastructure classes**. It only
+declares them in its header, so the build is fast and the direction is
+right, but three things still follow from naming them:
+
+- **Testing the use cases needs the real infrastructure.** A test that
+  wants to check "a refused request sends no message" must build a
+  real `MailOutbox` with a stream and read the text back.
+- **A database means editing the application.** Replacing
+  `MemoryStore` with a database class changes the service's members,
+  its header, and every test that builds it.
+- **Nothing says what the application needs.** `MemoryStore` has
+  whatever functions its author wrote. Which of them the use cases
+  depend on, and what each must promise, is written nowhere.
+
+The [dependency inversion page](/principles/dip/) shows the fix for
+one dependency: let the policy own an interface and let the detail
+implement it. Hexagonal architecture applies that fix to **every**
+connection between the program's rules and the outside world, on both
+sides, and gives the parts names.
+
+## The core, the ports, and the adapters
+
+The design has three kinds of part.
+
+- **The core** holds everything the program is _about_: the domain
+  (`domain::Course` and its seat rules) and the use cases
+  (`EnrollmentService`). It knows nothing about consoles, streams,
+  files, or databases.
+- **Ports** are interfaces the core **owns**, written in the core's
+  terms. They are the only ways in and out.
+- **Adapters** sit outside the core. Each one translates between a
+  port and one technology: text commands, an output stream, a map in
+  memory, and, later, a database.
+
+Ports come in two kinds, named by **who starts the conversation**:
+
+| Kind            | Who calls whom                                 | Here                                       | Also called |
+| --------------- | ---------------------------------------------- | ------------------------------------------ | ----------- |
+| **Driving** (in) | An adapter calls the core to make it do something | `EnrollmentUseCases`                        | primary     |
+| **Driven** (out) | The core calls an adapter to get something done   | `CourseStore`, `StudentRegister`, `Notifier` | secondary   |
+
+The console is a **driving adapter**: it drives the core. The
+in-memory course store is a **driven adapter**: the core drives it.
+Tests drive the core too, which is why they need no special access.
+
+The hexagon in the name is only a drawing. Six sides give room to
+draw several ports; nothing in the design depends on the number six.
+
+<Diagram
+  id="arc-hex-ports"
+  kind="component"
+  caption="The enrollment program as ports and adapters: driving adapters on the left call the driving port; the core implements it and calls the driven ports; driven adapters on the right implement them"
+  code={`flowchart LR
+  subgraph Driving["driving adapters"]
+    Con["Console<br/>text commands"]
+    Cli["run_cli<br/>one command, exit status"]
+    Tst["tests"]
+  end
+  subgraph Core["core"]
+    UC["EnrollmentUseCases<br/>driving port"]
+    Svc["EnrollmentService<br/>use cases"]
+    Dom["domain::Course<br/>seat rules"]
+    CS["CourseStore<br/>driven port"]
+    SR["StudentRegister<br/>driven port"]
+    NT["Notifier<br/>driven port"]
+  end
+  subgraph Driven["driven adapters"]
+    MC["MemoryCourses"]
+    MS["MemoryStudents"]
+    SN["StreamNotifier"]
+  end
+  Con -->|calls| UC
+  Cli -->|calls| UC
+  Tst -->|calls| UC
+  Svc ==>|implements| UC
+  Svc -->|uses| Dom
+  Svc -->|calls| CS
+  Svc -->|calls| SR
+  Svc -->|calls| NT
+  MC ==>|implements| CS
+  MS ==>|implements| SR
+  SN ==>|implements| NT`}
+>
+A component diagram in three groups, left to right. The driving
+adapters group holds the Console, which reads text commands, run_cli,
+which runs one command and returns an exit status, and the tests. Each
+of them calls EnrollmentUseCases, the driving port, in the core group.
+The core group also holds EnrollmentService, which implements the
+driving port, uses domain::Course for the seat rules, and calls three
+driven ports: CourseStore, StudentRegister, and Notifier. The driven
+adapters group on the right holds MemoryCourses, MemoryStudents, and
+StreamNotifier, which implement CourseStore, StudentRegister, and
+Notifier. Every arrow that crosses into the core points at a port the
+core owns; no arrow leaves the core towards an adapter.
+</Diagram>
+
+The arrows are the point of the drawing. **Every dependency points
+into the core.** The driving adapters depend on the driving port; the
+driven adapters depend on the driven ports; the core depends on
+neither kind of adapter. A call still goes _out_ from the core to the
+store, but the dependency, the `#include`, goes _in_.
+
+## Step 1: sort the classes, members, and functions
+
+Before writing code, sort what the layered version has. For each
+class, ask: is it about the problem, or about a technology? If it is
+about a technology, does the core call it, or does it call the core?
+
+| Layered version                 | Hexagonal version            | Kind                       | Why                                                                                   |
+| ------------------------------- | ---------------------------- | -------------------------- | ------------------------------------------------------------------------------------- |
+| `domain::Course`                | `domain::Course`             | core: domain               | The seat and waitlist rules are the problem itself.                                   |
+| `application::EnrollmentService` | `core::EnrollmentService`    | core: use cases            | It runs each use case; it no longer names a technology.                               |
+| its public functions            | `core::EnrollmentUseCases`   | core: driving port         | The console and the CLI need the use cases, not the class that implements them.       |
+| `MemoryStore`'s course functions | `core::CourseStore`          | core: driven port          | What the use cases need from storage, stated once.                                    |
+| `MemoryStore`'s student functions | `core::StudentRegister`      | core: driven port          | A different question, so a different port; see below.                                 |
+| `MailOutbox::send`              | `core::Notifier`             | core: driven port          | The core decides that a student is told and what the text says.                       |
+| `MemoryStore`                   | `MemoryCourses`, `MemoryStudents` | driven adapters        | Maps in memory are one technology for storage.                                        |
+| `MailOutbox`                    | `StreamNotifier`             | driven adapter             | Writing a line to a stream is one technology for delivery.                            |
+| `presentation::Console`         | `adapters::Console`          | driving adapter            | Parsing text and wording replies is one technology for asking.                        |
+
+Then sort inside each class:
+
+- **Data members that are state the rules depend on** (seated
+  students, the waitlist, capacity) belong to the domain. Data members
+  that are **handles to the outside** (a stream, a map that stands in
+  for a table) belong to adapters. The core's only data members that
+  point outward are **pointers to ports**.
+- **Functions that decide** (may this student have a seat?) are domain
+  functions. Functions that **sequence** a use case (check the
+  student, ask the course, save, notify) are core use-case functions.
+  Functions that **translate** (parse `"enroll S1 CS101"`, format
+  `"ok: S1 enrolled in CS101"`, copy a course into a map) are adapter
+  functions.
+
+The student functions get their own port because the use cases ask
+two different questions of two different kinds of record. A database
+might keep them in one place today; a university that moves student
+records to a separate system tomorrow then changes one adapter.
+Splitting by question is the
+[interface segregation principle](/principles/isp/) applied to ports.
+
+## The driving port
+
+The driving port is everything the outside world can ask the core to
+do. Its results are written in the use cases' own terms, so a driving
+adapter never needs a domain type:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="core/driving/enrollment_use_cases.hpp"
+  region="results"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="core/driving/enrollment_use_cases.hpp"
+  region="use-cases"
+/>
+
+The interface follows the site's usual form. The destructor is
+public and virtual, so an owner could delete through the interface.
+The copy operations are **protected**: a derived class can still be
+copied, but code that holds only an `EnrollmentUseCases&` cannot copy
+the base part by accident and slice off the rest.
+
+<Callout kind="trade-off" title="The driving-port interface is optional">
+  Many hexagonal programs have no driving-port interface: the console
+  takes an `EnrollmentService&` directly. The dependency still points
+  into the core, which is the rule that matters. This example has the
+  interface because it pays twice: two driving adapters use it, and
+  the console's tests replace the core with a fake. A program with
+  one user interface that is tested through the real core can skip it
+  and save a virtual call and a header.
+</Callout>
+
+## The driven ports
+
+A driven port states what the core needs, in the core's terms. The
+course store trades in `domain::Course`, not rows, keys, or SQL:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="core/driven/course_store.hpp"
+  region="course-store"
+/>
+
+The notifier knows only who is told and what they are told:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="core/driven/notifier.hpp"
+  region="notifier"
+/>
+
+Both headers live in `core/driven/`. That location is the meaning of
+"the core owns its ports": when the core needs something new, the
+core's authors change the port, and the adapters follow. An adapter
+never adds a function to a port because its technology happens to
+offer one.
+
+<Callout kind="bad-solution" title="A port shaped like the technology">
+
+An illustrative sketch, not part of the example:
+
+```cpp
+// The "port" a database team might offer: it is the database's
+// interface with a new name. (Rows stands for "whatever table rows the
+// database library returns"; it is not defined anywhere here.)
+//
+// Where it goes wrong: nothing in it is about courses. To enroll a
+// student, the core would have to write the SELECT itself, know the
+// table and column names, turn the rows back into a Course, and write
+// an UPDATE. The port is in the core, but the database's knowledge is
+// too.
+class CourseStore {
+public:
+    virtual ~CourseStore() = default;
+    // Runs a SELECT written by the caller and returns the rows it found.
+    virtual Rows query(const std::string& sql) = 0;
+    // Runs an INSERT or UPDATE written by the caller.
+    virtual void execute(const std::string& sql) = 0;
+};
+```
+
+The core now writes SQL, knows the table layout, and turns rows back
+into courses. Every rule test needs a database, or a fake that parses
+SQL. The interface inverted the `#include`, but the knowledge still
+flows the wrong way.
+
+</Callout>
+
+<Callout kind="good-solution" title="A port shaped by the use cases">
+
+`CourseStore` has three functions because the use cases need exactly
+three things: add a new course, get a course by code, and keep a
+changed course. Each says what it promises, such as "returns false,
+and stores nothing, if the code is taken". A database adapter writes
+the SQL; the core never sees it.
+
+</Callout>
+
+### Why the store hands out copies
+
+`find` returns `std::optional<domain::Course>`: a **copy**, or
+nothing. The use case changes the copy and calls `save`. The layered
+version's `MemoryStore` handed out pointers into its map instead, so
+why change?
+
+- **A database cannot hand out pointers into its tables.** It reads a
+  row and builds an object. A port that returns `Course*` could only
+  be implemented by an adapter that keeps every course in memory, and
+  the port would quietly promise that the pointer stays valid.
+- **The store must know when something changed.** With a pointer, the
+  core changes the stored course directly, and a database adapter has
+  no moment at which to write it. `save` is that moment.
+- **The order of effects becomes visible.** The use case saves
+  **before** it notifies, so nobody is told about a change that was
+  lost.
+
+The choice has costs. Each command that changes a course copies it
+twice, once out of the store and once back in, with its seated vector
+and waitlist; `report` copies it once. That is small for a course of a
+few hundred students, and small next to a database read, but these are
+copies the pointer version did not make; they have not been measured
+here. A use
+case that **forgets** `save` loses the change silently, which only a
+test catches. And two callers that each find, change, and save the
+same course can overwrite each other's change; the requirements
+section below comes back to that.
+
+`Course` behaves as a **value type** in the C++ sense, and that is
+what makes copies safe: it owns all its members and refers to nothing
+outside itself, so a copy is a complete, independent course. It still
+has an identity, its code, which is how `save` knows which stored
+course a copy replaces.
+
+<Callout kind="warning" title="A reference into a returned copy dangles">
+
+Because `find` returns by value, `store.find("CS101")` is a
+**temporary**, destroyed at the end of the full expression. A
+reference into it outlives it (illustrative fragments, not compiled on
+their own):
+
+```cpp
+// find returns a temporary optional holding a copy of the course.
+// title() returns a reference to the title INSIDE that copy, and `title`
+// keeps that reference. At the ';' the temporary, and its copy of the
+// course, is destroyed; nothing extends its life.
+const std::string& title = store.find("CS101")->title();  // dangles at the ';'
+std::cout << title;  // undefined behaviour: the optional is already gone
+```
+
+An earlier draft of this page's contract test did the same thing
+inside a test macro that binds its arguments to references.
+GCC and Clang compiled it without a warning, and it happened to pass;
+AddressSanitizer reported **stack-use-after-scope**. Name the copy
+first, then take references into it:
+
+```cpp
+// The copy now has a name, so it lives until the end of the enclosing
+// block, and references into it are good for that long.
+const std::optional<domain::Course> saved = store.find("CS101");
+const std::string& title = saved->title();  // fine: `saved` is alive
+```
+
+A single expression that uses the temporary and finishes with it,
+such as `store.find("CS101")->seated().empty()`, is safe, because the
+temporary lives until the end of that expression. (These lines
+assume CS101 exists; `->` on an empty optional is undefined behaviour
+too.)
+
+</Callout>
+
+<Callout kind="later-standard" title="C++23 and range-for over a temporary">
+  In C++20, `for (const auto& id : store.find("CS101")->seated())`
+  also dangles: only the result of `seated()` is bound for the loop,
+  and the optional it came from is destroyed first. C++23 extends the
+  lifetime of every temporary in a range-for initializer to the end of
+  the loop, which makes that loop safe. The rule applies only when
+  compiling as C++23; this site targets C++20, and its compilers (GCC
+  11, Clang 14) predate the change, so the example names the copy
+  before looping.
+</Callout>
+
+## The core: use cases that name no adapter
+
+`EnrollmentService` implements the driving port and holds three
+pointers to driven ports. It names no adapter, so it compiles and is
+tested without any storage or delivery code:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="core/service/enrollment_service.hpp"
+  region="service"
+/>
+
+The pointers are **non-owning**: `main` owns the adapters, and the
+constructor's comment states the lifetime rule. They are pointers
+rather than references so that the class could be assignable; a
+reference member would delete the copy assignment operator. The
+service is `final` because nothing should specialise the use cases by
+inheritance; a different behaviour comes from a different adapter.
+
+`enroll` follows the shape every use case here has: **ask, let the
+domain decide, keep, tell**.
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="core/service/enrollment_service.cpp"
+  region="enroll"
+/>
+
+<Walkthrough title="One enroll request through the hexagon">
+
+Follow the script's line `enroll S3 CS101`. CS101 has 2 seats, and S1
+and S2 already hold them.
+
+1. **`main` to the console.** `main` calls `console.run("enroll S3
+   CS101")`. The console, a driving adapter, splits the line into the
+   words `enroll`, `S3`, `CS101`, and the first word sends it to its
+   private `enroll` helper. The helper sees exactly three words and
+   calls `use_cases.enroll("S3", "CS101")`.
+2. **Across the first boundary.** `use_cases` is an
+   `EnrollmentUseCases&`, so this is a virtual call; it lands in
+   `EnrollmentService::enroll`. Only two strings cross, and only an
+   `EnrollResult` will come back. The console never sees a course.
+3. **Ask.** `students_->find("S3")` goes through the `StudentRegister`
+   port to `MemoryStudents`, which has S3, so the check passes. Then
+   `courses_->find("CS101")` goes through the `CourseStore` port to
+   `MemoryCourses`, which copies the stored course out of its map. That
+   copy, `found`, belongs to this call of `enroll`: seated S1 and S2,
+   waitlist empty.
+4. **Decide.** `found->enroll("S3")` runs the domain rules on the copy.
+   S3 is not seated and not waiting, and 2 seats out of 2 are taken, so
+   S3 goes to the back of the waitlist. The answer is `waitlisted`,
+   position 1. The store still holds the old course.
+5. **Keep.** `courses_->save(*found)` hands the changed copy back, and
+   `MemoryCourses` replaces its stored course with a copy of it.
+6. **Tell.** `notifier_->notify("S3", ...)` goes through the `Notifier`
+   port to `StreamNotifier`, which writes `notify S3: you are number 1
+   on the waitlist for CS101 Software Design` to `std::cout`. This is
+   why that line is printed before the reply.
+7. **Back out.** `enroll` returns `waitlisted` with position 1, and
+   `found` is destroyed. The console turns the result into `ok: S3
+   waitlisted for CS101 (position 1)`, and `main` prints it.
+
+**Who owns what.** `main` owns all five objects (the two stores, the
+notifier, the service, the console) as local variables. The service
+and the console only hold pointers to what they were given. Each
+store owns its records by value, and `enroll` owns its copy for the
+length of one call.
+
+**The six enroll lines before the first drop**, in order (capacity 2):
+
+| Command           | Seated before | Waitlist before | Domain answer         | Saved and told? | Reply                                              |
+| ----------------- | ------------- | --------------- | --------------------- | --------------- | -------------------------------------------------- |
+| `enroll S1 CS101` | none          | none            | `seated`              | yes             | `ok: S1 enrolled in CS101`                         |
+| `enroll S2 CS101` | S1            | none            | `seated`              | yes             | `ok: S2 enrolled in CS101`                         |
+| `enroll S3 CS101` | S1, S2        | none            | `waitlisted`, 1       | yes             | `ok: S3 waitlisted for CS101 (position 1)`         |
+| `enroll S4 CS101` | S1, S2        | S3              | `waitlisted`, 2       | yes             | `ok: S4 waitlisted for CS101 (position 2)`         |
+| `enroll S3 CS101` | S1, S2        | S3, S4          | `already_waitlisted`  | no              | `refused: S3 is already on the waitlist for CS101` |
+| `enroll S9 CS101` | S1, S2        | S3, S4          | not asked             | no              | `refused: no student S9`                           |
+
+For S9 the service stops at step 3: the student check fails, so the
+course is never even loaded.
+
+</Walkthrough>
+
+The refused cases (`already_seated`, `already_waitlisted`) change
+nothing, so they save nothing and tell no one. The `return` after the
+`switch` is there because GCC's `-Wreturn-type` cannot assume an
+`enum class` holds only its listed values.
+
+<Diagram
+  id="arc-hex-enroll-sequence"
+  kind="sequence"
+  caption="One enroll command: the console calls the driving port; the service asks two driven ports, lets the course decide, saves, notifies, and returns a result the console formats"
+  code={`sequenceDiagram
+  participant C as Console, driving adapter
+  participant S as EnrollmentService, core
+  participant R as StudentRegister port
+  participant K as CourseStore port
+  participant D as Course copy, domain
+  participant N as Notifier port
+  C->>S: enroll S3 in CS101
+  S->>R: find S3
+  R-->>S: a student
+  S->>K: find CS101
+  K-->>S: a copy of the course
+  S->>D: enroll S3
+  D-->>S: waitlisted, position 1
+  S->>K: save the changed copy
+  S->>N: notify S3, number 1 on the waitlist
+  S-->>C: waitlisted, position 1
+  Note over C: formats the reply text`}
+>
+A sequence diagram for one enroll command. The console, a driving
+adapter, asks EnrollmentService to enroll S3 in CS101. The service asks
+the StudentRegister port to find S3 and gets a student back. It asks
+the CourseStore port to find CS101 and gets a copy of the course. It
+asks that copy, a domain object, to enroll S3, and the course answers
+waitlisted, position 1. The service then saves the changed copy
+through the CourseStore port, and only after that notifies S3 through
+the Notifier port that they are number 1 on the waitlist. Finally it
+returns "waitlisted, position 1" to the console, which formats the
+reply text. The service never learns which adapters sit behind the
+three ports.
+</Diagram>
+
+## The adapters
+
+A driven adapter implements a driven port with one technology. The
+in-memory course store keeps a map, and `find` returns a copy of the
+stored course:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="adapters/memory/memory_courses.hpp"
+  region="memory-courses"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="adapters/memory/memory_courses.cpp"
+/>
+
+`StreamNotifier` stands in for an email gateway and writes each
+message as one line to a stream that `main` lends it; `MemoryStudents`
+keeps the students in a second map.
+
+A driving adapter turns something from the outside into calls on the
+driving port. The console is the layered version's presentation code
+with one change: it holds a `core::EnrollmentUseCases*` instead of the
+concrete service.
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="adapters/console/console.hpp"
+  region="console"
+/>
+
+Every adapter here is an instance of the
+[Adapter pattern](/patterns/adapter/): it gives one interface the
+shape another one expects. The architecture is a decision about
+**where** those adapters go and **which way** their dependencies
+point.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-hex-outline"
+  caption="The classes of the hexagonal version: the four ports owned by the core, the service that implements the driving port, the domain course, and the console and one in-memory or stream adapter for each driven port; members are summarized"
+  code={`class core::EnrollmentUseCases // driving port, abstract
++ virtual EnrollResult enroll(const std::string& student, const std::string& course) = 0;
++ virtual DropResult drop(const std::string& student, const std::string& course) = 0;
++ virtual std::optional<CourseReport> report(const std::string& course) const = 0;
+class core::EnrollmentService // core, final, implements EnrollmentUseCases
+- CourseStore* courses_; // non-owning, never null
+- StudentRegister* students_; // non-owning, never null
+- Notifier* notifier_; // non-owning, never null
++ EnrollResult enroll(const std::string& student, const std::string& course) override;
++ DropResult drop(const std::string& student, const std::string& course) override;
+class domain::Course // core: domain, value type
+- std::vector<StudentId> seated_; // size() <= capacity_
+- std::deque<StudentId> waitlist_; // first in line first
++ EnrollOutcome enroll(const StudentId& student);
++ DropOutcome drop(const StudentId& student);
+class core::CourseStore // driven port, abstract
++ virtual bool add(const domain::Course& course) = 0;
++ virtual std::optional<domain::Course> find(const domain::CourseCode& code) const = 0;
++ virtual void save(const domain::Course& course) = 0;
+class core::StudentRegister // driven port, abstract
++ virtual bool add(const domain::Student& student) = 0;
++ virtual std::optional<domain::Student> find(const domain::StudentId& id) const = 0;
+class core::Notifier // driven port, abstract
++ virtual void notify(const domain::StudentId& to, std::string_view text) = 0;
+class adapters::MemoryCourses // driven adapter, implements CourseStore
+- std::map<domain::CourseCode, domain::Course> courses_;
+class adapters::MemoryStudents // driven adapter, implements StudentRegister
+- std::map<domain::StudentId, domain::Student> students_;
+class adapters::StreamNotifier // driven adapter, implements Notifier
+- std::ostream* out_; // non-owning, never null
+class adapters::Console // driving adapter
+- core::EnrollmentUseCases* use_cases_; // non-owning, never null
++ std::string run(std::string_view line);`}
+/>
+
+### The composition root
+
+`main` is the only code that names adapters. It creates the driven
+adapters first, then the core that borrows them, then the driving
+adapter that borrows the core, so every borrower is destroyed before
+what it borrows:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="main.cpp"
+  region="main"
+/>
+
+Swapping the in-memory store for a database is a change to these
+lines and a new adapter library. The core and the console do not
+change.
+
+## Making the build enforce the sides
+
+Each part is its own CMake library, and each library links only what
+its side may see:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="CMakeLists.txt"
+  lang="cmake"
+/>
+
+Read the links as a table of who can include what:
+
+| Library                    | Can include                              | Cannot include                         |
+| -------------------------- | ---------------------------------------- | -------------------------------------- |
+| `arch_hex_domain`          | the domain                               | ports, service, adapters               |
+| `arch_hex_core`            | domain, all ports, service               | any adapter                            |
+| `arch_hex_memory`, `_stream` | domain, driven ports                   | driving port, service, other adapters  |
+| `arch_hex_console`, `_cli` | the driving port                         | domain, driven ports, service          |
+
+The driving adapters are the strictest. The driving port's headers
+name no domain type, so the console's library does not need the
+domain's include directory, and does not get it. A console that
+includes `course.hpp` by name fails to compile. That claim is tested:
+`arch_hex_driving_adapter_cannot_see_domain` builds a file that
+includes `course.hpp` with only the driving port linked, and passes
+only if the compiler reports the header missing. The check controls
+only include paths, so a relative path such as
+`../../core/domain/course.hpp` would get past it; review, or an
+include check like the one on the
+[modular monolith page](/architecture/modular-monolith/), must catch
+that.
+
+The core links no adapter, so a core that included
+`memory_courses.hpp` would fail to compile too. The build cannot
+catch everything: an adapter can still hold a rule (a console that
+refuses capacities above 300), and a port can still be shaped like a
+technology. Those need review, and the tests below.
+
+## Same behaviour, different structure
+
+The hexagonal program runs the same script as version 0:
+
+<ExampleOutput example="architecture/enrollment/hexagonal" />
+
+A test checks that the text is identical to version 0's. The
+notification lines appear before each reply because the service
+notifies before it returns, and `main` prints the reply only after
+`console.run` returns.
+
+## Testing through the ports
+
+Ports give each part a seam, and the three kinds of test here use
+them differently.
+
+**The core, with in-memory adapters.** The core tests drive the
+service through its driving port. They use the real in-memory stores,
+because they are fast and need no setup, and a notifier that records
+messages instead of writing them. No console, no text, and no output
+stream are involved:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="tests/test_core.cpp"
+  region="core-tests"
+/>
+
+The tests read the store directly (`office.courses.find("CS101")`) to
+check that the use case **saved** its change. A use case that forgot
+`save` would fail the first test, even though its return value was
+right.
+
+**Each storage adapter, with one contract test.** A port is a
+promise, and every adapter must keep it. The contract test states the
+promise once, as a function that takes any `CourseStore&`:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="tests/test_course_store_contract.cpp"
+  region="contract"
+/>
+
+<Walkthrough title="The contract test, step by step">
+
+The function keeps two things apart: the course **in the store**, and
+`copy`, the course **the test holds**. Each step checks one promise.
+
+| Step | Call                                          | Stored CS101                        | `copy`        | What it proves                         |
+| ---- | --------------------------------------------- | ----------------------------------- | ------------- | -------------------------------------- |
+| 1    | `add` CS101, "Software Design", 1 seat        | added, nobody seated                | not made yet  | `add` returns `true` for a new code    |
+| 2    | `add` CS101 again, "Another Title", 5 seats   | unchanged                           | not made yet  | `add` returns `false` for a taken code |
+| 3    | `find("CS999")`                               | unchanged                           | not made yet  | `find` is empty for an unknown code    |
+| 4    | `copy = find("CS101")`                        | nobody seated                       | nobody seated | `find` returns a course                |
+| 5    | `copy->enroll("S1")`                          | nobody seated                       | S1 seated     | the stored course did not change       |
+| 6    | `save(*copy)`                                 | S1 seated                           | S1 seated     | (checked next)                         |
+| 7    | `saved = find("CS101")`                       | S1 seated                           | S1 seated     | one seated, title "Software Design"    |
+
+Step 5 is the heart of it: changing what `find` returned does not
+change the store. Step 7's title check also confirms step 2: if the
+refused `add` had replaced the course, the title would be "Another
+Title".
+
+The test function takes a `CourseStore&`, so it cannot tell which
+adapter it is checking. That is the point: the same function, called
+with a database adapter on an empty table, holds that adapter to the
+same steps.
+
+</Walkthrough>
+
+A database adapter would call `check_course_store_contract` on a
+fresh test database. If it passes, the core tests that use the
+in-memory store also say something true about the database version,
+because both keep the same promise. That is what makes testing the
+core with in-memory adapters trustworthy rather than hopeful. It is
+only as strong as the checks it contains: this one does not check
+that capacity and the waitlist survive a round trip, what `save` does
+with a code that was never added, or how a write failure is reported.
+A promise the contract test does not check is still only hoped for.
+
+**The console, with a fake core.** The console tests replace the
+whole core with a fake that returns fixed results. No rule runs, so
+each test checks only parsing and wording, and a test can ask for a
+result that would take several setup steps through the real core,
+such as position 3 on a waitlist:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="tests/test_console.cpp"
+  region="console-tests"
+/>
+
+The fake implements every function of the driving port, including
+ones the tests do not use. A large driving port makes every fake
+large, which is one more reason to keep ports small. The test-doubles
+page covers fakes, stubs, and mocks in detail.
+
+## Hexagonal and layered, side by side
+
+| Question                        | Layered version                          | Hexagonal version                                 |
+| ------------------------------- | ---------------------------------------- | ------------------------------------------------- |
+| Who depends on storage?          | The application names `MemoryStore`      | The core owns `CourseStore`; the adapter implements it |
+| Where are the interfaces?        | None between application and infrastructure | One per port, in the core                       |
+| Testing the use cases            | With the real infrastructure classes     | With any adapters, or recording fakes             |
+| Testing the console              | With the real application               | With a fake core                                  |
+| Adding a database                | Change the application's members and header | Add an adapter; change `main`                  |
+| Cost                             | Fewer files and no virtual calls          | Four interfaces, and a course copied out and back per change |
+
+The two are not rivals. The hexagonal core still has layers inside it
+(domain below use cases), and the layered version already had the
+right direction between application and domain. Hexagonal
+architecture changes the **edges**: everything outside the core
+becomes a replaceable adapter behind an interface the core owns.
+
+## When hexagonal architecture fits, and when it does not
+
+It fits when:
+
+- **The rules outlive the technology.** Enrollment rules change
+  rarely; the user interface, the storage, and the mail service are
+  each likely to be replaced during the program's life.
+- **There is more than one adapter per port**, now or soon: a console
+  and a CLI, or an in-memory store for tests and a database for
+  production.
+- **The core is worth testing on its own**, quickly and without
+  infrastructure, because it holds real decisions.
+
+It does not fit, or not yet, when:
+
+- **There are no rules.** A program that copies rows from a form to a
+  table has nothing for a core to own. The ports would pass data
+  through unchanged.
+- **Each port will only ever have one adapter**, and tests can use
+  it. Every interface is then indirection without variation, which
+  the [cost of abstraction page](/principles/cost-of-abstraction/)
+  warns about.
+- **The program is small and short-lived.** Version 0, one file, was
+  the right design for a script; this one is for a system that will
+  change.
+
+The costs are real but modest. Each port is a header to read and to
+keep in step with its adapters. Each call through a port is a virtual
+call; that is usually small next to the input and output the adapter
+does, but it is not free, and it has not been measured here.
+Debugging means stepping through an interface to find which adapter is
+behind it, which `main` answers in one place. The `save` step, and the
+copy it needs, is the price of a storage port a database could
+implement.
+
+## Common mistakes
+
+- **Ports that copy the technology.** A port with `query(sql)` or
+  `get(key)` and `put(key, bytes)` moves the `#include` without moving
+  the knowledge. Shape ports by what the use cases ask.
+- **Domain types leaking through the driving port.** If
+  `EnrollmentUseCases::report` returned a `domain::Course`, every
+  driving adapter would depend on the domain and could start applying
+  its rules itself, for example checking for a free seat before
+  calling `enroll`. Return use-case results.
+- **Rules in adapters.** A console that checks whether a course is
+  full before calling `enroll` duplicates a domain rule, and the CLI
+  will not have it. Adapters translate; the core decides.
+- **One giant port.** A `Repository` with every query for every use
+  case makes every fake and every adapter implement everything. Split
+  by question.
+- **Forgetting `save`.** With a copy-based store, the change is lost
+  silently. Test it by reading the store, as the core tests do.
+- **Notifying before saving.** If `save` throws after the student has
+  been told, the message is wrong. Save first.
+- **Adapters that call each other.** If `MemoryCourses` called the
+  notifier directly, a rule (who is told when) would move out of the
+  core. Adapters talk only to their port.
+- **Interfaces for things that never vary.** The domain's `Course` has
+  no interface, and should not: it is the core, not an edge.
+
+## When the requirements change
+
+- **Courses must survive a restart.** Write a database adapter that
+  implements `CourseStore` and run the contract test on it. `save`
+  throws if the write fails, as the port's comment says; nobody has
+  been told yet, because the use case saves first, and the exception
+  leaves the use case. The core does not change, but something
+  outside it, the console or `main`, must now catch the exception and
+  report a failure, because nothing catches it today.
+- **Email may fail, and should be retried.** That is the delivery
+  adapter's job: an adapter that queues the message and retries keeps
+  the same `Notifier` port. Today, if `notify` throws after `save`,
+  the change is kept but the caller sees an error; an adapter that
+  queues messages avoids that. If the registrar wants to know about a
+  failure, the port must say how it reports one, and the use cases
+  must decide what to do; that is a change to the core, because it is
+  a new rule.
+- **Two registrars work at the same time.** Two use cases can each
+  find the same course with one free seat, each seat a different
+  student, and each save; the second save overwrites the first. The
+  copy-based port makes this **lost update** possible as soon as two
+  callers share a store. With threads, the in-memory adapter would
+  also need a mutex, because unsynchronised access to a `std::map` is
+  a data race and undefined behaviour. Fixes for the lost update include a version number that `save`
+  checks, or a store function that runs the whole change inside one
+  transaction; both change the port, and the concurrency pages cover
+  them.
+- **A web interface is added.** It is another driving adapter that
+  calls `EnrollmentUseCases`. It may need results the console never
+  needed, such as a list of courses with free seats; that is a new
+  use case on the driving port, implemented once in the core.
+- **Version 0's rules change.** A new rule, such as "no more than five
+  courses per student", goes into the core and is tested there.
+  Whether it needs a new driven port, here a way to count a student's
+  courses, is a question about what the core must ask.
+
+## Exercise
+
+<Exercise title="Add a CLI adapter" level={3}>
+
+The registrar's office wants to run single commands from shell
+scripts, such as `enroll S1 CS101` and `drop S1 CS101`, and check the
+result by its **exit status**: 0 when the command did what was asked,
+1 when the core refused it, 2 for a command it does not understand.
+The output should be one short, stable word or phrase per command,
+easy for a script to match, not the console's sentences.
+
+1. Is this a driving or a driven adapter? Which port does it use, and
+   which CMake library does it link?
+2. Write its interface. How do you keep it testable without running a
+   separate process?
+3. What changes in the core?
+4. How would you test it, and with which adapters behind the core?
+5. A script runs the program twice: once to enroll S1 in CS101, then
+   again to drop S1 from CS101. With today's adapters, what does each
+   run see, and what must change?
+
+<Fragment slot="answer">
+
+1. A **driving adapter**: it calls the core. It uses
+   `EnrollmentUseCases` and links only `arch_hex_driving_port`, so,
+   like the console, it cannot see the domain.
+2. Make it a function of the port, the arguments, and two streams,
+   returning a status that the program's `main` returns as
+   `static_cast<int>(status)`. The example's version follows the list.
+3. **Nothing.** The CLI uses the same `enroll` and `drop` the console
+   uses. If it needed something new, such as a machine-readable
+   report, that would be a new use case in the core, not logic in the
+   CLI.
+4. With the real core and in-memory adapters, because the point is
+   that the CLI's words and statuses match what the core decides. The
+   tests follow the list. A fake core, as in the console tests, would
+   also work and would make each status easy to reach.
+5. Each run is a new process whose in-memory adapters start empty.
+   Unless the CLI program's `main` adds courses and students, even the
+   first run is refused (`refused no-such-student`). Whatever one run
+   changes is lost when it exits, so the second run cannot see it. A
+   one-shot CLI needs a **persistent driven
+   adapter**: a `CourseStore` and a `StudentRegister` backed by a file
+   or a database, chosen in the CLI program's `main`. That new adapter
+   must pass the same contract test. The core and the CLI adapter do
+   not change, which is the design working as intended.
+
+The interface for answer 2:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="adapters/cli/cli.hpp"
+  region="cli"
+/>
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="adapters/cli/cli.cpp"
+  region="run-cli"
+/>
+
+Taking `std::span<const std::string>` rather than `argc` and `argv`
+keeps it testable: a test passes a vector, and a real `main` would
+copy `argv[1]` onward into one. Taking the streams as parameters lets
+a test read what was written. Its tests, for answer 4:
+
+<CodeFromExample
+  example="architecture/enrollment/hexagonal"
+  file="tests/test_cli.cpp"
+  region="cli-tests"
+/>
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- **Hexagonal architecture** puts the rules and use cases in a
+  **core** and connects it to the world through **ports** the core
+  owns, with **adapters** outside that implement or call them.
+- A **driving port** is how the outside asks the core to act; a
+  **driven port** is how the core asks the outside for something.
+  Every dependency points **into** the core.
+- Shape ports by **what the use cases need**, in the core's terms,
+  and split them by question. A port shaped like a technology moves
+  the `#include` but not the knowledge.
+- A storage port that trades in **copies** (find, change, save) can be
+  implemented by a database. It costs a copy, a `save` that must not
+  be forgotten, and care with references into returned temporaries.
+- One **CMake library per port** makes the build refuse a driving
+  adapter that reaches into the domain, and a test proves it.
+- Test the **core** with in-memory adapters and a recording notifier,
+  every storage adapter with **one contract test**, and driving
+  adapters with a **fake core**.
+- The interfaces pay for themselves when there are real rules and more
+  than one adapter per port; otherwise they are indirection without
+  variation.
+- The [clean architecture page](/architecture/clean-architecture/) generalises these rings and names the
+  dependency rule; the [dependency injection and composition roots
+  page](/architecture/composition-root/) looks at how `main` wires
+  larger programs.
+
+## Related pages
+
+<RelatedPages />

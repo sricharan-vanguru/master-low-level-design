@@ -1,0 +1,8 @@
+add_library(modeling_lifecycle_lib STATIC order.cpp)
+target_include_directories(modeling_lifecycle_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_lifecycle SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_lifecycle PRIVATE modeling_lifecycle_lib)
+
+lld_add_test(modeling_lifecycle_tests SOURCES test_order.cpp)
+target_link_libraries(modeling_lifecycle_tests PRIVATE modeling_lifecycle_lib)

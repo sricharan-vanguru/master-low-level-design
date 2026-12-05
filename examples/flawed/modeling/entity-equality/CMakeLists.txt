@@ -1,0 +1,1 @@
+add_executable(flawed_entity_equality entity_equality.cpp)

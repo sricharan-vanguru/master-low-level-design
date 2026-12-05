@@ -1,0 +1,1474 @@
+---
+title: 'Case study: parking lot'
+description: A complete design of a car park in C++, from a one-line request to tested code. Vehicle and spot sizes, choosing a spot, tickets that keep the price shown at entry, hourly and flat fee rules behind one interface, card payment through a stand-in, an exit gate with a 15-minute window, and two later changes, floors and electric-vehicle chargers.
+pageId: CS-01
+section: case-studies
+difficulty: intermediate
+prerequisites: [CS-00, PAT-21]
+sidebar:
+  label: Parking lot
+concepts:
+  [
+    spot allocation,
+    vehicle and spot compatibility,
+    fee rules,
+    strategy pattern,
+    ticket lifecycle,
+    shared ownership of an immutable object,
+    test doubles,
+    over-modeling,
+    requirement changes,
+  ]
+related: [TST-06, PAT-21, CPP-07, PAT-34, ADV-04, ARC-13, MOD-06, REQ-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The example is examples/case-studies/parking-lot in four steps; each step compiles on its own with GCC 11 and Clang 14 at C++20 with warnings as errors, and its tests and the two demos pass under the gcc-debug, clang-debug, and asan-ubsan presets. The tests were also checked by hand-made mutations of the code (eleven small changes such as moving a boundary or replacing an addition); each mutation made at least one test fail. The page gives no measured performance numbers. Reviewed by an independent Opus pass (2026-11-19); every fee, trace, and demo number was recomputed against the code; its corrections (a reversed mutation description, the step-4 charger explanation, traceability rows, a throw path in the concurrency sketch, and wording) were applied.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to turn "design a parking lot" into a short, numbered list of
+  requirements by asking a few questions that change the design.
+- Why a vehicle and a spot size are enums here, not class hierarchies,
+  and why there is no `Floor`, `Gate`, or `Vehicle` class.
+- How to decide which class owns each rule: the car park chooses spots,
+  the ticket decides what is due and whether it may leave, and a fee rule
+  only computes a price.
+- When the <GlossaryTerm id="strategy-pattern">Strategy pattern</GlossaryTerm>
+  is justified, and why each ticket shares the fee rule that was in force
+  when it was issued, through `std::shared_ptr<const FeeRule>`.
+- How to keep an outside service (the card provider) behind a small
+  interface so that every path, including a declined card, can be tested.
+- How the design absorbs two later changes, floors and electric-vehicle
+  chargers, and what had to move.
+- How to present the design in 45 minutes, and what is usually expected
+  at junior, mid-level, and senior level.
+
+This page follows the layout described in
+[How to approach a case study](/case-studies/). If this is your first
+study, read that page first; it explains why each section is here.
+
+## The request
+
+> "Design a parking lot."
+
+That is all. In an interview this is deliberately vague: the
+interviewer wants to see what you ask before you design anything. In a
+real project the same sentence might arrive from a client who runs one
+car park and wants software for its gates and pay stations.
+
+## Clarifying questions
+
+Each question below is worth asking because its answer changes the
+design. The answers are examples; a different client could answer
+differently, and the design would change with them. See
+[Clarifying questions](/requirements/clarification-questions/) for how
+to choose such questions.
+
+| Question                                                         | Example answer                                                                                    | What it changes in the design                                                                     |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| What kinds of vehicles, and what sizes of spot?                  | Motorcycles, cars, and vans. Small, regular, and large spots.                                     | Two small enums and one table of which vehicle fits which spot (FR-1).                            |
+| May a vehicle use a bigger spot than it needs?                   | Yes, but only when the right size is full. Large spots are scarce; keep them for vans.            | The order in which spots are tried (FR-2).                                                        |
+| Does the driver choose the spot, or does the system?             | The system. The entrance prints the spot number on the ticket.                                    | The car park needs a function that chooses a spot.                                                |
+| How is the fee worked out?                                       | A price per started hour, by vehicle kind. On event days a flat price per stay instead.           | Two fee rules, and a way to switch between them (FR-5).                                           |
+| If the prices change while a car is parked, which price applies? | The price shown at entry. We print it on the ticket.                                              | Each ticket remembers its own rule (FR-4). This answer, more than any other, shapes the design.   |
+| How do drivers pay?                                              | By card at a pay station before going to the exit. No cash.                                       | A card provider outside the system, behind an interface (FR-6).                                   |
+| How long may a driver take to leave after paying?                | 15 minutes. After that they pay the difference.                                                   | An exit window on each ticket (FR-7).                                                             |
+| How many spots, gates, and floors?                               | About 2,000 spots on one level, two entrances, one exit, one server. A second level is planned.   | Simple linear searches are enough; the floors become a later change.                              |
+| What about lost tickets, reservations, monthly passes, refunds?  | Not now.                                                                                          | Out of scope, listed so that nobody assumes they are covered.                                     |
+
+Notice what was not asked: nothing about colours of cars, licence
+plates, or the driver's name. None of those change what the system does
+with the answers above, so none of them become part of the design.
+
+## Scope
+
+**In scope**
+
+- Admitting motorcycles, cars, and vans, and choosing a spot for each.
+  _(confirmed)_
+- A board at the entrance with the number of free spots of each size.
+  _(confirmed)_
+- Tickets, the hourly and flat fee rules, switching rules, card payment,
+  and the exit gate. _(confirmed)_
+
+**Out of scope**
+
+- Lost tickets, reservations, monthly passes, cash, refunds, and
+  receipts. _(confirmed)_
+- Licence-plate cameras. _(confirmed)_
+- The gate, board, and pay-station hardware. The design gives them
+  functions to call; it does not drive motors or screens. _(assumed)_
+- Saving tickets to disk. Everything is in memory; see
+  [Concurrency and persistence](#concurrency-and-persistence).
+  _(assumed)_
+
+**Assumptions**
+
+- Money is a whole number of cents. _(confirmed: the client's prices are
+  all in cents)_
+- The server handles one request at a time, so the core needs no locks.
+  _(assumed; revisited under
+  [Concurrency and persistence](#concurrency-and-persistence))_
+- More fee rules will come (a daily cap was mentioned as "maybe next
+  year"). _(assumed)_
+- Times are in UTC, passed in by the caller, so a change to or from
+  summer time cannot make a stay look shorter or longer. _(assumed)_
+- A ticket number is never reused while the program runs. _(assumed)_
+
+An assumption is a decision you made without an answer. Writing it down
+lets someone correct it; see [Assumptions](/requirements/assumptions/).
+
+## Requirements
+
+**Functional requirements**
+
+- **FR-1** The car park admits motorcycles, cars, and vans. A vehicle
+  parks only in a spot it fits: a motorcycle in any spot, a car in a
+  regular or large spot, a van in a large spot only.
+- **FR-2** On entry the system chooses the spot: the smallest size that
+  fits, then the lowest spot number. If no spot that fits is free, the
+  vehicle is refused.
+- **FR-3** The entrance board shows the number of free spots of each
+  size.
+- **FR-4** Each entry gets a ticket with a number, the spot, the entry
+  time, and the fee rule in force at entry. The rule on a ticket never
+  changes.
+- **FR-5** There are two fee rules. Hourly: a price per started hour, by
+  vehicle kind, with a minimum of one hour. Flat: one price per stay, by
+  vehicle kind. The operator can switch rules at any time.
+- **FR-6** A driver pays by card at a pay station. The amount is the fee
+  so far minus what the ticket has already paid. A declined card changes
+  nothing.
+- **FR-7** The exit gate opens for a ticket when nothing is due: within
+  15 minutes of paying, or when the fee so far is fully paid. A ticket
+  that has exited cannot open the gate again.
+
+**Non-functional requirements**
+
+- **NFR-1** Up to about 2,000 spots and a few thousand tickets a day,
+  held in memory. Each operation should answer at once for a driver at a
+  gate. (Not measured; entry and the board scan the spots, and payment and
+  exit find the ticket by its number.)
+- **NFR-2** Money is an exact whole number of cents, stored as a 64-bit
+  integer. No floating point.
+- **NFR-3** Every rule can be tested without gates, boards, a card
+  provider, or a real clock.
+- **NFR-4** Adding a fee rule does not change the car park or the
+  ticket. _(from the assumption that more rules will come)_
+
+## Use cases and acceptance criteria
+
+Each <GlossaryTerm id="use-case">use case</GlossaryTerm> has
+<GlossaryTerm id="acceptance-criterion">acceptance criteria</GlossaryTerm>
+written as checks a test can make. The test names later on the page
+start with these IDs. See [Use cases](/requirements/use-cases/).
+
+**UC-1 Enter.** A driver arrives at an entrance with a vehicle.
+
+- **AC-1.1** The driver gets a ticket with a new number and the chosen
+  spot.
+- **AC-1.2** The spot is the smallest free size that fits, and among
+  those the lowest number.
+- **AC-1.3** If no spot that fits is free, the vehicle is refused and
+  nothing changes, even if spots of other sizes are free. No ticket
+  number is used up.
+- **AC-1.4** The board's counts go down when a vehicle parks and up when
+  it leaves.
+
+**UC-2 Pay.** A driver puts a ticket and a card into a pay station.
+
+- **AC-2.1** Hourly: each started hour costs the vehicle's price, with a
+  minimum of one hour. Exactly one hour is one hour; one second more is
+  two.
+- **AC-2.2** Flat: one price however long the stay.
+- **AC-2.3** A declined card changes nothing: the amount due and the
+  exit are as before.
+- **AC-2.4** Paying again within 15 minutes of paying is refused with
+  "nothing due", and the card is not charged.
+- **AC-2.5** After the 15 minutes, only the difference is charged.
+- **AC-2.6** An unknown ticket or a ticket that has exited is refused.
+
+**UC-3 Exit.** A driver puts a ticket into the exit gate.
+
+- **AC-3.1** Within 15 minutes of paying (15 minutes exactly still
+  counts), the gate opens and the spot becomes free.
+- **AC-3.2** An unpaid ticket keeps the gate shut, and the driver is told
+  the amount due.
+- **AC-3.3** After the 15 minutes, the gate opens only if nothing more is
+  due; otherwise the driver is told the difference.
+- **AC-3.4** An unknown ticket or a ticket that has exited is refused.
+
+**UC-4 Change pricing.** The operator switches the fee rule.
+
+- **AC-4.1** Vehicles that enter after the change pay by the new rule.
+- **AC-4.2** Tickets issued before the change keep the rule they were
+  issued with.
+
+## Invariants
+
+An <GlossaryTerm id="invariant">invariant</GlossaryTerm> is a statement
+that is true whenever no member function is running. Each one below
+says which class keeps it true. See [Invariants](/modeling/invariants/).
+
+- **INV-1** A spot holds at most one ticket. A ticket that has not
+  exited is held by exactly the spot it names; a ticket that has exited
+  is held by no spot. _(ParkingLot)_
+- **INV-2** For each size, the free count on the board equals the number
+  of spots of that size that hold no ticket. _(ParkingLot: the count is
+  computed from the spots, so it cannot disagree with them)_
+- **INV-3** A ticket's spot fits its vehicle. _(ParkingLot, when it
+  chooses the spot)_
+- **INV-4** What a ticket has paid never exceeds its fee so far, so the
+  amount due is never negative. _(Ticket checks it; a fee rule that keeps
+  its contract, a longer stay never costs less, makes it hold)_
+
+## Entities and relationships
+
+Start with the nouns in the requirements and the answers: _car park,
+spot, size, vehicle, kind, ticket, fee, fee rule, price, pay station,
+card, card provider, gate, board, driver, operator_. Then filter them
+(the first step in the class-design steps on
+[How to approach a case study](/case-studies/)):
+
+- **Car park** runs every use case and owns the spots and tickets. It
+  becomes the class `ParkingLot`, the orchestrator.
+- **Ticket** holds state that changes (paid, exited) and enforces rules
+  (what is due, whether it may leave). It becomes the class `Ticket`.
+- **Fee rule** is a rule that varies and will grow (FR-5, NFR-4). It
+  becomes an interface, `FeeRule`, with `HourlyRule` and `FlatRule`.
+- **Card provider** is outside the system. It becomes an interface,
+  `Payments`, that the car park is given.
+- **Spot** holds one changing fact, which ticket is parked there. That
+  is not enough behaviour for a public class: it becomes a small private
+  struct inside `ParkingLot`.
+- **Vehicle** is a noun the system never stores anything about except
+  its kind. No plate, no owner, no behaviour. It becomes the enum
+  `VehicleKind`, and the size becomes the enum `SpotSize`.
+- **Price**, **fee**, and **card** are information. Prices become a
+  small struct, `Prices`; a fee is a number of cents; a card is a token
+  string handed to the provider.
+- **Pay station**, **gate**, **board**, **driver**, and **operator** are
+  outside. They are the callers of `ParkingLot`'s functions, so they are
+  dropped from the design.
+
+<Diagram
+  id="parking-lot-entities"
+  kind="flowchart"
+  caption="Entity sketch of the car park (step 2). Solid arrows: owns, shares, or is a. Dashed arrows: knows by ID, or uses without owning"
+  code={`flowchart LR
+  Lot[ParkingLot] -->|"owns 1..* spots"| Spot
+  Lot -->|"owns 0..* tickets"| Ticket
+  Lot -->|shares the current rule| FeeRule
+  Ticket -->|shares the rule in force at entry| FeeRule
+  Spot -.->|knows its ticket, by ID| Ticket
+  Ticket -.->|knows its spot, by ID| Spot
+  Lot -.->|uses, not owned| Payments
+  HourlyRule -->|is a| FeeRule
+  FlatRule -->|is a| FeeRule`}
+>
+Seven boxes. Solid arrows mean "owns", "shares ownership", or "is a"; dashed
+arrows mean "knows by ID" or "uses without owning". ParkingLot owns one or
+more Spot objects and zero or more Ticket objects. ParkingLot shares the
+current FeeRule, and each Ticket shares the FeeRule that was in force when
+it was issued. A Spot knows its Ticket by ID, and a Ticket knows its Spot
+by ID. ParkingLot uses Payments but does not own it. HourlyRule is a
+FeeRule, and FlatRule is a FeeRule.
+</Diagram>
+
+`ParkingLot` orchestrates every workflow. Spots and tickets belong to it.
+The fee rules are shared, because a ticket must keep using its rule even
+after the car park has moved on to another one. `Payments` belongs to
+whoever builds the car park (in the demo, `main`), as described in
+[Composition roots](/architecture/composition-root/).
+
+## Class design
+
+The design below is step 2 of the example, the complete answer to FR-1 …
+FR-7. Step 1 is the same car park with only spots; see
+[Building it step by step](#building-it-step-by-step).
+
+### Small value types
+
+`VehicleKind` and `SpotSize` are enums. FR-1 is a nine-entry table, so
+it is a `constexpr` function next to the enums, not a virtual function
+on a vehicle class. `SpotId` and `TicketId` are small structs around an
+`int`, so a spot number cannot be passed where a ticket number is
+expected; see [Strong types](/advanced/strong-types/).
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/spot.hpp" region="fits" />
+
+`Prices` names its three prices, so a call reads
+`Prices{.motorcycle_cents = 100, .car_cents = 250, .van_cents = 400}`.
+Nothing forces a caller to use the names (`Prices{100, 250, 400}` also
+compiles), but a call that does use them cannot put the van's price in
+the car's place: C++20 requires designated initializers in declaration
+order.
+
+### Ticket
+
+**Requirement → what a ticket must remember**
+
+| Requirement                   | Data member   | C++ type                         | Why this type                                                                                         |
+| ----------------------------- | ------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| FR-4 a ticket has a number    | `id_`         | `TicketId`                       | A value; it never changes.                                                                            |
+| FR-5 the price is by kind     | `vehicle_`    | `VehicleKind`                    | A value; the rule needs it for every fee.                                                             |
+| INV-1 free the spot at exit   | `spot_`       | `SpotId`                         | An ID, not a pointer: the car park's spots are in a vector, and the ticket should not depend on where. |
+| FR-5 the stay starts at entry | `entered_`    | `Time` (`std::chrono::sys_seconds`) | A point in UTC; `now - entered_` is the stay as a duration.                                        |
+| FR-4 the rule at entry        | `rule_`       | `std::shared_ptr<const FeeRule>` | Shared with the car park and other tickets; `const` because no one may change a rule once shared. Never null. |
+| FR-7, AC-3.4 used tickets     | `state_`      | `TicketState`                    | `active`, `paid`, or `exited`.                                                                        |
+| FR-6 pay only the difference  | `paid_cents_` | `std::int64_t`                   | The total paid so far, in cents (NFR-2).                                                              |
+| FR-7 the 15-minute window     | `paid_at_`    | `std::optional<Time>`            | Empty until the first payment, so "never paid" cannot be confused with "paid at time 0".              |
+
+**Need → member function**
+
+| Need                                     | Member function                      | Called by                    | Requirement     |
+| ---------------------------------------- | ------------------------------------ | ---------------------------- | --------------- |
+| What is due now?                         | `amount_due(Time now) const`         | `ParkingLot` (pay, exit)     | FR-6, FR-7      |
+| May the driver pay now?                  | `may_pay(Time now) const`            | `ParkingLot::pay`            | AC-2.4          |
+| May the vehicle leave now?               | `may_exit(Time now) const`           | `ParkingLot::exit`           | FR-7            |
+| Record an accepted payment               | `record_payment(cents, Time now)`    | `ParkingLot::pay`            | FR-6            |
+| Mark the ticket used                     | `close(Time now)`                    | `ParkingLot::exit`           | AC-3.4          |
+| Read the number, spot, state, and so on  | `id()`, `spot()`, `state()`, …       | `ParkingLot`, tests          | none            |
+
+### ParkingLot
+
+**Requirement → what the car park must remember**
+
+| Requirement                        | Data member  | C++ type                         | Why this type                                                                                                 |
+| ---------------------------------- | ------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| FR-1, FR-2, FR-3 the spots         | `spots_`     | `std::vector<Spot>`              | Spot n is `spots_[n - 1]`. Each `Spot` holds its size and `std::optional<TicketId>`, the ticket parked there. |
+| UC-2, UC-3 find a ticket by number | `tickets_`   | `std::vector<Ticket>`            | Ticket n is `tickets_[n - 1]`. Kept after exit, so a used ticket is recognized (AC-3.4).                      |
+| FR-5, UC-4 the current rule        | `rule_`      | `std::shared_ptr<const FeeRule>` | Handed to each new ticket; replaced by `set_rule`. Never null.                                                |
+| FR-6 the card provider             | `payments_`  | `Payments&`                      | Not owned. A reference, because the car park cannot work without one and never switches to another.          |
+
+**Need → member function**
+
+| Need                                   | Member function                                       | Called by     | Requirement |
+| -------------------------------------- | ----------------------------------------------------- | ------------- | ----------- |
+| Admit a vehicle                        | `enter(VehicleKind, Time now)`                        | entrance      | UC-1        |
+| Show what is due                       | `amount_due(TicketId, Time now) const`                | pay station   | UC-2        |
+| Pay by card                            | `pay(TicketId, const std::string& card_token, Time)`  | pay station   | UC-2        |
+| Open the exit gate                     | `exit(TicketId, Time now)`                            | exit gate     | UC-3        |
+| Switch the fee rule                    | `set_rule(std::shared_ptr<const FeeRule>)`            | operator      | UC-4        |
+| Show the board                         | `free_spots(SpotSize) const`                          | board         | FR-3        |
+
+Every function that a gate calls takes the time as an argument. The car
+park never reads a clock, so a test can say "at 10:05" instead of
+waiting 15 minutes (NFR-3).
+
+<ClassOutline
+  id="parking-lot-outline-rules"
+  caption="The fee rules and the card provider: two small interfaces"
+  code={`interface FeeRule // the strategy; a longer stay never costs less
++ virtual std::int64_t fee_cents(VehicleKind vehicle, std::chrono::seconds stay) const = 0;
+class HourlyRule final // implements FeeRule
+- Prices per_hour_; // per started hour, at least one hour
++ explicit HourlyRule(Prices per_started_hour); // throws for a negative price
+class FlatRule final // implements FeeRule
+- Prices per_stay_; // one price however long
++ explicit FlatRule(Prices per_stay); // throws for a negative price
+interface Payments // the card provider; outside the system
++ virtual bool charge(const std::string& card_token, std::int64_t cents) = 0; // false if declined`}
+/>
+
+<ClassOutline
+  id="parking-lot-outline-core"
+  caption="The ticket and the car park in step 2, with the owner of each member"
+  code={`enum class TicketState
+active
+paid
+exited
+class Ticket // owns its payment and exit rules
+- TicketId id_;
+- VehicleKind vehicle_;
+- SpotId spot_; // by ID, not a pointer
+- Time entered_;
+- std::shared_ptr<const FeeRule> rule_; // shared; the rule at entry; never null
+- TicketState state_ = TicketState::active;
+- std::int64_t paid_cents_ = 0;
+- std::optional<Time> paid_at_; // empty until the first payment
++ std::int64_t amount_due(Time now) const;
++ bool may_pay(Time now) const;
++ bool may_exit(Time now) const;
++ void record_payment(std::int64_t cents, Time now); // throws std::logic_error if not what is due
++ void close(Time now); // throws std::logic_error if it may not exit
+class ParkingLot // the orchestrator; not thread-safe
+- std::vector<Spot> spots_; // owned; spot n is spots_[n - 1]
+- std::vector<Ticket> tickets_; // owned; ticket n is tickets_[n - 1]
+- std::shared_ptr<const FeeRule> rule_; // shared; for new entries; never null
+- Payments& payments_; // not owned; must outlive the lot
++ std::optional<Admission> enter(VehicleKind vehicle, Time now);
++ std::optional<std::int64_t> amount_due(TicketId ticket, Time now) const;
++ PayResult pay(TicketId ticket, const std::string& card_token, Time now);
++ ExitResult exit(TicketId ticket, Time now);
++ void set_rule(std::shared_ptr<const FeeRule> rule);
++ int free_spots(SpotSize size) const;`}
+/>
+
+### Where each rule lives
+
+A rule goes to the class that owns the data it checks. Workflow checks,
+which call several objects in order, go to the orchestrator.
+
+| Rule                                                    | Lives in                         | Because                                                                       |
+| ------------------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------- |
+| Which vehicle fits which spot (FR-1)                    | `fits`, next to the enums        | It needs only the two enums.                                                  |
+| Which free spot to choose (FR-2)                        | `ParkingLot::choose_spot`        | Only the car park sees all the spots.                                         |
+| How much a stay costs (FR-5)                            | `HourlyRule`, `FlatRule`         | Each rule owns its prices and nothing else.                                   |
+| What is due, the 15-minute window, a used ticket (FR-6, FR-7) | `Ticket`                   | The ticket owns `paid_cents_`, `paid_at_`, and `state_`.                      |
+| Charge the card before recording the payment (AC-2.3)   | `ParkingLot::pay`                | It is the order of calls to two objects: a workflow.                          |
+| Free the spot when the ticket closes (INV-1)            | `ParkingLot::exit`               | The car park owns both the spot and the ticket.                               |
+
+The ticket does not know the car park, and the fee rule knows neither.
+Apart from the IDs a spot and its ticket hold for each other, every
+dependency points one way: `ParkingLot` → `Ticket` → `FeeRule`.
+
+### Expected outcomes are values; mistakes are exceptions
+
+A refused vehicle, a declined card, and an unpaid ticket at the exit are
+normal events at a car park, and the gate must show something for each.
+They are returned as values: `std::optional<Admission>`, `PayResult`
+with a `PayStatus`, and `ExitResult` with an `ExitStatus`. Exceptions
+are kept for programming mistakes: a null rule, a negative price, a time
+before the ticket's entry, or calling `record_payment` when nothing is
+due. See [Errors and contracts](/cpp/errors-and-contracts/).
+
+### Verification trace
+
+Trace ticket 2 from the demo (a van, hourly rule of 4.00 an hour)
+through the finished design:
+
+1. 09:10 `enter(van, 09:10)`. `choose_spot` skips small and regular
+   (`fits` is false) and finds spot 6, the only large spot. → ticket 2
+   is `active`, spot 6 holds ticket 2, large free count 0.
+2. 12:05 `pay(2, "declined", 12:05)`. `may_pay` is true; `amount_due`
+   is 3 started hours × 400 = 1200. `charge` returns false. → returns
+   `declined`; the ticket is unchanged (AC-2.3).
+3. 12:06 `pay(2, card, 12:06)`. Due 1200; `charge` returns true;
+   `record_payment(1200, 12:06)`. → `paid`, `paid_cents_` 1200,
+   `paid_at_` 12:06.
+4. 12:30 `exit(2, 12:30)`. 12:30 is after 12:06 + 15 minutes, so the
+   window is over. The fee is now 4 started hours × 400 = 1600; due is
+   1600 − 1200 = 400. → returns `payment_needed` with 400; the spot is
+   still taken (AC-3.3).
+5. 12:32 `pay(2, card, 12:32)`. Due 400, charged. → `paid_cents_` 1600,
+   `paid_at_` 12:32.
+6. 12:35 `exit(2, 12:35)`. Inside the new window, due 0. `close`. → the
+   ticket is `exited`; spot 6 holds nothing; large free count 1.
+
+Each step uses only the members in the outlines above, plus the private
+helper `choose_spot`, which is how you check that the design is
+complete.
+
+## Architecture and patterns
+
+The simplest design that meets the requirements is one class that runs
+the use cases (`ParkingLot`), one class with a lifecycle (`Ticket`), and
+two interfaces where something genuinely varies (`FeeRule`) or lives
+outside (`Payments`). There is no layering beyond that: the gates and
+pay stations call `ParkingLot` directly. A larger system would put an
+application layer between devices and this core; one car park does not
+need it.
+
+Three choices are worth comparing in detail.
+
+### Vehicles: a class hierarchy or an enum?
+
+<Callout kind="bad-solution" title="A Vehicle hierarchy with a virtual fit check">
+
+`class Vehicle` with `Motorcycle`, `Car`, and `Van` subclasses, each
+overriding `virtual bool can_park_in(const Spot&) const`, plus a `Spot`
+hierarchy to match. It looks object-oriented, but the three classes
+differ only in one row of a table. Vehicles are created on the heap and
+owned by someone, although the system never needs to remember a vehicle
+at all, only its kind. Adding a size means touching every subclass. This
+is the over-modeling that [When patterns hurt](/patterns/when-patterns-hurt/)
+warns about.
+
+</Callout>
+
+<Callout kind="good-solution" title="Two enums and one table function">
+
+`enum class VehicleKind` and `enum class SpotSize`, and a `constexpr
+fits(VehicleKind, SpotSize)` with a `switch`. All nine answers are in
+one place, a test can check every pair, and the compiler warns (with `-Wall`)
+if a new enumerator is missed in a `switch`. If vehicles later gain behaviour
+that differs by kind, beyond a table lookup, a hierarchy may become
+worth it then.
+
+</Callout>
+
+### Fee rules: where does the price come from?
+
+<Callout kind="bad-solution" title="Prices inside the payment code">
+
+`ParkingLot::pay` computes `hours * 250` for a car with an `if` for
+each kind, and an `event_day_` flag switches to flat prices. Every price
+change is a code change, the price is mixed into the payment workflow,
+and when the flag flips, every car already parked suddenly pays the new
+price, which breaks FR-4.
+
+</Callout>
+
+<Callout kind="good-solution" title="An enum for the rule kind and a switch">
+
+The ticket stores `FeeKind kind` and a copy of the `Prices` at entry,
+and a free function `fee_cents(kind, prices, vehicle, stay)` uses a
+`switch`. This meets FR-4 (each ticket has its own copy) and FR-5. With
+two rules that rarely change, it is a reasonable answer. Its weakness is
+NFR-4: each new rule edits the `switch` and the data stored on the
+ticket, and a rule with different data (a daily cap, a free first half
+hour) changes the ticket's members.
+
+</Callout>
+
+<Callout kind="great-solution" title="A FeeRule interface, shared by each ticket (used here)">
+
+`FeeRule` has one `const` function, `fee_cents(vehicle, stay)`.
+`HourlyRule` and `FlatRule` implement it, each holding its own prices.
+The car park holds the current rule as `std::shared_ptr<const FeeRule>`
+and copies the pointer into each new ticket. `set_rule` replaces only the
+car park's pointer, so tickets already issued keep theirs (FR-4, AC-4.2),
+and the old rule object stays alive as long as any ticket points to it.
+A new rule is a new class; `ParkingLot` and `Ticket` do not change
+(NFR-4). This is the [Strategy pattern](/patterns/strategy/), justified
+by two requirements: the rule is chosen at run time, and more rules are
+expected.
+
+</Callout>
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/fees.hpp" region="fee-rule" />
+
+Why `std::shared_ptr<const FeeRule>` and not the alternatives:
+
+- **`std::unique_ptr<FeeRule>`** has one owner. Here the car park and
+  every ticket issued under a rule need it, for different lengths of
+  time. See [Smart pointers](/cpp/smart-pointers/).
+- **A raw pointer to a rule owned elsewhere** works if the car park
+  keeps every rule it has ever used for its whole life, say in a
+  `std::vector<std::unique_ptr<const FeeRule>>`; rules are few. But then
+  a ticket is valid only while that car park exists, and the car park
+  becomes an archive of old rules. `shared_ptr` says "alive while anyone
+  needs it" directly.
+- **A copy of the rule in each ticket** would need a virtual `clone()`
+  and one heap allocation per ticket, for an object that never changes.
+- **`const`** matters. Shared mutable state is what makes shared
+  ownership dangerous; a rule nobody can change after it is shared is
+  safe to read from several threads. `ParkingLot::rule_` itself would
+  still need a lock, because `set_rule` replaces it.
+
+### Do the rules belong to the ticket or to the car park?
+
+<Callout kind="bad-solution" title="The car park keeps every ticket's state in maps">
+
+`ParkingLot` holds `std::map<int, bool> paid_`, `std::map<int, Time>
+paid_at_`, and `std::map<int, bool> exited_`, and `exit` checks the
+window itself. Every rule about a ticket is now in the car park, three
+maps must agree for each ticket, and nothing stops a function from
+updating one map and forgetting another. The car park becomes a
+<GlossaryTerm id="god-class">god class</GlossaryTerm>.
+
+</Callout>
+
+<Callout kind="great-solution" title="The ticket owns its state and its rules (used here)">
+
+`Ticket` holds the paid amount, the time of payment, and the state, and
+answers `amount_due`, `may_pay`, and `may_exit`. The car park asks the
+ticket and then acts: it charges the card, records the payment, or frees
+the spot. Each rule is in one place, next to the data it reads, and
+`Ticket` can be tested alone.
+
+</Callout>
+
+### What is not here, and why
+
+- **No Singleton.** "There is only one car park" is true of the client's
+  business, not of the program: every test builds its own `ParkingLot`.
+  A global instance would make tests share state. See
+  [Singleton](/patterns/singleton/).
+- **No `Floor`, `Gate`, or `Display` classes.** Gates and boards call
+  functions; they hold no state the system needs. Floors arrive in
+  [change 1](#change-1-floors), and even then they are a number on each
+  spot.
+- **No State pattern for the ticket.** The ticket has three states and
+  each rule is one line; a `switch` on `TicketState` is clearer than three
+  state classes. The [State pattern](/patterns/state/) pays off when each
+  state has substantial behaviour of its own; see also
+  [State machines](/advanced/state-machines/).
+- **No index of free spots.** `choose_spot` scans the spots. For about
+  2,000 spots that is a few thousand comparisons per entry (not
+  measured). A free list per size would be faster, but it is a second
+  copy of the truth that must agree with the spots, which is one more
+  thing INV-2 would have to cover.
+
+## Building it step by step
+
+The example is in `examples/case-studies/parking-lot/` in four steps.
+Each step is a complete program with its own tests; a step copies the
+previous one and changes only what its requirements need. Steps 1 and 2
+are below; steps 3 and 4 are the two changes in
+[When the requirements change](#when-the-requirements-change).
+
+### Step 1: spots only (FR-1, FR-2, FR-3)
+
+The first step leaves out tickets, money, and time entirely. It answers
+one question: given a plan of spot sizes, which spot does each vehicle
+get? Getting allocation right on its own, with its own tests, means
+later steps can rely on it.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-1/parking_lot.hpp" region="lot" />
+
+`park` returns `std::optional<SpotId>`: a full car park is a normal
+answer, not an error. `leave` throws `std::invalid_argument` for a spot
+that is free or does not exist, because a caller that does that has a
+bug.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-1/parking_lot.cpp" region="park" />
+
+The outer loop goes through the sizes from smallest to largest and skips
+those the vehicle does not fit; the inner loop finds the lowest free
+spot of that size. That is FR-2 written almost word for word. Two of the
+tests:
+
+<CodeFromExample example="case-studies/parking-lot" file="step-1/tests/test_step1.cpp" region="allocation-tests" />
+
+### Step 2: tickets, fees, payment, and exit (FR-4 … FR-7)
+
+Step 2 adds the fee rules, the ticket, the card provider, and the four
+use cases. The fee rules come first, because the ticket depends on
+them and they depend on nothing. "Per started hour, minimum one hour" is
+easy to get wrong at the boundaries, so it is one small function:
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/fees.cpp" region="started-hours" />
+
+Adding 3,599 seconds before dividing rounds up, so 3,600 seconds is one
+hour and 3,601 seconds is two. A stay of 0 seconds still counts as one
+hour.
+
+The card provider is an interface with one function. The real provider
+is a network service, out of scope; the tests and the demo use stand-ins
+that approve every card except the token `"declined"`. See
+[Test doubles and seams](/testing/test-doubles-and-seams/).
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/payments.hpp" region="payments" />
+
+The ticket:
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/ticket.hpp" region="ticket" />
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/ticket.cpp" region="ticket-rules" />
+
+`amount_due` holds the whole payment rule. A ticket that has exited owes
+nothing. A paid ticket inside its window owes nothing, even if a new hour
+has started. Otherwise the ticket owes the fee so far minus what it has
+paid. `may_exit` is then simple: the ticket has not exited and nothing is
+due. That one rule covers a ticket paid within 15 minutes, a ticket paid
+long ago under a flat rule (nothing more is due), and a motorcycle whose
+price is zero (it never needs the pay station).
+
+If a rule ever charged less for a longer stay, `paid_cents_` could exceed
+the fee and the amount due would be negative. That would break INV-4,
+and the ticket throws `std::logic_error` rather than return a negative
+amount that a gate might treat as a refund.
+
+<Walkthrough title="Ticket::amount_due, step by step">
+
+`amount_due` asks up to four questions, in this order, and the first one
+that settles the answer ends the function:
+
+1. **Is `now` before the entry?** Then the caller has a bug, and the
+   ticket throws `std::invalid_argument`.
+2. **Has the ticket exited?** Then nothing is due, ever again.
+3. **Is it paid, and is `now` inside the window?** The window runs from
+   the latest payment to 15 minutes after it, last second included
+   (`<=`). Inside it, nothing is due.
+4. **Otherwise** the fee for the whole stay so far, from the ticket's own
+   rule, minus everything paid. If that is negative, the rule broke its
+   contract and the ticket throws `std::logic_error`.
+
+The other four functions are built on it. `may_pay` is "something is
+due". `may_exit` is "not exited, and nothing is due". `record_payment`
+and `close` check those first and throw if they are false, so they can
+never leave a ticket half-changed.
+
+**A worked example: ticket 2 in the demo.** A van enters at 09:10 under
+the hourly rule, 4.00 an hour. The "Due" column is what `amount_due`
+returns at that moment, before any payment made then.
+
+| Time  | State before | Which question decides       | Stay        | Fee   | Paid before | Due  |
+| ----- | ------------ | ---------------------------- | ----------- | ----- | ----- | ---- |
+| 12:05 | active       | 4: the fee                   | 2 h 55 min  | 12.00 | 0     | 12.00 |
+| 12:06 | active       | 4: pays 12.00, window to 12:21 | 2 h 56 min | 12.00 | 0    | 12.00 |
+| 12:30 | paid         | 4: window over               | 3 h 20 min  | 16.00 | 12.00 | 4.00 |
+| 12:32 | paid         | 4: pays 4.00, window to 12:47 | 3 h 22 min | 16.00 | 12.00 | 4.00 |
+| 12:35 | paid         | 3: inside the window         | 3 h 25 min  | not worked out | 16.00 | 0 |
+
+At 12:05 the card is declined, so nothing changes and 12.00 is still due
+a minute later. At 12:35 nothing is due, so `may_exit` is true, the gate
+opens, and `close` sets the state to exited. From then on question 2
+answers every call with 0.
+
+</Walkthrough>
+
+The car park:
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/parking_lot.hpp" region="lot" />
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/parking_lot.cpp" region="enter" />
+
+A refused vehicle returns before anything changes, so no ticket number
+is used (AC-1.3). The new ticket receives a copy of `rule_`, which adds
+one owner to the current rule.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/parking_lot.cpp" region="pay" />
+
+The order matters. The ticket is checked first, so an unknown or used
+ticket never reaches the card provider. The card is charged before the
+payment is recorded, so a declined card leaves the ticket exactly as it
+was (AC-2.3). If the card provider threw an exception instead of
+returning `false`, the ticket would also be unchanged, because nothing
+has been modified before the call.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/parking_lot.cpp" region="exit" />
+
+`Ticket& t = tickets_[*i]` is safe here because nothing is added to
+`tickets_` while `t` is in use; adding a ticket could move the vector's
+elements and leave `t` dangling. That is also why a spot stores a
+`TicketId` and not a `Ticket*`: the pointer would dangle the first time
+`tickets_` grew.
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// The idea: let each spot point straight at its ticket, so exit could
+// reach the ticket from the spot without looking anything up.
+struct Spot {
+    SpotSize size;
+    Ticket* ticket = nullptr;  // flawed: points into tickets_
+};
+
+// In enter(): the new ticket is added, then its address is stored.
+tickets_.emplace_back(id, vehicle, *spot, now, rule_);
+// tickets_.back() is the ticket just added; & takes its address. That
+// address is where the ticket lives inside the vector's memory today.
+spots_[index].ticket = &tickets_.back();
+// The next emplace_back may reallocate tickets_. If it does, every
+// Spot::ticket stored so far points at freed memory.
+// Why: a vector keeps its elements in one block. When the block is full,
+// emplace_back gets a bigger block, moves every ticket into it, and frees
+// the old one. The spots still hold the old addresses. Nothing warns: the
+// pointers look fine, and using one later is undefined behaviour (it may
+// read garbage, crash, or seem to work). How often this happens depends on
+// the vector's capacity, so a small test can pass by luck.
+```
+
+The corrected version, as in the example's header, stores the ticket's
+number; anything that needs the ticket looks it up by number:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+struct Spot {
+    SpotSize size;
+    std::optional<TicketId> ticket;  // the ticket parked here, if any
+};
+
+// In enter():
+tickets_.emplace_back(id, vehicle, *spot, now, rule_);
+// A number, not an address. Ticket n is always tickets_[n - 1], wherever
+// the vector keeps its elements, so the lookup is done when it is needed.
+spots_[index].ticket = id;  // still correct however often tickets_ grows
+```
+
+With an ID, the spot and the ticket refer to each other without either
+depending on where the other is stored. See
+[References, pointers, and ownership](/cpp/references-pointers-ownership/).
+
+## Scenarios
+
+### The ticket's lifecycle
+
+<Diagram
+  id="parking-lot-ticket-states"
+  kind="state"
+  caption="The states of a ticket and the calls that move it between them"
+  code={`stateDiagram-v2
+  [*] --> active : enter
+  active --> paid : pay [something due, card accepted]
+  paid --> paid : pay [window over, more due, card accepted]
+  active --> exited : exit [fee so far is 0]
+  paid --> exited : exit [nothing due]
+  exited --> [*]`}
+>
+Three states. A ticket starts as active when a vehicle enters. From
+active, pay moves it to paid if something is due and the card is
+accepted. From paid, pay keeps it paid if the window is over, more is
+due, and the card is accepted. From active, exit moves it to exited only
+if the fee so far is zero (a free vehicle kind). From paid, exit moves
+it to exited if nothing is due. Exited is final. A declined card, a pay
+when nothing is due, and an exit when something is due change no state.
+</Diagram>
+
+### Paying and leaving
+
+<Diagram
+  id="parking-lot-pay-exit-sequence"
+  kind="sequence"
+  caption="Entry, payment, and exit for ticket 1 in the demo"
+  code={`sequenceDiagram
+  participant Dev as gate or pay station
+  participant Lot as ParkingLot
+  participant T as Ticket
+  participant Rule as FeeRule
+  participant Pay as Payments
+  Dev->>Lot: enter(car, 09:00)
+  Lot->>Lot: choose_spot(car) gives spot 3
+  Lot->>T: create ticket 1 with the current rule
+  Lot-->>Dev: Admission, ticket 1, spot 3
+  Dev->>Lot: pay(ticket 1, card, 11:45)
+  Lot->>T: may_pay(11:45), amount_due(11:45)
+  T->>Rule: fee_cents(car, 2 h 45 min)
+  Rule-->>T: 750
+  T-->>Lot: true, 750
+  Lot->>Pay: charge(card, 750)
+  Pay-->>Lot: true
+  Lot->>T: record_payment(750, 11:45)
+  Lot-->>Dev: paid 750
+  Dev->>Lot: exit(ticket 1, 11:50)
+  Lot->>T: may_exit(11:50)
+  T-->>Lot: true, inside the window
+  Lot->>T: close(11:50)
+  Lot->>Lot: spot 3 holds no ticket
+  Lot-->>Dev: opened`}
+>
+Five participants: a gate or pay station, ParkingLot, Ticket, FeeRule,
+and Payments. At 09:00 the device calls enter for a car; ParkingLot
+chooses spot 3, creates ticket 1 with the current rule, and returns an
+admission for ticket 1 at spot 3. At 11:45 the device calls pay for
+ticket 1; ParkingLot asks the ticket whether it may pay and what is due;
+the ticket asks its FeeRule for the fee of a car for 2 hours 45 minutes,
+which is 750; the ticket answers true and 750. ParkingLot asks Payments
+to charge 750 to the card; Payments returns true; ParkingLot records the
+payment on the ticket and returns "paid 750". At 11:50 the device calls
+exit; ParkingLot asks whether the ticket may exit; the ticket answers
+true because 11:50 is inside the window; ParkingLot closes the ticket,
+frees spot 3, and returns "opened".
+</Diagram>
+
+### The step 2 demo
+
+The demo's car park has spots 1–2 small, 3–5 regular, and 6 large. It
+starts with the hourly rule (1.00, 2.50, and 4.00 an hour for a
+motorcycle, a car, and a van) and switches to the flat event rule (3.00,
+8.00, 12.00) at 11:30.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/parking-lot" file="step-2/expected_output.txt" />
+
+Trace of the less obvious lines:
+
+1. 09:20 a second van → the only large spot is taken; smaller spots do
+   not fit a van → refused, nothing changes (AC-1.3).
+2. 11:30 the flat rule → only the car park's pointer changes; tickets 1
+   and 2 keep the hourly rule (AC-4.2).
+3. 11:45 ticket 1 pays → 2 h 45 min is 3 started hours × 250 → 7.50,
+   by the hourly rule it was issued with, not the flat 8.00.
+4. 12:05 and 12:06 ticket 2 → the declined card changes nothing; the
+   second card pays 3 × 400 → 12.00.
+5. 12:30 ticket 2 at the exit → 24 minutes after paying, and a fourth
+   hour has started → 4.00 due, gate shut (AC-3.3).
+6. 15:00 ticket 3 → entered at 11:40 under the flat rule → 8.00 for 3
+   h 20 min (AC-4.1).
+7. 15:06 ticket 1 again → it exited at 11:50 → "already used" (AC-3.4).
+
+## Tests
+
+Each test name starts with the acceptance criterion it checks, so the
+[traceability](#traceability) table can point at it. The tests use the
+site's small test framework and a `FakePayments`
+<GlossaryTerm id="test-double">test double</GlossaryTerm> that records
+every charge, so a test can check that a card was _not_ charged.
+
+**Boundaries.** Exactly one hour, and one second more. Exactly 15
+minutes after paying, when a new hour has also started. A price of zero.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/tests/test_step2.cpp" region="fee-tests" />
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/tests/test_step2.cpp" region="window-tests" />
+
+**Failures.** A declined card (AC-2.3), an unpaid ticket at the exit
+(AC-3.2), unknown and used tickets (AC-2.6, AC-3.4), a time before entry,
+a negative price, and a null rule. The declined-card, unpaid-exit, and
+unknown- or used-ticket tests check both the answer and that nothing
+else changed (no charge made, spot still taken); the others check the
+exception.
+
+**Rule changes.** One test issues a ticket, switches the rule, issues
+another, and checks each ticket's fee (AC-4.1, AC-4.2):
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/tests/test_step2.cpp" region="rule-change-test" />
+
+**Invariants.** One test runs forty rounds of entries, payments, and
+exits, then checks INV-1 and INV-2 from outside: free spots plus parked
+vehicles equals the number of spots, and no parked vehicle can leave
+without paying.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-2/tests/test_step2.cpp" region="invariant-test" />
+
+<Walkthrough title="The invariant test, round by round">
+
+The test plays a busy morning against the five-spot `plan` (spots 1–2
+small, 3–4 regular, 5 large) and keeps its own list, `parked`, of the
+tickets still inside, oldest first.
+
+- Every round, 7 minutes pass and one vehicle arrives. The kinds cycle
+  motorcycle, car, van, because `round % 3` goes 0, 1, 2, 0, … and the
+  `static_cast` turns each number into the `VehicleKind` at that
+  position. A refused vehicle gets no ticket and is not added.
+- Every fourth round (`round % 4 == 3`, so rounds 3, 7, 11, …) the oldest
+  ticket pays and leaves 5 minutes later. Paying must succeed, because
+  every price is above zero, so something is always due. Leaving must
+  succeed, because 5 minutes is inside the window.
+
+The first eight rounds:
+
+| Round | Time  | Arrives    | Result           | Leaves             | `parked` after |
+| ----- | ----- | ---------- | ---------------- | ------------------ | -------------- |
+| 0     | 08:07 | motorcycle | ticket 1, spot 1 |                    | 1              |
+| 1     | 08:14 | car        | ticket 2, spot 3 |                    | 1, 2           |
+| 2     | 08:21 | van        | ticket 3, spot 5 |                    | 1, 2, 3        |
+| 3     | 08:28 | motorcycle | ticket 4, spot 2 | ticket 1 (spot 1)  | 2, 3, 4        |
+| 4     | 08:35 | car        | ticket 5, spot 4 |                    | 2, 3, 4, 5     |
+| 5     | 08:42 | van        | refused          |                    | 2, 3, 4, 5     |
+| 6     | 08:49 | motorcycle | ticket 6, spot 1 |                    | 2, 3, 4, 5, 6  |
+| 7     | 08:56 | car        | refused          | ticket 2 (spot 3)  | 3, 4, 5, 6     |
+
+The car in round 7 is refused before ticket 2 leaves, because in each
+round the arrival comes first. After 40 rounds the test checks the two
+invariants from outside. INV-1: the free spots on the three boards plus
+the length of `parked` must equal 5. INV-2: every ticket still in
+`parked` has never paid, so each one must get `payment_needed` at the
+exit.
+
+</Walkthrough>
+
+**Did the tests check enough?** As a check on the tests themselves, the
+example was changed by hand in eleven small ways, one at a time: `<`
+for `<=` at the window's end, `=` for `+=` when recording a payment,
+highest floor instead of lowest, and so on. Each time, at least one test
+should fail. On the first run, three changes went unnoticed: the window
+boundary, the `+=`, and the lowest number within a floor. Tests were
+added for each (the exact-15-minutes exit in `ac_3_1`, the second
+payment counted in `ac_2_5`, and a one-floor plan in step 3), and after
+that all eleven changes were caught. This is a hand-made version of
+mutation testing; it found real gaps that line coverage would not.
+
+To run all the tests for this study:
+
+```sh
+cd examples
+cmake --preset gcc-debug
+cmake --build --preset gcc-debug
+ctest --preset gcc-debug -R cs_parking
+```
+
+## Concurrency and persistence
+
+**Concurrency.** The assumption in the scope is that one server handles
+one request at a time, so `ParkingLot` has no locks and says "not
+thread-safe" in its header. If the server instead handled each gate on
+its own thread, three problems would appear:
+
+1. **Two cars, one spot.** `enter` chooses a spot and then marks it
+   taken. That is check-then-act: two threads can both choose spot 3
+   before either marks it. One `std::mutex` in `ParkingLot`, locked for
+   the whole of each public function, makes each use case happen all at
+   once. At a few requests a second, one lock is enough (not measured).
+2. **A slow card provider blocks every gate.** `charge` is a network
+   call. Holding the lock during it would stop both entrances while one
+   driver's card is checked. But releasing the lock opens a new race: two
+   pay stations could both see 7.50 due and both charge it.
+3. **A reference that dangles after the lock is released.** If `pay`
+   released the lock and another thread then admitted a car,
+   `tickets_` could reallocate and `Ticket& t` would point at freed
+   memory.
+
+Problem 1 needs only the lock in `enter`. A sketch of a `pay` that
+handles problems 2 and 3, not part of the example:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// A sketch: mutex_, begin_payment, cancel_payment, and finish_payment do
+// not exist in the example. It keeps an index (a number), never a
+// reference, across the time the lock is released.
+PayResult ParkingLot::pay(TicketId ticket, const std::string& card_token, Time now) {
+    std::int64_t due = 0;
+    std::size_t index = 0;
+    // Part 1, under the lock. The extra braces make a block, so `lock` is
+    // destroyed at the closing brace and the mutex is released there.
+    // std::scoped_lock locks the mutex when created and unlocks it when
+    // destroyed, even if the block is left by an exception.
+    {
+        std::scoped_lock lock(mutex_);
+        // ... look up and check the ticket as before, then:
+        due = tickets_[index].amount_due(now);
+        tickets_[index].begin_payment();  // new state: a second pay is refused
+    }
+    // Part 2, no lock held: other gates can be served during the slow call.
+    bool accepted = false;
+    try {
+        accepted = payments_.charge(card_token, due);  // no lock held
+    } catch (...) {
+        // catch (...) catches any exception. Take the lock again, undo the
+        // "payment in progress" state, then `throw;` passes the same
+        // exception on to the caller.
+        std::scoped_lock lock(mutex_);
+        tickets_[index].cancel_payment();  // as before the call, then report it
+        throw;
+    }
+    // Part 3, under the lock again, until the function returns.
+    std::scoped_lock lock(mutex_);
+    Ticket& t = tickets_[index];  // look it up again: tickets_ may have grown
+    if (!accepted) {
+        t.cancel_payment();
+        return {PayStatus::declined};
+    }
+    t.finish_payment(due, now);
+    return {PayStatus::paid, due};
+}
+```
+
+The ticket gains a fourth state, "payment in progress", held while the
+lock is released. A real provider also needs an
+<GlossaryTerm id="idempotency">idempotency</GlossaryTerm> key per
+attempt, so that a retry after a timeout does not charge twice. See
+[Thread safety](/advanced/thread-safety/) and
+[Idempotency and retries](/advanced/idempotency-and-retries/).
+
+**Persistence.** Everything is in memory. If the server restarts, every
+ticket and every taken spot is forgotten, and drivers cannot leave. A
+real system writes each ticket and each payment to storage before it
+opens a gate or reports a payment, and rebuilds `ParkingLot` from storage
+at start-up. One consequence for this design: a rule stored in a
+database must be data (a rule kind and its prices), so the code that
+loads tickets needs a function that turns that data back into a
+`FeeRule`. See
+[Repository and unit of work](/architecture/repository-and-unit-of-work/).
+
+## When the requirements change
+
+The curriculum's two changes arrive after the first version is in use.
+Each is a new step in the example, and each says what moved and what
+did not. See [Design evolution](/testing/design-evolution/) for the
+general approach.
+
+### Change 1: floors
+
+> "We are opening the second level. Each level needs its own board, and
+> we sometimes close a level for cleaning."
+
+**New and changed requirements**
+
+- **FR-2 (changed)** The smallest size that fits, then the lowest floor,
+  then the lowest spot number, among open floors only.
+- **FR-3 (changed)** The entrance board counts open floors only.
+- **FR-8** Each floor has its own board with its free spots by size,
+  even while it is closed.
+- **FR-9** The operator can close and reopen a floor. A closed floor
+  gets no new vehicles; vehicles already there can still pay and leave.
+- **UC-5 Close a floor.** **AC-5.1** After closing, no vehicle is sent to
+  that floor. **AC-5.2** A vehicle on a closed floor can still pay and
+  exit.
+
+**What moved.** Each spot gains a floor number, given in the plan; the
+car park gains a set of closed floors, three public functions
+(`free_spots(int, SpotSize)`, `close_floor`, `open_floor`), and one
+private helper, `check_floor`.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-3/parking_lot.hpp" region="plan" />
+
+<CodeFromExample example="case-studies/parking-lot" file="step-3/parking_lot.cpp" region="choose-spot" />
+
+<Walkthrough title="Step 3's choose_spot: what changed">
+
+In step 2 there were no floors, so the lowest-numbered free spot of a
+size was the answer. Now a spot's number says nothing about its floor: the plan
+can list floor 1 before floor 0. So, for each size, the inner loop looks
+at every spot and keeps the best one in `best`:
+
+1. `best` starts empty: no candidate yet.
+2. A spot that is the wrong size, taken, or on a closed floor is skipped
+   with `continue`.
+3. The first spot that survives becomes `best`. A later one replaces it
+   only if its floor is **strictly** lower. On the same floor the earlier
+   spot, which has the lower number, stays.
+4. After the loop, if `best` holds an index, that spot is the answer and
+   the function returns; larger sizes are never tried. If it is still
+   empty, the outer loop moves on to the next size.
+
+**A worked example.** The first car in the step 3 test, with this plan:
+spot 1 regular on floor 1, spot 2 regular on floor 0, spot 3 small on
+floor 1, spot 4 large on floor 0, spot 5 large on floor 1. A car does not
+fit small, so the outer loop starts at regular:
+
+| `i` | Spot | Floor | Size    | What happens                          | `best` after |
+| --- | ---- | ----- | ------- | ------------------------------------- | ------------ |
+| 0   | 1    | 1     | regular | first candidate                       | 0 (spot 1)   |
+| 1   | 2    | 0     | regular | floor 0 is lower than floor 1         | 1 (spot 2)   |
+| 2   | 3    | 1     | small   | wrong size, skipped                   | 1            |
+| 3   | 4    | 0     | large   | wrong size, skipped                   | 1            |
+| 4   | 5    | 1     | large   | wrong size, skipped                   | 1            |
+
+`best` is index 1, so the car gets spot 2 on the ground floor. The outer
+loop stops at regular, because it found a spot there, so the large size
+is never tried, even though large spot 4 is also on the ground floor.
+
+</Walkthrough>
+
+Size still comes first. A car prefers a regular spot upstairs to a large
+spot on the ground floor, because a van could use only the large one.
+This was a question for the client, not a decision to make alone: "lowest
+floor first" would also be a reasonable answer, and it would change one
+loop.
+
+**What did not move.** `Ticket`, the fee rules, `Payments`, `pay`, and
+`exit` are unchanged; the step 3 tests include one that checks this.
+There is still no `Floor` class: a floor has a number, a board computed
+from the spots, and an open or closed flag. If floors later gain their
+own prices or their own entrances, that is the time to give them a class.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-3/tests/test_step3.cpp" region="floor-tests" />
+
+### Change 2: electric-vehicle chargers
+
+> "Some spots now have chargers. Drivers ask for one at the entrance.
+> Charging costs extra per hour, and the receipt must show parking and
+> charging separately."
+
+**New and changed requirements**
+
+- **FR-10** Some spots have a charger. A driver who asks to charge gets
+  the smallest charger spot that fits, on the lowest open floor; if none
+  is free, an ordinary spot and no charging. A driver who does not ask
+  gets an ordinary spot first, and a charger spot of the same size only
+  when no ordinary spot of that size is free.
+- **FR-11** Charging costs a price per started hour, set by the operator
+  and fixed at entry, like the fee rule. The fee shows parking and
+  charging separately.
+- **AC-1.5** A driver who asks to charge gets a charger spot.
+- **AC-1.6** Other drivers get ordinary spots first, but are not turned
+  away while a charger spot that fits is free.
+- **AC-1.7** If no charger spot is free, the driver gets an ordinary spot
+  and is not charged for charging.
+- **AC-2.7** Charging is billed per started hour of the whole stay, not
+  for the time the battery takes, and shown separately.
+- **AC-4.3** The charging price is the one in force at entry.
+
+**What moved.**
+
+<CodeFromExample example="case-studies/parking-lot" file="step-4/parking_lot.hpp" region="plan" />
+
+- `SpotPlan` gains `bool charger = false`, so every plan written for
+  step 3 still compiles and behaves as before.
+- `enter` gains a `Charging` argument with a default. It is an enum, not
+  a `bool`: `enter(kind, now, Charging::wanted)` says what it means;
+  `enter(kind, now, true)` does not.
+- `Admission` says whether the driver got a charger, because a driver who
+  asked may not have.
+- The ticket gains a charging price per hour (0 for no charging) and a
+  `fee` function that returns the two parts:
+
+<CodeFromExample example="case-studies/parking-lot" file="step-4/ticket.hpp" region="fee" />
+
+<CodeFromExample example="case-studies/parking-lot" file="step-4/ticket.cpp" region="ticket-fee" />
+
+`amount_due` now subtracts what was paid from `fee(now).total_cents()`;
+the window, `may_pay`, `may_exit`, `pay`, and `exit` are unchanged.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-4/parking_lot.cpp" region="choose-spot" />
+
+<Walkthrough title="Step 4's choose_spot: two passes">
+
+Step 3's inner loop has moved into `best_spot(size, charger)`, which
+finds the best free spot of one size **and** one kind (charger or
+ordinary) on the lowest open floor. `choose_spot` now just decides the
+order in which to ask it:
+
+1. **Pass 1, only if the driver wants to charge.** Ask for a charger spot
+   of each fitting size, smallest first. The first answer wins.
+2. **Pass 2, for everyone else, and for a charging driver who found no
+   charger.** For each fitting size, smallest first, ask for an ordinary
+   spot, then a charger spot of the same size.
+3. **Nothing found** in either pass: `std::nullopt`, and the vehicle is
+   refused.
+
+`choose_spot` does not decide whether the driver is billed for charging.
+`enter` does that afterwards: charging is billed only if the driver asked
+**and** the chosen spot has a charger.
+
+**Worked examples from the step 4 tests.** The plan: spot 1 regular, spot 2
+regular with a charger, and spot 4 large on floor 0; spot 3 regular with a
+charger and spot 5 large with a charger on floor 1. Each row is one car.
+
+| Test                     | Before it arrives            | Wants to charge? | Pass that answers                   | Spot | Billed for charging? |
+| ------------------------ | ---------------------------- | ---------------- | ----------------------------------- | ---- | -------------------- |
+| `ac_1_5`, first car      | empty lot                    | yes              | 1: regular charger, lowest floor    | 2    | yes                  |
+| `ac_1_5`, second car     | spot 2 taken                 | yes              | 1: regular charger, floor 1         | 3    | yes                  |
+| `ac_1_6`, first car      | empty lot                    | no               | 2: ordinary regular                 | 1    | no                   |
+| `ac_1_6`, second car     | spot 1 taken                 | no               | 2: no ordinary regular, so charger  | 2    | no                   |
+| `ac_1_7`, second car     | floor 1 closed, spot 2 taken | yes              | 1 finds nothing; 2: ordinary regular | 1   | no                   |
+
+In the `ac_1_6` row, large spot 4 is free but is not chosen: pass 2
+finishes the regular size, charger spots included, before it looks at
+large. That is the trade-off below.
+
+</Walkthrough>
+
+<Callout kind="trade-off" title="Size before charger, for drivers who do not charge">
+
+A car that does not want to charge takes a regular charger spot before a
+large ordinary spot. The alternative, keeping chargers free and sending
+the car to a large spot, protects chargers but can turn away a van that
+arrives next. The code chose "never waste a size"; a client with many
+electric vehicles and few vans might choose the opposite. Either way it
+is one loop in `choose_spot`, and the tests name the choice
+(`ac_1_6_other_drivers_get_ordinary_spots_first_but_are_not_turned_away`).
+
+</Callout>
+
+**What did not move, and two tempting wrong turns.**
+
+- `VehicleKind` is unchanged. An electric car is a car that wants to
+  charge, not a fourth kind of vehicle: it fits the same spots and pays
+  the same parking price. Adding `ev_car` would add a row to the fit table
+  and a price to every `Prices`, and it still would not say whether this
+  driver wants to charge today.
+- Charging is not a decorator around `FeeRule`. A decorator would add the
+  charging cost into one number, but FR-11 asks for two lines on the
+  receipt, and charging applies only to some tickets, while one rule
+  object is shared by every ticket issued under it.
+  The `Fee` struct keeps the two parts apart.
+- `HourlyRule`, `FlatRule`, `Payments`, the exit window, and the floor
+  functions are unchanged. The step 4 tests check what changed, plus
+  `plans_without_chargers_behave_as_in_step_3`, which checks that a plan
+  with no chargers gets the step 3 behaviour.
+
+<CodeFromExample example="case-studies/parking-lot" file="step-4/tests/test_step4.cpp" region="charging-tests" />
+
+The step 4 demo has two floors, two charger spots, and a floor closed
+for cleaning:
+
+<ExampleOutput example="case-studies/parking-lot" file="step-4/expected_output.txt" />
+
+At 09:10 a driver wants to charge, but both charger spots are taken
+(spot 2 by ticket 1, and spot 4, on the closed floor, by ticket 4), so
+they get spot 1 without charging (AC-1.7). At 10:30 ticket 1 has stayed 2 h 30 min: 3 started hours of
+parking (7.50) and of charging at 1.50 (4.50), shown separately
+(AC-2.7). At 10:35 ticket 4 leaves from the closed floor (AC-5.2); it
+parked in a charger spot but did not ask to charge, so it pays parking
+only.
+
+## Presenting it in an interview
+
+In a 45-minute interview you will not write all of this. A plan that
+fits the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time          | What to do                                                                                                                                                       | What to say                                                                                         |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| About 5 min   | Ask about vehicle and spot sizes, the bigger-spot rule, the fee rules, which price applies after a change, payment, and the exit window. Write FR-1 … FR-7 and an out-of-scope list. | "The answer to 'which price applies' decides whether tickets carry their rule."                     |
+| 3–5 min       | Sketch `ParkingLot`, `Ticket`, `FeeRule`, `Payments`. Say what is _not_ a class: vehicle, floor, gate.                                                          | "Vehicle is an enum: nothing about a vehicle varies except one row in a table."                     |
+| 10–15 min     | Outline `Ticket` and `ParkingLot` with members and owners; write the `FeeRule` interface; state INV-1 and INV-4.                                                | "Each ticket shares the rule in force at entry, so changing the price cannot change a parked car's fee." |
+| 10–15 min     | Write `choose_spot`, `Ticket::amount_due`, and `ParkingLot::pay`; trace one car from entry to exit, including a declined card.                                   | "The card is charged before anything is recorded, so a declined card changes nothing."              |
+| About 5 min   | Take one change, usually floors or chargers, and say what moves.                                                                                                 | "Floors are a number on each spot; the ticket and fee rules do not change."                        |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                      |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | Asks about vehicles, sizes, and fees; produces a small set of classes with clear names; writes a working allocation; computes an hourly fee with the started-hour boundary right; handles a full car park.            |
+| Mid-level | All of the above, plus: places each rule in the class that owns its data; justifies Strategy by a requirement rather than by habit; handles the declined card, the used ticket, and the exit window; names tests by AC. |
+| Senior    | All of the above, plus: explains the ownership and lifetime of the shared rule; raises the check-then-act race and the slow card call without being asked; says what persistence would need; resists extra classes and patterns, and explains which change would justify them. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's rubric.
+
+## Production limitations
+
+This is a teaching design. A real car park would need much more.
+
+- **It is not a financial system.** There are no receipts, refunds, tax,
+  currencies, or reconciliation with the card provider. Card handling is
+  a single function on a stand-in; real card data has legal and security
+  rules that this example does not touch.
+- **Nothing is stored.** A restart loses every ticket; see
+  [persistence](#concurrency-and-persistence).
+- **Tickets are never removed.** `tickets_` grows by every vehicle that
+  ever entered, and each old ticket keeps its fee rule alive. For a few
+  thousand tickets a day that is fine for a long time, but a real system
+  would archive tickets after exit, at the cost of the "already used"
+  check needing the archive.
+- **One thread.** See [concurrency](#concurrency-and-persistence).
+- **The clock is trusted.** Every time comes from the caller. A gate
+  whose clock is wrong could let a driver out free or keep one in. A pay
+  station whose clock is behind the entrance's would pass a time before
+  entry, and `pay` or `exit` would throw `std::invalid_argument` at a
+  driver; a real system uses one server clock.
+- **Hardware fails.** A gate that does not open after `exit` returned
+  `opened` leaves the ticket closed and the driver stuck; a real system
+  needs an attendant override and an audit log of who used it.
+- **Lost tickets, reservations, passes, and licence-plate cameras** were
+  out of scope, and each would add requirements and classes.
+- **The operator is not authenticated.** Anyone who can call `set_rule`
+  can change the prices.
+
+## Traceability
+
+Each row links a requirement to the design element, the code, and the
+tests that check it. Step numbers are the example's steps. See
+[Traceability](/requirements/traceability/).
+
+| Requirement                              | Design element                                   | Code                                                   | Tests                                                                                              | Status       |
+| ---------------------------------------- | ------------------------------------------------ | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | ------------ |
+| FR-1 which vehicle fits which spot       | `fits` table next to the enums                   | `spot.hpp` `fits`                                      | `fits_matches_the_table_for_all_nine_pairs`                                                        | Tested       |
+| FR-2 allocation order                    | `ParkingLot::choose_spot`                        | step 1 `park`; step 2 `choose_spot`                    | `ac_1_2_smallest_fitting_size_then_lowest_number` (step 1); `ac_1_3_…` (steps 1 and 2); FR-2 changed: `ac_1_2_changed_…` (step 3) | Tested       |
+| FR-3 entrance board                      | counts computed from `spots_`                    | `free_spots(SpotSize)`                                 | `ac_1_4_free_counts_follow_parking_and_leaving` (step 1); FR-3 changed: `ac_5_1_a_closed_floor_gets_no_new_vehicles` (step 3) | Tested       |
+| FR-4 ticket keeps the rule at entry      | `Ticket::rule_`, shared                          | `ParkingLot::enter`, `set_rule`                        | `ac_4_1_and_ac_4_2_a_new_rule_applies_only_to_later_entries`                                       | Tested       |
+| FR-5 hourly and flat rules               | `FeeRule`, `HourlyRule`, `FlatRule`              | `fees.hpp`, `fees.cpp`                                 | `ac_2_1_…`, `ac_2_2_…`, `started_hours_rounds_up_with_a_minimum_of_one`                            | Tested       |
+| FR-6 pay by card, the difference only    | `ParkingLot::pay`, `Ticket::record_payment`      | `parking_lot.cpp` `pay`; `ticket.cpp`                  | `ac_2_3_…`, `ac_2_4_…`, `ac_2_5_…`, `ac_2_6_and_ac_3_4_…`                                         | Tested       |
+| FR-7 exit when nothing is due            | `Ticket::may_exit`, `exit_window`                | `ticket.cpp` `amount_due`; `parking_lot.cpp` `exit`    | `ac_3_1_…`, `ac_3_2_…`, `ac_3_3_…`, `a_price_of_zero_needs_no_visit_to_the_pay_station`            | Tested       |
+| FR-8 per-floor boards                    | `free_spots(int floor, SpotSize)`                | step 3 `parking_lot.cpp`                               | `per_floor_counts_and_unknown_floors`                                                              | Tested       |
+| FR-9 close a floor                       | `closed_floors_`, `close_floor`, `open_floor`    | step 3 `parking_lot.cpp`                               | `ac_5_1_…`, `ac_5_2_…`, `closing_a_floor_twice_and_opening_an_open_floor_are_harmless`             | Tested       |
+| FR-10 charger spots                      | `SpotPlan::charger`, `Charging`, `best_spot`     | step 4 `choose_spot`                                   | `ac_1_5_…`, `ac_1_6_…`, `ac_1_7_…`, `a_van_can_still_use_a_large_charger_spot`                     | Tested       |
+| FR-11 charging price, shown separately   | `Fee`, `Ticket::fee`, `set_charging_price`       | step 4 `ticket.cpp`                                    | `ac_2_7_…`, `ac_4_3_…`, `a_late_exit_includes_the_extra_charging_hour`                             | Tested       |
+| NFR-1 about 2,000 spots, answers at once | linear scans in memory                           | `choose_spot`, `free_spots`                            | none                                                                                               | Not measured |
+| NFR-2 exact cents                        | `std::int64_t` cents everywhere                  | all money members                                      | every fee test compares exact cents                                                                | Tested       |
+| NFR-3 testable without devices           | `Payments` interface; time passed in             | `payments.hpp`; every `Time now` argument              | all tests use `FakePayments` and fixed times                                                       | Tested       |
+| NFR-4 a new rule changes no other class  | `FeeRule` interface                              | `fees.hpp`                                             | none: a design property; see the exercise                                                          | Reviewed     |
+| INV-1, INV-2 spots and tickets agree     | `Spot::ticket` by ID; counts from spots          | `enter`, `exit`, `free_spots`                          | `inv_spots_and_tickets_agree_after_many_operations`                                                | Tested       |
+| INV-3 a ticket's spot fits               | `choose_spot` uses `fits`                        | `choose_spot`                                          | `ac_1_3_no_fitting_spot_means_no_entry_even_if_others_are_free`                                    | Tested       |
+| INV-4 never a negative amount due        | check in `Ticket::amount_due`                    | `ticket.cpp`                                           | none: only a rule that breaks its contract can reach it                                            | Not tested   |
+
+The last row is honest about a gap: no rule in the example breaks its
+contract, so the check is never reached. A test could add a deliberately
+broken rule; see the exercise.
+
+## Exercise
+
+<Exercise title="A daily cap, and a rule that breaks its contract" level={3}>
+
+The client asks for a third rule: hourly, but never more than a cap per
+24 hours. A car at 2.50 an hour with a 20.00 cap pays 20.00 for a day,
+and for 25 hours pays 20.00 plus one more hour, 22.50.
+
+1. Which classes change, and which do not? Check your answer against
+   NFR-4.
+2. Write the formula for the fee, and check it at exactly 24 hours.
+   Does your formula charge an extra hour there?
+3. Does your rule keep `FeeRule`'s contract that a longer stay never
+   costs less? Check just before and just after 24 hours.
+4. Write a test for INV-4: a rule whose fee goes down after an hour, a
+   payment, and then an `amount_due` call after the window. What should
+   happen?
+
+<Fragment slot="answer">
+
+**1.** One new class, `CappedHourlyRule`, implementing `FeeRule`, holding
+the hourly `Prices` and the cap `Prices`. `ParkingLot`, `Ticket`, the
+other rules, and every test stay as they are; only the code that builds
+rules (in the demo, `main`) learns the new name. That is NFR-4.
+
+**2.** Split the stay into whole days and the rest. Each whole day costs
+the cap. The rest costs its started hours at the hourly price, but no
+more than the cap. The trap is the minimum of one hour: `started_hours`
+returns 1 for a zero-length rest, so a stay of exactly 24 hours would
+cost the cap plus one hour. Charge nothing for a zero rest when at
+least one whole day has passed:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// cap_ and per_hour_ are the rule's two Prices: the most a whole day can
+// cost, and the price per started hour.
+std::int64_t CappedHourlyRule::fee_cents(VehicleKind vehicle,
+                                         std::chrono::seconds stay) const {
+    using namespace std::chrono_literals;
+    if (stay < 0s) throw std::invalid_argument("stay is negative");
+    // Dividing one duration by another gives a plain number: how many whole
+    // 24-hour days fit in the stay (rounded down).
+    const std::int64_t days = stay / 24h;
+    // What is left after the whole days, from 0 up to just under 24 hours.
+    const std::chrono::seconds rest = stay - days * 24h;
+    const std::int64_t cap = cap_.for_vehicle(vehicle);
+    // A zero rest after at least one whole day costs nothing; otherwise the
+    // rest's started hours, but never more than the cap. A stay of 0
+    // seconds has no whole day, so it still costs the one-hour minimum.
+    const std::int64_t rest_fee =
+        (rest == 0s && days > 0)
+            ? 0
+            : std::min(started_hours(rest) * per_hour_.for_vehicle(vehicle), cap);
+    return days * cap + rest_fee;
+}
+```
+
+At exactly 24 hours: one day, a zero rest, so 2,000 cents. At 25 hours:
+2,000 + 250 = 2,250.
+
+**3.** Yes. One second before 24 hours, the fee is at most the cap. At
+24 hours it is exactly the cap. One second after, it is the cap plus at
+least one hour. Within a day the rest's fee only grows until it reaches
+the cap. Checking this matters: a rule that broke the contract would
+make INV-4's check throw for a driver who paid early.
+
+**4.** A test rule that returns 500 for the first hour and 100 after it.
+A car enters at 09:00 and pays 500 at 09:30. At 11:00, after the window,
+the fee is 100 and paid is 500. `amount_due` must throw `std::logic_error` rather than
+return −400. The test is `LLD_CHECK_THROWS(lot.amount_due(t, at(11h)),
+std::logic_error)`, and it would move INV-4's row in the traceability
+table from "Not tested" to "Tested".
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A few questions turned "design a parking lot" into seven functional
+  requirements. The most important answer was that the price shown at
+  entry applies, which is why each ticket shares its own fee rule.
+- Vehicles and spot sizes are enums with one table function. There are
+  no `Vehicle`, `Floor`, `Gate`, or Singleton classes, because nothing
+  in the requirements needed them.
+- `ParkingLot` orchestrates; `Ticket` owns its payment and exit rules;
+  `FeeRule` only computes a price; `Payments` is outside, behind an
+  interface.
+- `std::shared_ptr<const FeeRule>` is justified: several owners for
+  different lengths of time, and an object nobody can change once shared.
+- Expected outcomes (full, declined, unpaid) are returned as values;
+  programming mistakes throw.
+- Spots and tickets refer to each other by ID, so a growing vector cannot
+  leave a dangling pointer.
+- Floors and chargers changed allocation and the ticket's fee, but not
+  the fee rules, payment, or exit. The tests, named by acceptance
+  criterion, showed what still held.
+
+## Related pages
+
+<RelatedPages />

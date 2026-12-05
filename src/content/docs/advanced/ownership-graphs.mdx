@@ -1,0 +1,916 @@
+---
+title: Ownership graphs and lifetime design
+description: How to design the lifetimes of objects that are created, moved, and deleted while a C++ program runs. Draws an ownership graph with three kinds of edge (owns, points to, names by id), keeps owning edges a tree, gives children a non-owning pointer to their parent, refers across the tree by id so a deletion cannot leave a dangling pointer, keeps an index of pointers in step with the objects it points at, and states borrowing rules a caller can follow. Shown with a document of sections, paragraphs, links, and comments.
+pageId: ADV-01
+section: advanced
+difficulty: advanced
+prerequisites: [CPP-07, MOD-05]
+concepts:
+  [
+    ownership graph,
+    lifetime,
+    back-reference,
+    parent pointer,
+    cross-reference,
+    stable identifier,
+    borrowing,
+    dangling pointer,
+    ownership cycle,
+  ]
+related: [ARC-13, PAT-08, CPP-07, CPP-12, PAT-19, ADV-02]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and software design practice in our own words. Ownership, borrowing, back-references, and identifiers in place of pointers are common ideas; the three-edge notation and the rules are this site's way of presenting them. The document model and its requirements are invented for teaching. The example is original (examples/advanced/ownership/document-model), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The AddressSanitizer report for the stored-pointer bug was produced by compiling that snippet as a separate file against the example with GCC 11.4 and Clang 14 and running it. The exercise snippets and the fix for C were compiled the same way and run under AddressSanitizer, and the answer reports what happened. The flawed design, the central store, the weak_ptr variant, and the callback in the advanced callout are illustrative and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to draw an **ownership graph** for objects that are created,
+  moved, and deleted while the program runs, with three kinds of
+  edge: **owns**, **points to**, and **names by id**.
+- Why the owning edges should form a **tree**, and what to do when a
+  relationship does not fit one.
+- How a child can point back to its **parent** safely, and who must
+  keep that pointer correct.
+- Why a reference **across** the tree is usually better as an **id**
+  than a pointer.
+- How to keep an **index of pointers** in step with the objects it
+  points at.
+- How to write **borrowing rules** that tell a caller how long a
+  returned reference stays valid.
+
+<Callout kind="prerequisite">
+  This page uses `std::unique_ptr`, `std::shared_ptr`, and
+  `std::weak_ptr` from [Smart pointers](/cpp/smart-pointers/), and
+  ownership and lifecycle from [Multiplicity and
+  lifecycle](/modeling/multiplicity-and-lifecycle/). The ownership
+  graph was introduced on [Dependency injection and composition
+  roots](/architecture/composition-root/) for objects built once when
+  the program starts; this page handles objects that come and go.
+  [Composite](/patterns/composite/) shows a tree with parent pointers;
+  this page adds references across the tree.
+</Callout>
+
+## The problem: objects that come and go
+
+On the composition-root page every object was built at the start and
+destroyed at the end, in a fixed order. Most real data is not like
+that. Here is a small document editor's model:
+
+- **D1** A document has **sections** in order; each section has
+  **paragraphs** in order.
+- **D2** A paragraph can be **moved** to the end of another section.
+  It keeps its links and comments.
+- **D3** A paragraph or a whole section can be **deleted**.
+- **D4** A paragraph can **link** to another paragraph. The text shows
+  the target's current number, such as "see 2.1".
+- **D5** A **comment** is attached to a paragraph. If the paragraph is
+  deleted, the comment stays and says so.
+- **D6** Code that has a paragraph can ask which **section** it is in.
+
+A first design that "just uses pointers" looks reasonable:
+
+<Callout kind="flawed-example" title="Flawed: every relationship is a pointer">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+struct Section;  // declared first, so Paragraph can point at one
+
+// FLAWED: every pointer below holds a raw address, and nothing updates
+// or clears it when the object at that address moves or is destroyed.
+struct Paragraph {
+    std::string text;
+    Section* section = nullptr;     // D6: an address inside Document::sections
+    Paragraph* link = nullptr;      // D4: an address inside some Section::paragraphs
+};
+
+struct Section {
+    std::string title;
+    // Values: each Paragraph lives inside the vector's storage. When the
+    // vector grows, or an element before it is erased, the paragraph is
+    // moved to a new address and every pointer to it is left behind.
+    std::vector<Paragraph> paragraphs;   // values
+};
+
+struct Comment {
+    Paragraph* on;                  // D5: dangles once that paragraph is deleted or moved
+    std::string text;
+};
+
+struct Document {
+    // Values again: adding a section can move every section, which leaves
+    // every Paragraph::section pointing at freed memory.
+    std::vector<Section> sections;       // values
+    std::vector<Comment> comments;
+};
+```
+
+</Callout>
+
+Each pointer has a lifetime bug waiting for one of the requirements:
+
+- **Parents that move.** `sections` holds `Section` values. Adding a
+  section can make the vector **grow**, which moves every section to
+  new memory. Every `Paragraph::section` now points at freed memory.
+  [Containers and complexity](/cpp/containers-and-complexity/) shows
+  this invalidation.
+- **Children that move.** The same happens one level down. Adding a
+  paragraph can move all the paragraphs of its section; deleting one
+  moves the paragraphs after it down by one; moving one to another
+  section (D2) copies it to a new address. Links and comments now
+  point at freed memory, or worse, at a **different** paragraph that
+  moved into the old place.
+- **References that outlive their target.** Deleting a paragraph (D3)
+  leaves every comment and link to it pointing at a destroyed object.
+  Nothing says which pointers must be cleared, and they are spread
+  across the document.
+
+The common first fix is to make every pointer a `std::shared_ptr`.
+That stops the dangling and adds two new problems. A section's
+`shared_ptr` keeps its paragraphs alive and each paragraph's
+`shared_ptr` keeps its section alive, so neither count reaches zero
+and deleting a section frees nothing: an **ownership cycle**. And a
+comment's `shared_ptr` keeps a deleted paragraph alive, so the comment
+cannot tell that it was deleted (D5).
+
+None of this shows up in a test that never deletes or adds anything.
+The fix is not cleverer pointers; it is a **decision, for each
+relationship, about who destroys whom, and when**. The ownership graph
+is where that decision is made.
+
+## Step 1: draw the graph with three kinds of edge
+
+An ownership graph has the objects as boxes and three kinds of edge:
+
+- **Owns**: the source destroys the target. A `std::unique_ptr`
+  member, a value member, or an element of a container held by value.
+- **Points to**: the source holds a raw pointer or a reference to the
+  target, and does not destroy it.
+- **Names by id**: the source holds an identifier, and has to **ask an
+  owner** to turn it into an object. If the object is gone, the owner
+  says so.
+
+Then classify each relationship from the requirements. For each one,
+ask: **which side is destroyed first, and can that order change while
+the program runs?**
+
+| Relationship                      | Requirement | Which is destroyed first?                                  | Edge                                                    |
+| --------------------------------- | ----------- | ---------------------------------------------------------- | ------------------------------------------------------- |
+| document → section                | D1, D3      | the section, always (deleted, or with the document)        | **owns**, through `std::unique_ptr`                     |
+| section → paragraph               | D1, D2, D3  | the paragraph, always (deleted, or with its section)       | **owns**, through `std::unique_ptr`                     |
+| paragraph → its section           | D6          | the paragraph, always: its section owns it                 | **points to**, kept correct by the document on a move   |
+| paragraph → linked paragraph      | D4          | either one; any paragraph can be deleted at any time       | **names by id**                                          |
+| comment → paragraph               | D5          | the paragraph may go first, and the comment must stay      | **names by id**                                          |
+| document → comment                | D5          | the comment                                                | **owns**, as a value                                     |
+| document's index → each paragraph | D4, D5, D6  | the paragraph; the document removes the entry first        | **points to**, kept in step by the document              |
+
+The rule behind the choices:
+
+1. **Owning edges form a tree.** Every object has exactly one owner,
+   and following owning edges never leads back to where it started.
+   A tree has no cycles, so the cycle leak above cannot happen, and
+   destroying any object destroys exactly what is under it.
+2. **A pointer may point up the tree, or to anything that its own
+   owner keeps alive longer.** A paragraph's section outlives the
+   paragraph, because it owns it. That is why the back-reference is
+   safe as a pointer.
+3. **A pointer that would point across the tree, to something that
+   can be destroyed first, must either be kept in step by the code
+   that destroys the target, or be replaced by an id.** The index is
+   kept in step: the document is the only code that deletes
+   paragraphs, and it removes the index entry in the same function.
+   Comments and links use ids, because nobody would remember to clear
+   them.
+
+<Diagram
+  id="adv-ownership-graph"
+  kind="component"
+  caption="The document's ownership graph: solid arrows own and form a tree, dashed arrows point without owning, and lines ending in a circle name a paragraph by id"
+  code={`flowchart TB
+  Doc["Document"]
+  S1["Section: Introduction"]
+  S2["Section: Design"]
+  P1["Paragraph 1.1"]
+  P2["Paragraph 1.2"]
+  P3["Paragraph 2.1"]
+  C1["Comment"]
+  Idx["index_<br/>map from id to Paragraph pointer"]
+  Doc -->|owns| S1
+  Doc -->|owns| S2
+  Doc -->|owns| C1
+  Doc -->|owns| Idx
+  S1 -->|owns| P1
+  S1 -->|owns| P2
+  S2 -->|owns| P3
+  P1 -.->|"points to (parent)"| S1
+  P2 -.->|"points to (parent)"| S1
+  P3 -.->|"points to (parent)"| S2
+  Idx -.->|points to| P1
+  Idx -.->|points to| P2
+  Idx -.->|points to| P3
+  P3 --o|"names by id: link"| P1
+  C1 --o|"names by id: on"| P2`}
+>
+An ownership graph of a document with two sections, Introduction and
+Design. Owning edges, which form a tree: Document owns both sections,
+one comment, and its index. Introduction owns paragraphs 1.1 and 1.2;
+Design owns paragraph 2.1. Pointer edges, which do not own: each
+paragraph points back to the section that owns it, and the index
+points to every paragraph. Id edges: paragraph 2.1 links to paragraph
+1.1 by id, and the comment is on paragraph 1.2 by id. Every pointer
+either points up the tree to an owner, or is removed by the Document
+before its target is destroyed. Every reference across the tree is an
+id.
+</Diagram>
+
+Drawing the graph before writing code is the cheap part. Each "points
+to" arrow is a promise someone has to keep; the rest of the page shows how
+the code keeps it.
+
+## Parents and children
+
+The owning edges are `std::unique_ptr` members. A paragraph points
+back at its section with a plain pointer:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.hpp"
+  region="paragraph"
+/>
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.hpp"
+  region="section"
+/>
+
+Why each choice:
+
+- **Children live on the heap, one `unique_ptr` each.** A vector of
+  `unique_ptr` can grow, shrink, and reorder without moving the
+  objects themselves; only the pointers inside the vector move. So
+  `Paragraph::section_` and every index entry stay valid when a
+  section gains a paragraph, and `Document` keeps its sections the same
+  way, so a section's address never changes when another section is
+  added or deleted. This is the fix for "parents that move". A vector
+  of values would be cheaper, and is the better choice when nothing
+  points at the elements.
+- **Neither class can be copied or moved.** Deleting the copy
+  constructor also stops the compiler from declaring a move
+  constructor. So nobody can make a second `Paragraph` or `Section`
+  from an existing one, and neither can be stored by value in a
+  container that moves its elements; the only way to have one is the
+  object `Document` created, at the address it was created at. A copy
+  of a paragraph would be a second object with the same id and a
+  pointer to a section it is not in.
+- **The back-pointer is a raw pointer, and it is never null.** It does
+  not own (rule 2), so a smart pointer would say the wrong thing.
+  `section()` returns a reference, so callers do not have to check for
+  null. A `Section&` member could not be made to refer to a different
+  section, so D2 would be impossible.
+- **Only `Document` can change any of it.** The constructors and the
+  data that holds the graph together are private, and `Document` is a
+  friend of both classes. A `friend` is usually a smell; here it is
+  the point. The three classes are one unit with one set of invariants
+  (every paragraph is owned by exactly one section, its `section_`
+  names that section, the index has exactly the live paragraphs), and
+  only one class can be trusted to keep them. Code outside reads
+  through `const` functions and cannot break them.
+
+### Moving a child to a new parent
+
+D2 moves a paragraph to another section. In the graph, one owning edge
+moves and one back-pointer changes; the paragraph itself stays where it
+is in memory:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.cpp"
+  region="move"
+/>
+
+<Walkthrough title="move_paragraph, step by step">
+
+The demo program moves `goal`, the paragraph "What the tool must do.",
+from Introduction to Design. Its id is 1, because it was the first
+paragraph added; `scope` is 2 and `classes` is 3. Call the three heap
+objects P1, P2, and P3.
+
+| Step                                   | Introduction's `paragraphs_` | Design's `paragraphs_` | P1's `section_` |
+| -------------------------------------- | ---------------------------- | ---------------------- | --------------- |
+| before the call                        | P1, P2                       | P3                     | Introduction    |
+| checks pass; `slot` points at P1's slot | P1, P2                       | P3                     | Introduction    |
+| after `push_back(std::move(*slot))`    | (empty), P2                  | P3, P1                 | Introduction    |
+| after `erase(slot)`                    | P2                           | P3, P1                 | Introduction    |
+| after `section_ = &to`                 | P2                           | P3, P1                 | Design          |
+
+1. **Checks first.** `existing` finds P1 through the index, or throws
+   for an unknown id. `at` throws for a section that does not exist.
+   The `if` refuses a move into the section the paragraph is already in.
+   Nothing has changed yet, so a refusal leaves the document as it was.
+2. **Find the owning slot.** `find_if` walks Introduction's vector and
+   stops at the `unique_ptr` whose address is P1's.
+3. **Hand over ownership.** `std::move(*slot)` lets the new element at
+   the end of Design's vector take P1 over. The slot in Introduction
+   still exists, but now holds a null `unique_ptr`. P1 itself has not
+   moved: it is the same object at the same address.
+4. **Tidy up.** `erase` removes the empty slot, and P2 shifts down
+   from position 1 to position 0. Only the pointer moved; P2 did not.
+5. **Fix the back-pointer.** P1's `section_` now names Design.
+
+The index never changes: it still maps id 1 to P1's address, which is
+still right. That is why `find(goal)` after the move returns the same
+pointer as before, and the demo prints "same object".
+
+</Walkthrough>
+
+- The **owning `unique_ptr`** is moved from one vector to the other.
+  The paragraph's address does not change, so the index entry still
+  points at the right object, with nothing to update.
+- The **back-pointer** is updated in the same function, after the last
+  step that can fail. Before the last line runs, the paragraph is
+  owned by `to` but still points at `from`; only the `erase` of an
+  empty `unique_ptr` runs in between, so no other code can see that.
+- The **order** matters for failure. If the `push_back` cannot get
+  memory, it throws and changes nothing, because moving a
+  `unique_ptr` never throws. The paragraph is still in `from`, and
+  `from` is changed only after `to` has accepted it. Doing it the other
+  way round, `erase` first, would lose the paragraph if the
+  `push_back` then failed. [Exception safety and failure
+  atomicity](/advanced/exception-safety/) treats this ordering in
+  detail.
+
+## References across the tree: name by id
+
+Links (D4) and comments (D5) refer to paragraphs that can be deleted
+at any time. They use an id:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.hpp"
+  region="id"
+/>
+
+An id can never dangle. It is a number; the worst it can do is name
+something that no longer exists, and the owner can answer that
+question. An id means something only to the `Document` that issued it:
+every document starts counting at 1, so an id taken from one document
+and looked up in another silently names an unrelated paragraph (the
+last item under "When the requirements change" comes back to this). The `Document` owns everything and holds the one map from
+ids to paragraphs:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.hpp"
+  region="document"
+/>
+
+Turning an id into an object goes through the owner, which either
+finds it or does not:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.cpp"
+  region="number"
+/>
+
+<Walkthrough title="Computing a number: why the link says see 2.2">
+
+After the move above, `render` reaches the link in "The main classes."
+and calls `number` with `goal`'s id, 1:
+
+1. `find(1)` looks the id up in the index and gets P1's address. If the
+   paragraph had been deleted, `find` would return null and `number`
+   would return `std::nullopt`, which `render` shows as "a deleted
+   paragraph".
+2. `paragraph->section()` follows the back-pointer to Design.
+3. The first `find_if` looks for Design among the sections. It is the
+   second one, so `std::distance` from `begin()` is 1.
+4. The second `find_if` looks for P1 among Design's paragraphs, which
+   are now P3, P1. It is the second one, so the distance is 1 again.
+5. Both get `+ 1`, and the result is `"2.2"`.
+
+Before the move, the same calls gave section distance 0 and paragraph
+distance 0, so `"1.1"`. Nothing about the link changed: it still holds
+id 1. Only the tree around P1 changed, and `number` reads the tree each
+time.
+
+</Walkthrough>
+
+`number` follows the index to the paragraph, follows the back-pointer
+to its section, then counts positions. Because positions are
+**computed** each time from the tree, the number shown for a link or a
+comment is always current after a move (D4), and a deleted paragraph
+simply has no number.
+
+Ids have other uses that a pointer lacks. An id can be **saved** to a
+file and read back; a pointer means nothing in another run. It can be
+**sent** to another program or shown to a user. It can be **compared**
+after the object is gone, for example to show "you deleted this
+paragraph". The cost is a lookup each time, here a `std::map` search
+plus, for `number`, a scan of the sections and of one section's
+paragraphs to find positions, and the need for an owner that can do
+the lookup. `render` pays that for every link and comment, which is
+fine for documents of a few thousand paragraphs.
+
+Ids are only safe if they are **never reused**. If a new paragraph got
+the id of a deleted one, every old comment on the deleted paragraph
+would silently move to the new one. `next_id_` only counts up, and a
+test checks it.
+
+### Keeping an index in step
+
+The index is a map of pointers, and pointers can dangle. It is safe
+because of one rule: **the code that destroys an object first removes
+every pointer to it**. That is only possible when every such pointer
+is known, which is why the index is private to `Document`, the only
+code that deletes paragraphs:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.cpp"
+  region="remove"
+/>
+
+- `remove_paragraph` removes the index entry, then lets the owning
+  `unique_ptr` destroy the paragraph. Neither step can throw, so the
+  two cannot get out of step.
+- `remove_section` destroys a whole sub-tree at once. It first removes
+  the index entry for every paragraph in that section, because
+  `sections_.erase` will destroy them all. Forgetting that loop is the
+  classic bug of an index: every lookup of those ids would return a
+  pointer to freed memory.
+- Comments and links are **not** touched. They name the paragraph by
+  id, so after the deletion they find nothing and say so, which is
+  what D5 asks for.
+
+Adding is the reverse: the index entry and the owning pointer must both
+be added, or neither:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="document.cpp"
+  region="add"
+/>
+
+If adding the index entry throws, nothing has changed yet. If the
+`push_back` throws, the `catch` takes the entry out again before the
+exception continues, and the new paragraph is destroyed by its
+`unique_ptr`. Either way the index never holds a pointer to a paragraph
+that is not in the tree.
+
+## Borrowing: how long a returned reference is valid
+
+`find`, `section`, and `Section::paragraph` return pointers and
+references into the document. The caller does not own them; it
+**borrows** them. A borrowed reference is only useful if the rules for
+how long it lasts are written down. `Document` states them in its
+header: a borrowed reference **stays valid until the next call to a
+non-const member function of the document**. To refer to a paragraph
+for longer, keep its `ParagraphId`.
+
+The rule is deliberately stricter than what the code needs today.
+After `move_paragraph`, a borrowed `const Paragraph*` still points at
+the right object, and the tests check exactly that. But the rule lets
+the document change how it stores paragraphs later, and it is easy to
+follow: **borrow, use, drop, then change**.
+
+Breaking the rule is undefined behavior. This keeps a borrowed pointer
+across a deletion:
+
+<Callout kind="flawed-example" title="Flawed: a borrowed pointer kept across a change">
+
+This was compiled as a separate file against the example and run with
+AddressSanitizer, under GCC 11.4 and Clang 14.
+
+```cpp
+const doc::ParagraphId id = document.add_paragraph(0, "text");
+const doc::Paragraph* paragraph = document.find(id);  // a borrow: valid until the next change
+document.remove_paragraph(id);  // a change: deletes the paragraph, ending the borrow
+// FLAWED: `paragraph` still holds the old address, but the object there
+// was destroyed on the line above. Reading through it is a use after free.
+std::cout << paragraph->id().value << '\n';   // the paragraph is gone
+```
+
+</Callout>
+
+Under both compilers, AddressSanitizer stopped the program with a
+**heap-use-after-free** report on the last line. Without a sanitizer,
+the same program may print the old value, print garbage, or crash; the
+behavior is undefined, so no result is reliable. This is why the
+example's tests also run under the sanitizer build.
+
+Three habits follow from the rule:
+
+- **Do not store a borrowed reference in an object** that lives
+  longer than the current function. Store the id.
+- **Do not change the document while iterating over it.** Collect the
+  ids of what to change first, then change it.
+- **Prefer functions that return values** (`number` returns a
+  `std::string`) when the caller needs a result after the next change.
+
+<Callout kind="advanced" title="Enforcing borrowing rules">
+
+C++ does not check borrowing rules; the compiler accepts all the code
+above. Some ways to get help:
+
+- **Sanitizers in tests**, as here. They find a bug only on a path a
+  test runs.
+- **Handles with a check**, such as an id plus a generation counter,
+  so a stale handle is detected at run time instead of naming a
+  reused slot.
+- **Callbacks instead of returned references**, such as
+  `document.with_paragraph(id, [](const Paragraph& p) { … })`, so the
+  borrow ends when the callback returns.
+- **Lifetime annotations and warnings**, which some compilers offer
+  as extensions, such as Clang's `[[clang::lifetimebound]]`, written
+  on a parameter, or after a member function's parameter list for the
+  object itself, whose lifetime the returned reference depends on. It
+  warns when the result outlives a **temporary**, such as a reference
+  into a document returned by value from a function. It would catch
+  none of the bugs in this page's exercise, nor anything caused by a
+  later change to a document that still exists.
+
+</Callout>
+
+## Choosing the kind of reference
+
+Each edge that does not own has several possible C++ types. The
+question is always the same: **can the target be destroyed while the
+source still exists, and who notices?**
+
+| Reference                       | Use when                                                                                | What goes wrong if misused                                                    | Cost                                         |
+| ------------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------- |
+| reference or raw pointer        | the target outlives the source (points up the tree, or at something the owner keeps)    | dangles silently when the target goes first                                   | none                                         |
+| pointer kept in step by owner   | the owner of the target knows every such pointer (a private index)                      | one forgotten update dangles                                                  | the owner's code must update it on every change |
+| id plus a lookup                | the target may go first, and the source should find out                                 | a reused id names the wrong object                                            | a lookup each time; needs an owner to ask   |
+| `std::weak_ptr`                 | the target is already owned through `std::shared_ptr` for a real reason                 | `lock()` keeps the target alive while the result is held                       | a control block and atomic counts            |
+| notification (Observer)         | the source must react at once when the target goes, not on its next use                 | a missed unsubscribe dangles; [Observer](/patterns/observer/) shows this      | a list of listeners and calls on every change |
+| `std::shared_ptr` (owning)      | ownership really is shared: several owners, and which one finishes last is not known in advance | cycles leak; lifetime becomes hard to reason about                            | a control block and atomic counts            |
+
+`std::weak_ptr` is the tempting alternative to the id here: make the
+sections own paragraphs through `std::shared_ptr`, and let comments hold
+`std::weak_ptr<Paragraph>`.
+
+<Callout kind="trade-off" title="Why not weak_ptr for comments and links?">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// Needs every Paragraph to be owned through a std::shared_ptr. A weak_ptr
+// does not keep the paragraph alive; on.lock() gives a shared_ptr to it,
+// or a null one if it has already been destroyed.
+struct Comment {
+    std::weak_ptr<Paragraph> on;   // expired once the paragraph is deleted
+    std::string text;
+};
+```
+
+It works: `on.lock()` returns null after the paragraph is deleted. It
+also changes the graph. A paragraph has one owner, its section, but
+`std::shared_ptr` says it may have many, and any code that calls
+`lock()` and keeps the result keeps a deleted paragraph alive. If its
+section was deleted too, the paragraph's back-pointer now dangles, and
+any use of `section()` through it is undefined behavior. The id keeps the true single owner and
+can be saved to a file. Use `std::weak_ptr` when ownership is
+genuinely shared already, as on [Smart pointers](/cpp/smart-pointers/).
+
+</Callout>
+
+## Cycles, and graphs that are not trees
+
+An **owning cycle** is a set of objects that own each other, directly
+or through others, so that none of them is ever destroyed. With
+`std::shared_ptr` it happens as soon as two objects hold each other;
+[Smart pointers](/cpp/smart-pointers/) shows a two-object cycle and
+how `std::weak_ptr` breaks it. With `std::unique_ptr` it takes moving
+an object into something it already owns, which one check rules out:
+never add a child to one of its own descendants.
+[Composite](/patterns/composite/) refuses to put a folder inside
+itself for this reason. The document cannot have the problem at all,
+because sections cannot contain sections.
+
+A **cycle that includes a non-owning edge** is fine. Paragraph →
+section → paragraph is a cycle in the drawing, but only one of the two
+edges owns, so destruction has an order: the section first destroys its
+paragraphs, and the paragraphs never use their back-pointer while being
+destroyed.
+
+Some data really is a graph: tasks that depend on other tasks, a road
+map, people who follow each other. Forcing it into a tree of owners
+would be wrong. The usual design is a **central store**, sometimes
+called an arena: one object owns all the nodes, and the edges between
+nodes are ids. (Arena also often means a memory allocator that frees
+everything at once; here it only means the single owner.)
+
+<Callout kind="good-solution" title="A central store owns every node; edges are ids">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// One owner for every node; the edges between nodes are ids, so no task
+// holds a pointer to another, and a task can be removed without leaving
+// anything dangling.
+class TaskGraph {
+public:
+    TaskId add(std::string name);                         // creates a task, returns its new id
+    void depends_on(TaskId task, TaskId prerequisite);    // adds an edge: one id into a list
+    void remove(TaskId task);   // also removes the edges that name it
+private:
+    // Values in a std::map: a node never moves when others are added or
+    // removed, but nothing outside holds its address anyway; it holds ids.
+    std::map<TaskId, Task> tasks_;   // owns every task, as values
+    // each Task holds std::vector<TaskId> prerequisites
+};
+```
+
+</Callout>
+
+The owning graph is again a tree, one level deep: the store owns
+every node. The real graph lives in the ids. `remove` decides what an
+edge to a removed node means, the same question D5 answered for
+comments.
+
+## Running it
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="advanced/ownership/document-model" />
+
+Reading the output:
+
+- The first listing shows the starting tree: the link in 2.1 shows
+  "see 1.1", and both comments show their paragraph's number.
+- After the move, `find` returns the **same address** as before, and
+  the back-pointer answers "Design". The link now shows "see 2.2" and
+  the comment "on 2.2", because numbers are computed from the tree.
+- After the deletion, `find` returns null. The link and the comment
+  are still there and say "a deleted paragraph" instead of pointing at
+  freed memory.
+
+## Testing
+
+The tests check the tree, then the references:
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="tests/test_document.cpp"
+  region="tree-tests"
+/>
+
+<CodeFromExample
+  example="advanced/ownership/document-model"
+  file="tests/test_document.cpp"
+  region="reference-tests"
+/>
+
+- The **move tests** compare addresses before and after, which is the
+  property the index relies on. They keep a pointer across a change
+  only to compare it, a deliberate look inside that the borrowing rule
+  does not promise to callers.
+- The **deletion tests** check every kind of edge to a deleted
+  paragraph: the index (`find` returns null), ids (not reused), links,
+  and comments. `removing_a_section_removes_its_paragraphs_from_the_index`
+  catches the missing loop in `remove_section`.
+- The **document move test** shows that moving the `Document` object
+  is safe: nothing points **into** the `Document` itself, only into
+  objects on the heap that it owns.
+- The tests run under AddressSanitizer in the sanitizer build. A test
+  that passes in a normal build can still be reading freed memory; the
+  sanitizer usually turns that into a failure. It can miss reads made
+  inside library code that was not built with it, as exercise A
+  shows.
+
+What is **not** tested: the failure paths in `add_paragraph` and
+`move_paragraph`, because making `push_back` run out of memory needs a
+custom allocator or a test hook. The exception-safety page shows a way
+to inject such failures.
+
+## The model at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-ownership-outline"
+  caption="The document model; members summarized"
+  code={`class doc::Document // owns everything; the only class that changes the graph
++ void add_section(std::string title);
++ ParagraphId add_paragraph(std::size_t section, std::string text);
++ void move_paragraph(ParagraphId id, std::size_t to_section);
++ void remove_paragraph(ParagraphId id);
++ void remove_section(std::size_t section);
++ const Paragraph* find(ParagraphId id) const noexcept; // borrowed
++ std::optional<std::string> number(ParagraphId id) const;
+- std::vector<std::unique_ptr<Section>> sections_; // owns
+- std::map<ParagraphId, Paragraph*> index_; // points to; kept in step
+- std::vector<Comment> comments_; // owns, values
+class doc::Section // cannot be copied or moved
++ const Paragraph& paragraph(std::size_t index) const; // borrowed
+- std::vector<std::unique_ptr<Paragraph>> paragraphs_; // owns
+class doc::Paragraph // cannot be copied or moved
++ const Section& section() const noexcept; // the parent
++ std::optional<ParagraphId> link() const noexcept; // by id
+- Section* section_; // points to the owner
+class doc::ParagraphId // a value; never reused
++ std::uint64_t value;`}
+/>
+
+## When this design fits
+
+Use the three-edge graph whenever objects are **created and destroyed
+at different times** and refer to each other: documents, scenes,
+user interfaces, caches, game worlds, simulation models. Draw it before
+choosing types.
+
+- **Ownership is a tree** most of the time. Look for the tree first
+  and use `std::unique_ptr` or values for its edges.
+- **Pointers up the tree** are cheap and safe, if one class keeps
+  them correct.
+- **Ids across the tree** cost a lookup and remove a whole class of
+  bugs. They are the default for anything that can outlive its
+  target, be saved, or be shown to a user.
+
+It is **more than needed** when every object lives for the whole run,
+as in the composition root, or when the data is plain values with no
+references between them. A `std::vector<Paragraph>` of values and
+numbers computed from positions would be enough for a document with no
+links, no comments, and no outside code holding paragraphs.
+
+## Common mistakes
+
+- **Using `std::shared_ptr` because ownership is "unclear".** It hides
+  the decision instead of making it, and back-references through it
+  become cycles. Decide the owner first.
+- **Pointers to elements of a vector of values.** Growth, insertion,
+  and erasure move the elements. Use `std::unique_ptr` elements, a
+  container whose elements stay put (such as `std::list`, or
+  `std::map` for its values), or ids.
+- **Raw pointers across the tree with no one to clear them.** Comments,
+  links, selections, and caches that point at objects someone else
+  deletes. Use ids, or keep the pointers private to the owner.
+- **Letting outside code change the parent.** If anyone can set
+  `section_`, nobody can promise it is right. Keep graph changes in
+  one class.
+- **Reusing ids.** A freed id that comes back makes old references
+  point at the wrong object without any error.
+- **Undocumented borrows.** A function that returns a reference must
+  say how long it is valid, in its header.
+
+## When the requirements change
+
+- **"Undo a deletion."** With ids, undo can put the paragraph back
+  with the **same id**, and every comment and link finds it again. With
+  pointers, they would already be dangling. The deleted paragraph
+  would be kept by the undo history (Memento or Command), which
+  becomes a second owner in time: the document owns live paragraphs,
+  the history owns deleted ones.
+- **"Copy a paragraph to another document."** The copy is a new
+  object with a new id in the other document. Its link names an id in
+  the first document, which means nothing in the second, so the copy
+  must decide: drop the link, or keep it as text.
+- **"Two documents share a style sheet."** Here ownership really is
+  shared, and the style sheet does not change while used:
+  `std::shared_ptr<const StyleSheet>` fits.
+- **"Several threads edit the document."** The borrowing rule becomes
+  much harder to keep, because another thread may make "the next
+  change" at any moment. That needs locking or a single owning thread,
+  covered on the planned pages on thread safety and synchronization.
+
+## Exercise
+
+<Exercise title="Find a lifetime bug" level={3}>
+
+Each snippet uses the example's `doc::Document`, which has two
+sections; section 0 holds several paragraphs, including two empty ones
+in a row. For each, say whether it has a lifetime bug,
+whether it breaks the borrowing rule but happens to work with today's
+code, or whether it is correct. Fix each one that is not correct.
+
+These snippets, and the fix for C, were compiled against the example
+as a separate test file with GCC 11.4 and Clang 14 and run with
+AddressSanitizer; the answer says what happened.
+
+```cpp
+// A: take a reference to the first section's title, delete that section,
+// then print the title.
+const std::string& title = document.section(0).title();
+document.remove_section(0);
+std::cout << title << '\n';
+
+// B: take a reference to the first paragraph, move it to section 1, then
+// print its text through the same reference.
+const doc::Paragraph& first = document.section(0).paragraph(0);
+document.move_paragraph(first.id(), 1);
+std::cout << first.text() << '\n';
+
+// C: delete every empty paragraph in section 0
+// Walks the section by position, and deletes inside the loop.
+const doc::Section& section = document.section(0);
+for (std::size_t i = 0; i < section.paragraph_count(); ++i) {
+    if (section.paragraph(i).text().empty()) {
+        document.remove_paragraph(section.paragraph(i).id());
+    }
+}
+
+// D: remember the first paragraph by id in a small struct, delete its
+// section, then look the id up again.
+struct Selection {
+    doc::ParagraphId paragraph;
+};
+Selection selected{document.section(0).paragraph(0).id()};
+document.remove_section(0);
+// The `if` declares `p` and tests it: the body runs only if find()
+// returned a non-null pointer.
+if (const doc::Paragraph* p = document.find(selected.paragraph)) {
+    std::cout << p->text() << '\n';
+}
+```
+
+<Fragment slot="answer">
+
+- **A is a lifetime bug.** `title` refers to a string inside the
+  section, and `remove_section` destroys the section. Reading `title`
+  is undefined behavior. When we ran it, the program stopped under
+  AddressSanitizer with both compilers, but with a report of a bad
+  memory read (SEGV), not a use-after-free: the read happens inside
+  the standard library's compiled `std::string` code, which is not
+  instrumented, so the sanitizer could not see that the memory was
+  freed, and the crash depended on what the freed memory held. Fix:
+  copy it first,
+  `const std::string title = document.section(0).title();`.
+- **B breaks the rule but works today.** The move does not change the
+  paragraph's address, so `first` still refers to the right object.
+  But the header says a borrow ends at the next change, and a later
+  version that stores paragraphs differently would turn this into a
+  bug with no compile error. Fix: keep the id and look it up again,
+  `const doc::ParagraphId id = first.id();` before the move, then
+  `document.find(id)->text()` after it.
+- **C has two problems.** It changes the document while holding a
+  borrow (`section`), which breaks the rule. It also skips a
+  paragraph: after removing the paragraph at `i`, the next one moves
+  down to `i`, and `++i` passes over it. Two empty paragraphs in a row
+  leave the second, which is what happened when we ran it. Fix both by collecting first, then changing:
+
+  ```cpp
+  // Pass 1 only reads: it borrows the section and collects ids, which stay
+  // meaningful after any change.
+  std::vector<doc::ParagraphId> empty;
+  const doc::Section& section = document.section(0);
+  for (std::size_t i = 0; i < section.paragraph_count(); ++i) {
+      if (section.paragraph(i).text().empty()) empty.push_back(section.paragraph(i).id());
+  }
+  // Pass 2 only changes: it uses the ids, never `section`, so no borrow is
+  // held across a removal, and no paragraph is skipped.
+  for (const doc::ParagraphId id : empty) document.remove_paragraph(id);
+  ```
+
+- **D is correct.** The selection stores an id, the borrow from
+  `paragraph(0)` ends before the change, and `find` returns null for
+  the deleted paragraph, which the `if` handles. This is the pattern
+  to copy for anything that lives longer than one function.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- An **ownership graph** has three kinds of edge: **owns**, **points
+  to**, and **names by id**. Draw it from the requirements before
+  choosing C++ types, asking for each edge which side is destroyed
+  first.
+- Keep the **owning edges a tree**, using `std::unique_ptr` and
+  values. A tree cannot have an ownership cycle.
+- A **pointer up the tree**, from child to parent, is safe because the
+  parent outlives the child; one class must keep it correct when the
+  child moves.
+- A reference **across the tree** should be an **id** that the owner
+  looks up. Ids cannot dangle, can be saved, and must never be reused.
+- An **index of pointers** is safe only if the code that destroys an
+  object removes its entry first, which needs the index to be private
+  to that code.
+- **Borrowed references** need a written rule for how long they last.
+  "Valid until the next change" is simple, and the fix for keeping
+  something longer is to keep its id.
+- Data that really is a graph is usually best as a **central store**
+  that owns every node, with ids for the edges.
+
+## Related pages
+
+<RelatedPages />

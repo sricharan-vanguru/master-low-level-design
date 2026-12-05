@@ -1,0 +1,8 @@
+add_library(patterns_flyweight_lib STATIC glyph.cpp document.cpp before.cpp)
+target_include_directories(patterns_flyweight_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_flyweight SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_flyweight PRIVATE patterns_flyweight_lib)
+
+lld_add_test(patterns_flyweight_tests SOURCES test_glyph.cpp)
+target_link_libraries(patterns_flyweight_tests PRIVATE patterns_flyweight_lib)

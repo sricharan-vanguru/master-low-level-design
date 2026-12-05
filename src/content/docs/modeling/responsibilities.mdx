@@ -1,0 +1,375 @@
+---
+title: Objects, responsibilities, and collaborations
+description: How to move from a piece of domain behaviour to a small set of objects, by describing each object by what it knows and what it does, recording the result on CRC cards, and deciding which objects collaborate, with a library checkout written as four collaborating classes.
+pageId: MOD-01
+section: modeling
+difficulty: beginner
+prerequisites: [CPP-01]
+concepts:
+  [
+    class,
+    object,
+    responsibility,
+    knowing responsibility,
+    doing responsibility,
+    CRC card,
+    collaborator,
+    information expert,
+    coordinator,
+  ]
+related: [MOD-07, PRN-08]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: CRC cards (class, responsibilities, collaborators) and the idea of assigning a responsibility to the object that has the information it needs are widely taught object-oriented design techniques; they are described here from general knowledge, without quoting any source. Examples are original (examples/modeling/responsibilities/library-loans). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The difference between a class and an object.
+- How to describe an object by its **responsibilities**: what it knows, and
+  what it does.
+- How to find responsibilities by starting from behaviour, not from a list of
+  nouns.
+- How to record a design on **CRC cards**, and how objects **collaborate**.
+
+## Classes and objects
+
+A **class** is a description: `MemberAccount` says what every member account
+knows and can do. An **object** is one actual thing described by that class:
+Ada's account, which allows one loan at a time, and Alan's, which allows three.
+A program has a few classes and, while it runs, possibly thousands of objects.
+
+When designing, it helps to think about objects first: "when Ada asks to borrow
+this copy, which thing answers, and what does it need to know?" Classes are what
+you write down afterwards, so that every object of the same kind behaves the
+same way.
+
+## Start from behaviour
+
+A tempting way to start is to underline every noun in the problem statement and
+make each one a class. It produces classes, but not a design: it says nothing
+about what each class is for, and it creates classes for things the software
+never needs to remember.
+
+Start instead from something the system must **do**. Here is one piece of
+library behaviour:
+
+> A member borrows a copy of a book at the loan desk. The loan is refused if
+> the library does not own that copy, if the copy is already out, or if the
+> member may not borrow more: either they already hold as many items as their
+> limit allows, or their account is blocked. A loan lasts 21 days. When the copy
+> comes back, it is available again.
+
+Then ask which questions must be answered, and which actions must happen, for
+that behaviour to work:
+
+1. Does the library own copy C-1?
+2. Is C-1 on the shelf?
+3. How many items does this member hold now?
+4. May this member hold one more?
+5. Record the loan, with its due day.
+6. Mark C-1 as no longer on the shelf.
+7. On return: close the loan, and put C-1 back.
+
+Each question is a **knowing** responsibility: some object must have, or be
+able to work out, that information. Each action is a **doing** responsibility:
+some object must carry it out. A
+<GlossaryTerm id="responsibility">responsibility</GlossaryTerm> is a
+reason for an object to exist.
+
+## Give each responsibility to the object that knows
+
+A useful rule for placing a responsibility: give it to the object that already
+has the information needed to carry it out. (This rule is often called
+_information expert_.) That keeps data and the code that uses it together, so a
+change to the data changes one class.
+
+- Questions 1, 2, and 6, and the "put C-1 back" half of 7, are about copies, so they belong to whatever knows the
+  library's copies: a **catalog**.
+- Question 4 depends on the member's limit and whether the account is blocked:
+  facts about the member, so a **member account** answers it, given the number
+  from question 3.
+- Questions 3 and 5, and the "close the loan" half of 7, are about loans, which connect a copy to a member and a
+  due day. They belong to a **loan ledger**: the record of who has what.
+- Someone has to ask these questions in the right order and decide the result.
+  That is a **loan desk**: a coordinator that knows nothing about copies,
+  members, or loans itself, and asks the others.
+
+Some nouns from the problem statement did **not** become classes, each for a
+reason:
+
+- **Book.** Only copies are lent, and the only fact needed about a book is its
+  title, which each copy can store. A `Book` class would be needed once the
+  library must, for example, find any free copy of a title.
+- **Shelf.** "On the shelf" is one `bool` per copy. Nothing here needs to know
+  _which_ shelf.
+- **Library.** The whole program is the library. A `Library` class holding
+  everything would be a container for the other classes, with no
+  responsibility of its own.
+- **Due date.** A plain day number is enough for this lesson. A real system
+  would use a date type, a value object of the kind the next lesson describes.
+
+## CRC cards
+
+A **CRC card** records one class on one index card (or one box in a document):
+its **C**lass name, its **R**esponsibilities, and its **C**ollaborators, the
+other classes it works with to carry them out. The cards are cheap to write,
+rewrite, and throw away, which is the point: they let you try a design out
+before writing code. A common way to test them is to walk through a scenario
+aloud, pointing at each card as it acts.
+
+| Class           | Responsibilities                                                                                        | Collaborators                        |
+| --------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `Catalog`       | Knows every copy the library owns, and whether each is on the shelf. Records a copy leaving and returning. | none                                 |
+| `MemberAccount` | Knows the member's ID, loan limit, and whether the account is blocked. Answers "may this member hold _n_ items?" | none                                 |
+| `LoanLedger`    | Knows every open loan: which copy, which member, which due day. Opens and closes loans; counts a member's loans. | none                                 |
+| `LoanDesk`      | Carries out a checkout or a return, in the right order, and reports the result. Knows the loan period. | `Catalog`, `MemberAccount`, `LoanLedger` |
+
+Notice the shape. Three cards know things and have no collaborators. One card
+coordinates and knows almost nothing. Each card's responsibilities fit in a
+sentence or two, and they belong together: that is high
+<GlossaryTerm id="cohesion">cohesion</GlossaryTerm>.
+
+## From cards to code
+
+Each card becomes a class whose header comment repeats the card: what it
+knows, and what it does.
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="catalog.hpp" region="catalog" />
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="member_account.hpp" region="account" />
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="member_account.cpp" region="may-hold" />
+
+`may_hold` takes the number of items the member would hold, rather than
+looking it up. The account does not know about loans, and should not: that
+would make it depend on the ledger, and give two classes a say in what a loan
+is.
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="loan_ledger.hpp" region="ledger" />
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="loan_desk.hpp" region="desk" />
+
+The desk holds **references** to the catalog and the ledger: it uses them, but
+does not own them. The header comment says so, and `main` creates the catalog
+and ledger before the desk, so they are destroyed after it and the references
+never dangle. The member account is passed to each call instead, because a desk
+serves many members.
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="loan_desk.cpp" region="desk-impl" />
+
+<Walkthrough title="LoanDesk::check_out and check_in">
+
+`check_out` has two halves: **ask**, then **change**.
+
+1. **Ask the catalog.** Does the library own this copy? Is it on the shelf?
+   Each `if` that fails returns its reason at once, so nothing below it runs.
+2. **Ask the ledger, then the account.** `ledger_.count_for(member.id())` is
+   how many items the member holds now. Adding 1 gives how many they would
+   hold after this checkout, and `member.may_hold(...)` decides whether that
+   is allowed. The desk does the adding; the account makes the decision.
+3. **Change both collaborators.** Only now does anything change: the ledger
+   opens a loan due on `today + loan_days_`, and the catalog marks the copy as
+   lent. Because every check came first, there is no path where one of the two
+   changes and the other does not. Even if `open` ran out of memory and threw,
+   it would leave the ledger unchanged, and the catalog would not have been
+   touched yet.
+
+`check_in` runs the other way. The ledger is asked to close the loan; if there
+was none, the function returns `false` and changes nothing. Otherwise the
+catalog puts the copy back on the shelf.
+
+**A worked example: the five calls in `main`.** The desk lends for 21 days.
+M-1 (`ada`) may hold 1 item; M-2 (`alan`) may hold 3.
+
+| Call                       | Owns? | On shelf? | Loans held + 1 | `may_hold`? | Result                  |
+| -------------------------- | ----- | --------- | -------------- | ----------- | ----------------------- |
+| M-1 borrows C-1 on day 100 | yes   | yes       | 0 + 1 = 1      | 1 ≤ 1: yes  | lent, due day 121       |
+| M-2 borrows C-1 on day 100 | yes   | no        | not asked      | not asked   | `not_on_shelf`          |
+| M-1 borrows C-2 on day 100 | yes   | yes       | 1 + 1 = 2      | 2 ≤ 1: no   | `member_may_not_borrow` |
+| C-1 returned               |       |           |                |             | `true`: back on shelf   |
+| M-2 borrows C-1 on day 101 | yes   | yes       | 0 + 1 = 1      | 1 ≤ 3: yes  | lent, due day 122       |
+
+</Walkthrough>
+
+`check_out` reads like the behaviour description, line by line. Every question
+is asked of the object that knows the answer, and the desk only decides the
+order and the result. It also keeps one rule that spans two collaborators: a
+copy is on the shelf exactly when it has no open loan. Because, in this design, the
+desk is the only code that changes both, the rule has one owner.
+
+## The collaboration
+
+<Diagram
+  id="checkout-collaboration"
+  kind="component"
+  caption="Who asks whom during a checkout: the desk coordinates; the others answer from what they know"
+  code={`flowchart LR
+  Desk[LoanDesk] -->|"1. owns copy? 2. on shelf?"| Cat[Catalog]
+  Desk -->|"3. how many loans?"| Led[LoanLedger]
+  Desk -->|"4. may hold one more?"| Acc[MemberAccount]
+  Desk -->|"5. open loan"| Led
+  Desk -->|"6. mark lent"| Cat`}
+>
+During a checkout, the `LoanDesk` sends every message; the other three classes
+only answer or record. In order: the desk asks the `Catalog` whether the library
+owns the copy and whether it is on the shelf; asks the `LoanLedger` how many
+loans the member already has; asks the `MemberAccount` whether the member may
+hold one more; tells the `LoanLedger` to open the loan; and tells the `Catalog`
+to mark the copy as lent. The `Catalog`, `LoanLedger`, and `MemberAccount` never
+call each other.
+</Diagram>
+
+All arrows start at the desk. The three other classes do not know each other
+exist, so each can be changed, or tested, on its own. That is low
+<GlossaryTerm id="coupling">coupling</GlossaryTerm> between them, paid for by
+the desk, which depends on all three.
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/responsibilities/library-loans" />
+
+## Testing responsibilities
+
+<CodeFromExample example="modeling/responsibilities/library-loans" file="test_library_loans.cpp" region="tests" />
+
+The tests follow the cards. The account, the ledger, and the catalog are each
+tested alone, with no desk, because they do not need one. The desk's tests
+check the coordination: a successful checkout updates both collaborators and
+sets the due day, and each refusal (an unknown copy, a copy already out, a
+blocked member) changes nothing.
+
+## Other ways to divide the work
+
+**One big class.** A single `Library` class with maps of copies, members, and
+loans, and a `check_out` function, would be shorter. For a 50-line script, that
+can be fine. It stops being fine as behaviour grows. Fines, holds, renewals, and
+reports all land in the same class, every change risks every other feature, and
+nothing can be tested without building the whole library. The
+single-responsibility lesson returns to this.
+
+**Members who know their loans.** Each `MemberAccount` could keep a list of its
+own loans, making question 3 trivial. But then loans live in two places, the
+member's list and whatever answers "who has copy C-1?", and the two must be
+kept in step. Here, one class knows loans, and counting is a search through
+the ledger. That search is O(n) in the number of open loans. If that ever
+matters, the ledger can keep a count per member, a change hidden inside the
+ledger.
+
+**A smarter catalog.** The catalog could check the member's limit itself, as
+part of `mark_lent`. That would put a member rule in a class about copies, and
+make the catalog depend on members. Rules about members belong with members.
+
+<Callout kind="trade-off" title="Coordinators are useful, and easy to overgrow">
+A coordinator like `LoanDesk` keeps the order of a use case in one readable
+place. The risk is that it slowly takes over its collaborators' decisions:
+first "is the member blocked?", then "what is the limit for students?", until
+the other classes are data holders and the desk is the whole program. Keep each
+decision with the object that has the information, and keep the coordinator
+about **order**.
+</Callout>
+
+## Common mistakes
+
+- **A class for every noun.** Some nouns are values (a due date), some are
+  fields (a shelf), and some are outside the software (the librarian).
+- **Classes that only hold data**, with all the logic in one "manager". The
+  data and the rules about it drift apart.
+- **Responsibilities that need an "and" to describe**, such as "knows copies
+  and decides fines". It is usually two classes.
+- **Asking for data and deciding elsewhere**, such as `if (account.limit() > n)`
+  in the desk. Ask the object that knows to decide: `account.may_hold(n)`.
+- **Everyone talks to everyone.** If every class calls every other, nothing can
+  be changed or tested alone.
+
+## When a requirement changes
+
+New requirement: _"A member with an overdue loan may not borrow anything until
+it is returned."_
+
+First question: **who knows whether a member has an overdue loan?** The ledger:
+it knows every loan's member and due day. So the ledger gains a knowing
+responsibility, `has_overdue(member_id, today)`, and the desk asks one more
+question before lending. The catalog and the account do not change. The rule's
+cost, a new function in the ledger and one more line in the desk, shows that
+the responsibilities were placed where this kind of change expects them.
+
+If the new rule had instead been put inside `MemberAccount`, the account would
+have needed to know about loans, and two classes would know about due days.
+
+<Exercise title="Write CRC cards for holds" level={2}>
+
+New behaviour:
+
+> When every copy of a title is out, a member can place a **hold** on the title.
+> Members are served in the order they placed holds. When a copy of that title is
+> returned, it is not put back on the shelf: it is kept for the first member
+> waiting, who is sent a message, and it is released to the shelf if they do not
+> collect it within 3 days.
+
+1. List the knowing and doing responsibilities this adds.
+2. Write the CRC cards: which existing classes change, and which new ones are
+   needed?
+3. Which nouns in the description did you _not_ turn into classes, and why?
+
+<Fragment slot="answer">
+
+1. **Responsibilities.** Knowing: which members wait for each title, in order;
+   which copy is kept for which member, and until which day. Finding the holds
+   for a returned copy also needs the copy's title, which the catalog already
+   stores. Doing: place a hold; on return, find the first
+   waiting member and keep the copy for them; send them a message; release kept
+   copies that were not collected in time.
+2. **Cards.** One reasonable set:
+
+   | Class               | Responsibilities                                                                                       | Collaborators                                         |
+   | ------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+   | `HoldQueue` (new)   | Knows waiting members per title, in order. Adds a hold; removes and returns the next member for a title. | none                                                  |
+   | `Catalog` (changed) | Gains a way to look up a copy's title (it already stores it). Also knows whether a copy is kept for a member, and until when. | none |
+   | `Notifier` (new)    | Sends a member a message.                                                                              | the actual messaging system                           |
+   | `LoanDesk` (changed) | Also places holds, and on return decides between shelf and hold.                                     | `Catalog`, `LoanLedger`, `HoldQueue`, `Notifier`      |
+
+   The 3-day release is a doing responsibility that something must run each
+   day: a small `HoldExpiry` step, or a desk function called by a daily job,
+   asking the catalog for kept copies whose day has passed. `MemberAccount` and
+   `LoanLedger` do not change; a hold is not a loan.
+
+   Check the desk card: it now has four collaborators and more decisions. That is
+   a sign to watch, as the trade-off box warns. If it keeps growing, the return
+   process could become its own coordinator.
+
+3. **Not classes:** _message_ (a value the notifier sends, perhaps a string at
+   first), _3 days_ (a setting, like the loan period), _order_ (a property of the
+   queue, not a thing). _Hold_ might become a small value (member and title) in
+   the queue, but it needs no behaviour of its own yet.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A class describes many objects; design by thinking about what each object
+  knows and does.
+- Start from behaviour. List the questions it must answer (knowing
+  responsibilities) and the actions it must take (doing responsibilities).
+- Give each responsibility to the object that has the information it needs, and
+  let a coordinator decide the order, not the rules.
+- CRC cards (class, responsibilities, collaborators) are a cheap way to try and
+  test a design before writing code.
+- Not every noun is a class.
+
+## Related pages
+
+<RelatedPages />

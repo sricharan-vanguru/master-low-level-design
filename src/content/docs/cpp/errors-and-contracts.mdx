@@ -1,0 +1,443 @@
+---
+title: Errors and failure contracts
+description: How to decide what a function does when it cannot do its job, choosing between exceptions and error values (std::optional, std::variant), writing preconditions and postconditions, and using noexcept, with one member-ID parser written in both styles.
+pageId: CPP-14
+section: cpp
+difficulty: intermediate
+prerequisites: [CPP-06]
+concepts:
+  [
+    failure contract,
+    exception,
+    error value,
+    std::optional,
+    std::variant,
+    precondition,
+    postcondition,
+    invariant,
+    noexcept,
+    std::expected,
+  ]
+related: [ADV-02, ADV-03, ARC-12]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for exceptions, noexcept, std::optional, std::variant, and std::from_chars. std::expected is described from the C++23 standard and is not used in compiled code, because GCC 11 does not provide it. Examples are original (examples/cpp/errors/parse-member-id). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **failure contract** is, and why every function that can fail needs
+  one.
+- How to tell a caller's mistake (a broken **precondition**) from an expected
+  failure, such as bad input from a user.
+- When to report failure with an exception, and when with an error value:
+  `std::optional` or `std::variant`.
+- What `noexcept` promises, and when to write it.
+
+## Every function that can fail has a failure contract
+
+A function's normal contract says what it needs and what it gives back:
+`parse_member_id("M-1042")` returns member 1042. Its **failure contract** says
+what happens when it cannot do that:
+
+1. **Which failures can happen?** Empty text, a missing `"M-"`, letters in the
+   number, a number out of range.
+2. **How is each one reported?** A thrown exception, a returned error value, or
+   not at all, because it is a bug in the caller.
+3. **What state is left behind?** Is everything as it was, or partly changed?
+4. **What must the caller do?** Check a result, catch an exception, or simply
+   never pass that input.
+
+If the failure contract is not designed, it still exists. It is just
+accidental: whatever the code happens to do, which callers then depend on.
+
+## Three kinds of failure
+
+Not all failures are alike, and the kind decides the reporting style.
+
+- **Expected failures.** Bad input is a normal event: a member types `m-1042`
+  at a self-service kiosk. The caller is ready to handle it, right where it
+  calls. These are best reported as **error values**, which are hard for the
+  caller to ignore by accident.
+- **Unexpected failures.** Something that should not happen, but can: a saved
+  file that was valid yesterday contains a corrupt ID, a disk is full, memory
+  runs out. The code that notices cannot fix it, and the code that can (often
+  far up the call stack) needs to know. These are best reported as
+  **exceptions**.
+- **Bugs: broken preconditions.** A **precondition** is something the caller
+  must make true before calling. If `MemberId(int)` requires a number from 1 to
+  999999 and a caller passes 0, the caller is wrong, and no error message to
+  the member can fix the code. Reporting it loudly, and fixing the caller, is
+  the only real cure.
+
+## The example: a member ID with an invariant
+
+<CodeFromExample example="cpp/errors/parse-member-id" file="member_id.hpp" region="member-id" />
+
+`MemberId` has an <GlossaryTerm id="invariant">invariant</GlossaryTerm>: its
+number is always from 1 to 999999. Once a `MemberId` exists, every function that
+receives one can rely on it without checking again. The constructor enforces the
+invariant, so the constructor's precondition is the same range. Breaking it
+throws `std::out_of_range`, which says "a caller has a bug" rather than "the
+member typed something wrong".
+
+Strictly, a precondition says what happens only when it is **kept**: if it is
+broken, the function promises nothing. Many functions in the standard library
+work this way; `operator[]` on a vector with a bad index simply has undefined
+behaviour. This example chooses to **check** its precondition and throw, so that
+a bug shows up at once, in a test, as a clear failure. Other code bases use
+`assert`, which checks only in debug builds. Either way, the check is a safety
+net for finding bugs, not a way of reporting failure: no caller should rely on
+it, or catch `std::out_of_range` here to recover. The fix is always in the
+caller.
+
+The interesting question is how to turn **text** into a `MemberId`, because text
+from outside can be anything. The example offers both styles, so they can be
+compared.
+
+<CodeFromExample example="cpp/errors/parse-member-id" file="member_id.hpp" region="errors" />
+
+An `enum class` lists every way the text can fail. It is part of the failure
+contract: a caller can tell `missing_prefix` from `out_of_range` and react
+differently, for example by showing a different hint.
+
+## Style 1: error values
+
+<CodeFromExample example="cpp/errors/parse-member-id" file="member_id.hpp" region="values" />
+
+`ParseResult` is a `std::variant<MemberId, ParseError>`: an object that holds
+**exactly one** of the two, a valid ID or the reason there is none. The result
+type itself tells the caller that the call can fail, and `[[nodiscard]]` makes
+the compiler warn if the caller ignores it.
+
+`std::optional<MemberId>` is the simpler form when the caller only needs "it
+worked, here is the ID" or "it did not". It holds a `MemberId` or nothing, and
+throws away the reason.
+
+Error values have costs. Every caller must check, and a caller that cannot
+handle the failure has to pass it up by hand, through every function between
+the failure and the code that can deal with it.
+
+## Style 2: exceptions
+
+<CodeFromExample example="cpp/errors/parse-member-id" file="member_id.hpp" region="exceptions" />
+
+`member_id_from` returns a plain `MemberId`, so a caller that gets a result can
+use it straight away. On failure it **throws** an `InvalidMemberId`. It derives
+from the standard `std::invalid_argument`, so a general handler that catches
+`std::exception` still sees a readable message through `what()`, and a specific
+handler can ask for `reason()`.
+
+When an exception is thrown, the functions between the `throw` and the matching
+`catch` are left immediately, and their local objects are destroyed on the way
+(which is why <GlossaryTerm id="raii">RAII</GlossaryTerm> matters). The code in
+between does not need to check anything, which is the main reason to choose
+exceptions: failures that the nearby code cannot handle travel to code that can,
+without cluttering every function on the way.
+
+The comment on `member_id_from` states its **postcondition**: what is true when
+it returns normally. Here, it returns a valid `MemberId`; otherwise, it does not
+return at all, but throws.
+
+## One parser behind both styles
+
+<CodeFromExample example="cpp/errors/parse-member-id" file="member_id.cpp" region="parse-impl" />
+
+<Walkthrough title="parse_member_id">
+
+`parse_member_id` is a ladder of checks. Each one either returns a
+`ParseError` at once or lets the text through to the next. Only text that
+passes every check reaches the last line and becomes a `MemberId`.
+
+1. **Empty?** `""` stops here as `empty`.
+2. **Prefix.** The first two characters must be `M-`. `"1042"`, `"X-1"`,
+   and `"m-1042"` stop here as `missing_prefix`.
+3. **Split off the digits.** `digits` is everything after `M-`, and `first`
+   and `last` point at its start and one past its end.
+4. **Read a number.** `std::from_chars` reads as many digits as it can from
+   the start, stores the value in `number` if it succeeds, and reports where it stopped
+   (`end`) and whether it failed (`error`). It runs before the sign check,
+   but its result is not looked at until after it.
+5. **Signs and nothing.** No digits at all, or a leading `-` or `+`, is
+   `not_a_number`. This check comes before the error checks on purpose:
+   `from_chars` would read `"-5"` as the number -5, which the range check
+   would then call `out_of_range`.
+6. **Too big for an `int`.** `result_out_of_range` becomes `out_of_range`.
+7. **Junk.** Any other error, or reading that stopped before `last`
+   (something after the digits), is `not_a_number`.
+8. **Range.** A clean number outside 1 to 999999 is `out_of_range`.
+9. **Success.** `MemberId(number)` cannot throw now, so the `noexcept`
+   promise holds.
+
+Some inputs from the example and the tests, traced:
+
+| Text              | `digits`        | What `from_chars` reports                  | Stops at step | Result           |
+| ----------------- | --------------- | ------------------------------------------ | ------------- | ---------------- |
+| `"M-1042"`        | `"1042"`        | 1042, no error, stopped at the end         | 9             | `MemberId(1042)` |
+| `"M-"`            | `""`            | an error: nothing to read                  | 5             | `not_a_number`   |
+| `"M--5"`          | `"-5"`          | -5, no error, stopped at the end           | 5             | `not_a_number`   |
+| `"M-99999999999"` | `"99999999999"` | `result_out_of_range`                      | 6             | `out_of_range`   |
+| `"M-12x"`         | `"12x"`         | 12, no error, stopped before `x`           | 7             | `not_a_number`   |
+| `"M-0"`           | `"0"`           | 0, no error, stopped at the end            | 8             | `out_of_range`   |
+
+The two wrappers only translate. `try_parse_member_id` asks the variant
+"do you hold a `MemberId`?" with `std::get_if`, and copies it into an
+optional if so. `member_id_from` asks "do you hold a `ParseError`?" and, if
+so, throws it inside an `InvalidMemberId`; if not, the variant must hold a
+`MemberId`, which it returns.
+
+</Walkthrough>
+
+The parsing logic exists once, in `parse_member_id`. `try_parse_member_id` and
+`member_id_from` only convert its result to the other styles, so the three can
+never disagree about what is valid. Notice the details the failure contract
+forced: `std::from_chars` accepts a leading `-` (though not a `+`), so the
+parser rejects both signs itself, as one clear rule, and a number too big for an `int` is reported as `out_of_range`, not as
+a crash or a wrapped-around value.
+
+The last line calls `MemberId(number)`, whose constructor can throw, inside a
+`noexcept` function. That is safe only because every input that would break the
+precondition has already been rejected. The comment says so, and the tests check
+the boundary values.
+
+## Using each style where it fits
+
+<CodeFromExample example="cpp/errors/parse-member-id" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/errors/parse-member-id" />
+
+The typed IDs use error values: a bad one is expected, and the loop handles it
+right there, then moves on to the next. The saved IDs use exceptions: a bad one
+means the saved data is corrupt, so loading stops, and one handler outside the
+loop reports it.
+
+<Callout kind="warning" title="Partial output before an exception">
+An earlier draft of this example wrote
+`std::cout << "loaded " << member_id_from(saved).text()`. Its last line of
+output was `loaded loading stopped: …`. Since C++17, the left side of `<<` is evaluated
+first, so `"loaded "` was printed **before** `member_id_from` threw. The fix in
+the final code is to finish the work that can fail before starting the visible
+effect. The same rule applies to writing files, sending messages, and updating
+objects: an exception halfway through leaves whatever was already done.
+</Callout>
+
+That last point is the third question of a failure contract, "what state is left
+behind?". [Exception safety and failure
+atomicity](/advanced/exception-safety/) treats it in depth. In short, a function
+gives the **basic guarantee** if a failure leaves everything valid but possibly
+changed, the **strong guarantee** if a failure leaves everything as it was, and
+the **no-throw guarantee** if it never fails.
+
+## The failure paths at a glance
+
+<Diagram
+  id="member-id-failure-paths"
+  kind="flowchart"
+  caption="How one piece of text leads to an ID, an error value, an exception, or a bug report"
+  code={`flowchart TD
+  T["text from outside"] --> P{"parse_member_id"}
+  P -->|valid| ID["MemberId"]
+  P -->|"empty, missing_prefix, not_a_number, out_of_range"| E["ParseError value"]
+  E --> Q{"which function was called? All three share this parser"}
+  Q -->|"parse_member_id"| V["caller handles the reason right here"]
+  Q -->|"try_parse_member_id"| O["empty optional; the reason is dropped"]
+  Q -->|"member_id_from"| X["throws InvalidMemberId"]
+  X --> C["a catch further up the call stack"]
+  N["int chosen by code"] --> K{"MemberId constructor"}
+  K -->|"1 to 999999"| ID
+  K -->|"anything else: precondition broken"| B["throws std::out_of_range: fix the caller"]`}
+>
+Text from outside goes to `parse_member_id`. Valid text produces a `MemberId`.
+Invalid text produces a `ParseError` value with one of four reasons. What
+happens next depends on which function the caller called; all three use the
+same parser: with `parse_member_id`
+the caller handles the reason on the spot; with `try_parse_member_id` it gets an
+empty `std::optional` and the reason is dropped; with `member_id_from` an
+`InvalidMemberId` exception is thrown and caught by a handler further up the
+call stack. Separately, code that builds a `MemberId` directly from an `int`
+must pass 1 to 999999. Any other number breaks the constructor's precondition,
+and the constructor throws `std::out_of_range`, which signals a bug to fix in
+the calling code.
+</Diagram>
+
+## `noexcept`: a promise not to throw
+
+`noexcept` on a function is a promise that it never lets an exception escape. If
+one tries, the program does not continue: `std::terminate` is called, which
+normally ends the program. The promise therefore has to be true for **every**
+input.
+
+- `parse_member_id` and `try_parse_member_id` are `noexcept`. They allocate
+  nothing and report every failure as a value, so the promise holds.
+- `member_id_from` is not, because throwing is how it reports failure.
+- `describe` and the small accessors are `noexcept`: they cannot fail.
+
+Why write it? Callers, and the standard library, can rely on it. The most
+important case is the move constructor: `std::vector` only moves elements when it
+grows if the move constructor is `noexcept` (or the type cannot be copied), as the
+copy-and-move lesson showed. Destructors are `noexcept` by default.
+
+Add `noexcept` only if you can keep the promise for every input, including when
+memory runs out. If the function calls code that might throw, either handle that
+inside it or leave `noexcept` off, and think about whether it might be changed
+later to do so. Removing a `noexcept` later can break callers that relied on it.
+
+## Testing the failure contract
+
+<CodeFromExample example="cpp/errors/parse-member-id" file="test_member_id.cpp" region="tests" />
+
+The failure contract is behaviour, so it is tested like the rest:
+
+- The `static_assert` lines check the `noexcept` promises at compile time, so
+  removing one by accident fails the build.
+- Every `ParseError` reason has at least one input that produces it, including
+  the tricky ones (`M--5`, a trailing space, a number that overflows an `int`).
+- The range boundaries 0, 1, 999999 and 1000000 are all tested: the values just
+  inside and just outside the limits are where mistakes hide.
+- The two styles are checked against each other, and the constructor's
+  precondition is checked to throw.
+
+## Choosing a style
+
+| Situation                                                             | Report it as                                                  |
+| --------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Bad input is common and the caller handles it on the spot             | An error value: `std::variant` with a reason, or `std::optional` |
+| The caller only needs to know whether it worked                       | `std::optional`                                               |
+| Failure is rare, and only code far up the call stack can deal with it | An exception                                                  |
+| A constructor cannot establish its object's invariant                 | Usually an exception (a constructor has no return value), or a factory function returning an error value |
+| The caller broke a precondition                                       | A loud failure (exception, assertion), and fix the caller    |
+| The code must not throw (destructors, move operations, some hot paths) | An error value, or handle the failure inside                  |
+
+Teams and code bases also have rules of their own. Some disable exceptions
+entirely, for example in some embedded and game code; then error values are the
+only choice. Follow the code base's rule, and keep each API consistent with it.
+
+<Callout kind="later-standard" title="C++23: std::expected">
+C++23 adds `std::expected<T, E>`, which holds either a value of type `T` or an
+error of type `E`, much like this page's `std::variant<MemberId, ParseError>`,
+but with names that say which is which (`has_value()`, `value()`, `error()`) and
+helper functions for chaining calls. It is not used in this site's compiled
+examples, because the GCC 11 compiler used to check them does not provide it.
+If your compiler does, `std::expected<MemberId, ParseError>` is the natural
+return type for `parse_member_id`.
+</Callout>
+
+## Common mistakes
+
+- **Returning a magic value**, such as `-1` or an empty string, for failure. The
+  caller can forget to check, and the magic value may one day be valid. Make the
+  failure visible in the type.
+- **Using exceptions for normal control flow**, such as throwing for every typo
+  in a form that is checked keystroke by keystroke. If failure is the common
+  case, return a value.
+- **Catching everything and carrying on**, with `catch (...) {}`. The failure is
+  hidden, and the program continues in a state nobody designed.
+- **Starting a visible effect before the step that can fail**, as in the partial
+  output above.
+- **A `noexcept` that is not true for every input.** The result is not an error
+  message but a terminated program.
+- **Leaving the failure contract undocumented.** The header comment should say
+  what each function needs, what it returns, and how it fails.
+
+## When a requirement changes
+
+New requirement: _"When a member mistypes an ID at the kiosk, show a hint that
+depends on the mistake."_
+
+The error-value style already supports it: the caller gets a `ParseError` and
+can choose a hint for each reason. If the API had only offered
+`try_parse_member_id`, the reason would be gone, and the API would need to
+change. That is why the parser returns the full reason and the simpler styles
+are built on top: dropping information is easy for a caller, and recovering it
+is impossible.
+
+Second requirement: _"Saved files from an old version used lowercase `m-`; load
+them too."_ This changes **which inputs are valid**, which is the normal
+contract, not the failure contract. It belongs in one place, the parser, and the
+tests for `missing_prefix` must change with it: a reminder that a failure
+contract is part of an API and changes need the same care.
+
+<Exercise title="Write a failure contract for renew_loan" level={3}>
+
+A library service has this function:
+
+```cpp
+// Renews the loan, extending its due date by 21 days.
+Loan renew_loan(LoanId id);
+```
+
+A loan cannot be renewed if it does not exist, if it has already been renewed
+twice, or if another member has placed a hold on the book. The loan store is a
+database that can occasionally be unreachable.
+
+1. List the failures, and classify each as expected, unexpected, or a bug.
+2. Choose how each is reported, and write the new declaration.
+3. Say what state is left behind on each failure.
+4. Decide whether the function can be `noexcept`.
+
+<Fragment slot="answer">
+
+1. **Failures.** _Already renewed twice_ and _on hold_ are expected: members try
+   this every day, and the caller (the renewal screen) will show a message.
+   _Loan does not exist_ depends on where the ID came from: typed by a member,
+   it is expected; taken from the member's own loan list a moment ago, it means
+   a bug or a race with another change. _Database unreachable_ is unexpected:
+   the renewal screen cannot fix it.
+2. **Reporting.** The expected failures become values:
+
+   ```cpp
+   enum class RenewalRefused { no_such_loan, renewal_limit_reached, on_hold };
+   using RenewalResult = std::variant<Loan, RenewalRefused>;
+
+   // Precondition: none; every LoanId value is accepted.
+   // Returns the renewed loan, or why it was refused.
+   // Throws StoreUnavailable if the loan store cannot be reached.
+   [[nodiscard]] RenewalResult renew_loan(LoanId id);
+   ```
+
+   The unreachable database stays an exception: it is rare, every function
+   between here and the top of the request would otherwise have to pass it on,
+   and one handler at the top can show "try again later". Treating
+   `no_such_loan` as a value is the safer choice when IDs can come from members;
+   if they never do, it could instead be a precondition.
+
+3. **State.** A refusal changes nothing: the loan keeps its due date and renewal
+   count. On `StoreUnavailable`, the contract should promise the same (the
+   strong guarantee), which in practice means the change must be made in one
+   database transaction, so it is either fully saved or not saved at all.
+4. **`noexcept`?** No. It can throw `StoreUnavailable`, and talking to a database
+   may also allocate memory. A `noexcept` here would turn a temporary database
+   problem into a terminated program.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- Every function that can fail has a failure contract: which failures, how each
+  is reported, what state is left, and what the caller must do. Design it on
+  purpose.
+- Report expected failures as values (`std::variant` with a reason, or
+  `std::optional`), unexpected ones as exceptions, and treat a broken
+  precondition as a bug in the caller.
+- A constructor that cannot establish its invariant usually throws, because it
+  has no return value. Where exceptions are not used, a factory function that
+  returns `std::optional` or `std::variant` does the job instead.
+- `noexcept` is a promise for every input; if broken, the program terminates.
+- Finish the work that can fail before starting visible effects.
+
+## Related pages
+
+<RelatedPages />

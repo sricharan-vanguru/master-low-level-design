@@ -1,0 +1,349 @@
+---
+title: const correctness
+description: How const on member functions, parameters, and return types turns a design's read-only promises into rules the compiler checks, why casting const away breaks those promises, and the difference between logical and bitwise constness, with a mutable cache.
+pageId: CPP-04
+section: cpp
+difficulty: beginner
+prerequisites: [CPP-03]
+concepts:
+  [const, const member function, const reference, const_cast, mutable, logical constness, contract]
+related: [ADV-03, PRN-01]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for const, const member functions, mutable, and const_cast. Examples are original (examples/cpp/const/catalog, examples/flawed/const/cast-away-const). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What `const` means on variables, parameters, member functions, and return
+  types.
+- How `const` turns a design's "read-only" promises into compile errors when
+  they are broken.
+- Why casting `const` away is almost always a design mistake.
+- The difference between logical and bitwise constness, and when `mutable` is
+  acceptable.
+
+## const is a promise the compiler checks
+
+`const` marks something as read-only. Written in the right places, it lets
+an interface say which operations change an object and which only look at it,
+and the compiler enforces that statement everywhere the interface is used. Using
+`const` consistently, everywhere it applies, is called
+<GlossaryTerm id="const-correctness">const correctness</GlossaryTerm>.
+
+The main places it appears:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+const int limit = 5;                         // a variable that cannot change
+void print_report(const Catalog& catalog);   // the function only reads catalog
+int total_copies() const;                    // calling it does not change *this
+const CatalogEntry* find(std::string_view) const;  // the caller may read, not write
+```
+
+- A **`const` variable** cannot be changed after it is initialized.
+- A **`const&` parameter** lets a function read the caller's object without
+  copying it and without changing it (see the previous lesson).
+- A **`const` member function**, with `const` after the parameter list, promises
+  not to change the object it is called on. It is the only kind of member function
+  that can be called on a `const` object or through a `const&`.
+- A **pointer or reference to `const`** in a return type gives the caller
+  read-only access to something inside the object.
+
+## A const-correct catalog
+
+A library catalog holds entries, and one rule matters: **no two entries have the
+same ISBN**, and no entry has a negative number of copies.
+
+<CodeFromExample example="cpp/const/catalog" file="catalog.hpp" region="catalog" />
+
+Look at which functions are `const`. `add` and `set_copies` change the catalog, so
+they are not. `find`, `size`, and `total_copies` only report on it, so they are.
+The header alone tells a reader which operations are safe to call on a catalog
+they were given to read.
+
+Now look at the return type of `find`: `const CatalogEntry*`. Read it as
+"pointer to a `const CatalogEntry`": the entry cannot be changed through this
+pointer. (`CatalogEntry* const` would be the reverse: a pointer that cannot be
+re-pointed, to an entry that can be changed.) `find` returns `nullptr` when the
+ISBN is absent. This matters for the
+invariant. If `find` returned a plain `CatalogEntry*`, any caller could write
+`catalog.find("isbn-2")->isbn = "isbn-1";` and break the uniqueness rule from
+outside, exactly the problem private data was meant to solve in the classes
+lesson. Returning a pointer to `const` keeps the entries readable but not
+writable, and the one legitimate change, the number of copies, goes through
+`set_copies`, which checks the rule.
+
+A function that takes the catalog by `const&` can call only the `const` members:
+
+<CodeFromExample example="cpp/const/catalog" file="main.cpp" region="report" />
+
+If `print_report` tried to call `catalog.add(...)`, the program would not compile.
+Here it is in use:
+
+<CodeFromExample example="cpp/const/catalog" file="main.cpp" region="usage" />
+
+<ExampleOutput example="cpp/const/catalog" />
+
+The implementation:
+
+<CodeFromExample example="cpp/const/catalog" file="catalog.cpp" region="catalog-impl" />
+
+<Walkthrough title="the catalog and its cached total">
+
+Follow `entries_` and the cache `total_cache_` through the usage code above.
+
+| Step                                 | Result  | Entries (copies)        | `total_cache_` after |
+| ------------------------------------ | ------- | ----------------------- | -------------------- |
+| `add` Refactoring, 2                 | `true`  | Refactoring 2           | empty                |
+| `add` Domain-Driven Design (DDD), 1  | `true`  | Refactoring 2, DDD 1    | empty                |
+| `add` "Copy" with Refactoring's ISBN | `false` | unchanged               | empty                |
+| `print_report`: `total_copies()`     | 3       | unchanged               | 3                    |
+| `set_copies` DDD to 4                | `true`  | Refactoring 2, DDD 4    | empty                |
+| `print_report`: `total_copies()`     | 6       | unchanged               | 6                    |
+
+1. **`add`** checks before it changes. The duplicate is refused at the first
+   line, because `find` finds the existing Refactoring entry, so nothing is
+   pushed and the cache is not touched.
+2. **`total_copies`** finds the cache empty on its first call, adds up the
+   copies (2 + 1), stores 3 in the cache, and returns it. A second call before
+   any change would skip the loop and return the stored 3.
+3. **`set_copies`** finds the entry with `std::find_if`, writes the new count
+   through the iterator, and empties the cache. That reset is what makes the
+   second report say 6 and not a stale 3.
+4. **`find`** returns the address of the matching element, typed as a pointer
+   to `const`. `print_report` uses it to read the title; it could not assign to
+   `entry->title` even if it wanted to.
+
+</Walkthrough>
+
+`add` calls `find`, which is allowed: a non-`const` member function may call
+`const` ones. The reverse is not allowed: inside a `const` member function,
+`this` points to a `const Catalog`, so only `const` members can be called and
+data members cannot be assigned, with one exception explained next.
+
+## Logical constness and mutable
+
+`total_copies` is `const`, yet it writes `total_cache_`. That is allowed because
+`total_cache_` is declared `mutable`, which exempts a member from the `const`
+rules.
+
+This is the difference between two meanings of "does not change the object":
+
+- **Bitwise constness**: the function does not change the object's own data
+  members. This is what the compiler checks by default: inside a `const` member
+  function, assigning to a (non-`mutable`) member is an error. The check is
+  shallow: if a member is a pointer, the data it points to can still be changed.
+- **Logical constness**: nothing a caller can _observe_ through the public
+  interface changes. Caching a computed result is invisible to callers: they get
+  the same answer either way, only faster the second time.
+
+`const` in an interface should mean logical constness. `mutable` is the tool for
+the rare members that are not part of the observable state, such as a cache. It
+comes with two obligations, both visible in the example:
+
+1. **Every change to the real state must invalidate the cache.** `add` and
+   `set_copies` both call `total_cache_.reset()`. Forget one, and `total_copies`
+   returns a stale total. The test `cached_total_follows_changes` checks this.
+2. **A `mutable` member breaks the usual promise about threads.** Code often
+   assumes that calling `const` functions from several threads at once is safe,
+   because nothing is written. With a `mutable` cache, two threads can write
+   `total_cache_` at the same time, which is a
+   <GlossaryTerm id="data-race">data race</GlossaryTerm>. The header comment says
+   so; a version meant for threads would protect the cache with a mutex (covered
+   in the concurrency lessons) or not cache at all.
+
+<Callout kind="trade-off">
+A cache trades simplicity for speed. Here, computing the total is a short loop,
+so in a real program the cache would probably not be worth its two obligations.
+It is included to show `mutable` at work. Measure before adding a cache.
+</Callout>
+
+## The flawed shortcut: casting const away
+
+`const_cast` can remove `const` from a pointer or reference. Here someone wanted
+to change an entry and found that `find` gives only read-only access:
+
+<CodeFromExample
+  example="flawed/const/cast-away-const"
+  file="cast_away_const.cpp"
+  region="cast"
+/>
+
+This compiles. It also breaks every promise the catalog makes:
+
+- Two entries now have the ISBN `isbn-1`, so the uniqueness invariant is broken.
+  `find("isbn-1")` returns whichever comes first, and the other entry can no
+  longer be found by its ISBN.
+- The cached total was not reset, because the change bypassed `set_copies`. The
+  program's `main` (not shown) calls `total_copies()` before `quick_fix`, so
+  afterwards it still returns the old total.
+- The function's own signature, `const Catalog&`, told every caller "I only
+  read". It lied.
+
+There is a worse case. If the object being written was itself **defined**
+`const` (for example, `const CatalogEntry entry{"isbn-9", "Emma", 1};`), writing
+to it through a cast has undefined behaviour: the compiler may assume a `const`
+object never changes, and may even place it in read-only memory. Here the
+entries are elements of the catalog's `std::vector`, which are not `const`
+objects, so the write is not undefined behaviour, but it still breaks the design.
+`const_cast` is safe only when the object really is not `const`, and a function
+that receives a `const&` has no way to know that.
+
+The fix is not a cleverer cast. If callers need to change entries, the class
+should offer an operation that keeps the rule, as `set_copies` does. A
+`const_cast` in application code almost always means the design is missing an
+operation.
+
+<Callout kind="advanced" title="The one routine use of const_cast">
+Occasionally a C API takes a `char*` but never writes through it. Casting away
+`const` to call such a function is safe when the function really does not write.
+Wrap the call in one place, with a comment, so the cast does not spread.
+</Callout>
+
+## Testing the contract
+
+The tests check the invariant and the cache. The last line uses `static_assert`
+to check, at compile time, that `find` returns a pointer to `const`, so a future
+change that made it writable would fail the build.
+
+<CodeFromExample example="cpp/const/catalog" file="test_catalog.cpp" region="tests" />
+
+## When to use const, and when not
+
+Use `const`:
+
+- on every member function that does not change the object's observable state;
+- on reference and pointer parameters the function only reads;
+- on local variables that are not meant to change after initialization, which
+  makes the code easier to read;
+- on returned references and pointers into an object's internals, unless callers
+  are meant to modify them.
+
+Do not use `const`:
+
+- on **by-value parameters in a declaration**: `void f(const int n);` means
+  nothing to the caller, who passes a copy anyway. (Inside a function
+  _definition_ it is harmless, and some teams use it to stop the body from
+  changing the parameter.)
+- on **by-value return types**: `const std::string name() const;` prevents the
+  caller from moving the result, which costs performance for no benefit.
+- on **data members of a class you want to copy-assign**: a `const` member
+  disables assignment of the whole object. To make a member unchangeable, keep it
+  private and provide no setter.
+
+## Common mistakes
+
+- **Forgetting `const` on a read-only member function.** Callers holding a
+  `const&` cannot call it, and they are tempted to drop `const` everywhere, or to
+  cast it away.
+- **Returning a non-const pointer or reference into private data.** It lets
+  callers bypass the class's rules.
+- **`const_cast` to work around a missing operation.** Add the operation instead.
+- **`mutable` for real state.** If a caller could notice the change, the function
+  is not logically `const`, so do not mark it `const`.
+- **A `mutable` cache without invalidation.** Every function that changes the
+  real state must clear it.
+- **Assuming `const` means thread-safe.** Calling `const` functions from several
+  threads at once is safe only if none of them writes a `mutable` member, or data
+  behind a pointer, without synchronization.
+
+## When a requirement changes
+
+New requirement: _"Librarians can correct a misspelled title."_
+
+The tempting change is to make `find` return a non-`const` pointer so callers can
+edit the title. That reopens every field, including the ISBN. The const-correct
+change adds one operation, `bool rename(std::string_view isbn, std::string title)`,
+that changes only the title and rejects an empty one. It is not `const`, because
+it changes the catalog. It does not touch `total_cache_`, because a title does not
+affect the total; the comment on the cache should say which members it depends on,
+so the next person adding an operation knows whether to reset it.
+
+<Exercise title="Make an interface const-correct" level={2}>
+
+This interface for a member's account compiles, but it is not const-correct. Fix
+it, and explain each change.
+
+<CodeLabel kind="flawed" />
+
+```cpp
+class MemberAccount {
+public:
+    std::string& name();                 // returns the member's name
+    int loans_held();                    // number of loans held now
+    bool can_borrow();                   // true if under the loan limit
+    void add_loan(Loan& loan);           // records a new loan (copies it)
+    std::vector<Loan> loans();           // all current loans
+    const int max_loans();               // the limit
+};
+```
+
+<Fragment slot="answer">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+class MemberAccount {
+public:
+    const std::string& name() const;          // read-only access, query
+    int loans_held() const;                   // query
+    bool can_borrow() const;                  // query
+    void add_loan(const Loan& loan);          // reads the loan, stores a copy
+    const std::vector<Loan>& loans() const;   // read-only view, no copy
+    int max_loans() const;                    // query; no const on the value
+};
+```
+
+1. **`name()`** returned `std::string&`, so callers could rename the member by
+   writing through it, bypassing any rule. It now returns `const std::string&`
+   and is a `const` member function. (If renaming is needed, add a `rename`
+   operation that checks the new name.)
+2. **`loans_held()`, `can_borrow()`, and `max_loans()`** only report on the
+   account, so they are `const`. Without that, no code holding a
+   `const MemberAccount&` could ask whether the member may borrow.
+3. **`add_loan(Loan&)`** took a non-const reference although it only copies the
+   loan. That misleads readers ("will it change my loan?") and rejects temporaries
+   such as `account.add_loan(Loan{...})`. `const Loan&` fixes both. Taking
+   `Loan` by value and moving it in, as in the previous lesson's sink parameter,
+   is an equally good answer.
+4. **`loans()`** returned a copy of the whole vector on every call. Returning
+   `const std::vector<Loan>&` gives read-only access without copying. The cost is
+   a lifetime rule: the reference is valid only while the account is alive and
+   unchanged, which the header comment must state. Returning by value is also
+   defensible if callers usually keep the result.
+5. **`const int max_loans()`**: `const` on a by-value return type does nothing
+   useful; the `const` that matters is the one after the parentheses.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- `const` turns "this only reads" into a rule the compiler checks at every call.
+- Mark every member function that does not change observable state `const`, and
+  take read-only parameters by `const&`.
+- Return pointers or references to `const` so callers cannot bypass the class's
+  rules.
+- `const_cast` to modify an object breaks the design's promises, and is undefined
+  behaviour if the object was defined `const`. Add the missing operation instead.
+- `const` means logical constness; `mutable` is for unobservable members such as
+  caches, which must be invalidated on every change and are not thread-safe by
+  themselves.
+
+## Related pages
+
+<RelatedPages />

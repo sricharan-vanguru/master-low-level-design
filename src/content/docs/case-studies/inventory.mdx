@@ -1,0 +1,1920 @@
+---
+title: 'Case study: Inventory management'
+description: The stock of a small online shop, designed end to end with the five steps of the delivery framework. Stock kept as on hand and reserved, orders reserved in full or not at all, a reservation state machine whose commit and release are safe to repeat, low-stock alerts sent once per crossing and outside the lock, one mutex and the threads racing for the last item, and a later change, transfers between warehouses and batches with expiry dates.
+pageId: CS-18
+section: case-studies
+difficulty: intermediate
+prerequisites: [CS-00, ADV-05]
+sidebar:
+  label: Inventory management
+concepts:
+  [
+    on hand and reserved,
+    all-or-nothing reservation,
+    reservation state machine,
+    idempotent commit and release,
+    check prepare apply,
+    one mutex,
+    alerts outside the lock,
+    once per crossing,
+    dangling reference to a temporary,
+    first expiry first out,
+    batch expiry,
+    transfers between warehouses,
+  ]
+related: [ADV-05, CS-08, PAT-19, ADV-06, ADV-02, ADV-03, ADV-09, CS-17]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. This is an educational model of an inventory service, not a description of any real warehouse system. The example is examples/case-studies/inventory in two steps (28 and 52 tests); on 2026-12-01 the gcc-debug, clang-debug, and asan-ubsan presets built it and passed every test and demo check, and the tsan preset built it and passed its 2 test entries. Mutation checks (15 of 15 mutants killed, one test strengthened) come from the code agent report and were not rerun for this page. The 16 inline sketches compile with g++ 11.4 and clang++ 14 (-std=c++20 -Wall -Wextra -fsyntax-only, no warnings); only the dangling-reference sketch was also run, under AddressSanitizer. The exercise answer was compiled and run in a scratch copy of step 2 under GCC and Clang with ASan and UBSan. Independent review on 2026-12-01 reran the four presets (all pass; tsan 2 entries, 10 repeats each), the 16 sketches in one file (syntax-only, no warnings), the dangling sketch under ASan with both compilers, and the exercise answer.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why a stock count needs two numbers, **on hand** and **reserved**, and
+  how "available" follows from them, so that an order taken today
+  cannot be sold again before it ships.
+- How to reserve every line of an order **or none of them**, and how
+  three phases (check, prepare, apply) keep that promise even when
+  memory runs out.
+- How a small state machine (held, committed, released) makes commit
+  and release **safe to repeat**, and makes the wrong ending impossible.
+- Why one mutex for the whole inventory is the right first choice, what
+  it costs, and when finer locks would pay for their extra risk.
+- How to send a low-stock alert **once per crossing**, and why it is
+  delivered **after** the lock is released, never while it is held.
+- How a real test with threads and a latch shows that the last item
+  goes to exactly one order.
+- A beginner's trap the sanitizers caught while this example was
+  written: a reference into a temporary that dies at the end of the
+  statement, and the by-value accessor that fixes it.
+- How a change (transfers between warehouses, and batches with expiry
+  dates) lands: first expiry first out, a commit that refuses expired
+  stock, and an alert flag that time itself can make necessary.
+
+This page follows the five steps in
+[How to approach a case study](/case-studies/). It assumes
+[Thread safety and synchronization](/advanced/thread-safety/). It also
+uses [Exception safety and failure atomicity](/advanced/exception-safety/)
+and [Strong types and API contracts](/advanced/strong-types/), and the
+change uses ideas from [Deadlocks and lock ordering](/advanced/deadlocks/).
+
+<Callout kind="warning" title="A model for learning, not a warehouse system">
+
+Real inventory systems keep their counts in a database, run on many
+machines, and follow rules about stock takes, write-offs, and returns
+that are not modelled here. Nothing on this page describes any
+particular shop or product. The aim is the design reasoning: which
+numbers must agree, where the line between "checked" and "changed"
+falls, and what threads can and cannot see.
+
+</Callout>
+
+## The request
+
+> "We sell homeware from one warehouse now, and a second opens next
+> year. Twice last month we sold the last lamp to two customers within a
+> minute of each other, and one of them got an apology instead of a
+> lamp. We also want to know when something is running low, but the old
+> system sent us an email every time anyone bought a mug, so we stopped
+> reading them. Can you design the stock part?"
+
+Two complaints again. The first is a **race**: two orders saw the same
+last lamp and both were accepted. The second is about **noise**: an
+alert that fires on every change is an alert nobody reads. Both come
+from the same habit, looking at a number and acting on it later, as if
+nothing could happen in between.
+
+## Step 1 of the framework: Requirements
+
+Step 1 turns the request into numbered requirements. The questions
+come first, because the answers decide the design.
+
+### Clarifying questions
+
+| Question                                                         | Answer (from the team)                                                                                          | What it changes                                                                                         |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| When does stock leave the count: when the order is placed, or when it ships? | Both matter. Once an order is placed, nobody else may buy those units, but they are on the shelf until the van leaves. | Two numbers per count: **on hand** (on the shelf) and **reserved** (promised). Available is the difference. |
+| Can an order be cancelled before it ships?                       | Yes, and then the units go back on sale.                                                                         | A reservation ends one of two ways: **committed** (shipped) or **released** (cancelled).                 |
+| An order has several items. If one is out of stock, what then?   | Then we do not take the order at all. A half-filled parcel is worse than a "sorry".                               | Reserve every line or none (all or nothing).                                                             |
+| The payment system sometimes retries a "ship it" message. Is that a problem? | It must not ship twice.                                                                                 | Commit and release are **safe to repeat**: a second commit succeeds and changes nothing.                 |
+| Who chooses the warehouse for each item?                         | The order does. Each line says which warehouse.                                                                  | An `OrderLine` is product, warehouse, and quantity. Choosing for the customer is out of scope.           |
+| When is something "running low"?                                 | Each product has its own threshold. Tell us when what we can still sell drops below it, once, not every time.   | A per-product threshold, and an alert **once per crossing** below it.                                    |
+| How many orders arrive at once?                                  | Many web servers call this code at the same time.                                                               | Every public member function must be safe to call from many threads.                                    |
+| Where do the alerts go?                                          | To a function you call; someone else turns it into an email.                                                    | A handler passed in at construction. It must not run while the inventory is locked.                      |
+| Do the counts need to survive a restart?                         | Not in this part. Another team stores them.                                                                      | Everything is in memory, in one process.                                                                |
+
+Three answers decide the shape. "Nobody else may buy those units, but
+they are on the shelf" gives two numbers, not one. "Many web servers at
+the same time" makes the check and the change one indivisible step.
+"Once, not every time" means an alert depends on what the count **was**
+as well as what it **is**.
+
+### Scope
+
+**Confirmed:**
+
+- Products (an id, a name, a low-stock threshold) and warehouses (an
+  id).
+- Receiving stock into a warehouse.
+- Reserving an order of several lines, each a product, a warehouse, and
+  a quantity: all lines or none.
+- Committing (shipping) and releasing (cancelling) a reservation, both
+  safe to repeat.
+- Low-stock alerts, once per crossing below the threshold.
+- Many threads calling at once.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- A count fits in an `int`. Receiving more than that is refused, not
+  wrapped round.
+- The alert handler is quick, safe to call from several threads at
+  once, and does not throw.
+- Reservation ids are numbers handed out by the inventory, starting at
+  1.
+
+**Out of scope:** payment, choosing a warehouse for the customer,
+backorders, returns, stock takes, persistence, and reservations that
+time out on their own (see the [Exercise](#exercise)). Transfers
+between warehouses and expiry dates arrive as a change, in
+[Step 5](#step-5-of-the-framework-extensibility).
+
+### Requirements
+
+**Functional requirements.**
+
+- **FR-1 Products and warehouses.** Products and warehouses are added
+  with ids that must be new. A product has a low-stock threshold that is
+  not negative; 0 means "never alert".
+- **FR-2 Receiving.** Stock arrives for a product in a warehouse and
+  raises what is on hand there.
+- **FR-3 Reserving.** An order of one or more lines is reserved in full
+  or not at all. Reserved stock stays on hand but can no longer be
+  taken by another order. A refusal says why.
+- **FR-4 Shipping and cancelling.** A held reservation is committed
+  (its units leave on hand) or released (its units are free again).
+  Repeating either is a success that changes nothing; a finished
+  reservation cannot take the other ending.
+- **FR-5 No overselling.** No count is ever negative, and reserved
+  never exceeds on hand. Available is on hand minus reserved.
+- **FR-6 Low-stock alerts.** When the available stock of a product in a
+  warehouse drops below the product's threshold, the handler is told
+  once. It is told again only after the count has risen back to the
+  threshold and dropped again.
+- **FR-7 The last item.** When many orders race for the last units,
+  exactly as many win as there are units.
+
+**Non-functional requirements.**
+
+- **NFR-1 Thread safe.** Every public member function may be called
+  from many threads at once.
+- **NFR-2 All or nothing, even on failure.** A refused or failed
+  operation, including one that runs out of memory, leaves the
+  inventory exactly as it was.
+- **NFR-3 Alerts outside the lock.** The handler runs after the change,
+  on the thread that made it, with no lock held. It may call back into
+  the inventory.
+- **NFR-4 Refusals are values.** A refusal is a result with an
+  `enum class` reason and a text, not an exception. Exceptions are for
+  programming errors (and `std::bad_alloc` when memory runs out).
+- **NFR-5 Testable.** The invariants can be checked after every
+  operation, and the threaded tests use real threads.
+
+FR-7 is the first complaint in one line, and FR-6 the second. Most of
+the design is about FR-3 and FR-5 holding while NFR-1 lets any number
+of threads in at once.
+
+### Use cases and acceptance criteria
+
+The tests are named after these criteria (`ac_2_2_…` is AC-2.2). See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 Set up and receive.**
+
+- **AC-1.1** Receiving raises on hand and available, in that warehouse
+  only.
+- **AC-1.2** An unknown product or warehouse, or a quantity that is not
+  positive, is refused and changes nothing.
+- **AC-1.3** Ids must be new; a negative threshold is refused.
+- **AC-1.4** Receiving past the largest `int` is refused; exactly the
+  largest is fine.
+
+**UC-2 Reserve an order.**
+
+- **AC-2.1** Reserving sets stock aside without removing it.
+- **AC-2.2** An order is reserved in full or not at all.
+- **AC-2.3** Lines for the same product and warehouse are added
+  together before the check.
+- **AC-2.4** An empty order, an unknown id, a quantity that is not
+  positive, or too little stock is refused with its reason.
+- **AC-2.5** The last unit can be reserved, and then no more.
+- **AC-2.6** Reservation ids are unique, and a refusal uses none.
+
+**UC-3 Ship or cancel.**
+
+- **AC-3.1** Commit lowers on hand and reserved; available stays the
+  same.
+- **AC-3.2** Release lowers reserved; available rises.
+- **AC-3.3** Commit twice ships once. **AC-3.4** Release twice frees
+  once.
+- **AC-3.5** A committed reservation cannot be released, and a released
+  one cannot be committed.
+- **AC-3.6** An unknown reservation is refused.
+- **AC-3.7** Only the legal moves of the state machine are allowed.
+
+**UC-4 Keep the counts right.**
+
+- **AC-4.1** Over 4,000 random operations, every invariant holds after
+  each one, and the counts match a simple model.
+
+**UC-5 Low-stock alerts.**
+
+- **AC-5.1** An alert fires when available drops below the threshold,
+  not when it reaches it.
+- **AC-5.2** No second alert while still below.
+- **AC-5.3** Rising back to the threshold (a release or a delivery)
+  re-arms the alert.
+- **AC-5.4** Commits and refusals send no alert.
+- **AC-5.5** A threshold of 0 never alerts.
+- **AC-5.6** One order alerts once for each count it takes below.
+- **AC-5.7** The handler runs after the change with no lock held, and
+  can call back into the inventory.
+
+**UC-6 Many threads.**
+
+- **AC-6.1** Threads racing for the last units: exactly the right
+  number win, and the crossing alerts once.
+- **AC-6.2** Threads racing to commit and release one reservation:
+  exactly one ending wins.
+- **AC-6.3** Many orders in parallel keep the counts exact.
+
+### Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 Never negative, never oversold.** For every count,
+  `0 <= reserved <= on_hand`. Kept by `reserve_locked`, which reserves
+  only what is available, and by `finish`, which subtracts only what a
+  held reservation added.
+- **INV-2 Reserved adds up.** The reserved of each count equals the sum
+  of the held reservations' lines on it. Kept by the apply phases of
+  `reserve_locked` and `finish`. Checked by `invariants_hold`.
+- **INV-3 A reservation moves forward only.** Held goes to committed or
+  released, and those never change. Kept by `classify`, the only place
+  that decides a move.
+- **INV-4 All or nothing.** No operation leaves a change half made.
+  Kept by the three phases in every function that changes data.
+- **INV-5 One alert per crossing.** Kept by comparing the count before
+  and after, under the same lock (step 1), and by a flag per count
+  (step 2).
+
+The test helpers call `invariants_hold()` after **every** operation
+they run, and the random test also compares each count with a model of
+its own. A broken invariant is caught at the step that broke it, not
+thousands of steps later.
+
+## Step 2 of the framework: Entities and relationships
+
+The nouns from the request and the answers: _product, warehouse,
+stock, shelf, order, line, reservation, shipment, cancellation,
+threshold, alert, customer, web server_. Not every noun is a class;
+see [Finding classes](/modeling/finding-classes/).
+
+- **Product** and **warehouse** are ids, each a type of its own:
+  `ProductId` and `WarehouseId`. A product also has a name and a
+  threshold, kept inside the inventory.
+- **Stock** is a `StockLevel`, the two numbers on hand and reserved, one
+  per product per warehouse. **Shelf** is on hand.
+- **Order** and **line** become a list of `OrderLine` values passed to
+  `reserve`.
+- **Reservation** is a `Reservation`, with its id, its lines, and a
+  `ReservationState`. **Shipment** and **cancellation** are not objects:
+  they are the two ways a reservation ends, `commit` and `release`.
+- **Threshold** is a number in the product. **Alert** is a
+  `LowStockAlert` value handed to a function that the caller supplies.
+- **Customer** and **web server** are callers. They need no class here;
+  "many web servers" becomes "many threads".
+- And one class that is not a noun in the request: the **`Inventory`**
+  that owns all of it and guards it with one mutex.
+
+<Diagram
+  id="inventory-entities"
+  kind="flowchart"
+  caption="Entity sketch of step 1. Solid arrows: owns. Dashed arrows: uses, names, or notifies without owning"
+  code={`flowchart LR
+  Caller["callers (many threads)"] -.->|"uses"| Inventory
+  Inventory -->|"owns 1"| Mutex["std::mutex"]
+  Inventory -->|"owns 0..*"| Product
+  Inventory -->|"owns 0..*"| Warehouse["WarehouseId"]
+  Product -->|"owns one per warehouse, 0..*"| StockLevel
+  Inventory -->|"owns 0..*"| Reservation
+  Reservation -->|"owns 1..*"| OrderLine
+  Reservation -->|"holds 1"| ReservationState
+  OrderLine -.->|"names 1"| Product
+  OrderLine -.->|"names 1"| Warehouse
+  Inventory -.->|"notifies"| Handler["alert handler"]
+  Inventory -.->|"creates"| LowStockAlert`}
+>
+Ten boxes. A dashed arrow from the callers (many threads) to Inventory,
+labelled uses. Solid arrows from Inventory to a std::mutex (owns 1), to
+Product (owns 0 or more), to WarehouseId (owns 0 or more), and to
+Reservation (owns 0 or more). A solid arrow from Product to StockLevel,
+labelled owns one per warehouse, 0 or more. Solid arrows from
+Reservation to OrderLine (owns 1 or more) and to ReservationState (holds
+1). Dashed arrows from OrderLine to Product and to WarehouseId, each
+labelled names 1. A dashed arrow from Inventory to the alert handler,
+labelled notifies, and one from Inventory to LowStockAlert, labelled
+creates.
+</Diagram>
+
+Ownership is simple: the `Inventory` owns everything inside it, by
+value, in standard containers. Nothing is shared and nothing is a
+pointer, except the short-lived `StockLevel*` pointers that
+`reserve_locked` and `finish` use while the lock is held. An `OrderLine` **names** a product and a
+warehouse by id; it does not point at them. That is what lets the
+inventory hand out copies of a reservation with no risk that a caller
+keeps a reference into data another thread is changing.
+
+## Step 3 of the framework: Class design
+
+Step 3 decides, for each class, what it must **remember** and what it
+must **do**, and justifies each from the requirements. The design below
+is step 1 of the example, the complete answer to FR-1 to FR-7. The
+change comes in [Step 5](#step-5-of-the-framework-extensibility).
+
+### What each class must remember
+
+| Requirement                                  | What must be remembered                           | Where                    | As                                                        |
+| -------------------------------------------- | ------------------------------------------------- | ------------------------ | --------------------------------------------------------- |
+| FR-1 products with a name and a threshold    | each product's name, threshold, and stock         | `Inventory::Product`     | `std::map<ProductId, Product> products_`                  |
+| FR-1 warehouses                              | which warehouses exist                            | `Inventory`              | `std::set<WarehouseId> warehouses_`                       |
+| FR-2, FR-3, FR-5 stock that is promised but still on the shelf | on hand and reserved, per product per warehouse | `StockLevel`  | `int on_hand`, `int reserved`, in `Product::stock`        |
+| FR-4 commit and release by id, safe to repeat | each reservation's lines and how it ended        | `Reservation`            | `std::map<ReservationId, Reservation> reservations_`     |
+| AC-2.6 unique ids                            | the next id to hand out                           | `Inventory`              | `std::uint64_t next_reservation_ = 1`                     |
+| FR-6 where alerts go                         | the handler                                       | `Inventory`              | `const AlertHandler on_low_stock_`                        |
+| NFR-1 many threads                           | one lock for all of the above                     | `Inventory`              | `mutable std::mutex mutex_`                               |
+
+Notice what is **not** remembered. Available is not a third number: it
+is worked out from the other two, so it cannot disagree with them. And
+there is no "already alerted" flag in step 1. Every change that can
+lower available sees the count before and after under the same lock,
+and that is enough to tell a crossing from a further drop. Step 5 shows
+the moment that stops being true.
+
+### What each class must do
+
+| Need                                                       | Member function                                                    | Class        |
+| ---------------------------------------------------------- | ------------------------------------------------------------------ | ------------ |
+| Add a product or a warehouse (FR-1)                        | `Result<ProductId> add_product(ProductId, std::string, int)`, `Result<WarehouseId> add_warehouse(WarehouseId)` | `Inventory` |
+| Stock arrives (FR-2)                                       | `Result<StockLevel> receive(const ProductId&, const WarehouseId&, int)` | `Inventory` |
+| Reserve an order, all or nothing (FR-3)                    | `Result<ReservationId> reserve(const std::vector<OrderLine>&)`     | `Inventory`  |
+| Ship or cancel, safe to repeat (FR-4)                      | `Result<ReservationState> commit(const ReservationId&)`, `release(…)` | `Inventory` |
+| What can still be sold? (FR-5)                             | `int available() const`                                            | `StockLevel` |
+| Which moves are legal? (FR-4, INV-3)                       | `Move classify(ReservationState from, ReservationState to)`        | free function |
+| Look without holding a reference (NFR-1)                   | `StockLevel level(…) const`, `std::optional<Reservation> reservation(…) const` | `Inventory` |
+| Check every invariant (NFR-5)                              | `bool invariants_hold() const`                                     | `Inventory`  |
+
+Every answer is a `Result`: the value, or a `Refusal` saying why not
+(NFR-4). The readers return **copies**. A function that returned a
+`const StockLevel&` would hand the caller a reference into data that
+the next `reserve` on another thread changes while the caller reads it;
+see
+[Reading: return a copy](/advanced/thread-safety/#reading-return-a-copy).
+
+### Class outlines
+
+A class outline is one box per class, listing its data members (`-`)
+and member functions (`+`) as C++ declarations, as described in
+[Finding classes](/modeling/finding-classes/). Data members are private
+unless the outline says otherwise.
+
+<ClassOutline
+  id="inventory-outline-values"
+  caption="The small value types of step 1"
+  code={`class StrongId<Tag, Rep> // ProductId, WarehouseId, ReservationId
+- Rep value_;
++ explicit StrongId(Rep value);
++ const Rep& value() const&; // a named id: a reference
++ Rep value() &&; // a temporary id: a copy
+struct StockLevel // public members: one product in one warehouse
+- int on_hand = 0;
+- int reserved = 0; // 0 <= reserved <= on_hand
++ int available() const; // on_hand - reserved
+struct OrderLine // public members
+- ProductId product;
+- WarehouseId warehouse;
+- int quantity;
+enum class ReservationState
+held
+committed
+released
+enum class Move // what a requested move would do
+apply
+repeat
+illegal
+struct LowStockAlert // public members
+- ProductId product;
+- WarehouseId warehouse;
+- int available;
+- int threshold;`}
+/>
+
+<ClassOutline
+  id="inventory-outline-classes"
+  caption="The result type and the inventory in step 1"
+  code={`class Result<T> // a value, or the reason there is none
+- std::variant<T, Refusal> outcome_;
++ bool ok() const;
++ const T& value() const&; // throws std::logic_error on a refusal
++ T value() &&; // on a temporary: a copy, never a dangling reference
++ Reason reason() const;
+class Inventory // thread safe: one mutex guards all the data
+- const AlertHandler on_low_stock_; // set once, read without the lock
+- mutable std::mutex mutex_;
+- std::map<ProductId, Product> products_; // name, threshold, stock per warehouse
+- std::set<WarehouseId> warehouses_;
+- std::map<ReservationId, Reservation> reservations_;
+- std::uint64_t next_reservation_ = 1;
++ Result<StockLevel> receive(const ProductId&, const WarehouseId&, int quantity);
++ Result<ReservationId> reserve(const std::vector<OrderLine>& lines);
++ Result<ReservationState> commit(const ReservationId& id);
++ Result<ReservationState> release(const ReservationId& id);
++ StockLevel level(const ProductId&, const WarehouseId&) const; // a copy
++ std::optional<Reservation> reservation(const ReservationId&) const; // a copy
++ bool invariants_hold() const; // for tests`}
+/>
+
+### Ids and results
+
+<CodeFromExample example="case-studies/inventory" file="step-1/ids.hpp" region="ids" />
+
+`ProductId`, `WarehouseId`, and `ReservationId` are three different
+types built from one template, as in
+[Strong types and API contracts](/advanced/strong-types/). A call such
+as `receive(leeds, mug, 4)`, with the warehouse and the product the
+wrong way round, does not compile. The `Tag` structs are empty: they
+exist only to make three types out of one template.
+
+<CodeFromExample example="case-studies/inventory" file="step-1/result.hpp" region="refusal" />
+
+A refusal carries an `enum class Reason`, for code to branch on, and a
+text, for people. Tests compare reasons, never texts, except where the
+text itself is the point (AC-2.4 checks that it names the stock).
+
+<Walkthrough title="Why value() has two versions">
+
+`Result::value()` and `StrongId::value()` each come in two versions,
+one marked `&` and one marked `&&`. The mark says which kind of object
+the function may be called on:
+
+1. **On a named object** (`first.value()`, where `first` is a variable),
+   the `const&` version runs and returns a reference. The variable lives
+   on, so the reference stays good.
+2. **On a temporary** (`store.commit(id).value()`, where the `Result`
+   exists only until the end of the statement), the `&&` version runs
+   and **moves the value out** into a new object that the caller owns.
+
+Why not one version that always returns a reference? Because the
+caller can keep the reference longer than the temporary lives:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: one accessor for every Result, named or temporary.
+template <typename T>
+class OneAccessorResult {
+public:
+    explicit OneAccessorResult(T value) : value_(std::move(value)) {}
+    // Returns a reference into this object, even when this object is a
+    // temporary that is destroyed at the end of the statement.
+    const T& value() const { return value_; }
+
+private:
+    T value_;
+};
+
+inline OneAccessorResult<std::string> make_label() {
+    return OneAccessorResult<std::string>{"reservation 1, ready to ship from leeds"};
+}
+
+inline void print_label() {
+    // The temporary returned by make_label() dies at the semicolon, and
+    // its string with it. `label` now refers to memory that has been freed.
+    const std::string& label = make_label().value();
+    std::cout << label << '\n';  // undefined behaviour: reads a destroyed string
+}
+```
+
+This sketch was compiled for this page with g++ 11.4 and clang++ 14
+using `-Wall -Wextra`, and **neither compiler warned**. Built with
+AddressSanitizer and run, it stopped with
+`heap-use-after-free` at the line that prints. That is the lesson:
+the compiler accepts this code, and only a sanitizer or a crash tells
+you. The agent that wrote the example reported that clang and ASan
+caught the same kind of mistake in its first draft, in the tests, where
+`LLD_CHECK_EQ` binds a reference to what it is given. The fix there is
+the same as here: an accessor that returns **by value** when called on
+a temporary. That is why the test helper `World::state` returns a
+`ReservationState` by value instead of reading
+`inventory.reservation(id)->state` inside a check, and why the step 2
+demo keeps `store.reservation(order).value()` in a named variable
+before looping over its allocations.
+
+A rule of thumb for beginners: if a function returns a reference, ask
+"a reference into **what**, and does that live long enough?" If the
+answer is "into a temporary", return a value instead.
+
+</Walkthrough>
+
+### Stock, reservations, and their states
+
+<CodeFromExample example="case-studies/inventory" file="step-1/inventory.hpp" region="stock-level" />
+
+<CodeFromExample example="case-studies/inventory" file="step-1/reservation.hpp" region="order-line" />
+
+<CodeFromExample example="case-studies/inventory" file="step-1/reservation.hpp" region="reservation-state" />
+
+<Diagram
+  id="inventory-reservation-states"
+  kind="state"
+  caption="The life of one reservation. Repeats change nothing; the step 2 self-loop on held is a refused commit"
+  code={`stateDiagram-v2
+  [*] --> held : reserve, every line fits
+  held --> committed : commit, the order shipped
+  held --> released : release, the order was cancelled
+  committed --> committed : commit again (repeat, no change)
+  released --> released : release again (repeat, no change)
+  held --> held : step 2 only, commit refused, a batch has expired
+  committed --> [*]
+  released --> [*]`}
+>
+A reservation starts held when reserve finds room for every line. From
+held, commit moves it to committed (the order shipped) and release
+moves it to released (the order was cancelled). A second commit of a
+committed reservation, or a second release of a released one, is a
+repeat: it succeeds and changes nothing. In step 2 only, a commit of a
+held reservation whose batch has expired is refused and the reservation
+stays held. Committed and released are final. No arrow leads from
+committed to released or from released to committed, and nothing leads
+back to held: those moves are refused.
+</Diagram>
+
+`classify` is the whole state machine, as one function of two values.
+Every place that changes a reservation's state asks it first, so the
+table below is the only place the rules live, and test AC-3.7 checks
+all nine pairs:
+
+| From \ to   | `held`  | `committed` | `released` |
+| ----------- | ------- | ----------- | ---------- |
+| `held`      | illegal | apply       | apply      |
+| `committed` | illegal | repeat      | illegal    |
+| `released`  | illegal | illegal     | repeat     |
+
+Why is a repeat a **success** and not a refusal? Because of the retry
+in the request: the payment system may send "ship it" twice, for
+example after a reply was lost. If the second commit were refused, the
+caller could not tell "already shipped, all is well" from "could not
+ship". A repeat that succeeds and changes nothing makes commit
+<GlossaryTerm id="idempotency">idempotent</GlossaryTerm>, as in
+[Idempotency, retries, and duplicate handling](/advanced/idempotency-and-retries/).
+And why is the other ending **illegal**? A shipped order cannot be put
+back on sale by a late "cancel", and a cancelled order's units may
+already be in someone else's parcel.
+
+A state machine this small does not need the State pattern: three
+values and one function say everything, and a class per state would
+add types with no behaviour of their own. See
+[State](/patterns/state/) for when that pattern pays.
+
+### The inventory
+
+<CodeFromExample example="case-studies/inventory" file="step-1/inventory.hpp" region="inventory-class" />
+
+The comment at the top is the class's thread-safety contract, and it is
+worth reading as a design decision, not as a detail.
+
+**One mutex for everything.** Every public member function holds
+`mutex_` for all of its work on the data; only checks that read no
+data (an empty order, a negative threshold) and the delivery of alerts
+happen outside it. The reason is the multi-line order. An
+order for a mug in Leeds and a lamp in Leeds touches two counts, and
+FR-3 says both or neither. With one lock, "check every line, then
+change every line" is simply what happens inside one locked function;
+no other thread can slip between the check and the change.
+
+**What finer locking would cost.** A mutex per product (or per count)
+would let unrelated orders run at the same time, which pays when many
+threads spend most of their time waiting for the one lock. But a
+two-line order would then need two locks, and two orders taking the
+same two locks in opposite order can each hold one and wait for the
+other for ever: a <GlossaryTerm id="deadlock">deadlock</GlossaryTerm>.
+The fix is known (take them together with `std::scoped_lock`, or in a
+fixed order, as in
+[Deadlocks and lock ordering](/advanced/deadlocks/)), but it is more to
+get right, and it buys nothing until measurements show the one lock is
+the bottleneck. Every operation here is a few map lookups and
+additions, so the lock is held for a very short time.
+
+**Why not `std::atomic<int>` counts?** An atomic keeps **one** number
+correct. Here two numbers must agree (reserved never above on hand),
+and an order must change several counts together. Atomics cannot make
+several changes indivisible; a mutex can. See
+[Values that must agree: one mutex](/advanced/thread-safety/#values-that-must-agree-one-mutex).
+
+## Step 4 of the framework: Implementation
+
+### Two counts, not one
+
+The first decision is the one the whole design rests on: each product
+in each warehouse keeps **two** numbers, on hand and reserved. It is
+tempting to keep one.
+
+<Callout kind="bad-solution" title="One count per product">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: one number per product per warehouse, the units on the shelf.
+struct ShelfCount {
+    int in_stock = 0;
+};
+
+// "Reserving" only checks: the units are still on the shelf, so the
+// count stays the same until the order ships.
+inline bool reserve_one_count(const ShelfCount& count, int quantity) {
+    return quantity <= count.in_stock;
+}
+
+// Shipping is the first time the count changes.
+inline void ship_one_count(ShelfCount& count, int quantity) {
+    count.in_stock -= quantity;  // may go below zero: sold twice
+}
+```
+
+Five mugs on the shelf. Order A asks for 4: 4 is at most 5, so it is
+"reserved". Order B asks for 4: the count is still 5, so it is
+"reserved" too. Both customers are told yes for 8 mugs, and the
+mistake shows only when the second parcel is packed and the count goes
+to -3. The count was right about the shelf and wrong about what could
+still be **sold**. Lowering the count at reserve time instead swaps one
+problem for another: the count then disagrees with the shelf, and a
+stocktake cannot be checked against it.
+
+</Callout>
+
+<Callout kind="good-solution" title="On hand and reserved">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Two numbers per product per warehouse. Available is worked out from
+// them, so it can never disagree with them.
+struct TwoCounts {
+    int on_hand = 0;   // units on the shelf (a stocktake checks this)
+    int reserved = 0;  // units promised to orders that have not shipped
+
+    int available() const { return on_hand - reserved; }
+};
+
+// Reserving sets units aside: the shelf is unchanged, available falls.
+inline bool reserve_two_counts(TwoCounts& counts, int quantity) {
+    if (quantity > counts.available()) return false;
+    counts.reserved += quantity;
+    return true;
+}
+
+// Shipping takes the units off the shelf and out of reserved together,
+// so available stays the same.
+inline void ship_two_counts(TwoCounts& counts, int quantity) {
+    counts.reserved -= quantity;
+    counts.on_hand -= quantity;
+}
+```
+
+Order A reserves 4 of 5: reserved 4, available 1. Order B asks for 4
+and is refused: only 1 available. The shelf count still says 5 until
+the parcel leaves. This is `StockLevel`, and the rule
+`0 <= reserved <= on_hand` (INV-1) is what every operation keeps.
+
+</Callout>
+
+### Receiving stock
+
+<CodeFromExample example="case-studies/inventory" file="step-1/inventory.cpp" region="receive" />
+
+Each public function starts the same way: take the lock, check
+everything, and only then change anything. Two details are worth
+noticing.
+
+- **The overflow check is a subtraction.** `on_hand + quantity > max`
+  would itself overflow when the sum is too large, and signed overflow
+  in C++ is <GlossaryTerm id="undefined-behaviour">undefined behaviour</GlossaryTerm>,
+  not a wrap-around. `quantity > max - on_hand` asks the same question
+  with numbers that always fit.
+- **`stock[warehouse]` may throw**, because the first delivery of a
+  product to a warehouse creates its `StockLevel` in the map, and that
+  allocates. It is the only step that can fail, and it comes before the
+  one line that changes a count, so a failure leaves nothing half done.
+
+### Reserving: check, prepare, apply
+
+<CodeFromExample example="case-studies/inventory" file="step-1/inventory.cpp" region="reserve" />
+
+`reserve` is the heart of the design. It is split in two:
+`reserve_locked` does the work under the lock and **collects** alerts
+into a vector; `reserve` delivers them after the lock is released.
+Inside `reserve_locked` there are three phases.
+
+1. **Check.** Every line is checked before anything changes. Lines for
+   the same product and warehouse are added together in `wanted`, so an
+   order of "2 mugs, 3 mugs" against 4 mugs is refused (AC-2.3). The
+   first line that does not fit ends the call with a refusal, and
+   nothing has changed.
+2. **Prepare.** Everything that needs memory happens here: the list of
+   changes, the reservation's lines, the alerts, and finally inserting
+   the reservation into `reservations_`. Any of these may throw
+   `std::bad_alloc`, and if one does, still nothing has changed.
+3. **Apply.** Add to the counts and move the id counter on. These are
+   additions to `int` values that the check has already proved fit, so
+   nothing here can fail.
+
+That order is what makes FR-3 hold even when memory runs out: an order
+is reserved in full or not at all. It is the "prepare, then commit with
+no-throw steps" recipe from
+[The strong guarantee by prepare, record, commit](/advanced/exception-safety/#the-strong-guarantee-by-prepare-record-commit).
+If the counts were changed line by line as the check went, a refusal or
+an exception on the third line would leave the first two reserved.
+
+<Walkthrough title="Trace: orders B and C in the step 1 demo">
+
+Before order B, mug in Leeds has on hand 12 and reserved 4 (order A),
+so available is 8. Lamp has on hand 3, reserved 1, available 2. The mug
+threshold is 5. The next reservation id is 2.
+
+**Order B: 4 mugs.**
+
+| Phase   | What happens                                                       | Values                                    |
+| ------- | ------------------------------------------------------------------ | ----------------------------------------- |
+| check   | line mug 4: available 8, total so far 0; is 4 > 8 - 0? No          | `wanted` = mug 4                          |
+| prepare | reservation 2 gets the line mug 4                                  | change: mug level, 4                      |
+| prepare | before = 8, after = 8 - 4 = 4; 8 >= 5 and 4 < 5, so a crossing     | alert: mug, leeds, 4, threshold 5         |
+| prepare | insert reservation 2 (this may throw; nothing has changed yet)     | `reservations_` has 1 and 2               |
+| apply   | next id 2 → 3; mug reserved 4 → 8                                  | mug 12 / 8 / available 4                  |
+| deliver | the lock is gone; the handler prints the alert                     | `ALERT: mug in leeds is down to 4 (threshold 5)` |
+
+The alert is printed **before** the demo's line `order B (4 mugs): ok,
+reservation 2`, because the demo prints its report after `reserve`
+returns, and `reserve` delivers alerts before returning.
+
+**Order C: 1 mug, 5 lamps.**
+
+| Phase | What happens                                                    | Values                                   |
+| ----- | --------------------------------------------------------------- | ---------------------------------------- |
+| check | line mug 1: available 4, total 0; is 1 > 4 - 0? No              | `wanted` = mug 1                         |
+| check | line lamp 5: available 2, total 0; is 5 > 2 - 0? Yes: refuse    | `lamp in leeds: only 2 available`        |
+| —     | prepare and apply never run                                     | mug still 12 / 8 / 4, next id still 3    |
+
+The mug line fitted, but the order as a whole did not, so no mug was
+reserved either. That is AC-2.2.
+
+</Walkthrough>
+
+<Callout kind="bad-solution" title="Reserving line by line">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: each line is reserved by its own call, as if lines were orders.
+struct LineStock {
+    int on_hand = 0;
+    int reserved = 0;
+};
+
+struct OneLine {
+    LineStock* stock;
+    int quantity;
+};
+
+inline bool reserve_line_by_line(std::mutex& mutex, const std::vector<OneLine>& order) {
+    for (const OneLine& line : order) {
+        const std::lock_guard lock(mutex);
+        if (line.quantity > line.stock->on_hand - line.stock->reserved) {
+            // Too late: the lines before this one are already reserved,
+            // and other threads may have been refused because of them.
+            return false;
+        }
+        line.stock->reserved += line.quantity;
+    }
+    return true;
+}
+```
+
+An order of 1 mug and 5 lamps reserves the mug, then finds only 2
+lamps. The mug stays reserved for an order that will never ship.
+Undoing it afterwards does not help: between the reserve and the undo,
+another customer may have been refused that mug.
+
+</Callout>
+
+<Callout kind="good-solution" title="Check every line, then apply every line">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Every line is checked under one lock before any count changes.
+inline bool reserve_whole_order(std::mutex& mutex, const std::vector<OneLine>& order) {
+    const std::lock_guard lock(mutex);
+    for (const OneLine& line : order) {
+        if (line.quantity > line.stock->on_hand - line.stock->reserved) return false;
+    }
+    // Every line fits, so these additions cannot be refused.
+    for (const OneLine& line : order) line.stock->reserved += line.quantity;
+    return true;
+}
+```
+
+This sketch assumes each line names a different stock. The real
+`reserve` also adds together lines for the same stock, in `wanted`,
+and prepares its memory before the apply phase.
+
+</Callout>
+
+### One lock for the check and the change
+
+Each public function takes the lock **once**, and holds it from the
+first check that reads the data to the last change. Splitting the two is the classic race.
+
+<Callout kind="bad-solution" title="Check, then reserve, in two lock scopes">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: each member function is thread safe on its own.
+class TwoCallStore {
+public:
+    int available() const {
+        const std::lock_guard lock(mutex_);
+        return on_hand_ - reserved_;
+    }
+    void add_reserved(int quantity) {
+        const std::lock_guard lock(mutex_);
+        reserved_ += quantity;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    int on_hand_ = 5;
+    int reserved_ = 0;
+};
+
+// The caller checks, the lock is released, and then the caller changes.
+inline bool reserve_in_two_calls(TwoCallStore& store, int quantity) {
+    if (store.available() < quantity) return false;
+    // Another thread can run here, see the same available, and reserve it.
+    store.add_reserved(quantity);
+    return true;
+}
+```
+
+There is no <GlossaryTerm id="data-race">data race</GlossaryTerm> here,
+because every read and write holds the mutex. There is still a
+<GlossaryTerm id="race-condition">race condition</GlossaryTerm>: two
+threads each see available 5, each reserve 4, and reserved becomes 8
+with 5 on the shelf. A sequence of safe calls is not a safe sequence;
+see
+[A sequence of safe calls is not safe](/advanced/thread-safety/#a-sequence-of-safe-calls-is-not-safe).
+
+</Callout>
+
+<Callout kind="good-solution" title="One call that checks and changes">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// The check and the change happen under one lock, so no other thread
+// can act on the value that was checked.
+class OneCallStore {
+public:
+    bool try_reserve(int quantity) {
+        const std::lock_guard lock(mutex_);
+        if (on_hand_ - reserved_ < quantity) return false;
+        reserved_ += quantity;
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    int on_hand_ = 5;
+    int reserved_ = 0;
+};
+```
+
+This is why `Inventory` has no public "is this available?" function
+that callers are meant to check before reserving. `level()` exists for
+display, and its answer may be stale by the time it is read; `reserve`
+is the only way to ask "may I have these?" and get an answer that
+stays true.
+
+</Callout>
+
+### Low-stock alerts, once per crossing
+
+The rule is in the prepare phase: alert when available goes from **at
+or above** the threshold to **below** it. Lamp, threshold 2: from 2 to
+1 is a crossing and alerts; from 1 to 0 is a further drop and does not.
+When a release or a delivery brings available back to 2 or more, the
+next drop below 2 is a new crossing and alerts again (AC-5.3).
+
+No "already alerted" flag is needed, because every change that lowers
+available is a reservation, and the reservation sees before and after
+under one lock. Commit cannot lower available (on hand and reserved
+fall together), and release and receive only raise it.
+
+<Callout kind="bad-solution" title="Alert whenever available is below the threshold">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+struct StockAlert {
+    int available;
+    int threshold;
+};
+
+// Flawed: alerts on every reservation that leaves the stock low.
+inline void decide_alert_every_time(int available_after, int threshold,
+                                    std::vector<StockAlert>& alerts) {
+    if (available_after < threshold) alerts.push_back({available_after, threshold});
+}
+```
+
+With 20 lamps to sell and a threshold of 5, the last five sales each
+send an alert: the buyer receives the same message five times, and
+soon stops reading them. The rule in the request was one message
+when stock **gets** low, not one per sale while it **is** low.
+
+</Callout>
+
+<Callout kind="good-solution" title="Alert on the crossing">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Alerts only when this change moves available from at or above the
+// threshold to below it.
+inline void decide_alert_on_crossing(int available_before, int available_after,
+                                     int threshold, std::vector<StockAlert>& alerts) {
+    if (available_before >= threshold && available_after < threshold) {
+        alerts.push_back({available_after, threshold});
+    }
+}
+```
+
+A threshold of 0 never alerts, because available can never go below 0
+(AC-5.5).
+
+</Callout>
+
+### Delivering alerts with no lock held
+
+<CodeFromExample example="case-studies/inventory" file="step-1/inventory.cpp" region="deliver" />
+
+The alert handler is code the inventory does not know. It might send an
+email, write to a queue, or, as test AC-5.7 does, call back into the
+inventory to read the level. So it runs **after** the lock is released.
+
+<Callout kind="bad-solution" title="Calling the handler while holding the lock">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: the handler runs inside the locked region.
+class LockedAlerts {
+public:
+    explicit LockedAlerts(std::function<void(int)> on_low) : on_low_(std::move(on_low)) {}
+
+    void reserve(int quantity) {
+        const std::lock_guard lock(mutex_);
+        const int before = available_;
+        available_ -= quantity;
+        if (before >= 2 && available_ < 2) on_low_(available_);  // lock still held
+    }
+
+    int available() const {
+        const std::lock_guard lock(mutex_);  // the handler calling this never returns
+        return available_;
+    }
+
+private:
+    std::function<void(int)> on_low_;
+    mutable std::mutex mutex_;
+    int available_ = 3;
+};
+```
+
+Two things go wrong. If the handler calls `available()`, the same
+thread tries to lock a `std::mutex` it already holds. That is undefined
+behaviour, and in practice the thread waits for itself for ever. And
+even a handler that never calls back holds up every other thread for
+as long as it runs: a slow email server would stop all orders. See
+[Fix 3: never call unknown code while holding a lock](/advanced/deadlocks/#fix-3-never-call-unknown-code-while-holding-a-lock).
+
+</Callout>
+
+<Callout kind="good-solution" title="Collect under the lock, deliver after">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+class CollectedAlerts {
+public:
+    explicit CollectedAlerts(std::function<void(int)> on_low) : on_low_(std::move(on_low)) {}
+
+    void reserve(int quantity) {
+        std::vector<int> alerts;  // filled under the lock, read after it
+        {
+            const std::lock_guard lock(mutex_);
+            const int before = available_;
+            available_ -= quantity;
+            if (before >= 2 && available_ < 2) alerts.push_back(available_);
+        }  // the lock is released here
+        for (int available : alerts) on_low_(available);
+    }
+
+private:
+    std::function<void(int)> on_low_;
+    std::mutex mutex_;
+    int available_ = 3;
+};
+```
+
+The price is that an alert describes the moment of the change, and the
+stock may have changed again before the handler reads it. Alerts from
+two threads may also arrive in either order. For a "please reorder"
+message both are fine; [Production limitations](#production-limitations)
+says more.
+
+</Callout>
+
+`deliver` is `noexcept`. If the handler throws, the program stops with
+`std::terminate`. That sounds harsh, but the alternative is worse: the
+reservation has already been made, and an exception escaping `reserve`
+would tell the caller it failed. The caller might retry and reserve
+twice. A handler that can fail must catch its own errors.
+
+### Commit and release
+
+<CodeFromExample example="case-studies/inventory" file="step-1/inventory.cpp" region="finish" />
+
+`commit` and `release` both call `finish`, which differs only in the
+target state and in whether on hand falls. The `switch` over `classify`
+is the state machine from Step 3, and the compiler warns if a `Move`
+is ever added and not handled. After the switch, the subtractions
+cannot fail: a held reservation's lines are still counted in reserved,
+so reserved never goes below 0.
+
+<Walkthrough title="Trace: commit A, commit A again, release B, commit B, release 99">
+
+Before: mug 12 on hand, 8 reserved (4 for A, 4 for B), available 4.
+Lamp 3 on hand, 1 reserved (A), available 2. Reservation 1 (A) holds
+lamp 1 and mug 4, in that order, because `wanted` sorts "lamp" before
+"mug". Reservation 2 (B) holds mug 4.
+
+| Call             | `classify(from, to)`            | What changes                                                         | Result                             |
+| ---------------- | ------------------------------- | -------------------------------------------------------------------- | ---------------------------------- |
+| `commit(1)`      | held → committed: apply         | lamp reserved 1 → 0, on hand 3 → 2; mug reserved 8 → 4, on hand 12 → 8 | ok, committed                      |
+| `commit(1)`      | committed → committed: repeat   | nothing                                                              | ok, committed                      |
+| `release(2)`     | held → released: apply          | mug reserved 4 → 0; available 4 → 8                                  | ok, released                       |
+| `commit(2)`      | released → committed: illegal   | nothing                                                              | refused, already released          |
+| `release(99)`    | not called: no reservation 99   | nothing                                                              | refused, unknown reservation       |
+
+After: mug 8 / 0 / 8, lamp 2 / 0 / 2. The commit kept available the
+same (4 for mug, 2 for lamp) while lowering the shelf; the release
+raised mug from 4 to 8, back above its threshold of 5, so the next
+drop below 5 will alert again. Neither call sent an alert.
+
+</Walkthrough>
+
+### Where each rule lives
+
+| Rule                                                     | Lives in                                          | Checked by                  |
+| -------------------------------------------------------- | ------------------------------------------------- | --------------------------- |
+| INV-1 `0 <= reserved <= on_hand`                         | the checks in `receive`, `reserve_locked`, and `finish` | `invariants_hold`, AC-4.1 |
+| INV-2 reserved adds up to the held lines                 | the apply phases of `reserve_locked` and `finish` | `invariants_hold`, AC-4.1   |
+| INV-3 a reservation moves forward only                   | `classify`, used by `finish`                      | AC-3.3 to AC-3.7            |
+| INV-4 all or nothing                                     | check, prepare, apply in `reserve_locked`; check before change elsewhere | AC-2.2, AC-4.1 |
+| INV-5 one alert per crossing                             | the prepare phase of `reserve_locked`             | AC-5.1 to AC-5.6, AC-6.1    |
+| Unique reservation ids                                   | `next_reservation_`, moved on only in apply       | AC-2.6                      |
+| No lock held for the handler                             | `reserve` calls `deliver` after `reserve_locked`  | AC-5.7                      |
+
+### Verification trace
+
+The demo's last section is a real race: eight threads wait at a
+`std::latch` and then each try to reserve one lamp, with 2 lamps
+available and a threshold of 2. Whatever order the threads run in, the
+lock lets them in one at a time:
+
+| Turn       | Before (available) | Check           | After | Alert?                         |
+| ---------- | ------------------ | --------------- | ----- | ------------------------------ |
+| first in   | 2                  | 1 ≤ 2: reserve  | 1     | yes: 2 ≥ 2 and 1 < 2           |
+| second in  | 1                  | 1 ≤ 1: reserve  | 0     | no: 1 is already below 2       |
+| six others | 0                  | 1 > 0: refuse   | 0     | no: nothing changed            |
+
+So the demo prints one alert (lamp down to 1), 2 winners, and lamp 2
+on hand, 2 reserved, 0 available, every time. Which two threads win
+changes from run to run; how many win does not, and the demo prints
+only how many.
+
+## Building it step by step
+
+The example has two steps, each a complete program with its own tests:
+
+- **Step 1** is the design above: two counts, all-or-nothing
+  reservations, commit and release that are safe to repeat, alerts once
+  per crossing, one mutex.
+- **Step 2** is the change: batches with expiry dates, and transfers
+  between warehouses. See
+  [Step 5](#step-5-of-the-framework-extensibility).
+
+**How the code on this page was checked.** The code shown from the
+example files is built and tested on four presets (GCC, Clang,
+AddressSanitizer with UndefinedBehaviorSanitizer, and
+ThreadSanitizer), and each demo's output is compared with the output
+shown below it. The short sketches written into this page (the flawed
+designs and their corrections) were checked only for compiling: all of
+them, put in one file, compile with g++ 11.4 and clang++ 14 using
+`-std=c++20 -Wall -Wextra -fsyntax-only`, with no warnings. They were
+not run, except the dangling-reference sketch, which was run under
+AddressSanitizer as described in Step 3.
+
+A good order for building step 1 yourself: the ids and `Result`
+first, then `StockLevel` and `classify` with their tests (no threads,
+no maps). Then `receive` and a `reserve` for one line, then whole
+orders, then `finish`. Then `invariants_hold` and the random test,
+which checks every operation against a model and so tends to catch a
+mistake at the step that made it. Alerts come after the counts are
+right, and real threads last, once the single-thread behaviour is
+pinned down by tests.
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/inventory" file="step-1/main.cpp" />
+
+<ExampleOutput example="case-studies/inventory" file="step-1/expected_output.txt" />
+
+Read the output against the rules:
+
+- **Order A** takes mug from 12 to 8 available and lamp from 3 to 2.
+  Neither goes below its threshold (5 and 2), so there is no alert.
+- **Order B** takes mug from 8 to 4: a crossing, so one alert, printed
+  before the line about order B.
+- **Order C** is refused as a whole, and its mug line is not reserved.
+- **Commit A again** succeeds and changes nothing: the retry is safe.
+- **Commit B** after release is refused with `already released`, the
+  reason a caller can act on.
+- **The race** has exactly 2 winners and one alert, and the invariants
+  hold at the end.
+
+### Step 1 tests
+
+Step 1 has 28 tests, in `step-1/tests/test_step1.cpp`, named after the
+acceptance criteria. They share a small fixture:
+
+<CodeFromExample example="case-studies/inventory" file="step-1/tests/test_step1.cpp" region="world" />
+
+The reserve tests check the all-or-nothing rule and the adding together
+of lines:
+
+<CodeFromExample example="case-studies/inventory" file="step-1/tests/test_step1.cpp" region="reserve-tests" />
+
+The finish tests check each arrow of the state machine, including the
+repeats:
+
+<CodeFromExample example="case-studies/inventory" file="step-1/tests/test_step1.cpp" region="finish-tests" />
+
+The random test runs 4,000 operations from a fixed seed, so every run
+is the same. After each one, the inventory's own invariants must hold,
+and its counts must match a simple model kept in the test: on hand is
+what was received minus what shipped, and reserved is what the held
+reservations hold:
+
+<CodeFromExample example="case-studies/inventory" file="step-1/tests/test_step1.cpp" region="random-test" />
+
+The alert tests pin down "once per crossing", including the handler
+that calls back into the inventory (AC-5.7). If the handler ran under
+the lock, that test would never finish:
+
+<CodeFromExample example="case-studies/inventory" file="step-1/tests/test_step1.cpp" region="alert-tests" />
+
+The thread tests use real threads:
+
+<CodeFromExample example="case-studies/inventory" file="step-1/tests/test_step1.cpp" region="thread-tests" />
+
+Two things make them useful rather than lucky.
+
+- **A latch.** `std::latch` makes every thread wait until all of them
+  have started, and then lets them go together. Without it, the first
+  thread often finishes before the last one starts, and the "race"
+  never happens.
+- **Many rounds, exact answers.** AC-6.1 and AC-6.2 repeat their race
+  50 times, and every test checks exact numbers: exactly 5 winners of 5
+  apples, every refusal for `not_enough_available`, exactly one alert. A test that only checked
+  "no crash" would pass for a broken design.
+
+Passing these tests does not prove there is no race; a thread test can
+only show the races it happens to hit. The ThreadSanitizer build is the
+stronger check: it reports two threads touching the same memory
+without synchronization in the runs it watches, even when the result
+happened to be right.
+
+## Step 5 of the framework: Extensibility
+
+### The change
+
+Six months later, the shop starts selling food:
+
+> Milk and yoghurt have expiry dates. Each delivery arrives with its
+> date, and we must send out the stock that expires first. Nothing past
+> its date may be sold or shipped, and we need a list of what has
+> expired so someone can clear the shelf. Also, we now move stock
+> between warehouses: Leeds sends some to York when York runs low.
+
+The answers to the questions this raises:
+
+- **Is a delivery's stock kept together?** Yes: a **batch** is one
+  delivery of one product, with one expiry date. A warehouse's stock of
+  a product becomes a list of batches.
+- **When does stock expire?** From the first moment of its date (UTC).
+  Milk dated 4 December may be sold on 3 December, not on 4 December.
+- **What if an order is reserved and its batch expires before it
+  ships?** The shipment is refused. The order can be released, and the
+  customer offered a new reservation from fresher stock.
+- **Who removes expired stock?** A person, after a report. The
+  inventory reports; it does not write stock off on its own.
+- **How long does a transfer take?** For now, it is instant: stock
+  leaves one warehouse and arrives at the other in one step. Lorries
+  are out of scope.
+- **Which units move?** The ones that expire first, as for orders, and
+  never reserved or expired units.
+
+### Use cases for the change
+
+**UC-7 Batches and expiry.**
+
+- **AC-7.1** Each delivery is a batch, kept in expiry order.
+- **AC-7.2** Reserving takes the earliest expiry first (FEFO).
+- **AC-7.3** On the same date, the earlier delivery goes first.
+- **AC-7.4** Expired stock cannot be reserved.
+- **AC-7.5** A batch expires at the start of its date.
+- **AC-7.6** A delivery already past its date is refused.
+- **AC-7.7** `review_expiry` reports expired batches still on hand.
+- **AC-7.8** Stock that expired after it was reserved cannot ship, but
+  can be released.
+- **AC-7.9** A commit is refused whole if any of its batches expired.
+- **AC-7.10** Shipping a whole batch removes it.
+- **AC-7.11** Expiry alone alerts, through `review_expiry`, once.
+- **AC-7.12** A drop after an unnoticed expiry alerts once.
+- **AC-7.13** Releasing expired stock does not re-arm the alert.
+
+**UC-8 Transfers.**
+
+- **AC-8.1** A transfer moves stock and keeps the total.
+- **AC-8.2** It moves the earliest expiry first, keeping batch ids and
+  dates.
+- **AC-8.3** Stock moving back rejoins its batch.
+- **AC-8.4** Reserved and expired stock does not move.
+- **AC-8.5** Bad transfers are refused and change nothing.
+- **AC-8.6** A transfer that would overflow is refused.
+- **AC-8.7** A transfer out can alert, and a transfer in re-arms.
+- **AC-8.8** A transfer can empty a warehouse.
+
+**UC-9 Many threads, with transfers and time.**
+
+- **AC-9.1** Transfers both ways at once never deadlock or change the
+  total.
+- **AC-9.2** Reserves and transfers racing for the last units: exactly
+  the right number succeed.
+- **AC-9.3** Orders, transfers, and reviews while the clock moves keep
+  every invariant.
+
+Every step 1 criterion still holds, and step 2's tests repeat them:
+step 2 has 52 tests, step 1's 28 adapted to batches and 24 new ones.
+
+### What moved
+
+| Step 1                                              | Step 2                                                                  | Why                                                    |
+| --------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------ |
+| `StockLevel` with on hand and reserved, stored      | a `Cell` with a `std::vector<Batch>`; `StockLevel` is now a summary, worked out | each delivery keeps its own date               |
+| available = on hand − reserved                      | available = on hand − reserved − expired                                | expired units are on the shelf but cannot be sold      |
+| `Reservation` holds its lines                       | it holds **allocations**: product, warehouse, batch, quantity           | commit must know which batches to take from            |
+| no clock                                            | a `Clock` passed to the constructor                                     | "expired" depends on the time; tests set it by hand    |
+| alerts from before and after                        | a `low` flag per cell                                                   | expiry lowers available with no operation to notice it |
+| `receive` returns the level                         | `receive` takes a date and returns a `BatchId`                          | the caller may need the batch later                    |
+| —                                                   | `transfer`, `review_expiry`, `batches`                                  | the new use cases                                      |
+| one mutex                                           | still one mutex                                                         | a transfer changes two warehouses together             |
+
+What did **not** move is as important. The ids, `Result`, the state
+machine, the three phases, collecting alerts under the lock and
+delivering them after it, and the one mutex are all unchanged. The
+step 1 design had put each rule in one place, so the change was a
+change to the stock and not to everything.
+
+### Batches and the clock
+
+<CodeFromExample example="case-studies/inventory" file="step-2/inventory.hpp" region="batch" />
+
+A batch keeps its own on hand and reserved, with the step 1 rule
+`0 <= reserved <= on_hand` now per batch. `sooner` orders batches by
+expiry date, and by id when two share a date. The tie-break matters:
+without it, two batches of milk dated the same day could be used in
+either order, and a test of "which batch did this order take?" would
+pass on one run and fail on another.
+
+<CodeFromExample example="case-studies/inventory" file="step-2/clock.hpp" region="clock" />
+
+The clock is passed in, for the same reason as the alert handler: so
+the tests can control it. AC-7.5 receives a batch dated 3 December
+at 09:00 on 1 December, moves a `ManualClock` 38 hours to 23:00 on 2
+December and finds all 5 units available, then one hour more to 00:00
+on 3 December and finds 0, with no waiting. The real
+program would pass a `SystemClock`. The `Inventory` keeps a reference
+to the clock, so the clock must live at least as long as the
+inventory; the tests and the demo create the clock first, which
+destroys it last.
+
+<CodeFromExample example="case-studies/inventory" file="step-2/inventory.cpp" region="add-batch" />
+
+`add_batch` keeps the list sorted as it adds. It is also the reason a
+lot that comes back rejoins its batch (AC-8.3): if 3 units of batch 1 (10
+units) go to York and 2 come back, Leeds has one batch 1 of 9, not two
+batches with the same id.
+
+### Reserving earliest expiry first
+
+<CodeFromExample example="case-studies/inventory" file="step-2/inventory.cpp" region="reserve" />
+
+The three phases are the same as in step 1. What is new is inside the
+prepare phase: a walk along the sorted batches, skipping expired ones
+and ones already fully reserved, taking from each until the line is
+covered. Each piece becomes an `Allocation` naming its batch. The
+clock is read **once**, at the top, so the check and the walk see the
+same moment: a batch cannot expire between "these units are available"
+and "take these units".
+
+<Callout kind="bad-solution" title="Reserving from the newest batch">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+#include <chrono>
+
+struct DatedBatch {
+    std::chrono::sys_days expires_on;
+    int unreserved;
+};
+
+// Flawed: the newest delivery is at the back of the list, so it is
+// "nearest to hand", and orders take from it first.
+inline int take_newest_first(std::vector<DatedBatch>& oldest_first, int quantity) {
+    int left = quantity;
+    for (auto batch = oldest_first.rbegin(); batch != oldest_first.rend() && left > 0; ++batch) {
+        const int take = std::min(left, batch->unreserved);
+        batch->unreserved -= take;
+        left -= take;
+    }
+    return quantity - left;  // how many were taken
+}
+```
+
+Every order takes the freshest milk, so the older batches are never
+chosen and expire on the shelf. It even looks right in a short test,
+because every order is filled. The cost shows up a week later as
+waste.
+
+</Callout>
+
+<Callout kind="good-solution" title="First expiry, first out">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Batches are kept sorted by expiry date (then by id), so walking from the
+// front takes the stock that expires first. Expired batches are skipped.
+inline int take_first_expiry(std::vector<DatedBatch>& sorted_by_expiry,
+                             std::chrono::sys_days today, int quantity) {
+    int left = quantity;
+    for (DatedBatch& batch : sorted_by_expiry) {
+        if (left == 0) break;
+        if (today >= batch.expires_on) continue;  // expired: no order may take it
+        const int take = std::min(left, batch.unreserved);
+        batch.unreserved -= take;
+        left -= take;
+    }
+    return quantity - left;
+}
+```
+
+This is the walk in `reserve_locked`, without the allocations and the
+three phases. In the demo, an order for 7 takes all 5 of batch 2
+(expires 2 December) and 2 of batch 1 (4 December), and leaves batch 3
+(8 December) alone.
+
+</Callout>
+
+### Shipping expired stock, and releasing it
+
+<CodeFromExample example="case-studies/inventory" file="step-2/inventory.cpp" region="finish" />
+
+`finish` has gained a prepare phase. Before anything changes, a commit
+looks at each batch it would ship from, and if **any** has expired, the
+whole commit is refused with `batch_expired` and the reservation stays
+held (AC-7.9). Shipping three of the four cartons of an order would be
+a partial shipment nobody asked for.
+
+Release is allowed on the same reservation, and the asymmetry is
+deliberate. **Commit** sends food out of the door: shipping expired
+milk is the very thing the change forbids. **Release** only gives up a
+claim; nothing leaves the shelf. If release were refused too, the
+order could never end: the units would stay reserved for ever, and
+the customer could not be offered fresher stock. After the release,
+the freed units are unreserved and expired, so they count as
+**expired**, not available, and they do not re-arm the low-stock alert
+(AC-7.13).
+
+One more detail: emptied batches are removed with `std::erase_if`
+**after** the apply loop. Removing an element from a `std::vector`
+moves the elements after it, so a `Batch*` collected in the prepare
+phase would point at the wrong batch if a batch were erased in the
+middle of the loop.
+
+### Expiry and the low flag
+
+<CodeFromExample example="case-studies/inventory" file="step-2/inventory.cpp" region="review-expiry" />
+
+<CodeFromExample example="case-studies/inventory" file="step-2/inventory.cpp" region="alerts" />
+
+In step 1, every drop in available came from a reservation, and the
+reservation could see before and after under one lock. In step 2, time
+lowers available too: at midnight, a batch expires, and **no function
+runs**. The next function to run sees a "before" that already has the
+expiry in it, and the step 1 rule misses the crossing.
+
+<Walkthrough title="Trace: why before and after is not enough (AC-7.12)">
+
+Apples, threshold 3. A batch of 5 that expires on 3 December, and a
+batch of 2 dated a year later. The clock starts at 09:00 on 1
+December.
+
+| When                      | Event                     | Available | Step 1 rule: before ≥ 3 and after < 3? | Step 2 rule: low now and flag not set? | Flag after |
+| ------------------------- | ------------------------- | --------- | -------------------------------------- | -------------------------------------- | ---------- |
+| 09:00, 1 Dec              | receive 5, receive 2      | 7         | —                                      | not low; flag cleared by `rearm`       | not low    |
+| 00:00, 3 Dec (39 h later) | batch of 5 expires        | 2         | nothing runs                           | nothing runs                           | not low    |
+| after that                | reserve 1                 | 2 → 1     | before 2 is not ≥ 3: **no alert**      | 1 < 3 and flag not set: **alert**      | low        |
+| after that                | `review_expiry`           | 1         | —                                      | 1 < 3 but flag set: no alert           | low        |
+
+With the step 1 rule, the buyer would never hear that apples are low,
+however many more are sold. The flag remembers what the inventory
+**last told** the buyer, and that does not depend on how the drop
+happened.
+
+</Walkthrough>
+
+`review_expiry` is how expiry alerts arrive without waiting for an
+order: something calls it regularly (a timer, or a person at the start
+of a shift), and it reports expired batches and alerts on any cell that
+went low since the last look (AC-7.11). `rearm` clears the flag only
+when available is back at or above the threshold, and it never sets
+the flag: setting it with no alert sent would swallow an alert that an
+expiry had made due. Each cell starts with the flag set, as "already
+low", because an empty cell is below any threshold above 0 and nobody
+needs an alert for stock that never arrived.
+
+### Transfers
+
+<CodeFromExample example="case-studies/inventory" file="step-2/inventory.cpp" region="transfer" />
+
+A transfer is check, prepare, apply again, and the whole of it happens
+under the one lock. Only units that a new order could take may move:
+reserved units belong to an order in this warehouse, and expired units
+may not be used at all (AC-8.4). The units move earliest expiry first,
+and each batch keeps its id and date in its new warehouse.
+
+The destination's vector is given room for every incoming batch
+**before** the apply phase (`reserve`, the `std::vector` member, not
+the inventory's). That way `add_batch` cannot reallocate during the
+apply phase, and so cannot throw after the source has already been
+lowered.
+
+<Walkthrough title="Trace: moving 5 milk from Leeds to York in the step 2 demo">
+
+Before: Leeds has batch 2 (5 on hand, 5 reserved, expires 2 Dec),
+batch 1 (6 on hand, 2 reserved, 4 Dec), and batch 3 (4 on hand, 0
+reserved, 8 Dec). Available is 15 − 7 = 8. Threshold 4. York has
+nothing.
+
+| Phase   | What happens                                                        | Values                                   |
+| ------- | ------------------------------------------------------------------- | ---------------------------------------- |
+| check   | product and both warehouses known, different, quantity 5 > 0        | —                                        |
+| check   | is 5 > 8 available? No. Would York overflow? No                     | —                                        |
+| prepare | batch 2: unreserved 0, skip                                         | left 5                                   |
+| prepare | batch 1: take min(5, 4) = 4                                         | left 1; move 4 of batch 1 (4 Dec)        |
+| prepare | batch 3: take min(1, 4) = 1                                         | left 0; move 1 of batch 3 (8 Dec)        |
+| prepare | York's cell is created, with room for 2 batches                     | —                                        |
+| prepare | Leeds after = 8 − 5 = 3 < 4, flag not set                            | alert: Leeds down to 3                   |
+| apply   | batch 1: 6 → 2 in Leeds; new batch 1 of 4 in York                    | —                                        |
+| apply   | batch 3: 4 → 3 in Leeds; new batch 3 of 1 in York                    | —                                        |
+| apply   | Leeds flag set; York has 5 ≥ 4, so `rearm` clears York's flag         | —                                        |
+| deliver | the lock is gone; the handler prints the alert                       | `ALERT: milk in leeds is down to 3 (threshold 4)` |
+
+The order reserved earlier still holds its 5 of batch 2 and 2 of
+batch 1 in Leeds: a transfer never takes reserved units.
+
+</Walkthrough>
+
+<Callout kind="bad-solution" title="A transfer as a remove, then an add">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Flawed: a transfer built from two calls, each safe on its own.
+class TwoStepWarehouses {
+public:
+    bool remove(int warehouse, int quantity) {
+        const std::lock_guard lock(mutex_);
+        if (stock_[warehouse] < quantity) return false;
+        stock_[warehouse] -= quantity;
+        return true;
+    }
+    void add(int warehouse, int quantity) {
+        const std::lock_guard lock(mutex_);
+        stock_[warehouse] += quantity;
+    }
+    int total() const {
+        const std::lock_guard lock(mutex_);
+        return stock_[0] + stock_[1];
+    }
+
+private:
+    mutable std::mutex mutex_;
+    int stock_[2] = {10, 0};  // two warehouses, 0 and 1
+};
+
+inline bool transfer_in_two_steps(TwoStepWarehouses& store, int from, int to, int quantity) {
+    if (!store.remove(from, quantity)) return false;
+    // The gap: the units are in neither warehouse. A thread calling
+    // total() here sees them missing, and if this thread stopped here
+    // (an exception, a crash), they would be lost for good.
+    store.add(to, quantity);
+    return true;
+}
+```
+
+The step 2 test AC-9.1 runs exactly the check that this design fails:
+a reader thread adds up both warehouses while eight threads move stock
+back and forth, and the total must never change.
+
+</Callout>
+
+<Callout kind="good-solution" title="One locked operation for both warehouses">
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+// Both warehouses change under one lock, so no thread can see the units
+// in neither place, or in both.
+class OneStepWarehouses {
+public:
+    bool transfer(int from, int to, int quantity) {
+        const std::lock_guard lock(mutex_);
+        if (stock_[from] < quantity) return false;
+        stock_[from] -= quantity;
+        stock_[to] += quantity;
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    int stock_[2] = {10, 0};
+};
+```
+
+</Callout>
+
+**One lock means no lock order.** A deadlock needs two locks taken in
+opposite orders: a thread moving Leeds to York holds Leeds and waits
+for York, while a thread moving York to Leeds holds York and waits for
+Leeds. With one mutex for the whole inventory there is no second lock
+to wait for, so AC-9.1 (transfers both ways at once) cannot deadlock.
+
+If profiling one day showed the single lock was the bottleneck and the
+design moved to a mutex per warehouse, a transfer would need both, and
+it would have to take them safely. Two standard ways, from
+[Deadlocks and lock ordering](/advanced/deadlocks/):
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+struct LockedWarehouse {
+    std::mutex mutex;
+    int stock = 0;
+};
+
+// std::scoped_lock takes both mutexes with a deadlock-avoiding algorithm,
+// whatever order the two arguments come in.
+inline bool transfer_with_two_locks(LockedWarehouse& from, LockedWarehouse& to, int quantity) {
+    if (&from == &to) return false;  // locking one std::mutex twice is undefined behaviour
+    const std::scoped_lock both(from.mutex, to.mutex);
+    if (from.stock < quantity) return false;
+    from.stock -= quantity;
+    to.stock += quantity;
+    return true;
+}
+```
+
+The other way is a written rule, such as "always lock the warehouse
+with the smaller id first", that every function taking two locks
+obeys. Either way, an order touching three warehouses, a reader adding
+up every warehouse, and an expiry review would all need the same care,
+which is why the one lock stays until a measurement says otherwise.
+
+### Step 2 tests
+
+Step 2 has 52 tests, in `step-2/tests/test_step2.cpp`. The step 1
+groups are all still there, adapted to batches and a clock. The new
+groups are below.
+
+<CodeFromExample example="case-studies/inventory" file="step-2/tests/test_step2.cpp" region="batch-tests" />
+
+<CodeFromExample example="case-studies/inventory" file="step-2/tests/test_step2.cpp" region="expiry-alert-tests" />
+
+<CodeFromExample example="case-studies/inventory" file="step-2/tests/test_step2.cpp" region="transfer-tests" />
+
+The transfer thread tests are where the one-lock design is checked
+against its alternative. AC-9.1 has eight threads moving stock both
+ways while a reader checks the total; a deadlock would make it hang,
+and a gap would make the reader see a wrong total. AC-9.3 moves the
+clock forward while orders, transfers, and expiry reviews run, so
+batches expire in the middle of the race:
+
+<CodeFromExample example="case-studies/inventory" file="step-2/tests/test_step2.cpp" region="transfer-thread-tests" />
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/inventory" file="step-2/main.cpp" />
+
+<ExampleOutput example="case-studies/inventory" file="step-2/expected_output.txt" />
+
+Read the output against the rules:
+
+- **The delivery dated 30 November** is refused: at 09:00 on 1
+  December it has already expired (AC-7.6).
+- **The batches are listed in FEFO order**, batch 2 (2 December) first,
+  even though batch 1 arrived first.
+- **The order for 7** takes 5 from batch 2 and 2 from batch 1.
+- **The transfer** skips batch 2 (all reserved), takes 4 from batch 1
+  and 1 from batch 3, and alerts once for Leeds. Moving 20 more is
+  refused: only 3 are available.
+- **The commit** ships 5 of batch 2 and 2 of batch 1, both now empty
+  and removed, leaving Leeds only batch 3.
+- **Three days later**, batch 1 in York has expired (4 December). The
+  expiry review reports it and alerts for York, which is down to 1. A
+  reservation of 2 in York is refused: expired stock does not count.
+- **The two threads** move 1 unit back and forth 200 times each, in
+  opposite directions. The total is 8 before and after, and nothing
+  deadlocks.
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                   | What to say                                                                                         |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| About 5 min | Ask when stock counts as sold, what happens to a cancelled order, whether orders have several lines, and how many servers call. | "Between 'reserved' and 'shipped', is the unit on the shelf or not? I think it is both, so I keep two numbers." |
+| 5 min       | Sketch `Inventory`, `StockLevel`, `Reservation`, and the three states. Say who owns what, and that there is one mutex.        | "Everything is owned by the inventory, by value. Callers get copies."                               |
+| 10–15 min   | Write `reserve`: check every line, prepare, apply. Then `finish` with `classify`. State INV-1 and INV-2.                     | "Nothing changes until every line fits, and nothing after the first change can fail."               |
+| 10 min      | The race for the last item, and the alert. Show why the check and the change share one lock, and why the handler runs after it. | "A sequence of thread-safe calls is not a thread-safe sequence."                                    |
+| About 5 min | Take a change: expiry dates, or transfers.                                                                                   | "A transfer changes two warehouses. With one lock there is no lock order to get wrong."             |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                       |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Junior    | Products, warehouses, and counts; reserve, ship, and cancel; refusing an order that does not fit; a mutex around the data; a few tests, including "the last item cannot be sold twice".                                                  |
+| Mid-level | All of the above, plus: on hand and reserved as two numbers; whole orders all or nothing; repeats of commit and release that succeed and change nothing; alerts once per crossing, delivered outside the lock; a test with real threads. |
+| Senior    | All of the above, plus: the three phases and why they survive `std::bad_alloc`; copies, not references, out of a locked object; when finer locking pays and what it costs (lock order); batches in FEFO order; why expiry needs a flag. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's
+rubric.
+
+<Walkthrough title="Questions an interviewer might ask">
+
+1. **"Why not lower the count when the order is placed?"** Then the
+   count disagrees with the shelf, and a cancellation must remember to
+   put the units back. Two numbers keep both facts: what is on the
+   shelf, and what is promised.
+2. **"Two servers sell the last mug at the same moment. What
+   happens?"** Both call `reserve`. The mutex lets one in; it checks,
+   finds 1, and reserves it. The second checks, finds 0, and is
+   refused. AC-6.1 races 32 threads for 5 apples, 50 times.
+3. **"The payment system sends 'ship' twice. What happens?"** The
+   second commit is a repeat: `classify` says so, `finish` returns
+   "committed", and nothing changes.
+4. **"Why not an atomic per count?"** One atomic keeps one number
+   right. An order changes several counts, and reserved must agree with
+   on hand. That needs one lock around all of them.
+5. **"What if the alert handler is slow?"** It runs with no lock held,
+   so other threads are not held up; only the thread that triggered the
+   alert waits. If that is too slow, the handler can put the alert on a
+   queue for another thread to send.
+6. **"How would you scale this to many machines?"** That is no longer
+   a class design question. The counts move to a database, and
+   "check and change under one lock" becomes a transaction or a
+   conditional update. The design's rules (two numbers, all or nothing,
+   idempotent commit) carry over; the mutex does not.
+
+</Walkthrough>
+
+## Production limitations
+
+- **A throwing alert handler ends the program.** `deliver` is
+  `noexcept`, so an exception from the handler calls `std::terminate`.
+  The handler must catch its own errors. A production system would more
+  likely put alerts on a queue, so a failing email server cannot stop
+  the inventory.
+- **Reservations never expire on their own.** A customer who abandons
+  checkout holds the stock until someone calls `release`. See the
+  [Exercise](#exercise).
+- **Expired stock is never written off.** `review_expiry` reports it;
+  removing it from on hand needs a new operation and an audit trail.
+- **One process, in memory.** Every count is lost when the program
+  stops, and two processes would each have their own counts. Real
+  stock lives in a database, with the same rules as transactions.
+- **One mutex.** Every call waits for every other. That is fine for
+  operations this short; under heavy load from many cores, a lock per
+  product or per warehouse may pay, with the lock-order rules above.
+- **Alerts may be stale and out of order.** An alert describes the
+  moment of the change. By the time the handler runs, the stock may
+  have changed again, and two alerts from two threads may arrive in
+  either order.
+- **The order chooses the warehouse.** Choosing the nearest warehouse
+  that has everything, or splitting an order, is out of scope.
+- **Transfers are instant.** Real stock spends days on a lorry, where
+  it is in neither warehouse; that needs an "in transit" count.
+- **Counts are `int`.** Overflow is checked and refused, but a
+  warehouse holding more than about two billion of one product needs a
+  wider type.
+- **Time is UTC days.** A shop in another time zone would want "expires
+  at local midnight", which needs a time zone in the date rule.
+
+## Traceability
+
+| Requirement                         | Design element                                              | Code                                | Tests                                                     | Status |
+| ----------------------------------- | ----------------------------------------------------------- | ----------------------------------- | --------------------------------------------------------- | ------ |
+| FR-1 products and warehouses        | `add_product`, `add_warehouse`, strong ids                  | step 1 `inventory.*`, `ids.hpp`     | `ac_1_3_…`                                                | Tested |
+| FR-2 receiving                      | `receive`, overflow check                                   | step 1 `inventory.cpp`              | `ac_1_1_…`, `ac_1_2_…`, `ac_1_4_…`                        | Tested |
+| FR-3 reserving, all or nothing      | `reserve_locked`: check, prepare, apply                     | step 1 `inventory.cpp`              | `ac_2_1_…` to `ac_2_6_…`                                  | Tested |
+| FR-4 shipping and cancelling        | `finish`, `classify`, `ReservationState`                    | step 1 `inventory.cpp`, `reservation.hpp` | `ac_3_1_…` to `ac_3_7_…`                            | Tested |
+| FR-5 no overselling                 | two counts, INV-1, INV-2, `invariants_hold`                 | step 1 `inventory.*`                | `ac_4_1_…` and every helper call                          | Tested |
+| FR-6 low-stock alerts               | crossing rule, `deliver`                                    | step 1 `inventory.cpp`              | `ac_5_1_…` to `ac_5_7_…`                                  | Tested |
+| FR-7 the last item                  | one mutex, check and change in one call                     | step 1 `inventory.*`                | `ac_6_1_…`                                                | Tested |
+| NFR-1 thread safe                   | one mutex, copies out                                       | step 1 `inventory.hpp`              | `ac_6_1_…` to `ac_6_3_…`, ThreadSanitizer build           | Tested |
+| NFR-2 all or nothing, even on failure | three phases, prepare before apply                        | step 1 `inventory.cpp`              | `ac_2_2_…`, `ac_4_1_…`; out of memory by reading the code | Partly tested |
+| NFR-3 alerts outside the lock       | `reserve` calls `deliver` after `reserve_locked`            | step 1 `inventory.cpp`              | `ac_5_7_…`                                                | Tested |
+| NFR-4 refusals are values           | `Result`, `Refusal`, `Reason`                               | step 1 `result.hpp`                 | every refusal check                                       | Tested |
+| NFR-5 testable                      | `invariants_hold`, the `World` helpers                      | step 1 `inventory.*`, tests         | every test                                                | Tested |
+| UC-7 batches and expiry             | `Batch`, `sooner`, `Clock`, FEFO walk, `batch_expired`, low flag | step 2 `inventory.*`, `clock.hpp` | `ac_7_1_…` to `ac_7_13_…`                              | Tested |
+| UC-8 transfers                      | `transfer`, `add_batch`, `BatchMove`                        | step 2 `inventory.cpp`              | `ac_8_1_…` to `ac_8_8_…`                                  | Tested |
+| UC-9 threads with transfers and time | one mutex, `ManualClock` with an atomic                    | step 2 `inventory.*`, `clock.hpp`   | `ac_9_1_…` to `ac_9_3_…`                                  | Tested |
+
+No test makes memory run out, so "all or nothing on `std::bad_alloc`"
+rests on reading the code: every call that may allocate comes before
+the first change, and the apply phase only adds and subtracts `int`
+values.
+
+## Exercise
+
+<Exercise title="Reservations that time out" level={2}>
+
+Customers put things in their basket, reach checkout, and walk away.
+Their reservations hold the stock for ever. Add
+`release_stale(std::chrono::hours max_age)`, which releases every held
+reservation at least `max_age` old and returns the ids it released.
+Start from step 2, which has a clock.
+
+1. What must a reservation now remember, and where is it set?
+2. `release` takes the lock itself. How can `release_stale` find the
+   old reservations and release them without deadlocking?
+3. A thread commits a reservation at the moment `release_stale` decides
+   it is old. What happens, and is that right?
+4. Does a timed-out release need to send or re-arm alerts?
+5. Write it, and a test with a `ManualClock`.
+
+<Fragment slot="answer">
+
+1. **When it was made.** Add `TimePoint reserved_at` to `Reservation`,
+   and set it in the prepare phase of `reserve_locked`, from the `now`
+   it already reads once at the top.
+2. **Collect under the lock, release after it.** Calling `release`
+   while holding `mutex_` would lock a `std::mutex` the thread already
+   holds: undefined behaviour, and in practice a thread waiting for
+   itself. So `release_stale` takes the lock only to collect the ids,
+   lets it go, and then calls `release` for each one. (The other way is
+   a private `finish_locked` that expects the lock to be held already,
+   called from both.)
+3. **The commit or the release wins, never both.** Between collecting
+   and releasing, the lock is free, so a commit may get in first. Then
+   `release` is refused with `already_committed`, and `release_stale`
+   leaves that id out of its answer. That is right: the order shipped.
+   If the release gets in first, the late commit is refused with
+   `already_released`, and the caller must reserve again.
+4. **Re-arm, yes; send, no.** A release only raises available, so it
+   cannot cause an alert. `finish` already calls `rearm`, so the
+   release can clear the low flag when available rises back to the
+   threshold.
+5. One way:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // In inventory.cpp, inside namespace inventory. Releases every held
+   // reservation at least max_age old, and returns the ids it released.
+   std::vector<ReservationId> Inventory::release_stale(std::chrono::hours max_age) {
+       std::vector<ReservationId> stale;
+       {
+           const std::lock_guard lock(mutex_);  // only to read the reservations
+           const TimePoint now = clock_.now();
+           for (const auto& [id, reservation] : reservations_) {
+               if (reservation.state == ReservationState::held &&
+                   now - reservation.reserved_at >= max_age) {
+                   stale.push_back(id);
+               }
+           }
+       }  // the lock is released here, so release() below can take it
+       std::vector<ReservationId> released;
+       for (const ReservationId& id : stale) {
+           // Refused if another thread committed it in the meantime.
+           if (release(id).ok()) released.push_back(id);
+       }
+       return released;
+   }
+   ```
+
+   A test: receive 5, reserve 2 (reservation 1), move the clock 1
+   hour, reserve 1 (reservation 2), move it 1 hour more.
+   `release_stale(2h)` releases reservation 1 only. A commit of
+   reservation 1 is then refused with `already_released`, a commit of
+   reservation 2 succeeds, a second `release_stale(2h)` releases
+   nothing, and the invariants hold.
+
+   This answer was compiled and run for this page, in a scratch copy of
+   step 2 (with `reserved_at` added to `Reservation` and set in
+   `reserve_locked`), with g++ 11.4 and clang++ 14, `-Wall -Wextra
+   -Werror`, and AddressSanitizer and UndefinedBehaviorSanitizer. That test printed
+   exactly the results above. It is not part of the example.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Keep **two numbers**, on hand and reserved, and work out available.
+  One number cannot say both "what is on the shelf" and "what can still
+  be sold".
+- Reserve a whole order in **three phases**: check every line, prepare
+  everything that can fail, then apply changes that cannot. That gives
+  all or nothing, even when memory runs out.
+- Make the reservation's life a small **state machine** in one
+  function, and make repeats succeed and change nothing, so retries
+  are safe.
+- **One mutex** for data that must agree, and the check and the change
+  in **one locked call**. A sequence of safe calls is not safe.
+- **Collect alerts under the lock and deliver them after it.** Never
+  call code you do not know while holding a lock.
+- Return **copies**, and watch for references into temporaries: the
+  compiler may not warn, and a sanitizer will.
+- When time can change data with no call to notice, **remember what
+  you last told** (the low flag) instead of comparing before and after.
+- With one lock there is **no lock order**. Splitting the lock is a
+  decision to make after measuring, with `std::scoped_lock` or a
+  written order.
+
+## Related pages
+
+<RelatedPages />

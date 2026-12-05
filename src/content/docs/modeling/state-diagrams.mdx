@@ -1,0 +1,421 @@
+---
+title: State machine diagrams
+description: How to find an object's states, events, transitions, guards, and actions, check every state against every event to find missing transitions and impossible states, and translate the diagram into an enum class and a switch per event in C++, using a library loan.
+pageId: MOD-10
+section: modeling
+difficulty: intermediate
+prerequisites: [MOD-08]
+concepts:
+  [
+    state machine,
+    state,
+    event,
+    transition,
+    guard,
+    action,
+    final state,
+    state/event table,
+    impossible state,
+  ]
+related: [ADV-04, PAT-20]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The notation is a subset of UML state-machine notation, as drawn by Mermaid's stateDiagram-v2 syntax; it is described here from general knowledge, without quoting the UML specification or Mermaid's documentation. That GCC and Clang warn about an unhandled enumerator in a switch without a default (-Wswitch, enabled by -Wall) is general compiler knowledge; this site's builds use -Wall, the example's switches compile without warnings on GCC 11.4 and Clang 14, and a separate three-line test file with one enumerator left out produced the -Wswitch warning on both compilers (run once by hand, not part of the build). Examples are original (examples/modeling/state/loan-status). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The parts of a state machine: **states**, **events**, **transitions**,
+  **guards**, and **actions**.
+- How to check a state diagram for missing transitions, using a table of every
+  state against every event.
+- Why an `enum` of states prevents **impossible states** that a set of
+  `bool` flags allows.
+- How to translate a state diagram into C++: an `enum class` and one `switch`
+  per event.
+
+## When an object needs a state machine
+
+Some objects behave differently depending on what has happened to them. A loan
+can be renewed while it is on loan, but not once it is overdue. A returned loan
+accepts nothing more. The multiplicity lesson met this with an order that
+moved from draft to placed to shipped.
+
+When the rules start with "while it is…" or "once it has…", the object has a
+**lifecycle**, and a **state machine** describes it precisely:
+
+| Part           | Meaning                                                  | In the loan example                         |
+| -------------- | -------------------------------------------------------- | ------------------------------------------- |
+| **State**      | a situation the object is in, which decides how it reacts | on loan, overdue, lost, returned            |
+| **Event**      | something that happens to the object                     | renew, end of day, report lost, give back   |
+| **Transition** | a move from one state to another, caused by an event      | on loan → overdue, at the end of a late day |
+| **Guard**      | a condition that must be true for the transition         | "fewer than 2 renewals so far"              |
+| **Action**     | what the object does as part of the transition           | "one more renewal; due day 14 days later"   |
+| **Final state** | a state with no transitions out, drawn with an arrow to the end marker `[*]` | returned |
+
+The diagram writes a transition as `event [guard] / action`. Each part after
+the event is optional.
+
+## The example: a library loan
+
+> A loan starts on loan, with a due day. While on loan, it can be renewed up to
+> twice; each renewal moves the due day 14 days later. At the end of each day,
+> a loan on loan whose due day has passed becomes overdue. Overdue loans cannot
+> be renewed. A loan on loan or overdue can be reported lost. A loan that is not
+> yet returned can be given back, even if it was lost; it is then returned, and
+> fined 20 cents for each day after the due day.
+
+<Diagram
+  id="loan-status-machine"
+  kind="state"
+  caption="The loan's states, with each transition's event, guard, and action"
+  code={`stateDiagram-v2
+  [*] --> OnLoan : Loan(due day)
+  OnLoan --> OnLoan : renew [fewer than 2 renewals] / renewals + 1, due day + 14
+  OnLoan --> Overdue : end of day [today after due day]
+  OnLoan --> Lost : report lost
+  Overdue --> Lost : report lost
+  OnLoan --> Returned : give back / fine for days late
+  Overdue --> Returned : give back / fine for days late
+  Lost --> Returned : give back / fine for days late
+  Returned --> [*]`}
+>
+A loan is created on loan, with a due day. While on loan, renew keeps it on
+loan if it has had fewer than 2 renewals, counts one more renewal, and moves
+the due day 14 days later.
+At the end of a day after the due day, it becomes overdue. Reporting it lost
+moves it from on loan or from overdue to lost. Giving it back moves it from on
+loan, overdue, or lost to returned, and fines it for the days it is late.
+Returned is final. Any event not shown for a state is refused.
+</Diagram>
+
+Read each arrow as a sentence: _"when on loan, at the end of a day after the
+due day, become overdue."_ An event that has no arrow out of the current state
+is **not allowed** there. The diagram shows that by leaving the arrow out, so
+the reader must notice what is missing. The next step makes that explicit.
+
+## Every state against every event
+
+A diagram shows the transitions someone thought of. A **state/event table**
+asks about every combination, including the ones nobody thought of:
+
+| State ↓ / Event → | renew                         | end of day                 | report lost | give back               |
+| ----------------- | ----------------------------- | -------------------------- | ----------- | ----------------------- |
+| **on loan**       | on loan, if < 2 renewals      | overdue, if after due day  | lost        | returned, fined if late |
+| **overdue**       | refused                       | refused (already overdue)  | lost        | returned, fined if late |
+| **lost**          | refused                       | refused                    | refused     | returned, fined if late |
+| **returned**      | refused                       | refused                    | refused     | refused                 |
+
+Filling in each cell forces a decision. Some of these were not in the
+statement at all:
+
+- **Overdue, end of day:** refused, because the loan is already overdue. It
+  could also be a transition back to overdue that counts the days, but the fine
+  is computed from the dates at return, so nothing needs counting.
+- **Lost, give back:** the statement says "even if it was lost", so it is
+  allowed. Without that sentence, someone would have to ask the library.
+- **Lost, report lost:** refused. Reporting twice is harmless, but
+  "refused" tells the caller that nothing happened.
+- **Overdue, renew:** refused, as the statement says. A library might later
+  allow renewing an overdue loan after paying the fine; the table is where that
+  change would start.
+
+Every cell that says "refused" is a test case: the event must change nothing.
+
+## Impossible states
+
+Here is another way to store the same status, which looks simpler:
+
+<CodeFromExample example="modeling/state/loan-status" file="flags.hpp" region="flags" />
+
+Three `bool`s have eight combinations, but the loan has four states. The other
+four (overdue and lost at once, lost and returned, all three…) are
+**impossible states**: the type allows them, the diagram does not, and every
+function must guess what they mean. Each new flag doubles the number of
+combinations.
+
+An `enum class` with one enumerator per state makes the impossible states
+impossible to write by accident (only a deliberate `static_cast` of a wrong
+number could force one):
+
+<CodeFromExample example="modeling/state/loan-status" file="loan.hpp" region="status" />
+
+A `LoanStatus` is exactly one of four values. That is the first rule for
+translating a state diagram into code: **one variable holds the state, and its
+type has exactly the diagram's states.**
+
+## From diagram to code
+
+<CodeFromExample example="modeling/state/loan-status" file="loan.hpp" region="loan" />
+
+The class has one member function per **event**. Each returns whether the
+event was accepted, and changes nothing if it was not. Each result is
+`[[nodiscard]]`, so a caller that ignores it gets a compiler warning. A caller
+that really does not care, such as a nightly job that sends "end of day" to
+every loan, says so with `static_cast<void>(…)`. The state is `private`,
+with no setter, so only an event can change it, as the invariants lesson
+recommended.
+
+Each event function is one `switch` over the current state: one `case` per
+**row** of the table, for that event's **column**.
+
+<CodeFromExample example="modeling/state/loan-status" file="loan.cpp" region="renew" />
+
+Each part of the diagram has a place:
+
+- The **state** being handled is the `case` label.
+- The **guard** is an `if` that returns `false` before anything changes.
+- The **action** is the code that changes the data.
+- The **transition** is the assignment to `status_`, or none for a transition
+  back to the same state.
+- **Refused** events are `case` labels that return `false`.
+
+<CodeFromExample example="modeling/state/loan-status" file="loan.cpp" region="events" />
+
+Two details make the compiler help:
+
+- **No `default:` label.** Every state is listed in every `switch`. If someone
+  adds a state, say `LoanStatus::claimed_returned`, then GCC and Clang warn
+  about each `switch` that does not handle it (`-Wswitch`, part of `-Wall`). A
+  `default:` would silence that warning, and the new state would quietly be
+  treated like whichever states share the `default`.
+- **A `return` after the `switch`**, which is never reached. A `switch` over an
+  `enum class` can, in principle, see a value outside its enumerators (for
+  example, after a bad `static_cast`), so compilers ask for a return on that
+  path.
+
+Notice also what is **not** in the state. The fine depends on the dates, not on
+whether `end_of_day` was ever called: a loan returned late is fined the same
+whether or not it was marked overdue first. The state machine decides **what is
+allowed**; the data decides **how much**.
+
+## Running it
+
+<CodeFromExample example="modeling/state/loan-status" file="main.cpp" region="usage" />
+
+<ExampleOutput example="modeling/state/loan-status" />
+
+Loan A is renewed twice, to day 48, and the third renewal fails its guard. At
+the end of day 48 the loan is not late yet; at the end of day 50 it is. Once
+overdue, it cannot be renewed. Given back on day 53, it is 5 days late: 100
+cents. Loan B is reported lost, ignores the end of the day, and is found and
+given back on day 30, 10 days late: 200 cents. A second return is refused.
+
+## Testing a state machine
+
+<CodeFromExample example="modeling/state/loan-status" file="test_loan.cpp" region="tests" />
+
+<Walkthrough title="How every_event_in_every_state checks 16 cells">
+
+1. **The table as data.** Each `Row` is one row of the state table: a starting
+   state and four `bool`s, one per event, saying whether that event should be
+   accepted. The four rows together are the whole table.
+2. **The loop.** For each row, `check_event` is called four times, once per
+   event. Each event is passed as a small lambda such as
+   `[](Loan& l) { return l.renew(); }`, which means "send renew to loan `l`
+   and hand back its answer".
+3. **`check_event` builds a fresh loan.** `loan_in(from)` reaches the
+   starting state through public events only, and `before` is a copy of the
+   loan taken before the event, to compare with afterwards.
+4. **It checks the answer.** `LLD_CHECK_EQ(event(loan), should_accept)` sends
+   the event and compares the `bool` it returns with the table.
+5. **For a refusal, it checks that nothing changed.** Status, due day,
+   renewals, and fine are each compared with `before`.
+
+**One cell, traced.** The row for `overdue` says renew should be refused.
+`loan_in(LoanStatus::overdue)` makes a loan due on day 20 and sends
+`end_of_day(21)`; 21 is after 20, so the loan becomes overdue. `renew()` reaches
+the `overdue` case and returns `false`, which matches the table. The status is
+still overdue, the due day still 20, renewals still 0, and the fine still 0, so
+all four "nothing changed" checks pass.
+
+`check_event` is a **template** (`template <typename Event>`) because every
+lambda has its own unnamed type. The compiler writes one version of
+`check_event` for each lambda it is called with.
+
+</Walkthrough>
+
+The table **is** the test plan:
+
+- `loan_in` builds a loan in each state **through the public events**, the way
+  a real loan would get there. There is no back door to set the state.
+- `every_event_in_every_state` encodes the table: 4 states × 4 events = 16
+  cells. For each, a fresh loan receives the event, and the test checks whether
+  it was accepted. For each refused cell, it also checks that the status, due
+  day, renewals, and fine did not change.
+- `each_transition_reaches_the_right_state` checks the target of report lost
+  from overdue, and of give back from each state that allows it. The other
+  targets (on loan to overdue, on loan to lost) are checked by
+  `loan_in_builds_each_state` and by the guard test.
+
+Further tests in the same file check each guard at its edge (the due day itself
+is not late, the third renewal is refused) and the fines.
+
+## Other designs
+
+**A transition table in data.** For machines with many states, the table can be
+written as data, a `std::array` or `std::map` from (state, event) to the next
+state, and one function looks the answer up. It is compact and easy to compare
+with the diagram. Guards and actions then need functions in the table, which
+makes it harder to read. The `switch` version suits small machines.
+
+**The State pattern.** Each state becomes a class, with a virtual function per
+event. That fits when each state has a lot of its own behaviour; for four states
+and one-line rules, it is far more code. The patterns section covers it.
+
+**A `std::variant` of states.** `fine_cents_` only means something once the
+loan is returned. A `std::variant<OnLoan, Overdue, Lost, Returned>`, where only
+`Returned` holds a fine, would make "a fine on a loan still out" impossible as
+well. The advanced lesson on state machines takes that step.
+
+<Callout kind="trade-off" title="Refuse, ignore, or throw?">
+This loan returns `false` for an event that is not allowed, because events like
+"end of day" arrive for every loan, whatever its state, and being refused is
+normal. The order in the multiplicity lesson threw `std::logic_error` instead,
+because calling `ship` on a draft order is a mistake by the caller. Choose by
+asking whether the event can reasonably arrive in that state. Silently ignoring
+an event, with no result at all, is rarely right: the caller cannot tell that
+nothing happened.
+</Callout>
+
+## Common mistakes
+
+- **A `bool` per state**, or a `bool` per condition, instead of one state
+  variable. Impossible combinations follow.
+- **A public state, or a `set_status`**, so that any code can move the object to
+  any state, skipping the guards and actions.
+- **Checking the state in the callers** (`if (loan.status() == …)` before every
+  call). The object should refuse; callers may ask first.
+- **A `default:` in every switch**, which hides new states from the compiler.
+- **Only the happy transitions.** The refused cells of the table are where the
+  bugs are.
+- **States that are really data**, such as `one_renewal` and `two_renewals`.
+  A count with a guard is simpler than a state per value.
+
+## When a requirement changes
+
+New requirement: _"A loan cannot be renewed if another member has placed a hold
+on the title."_
+
+This is a new **guard** on the renew transition: `renew [fewer than 2 renewals
+and no holds on the title]`. On the diagram, one label changes. In the code,
+the question is where the information comes from: a `Loan` does not know about
+holds, and should not. One choice is for the coordinator (the loan desk, which
+knows both the loan and the holds) to check holds before calling `renew`. Another
+is `renew(bool title_has_holds)`, so the loan's own rule stays in one place but
+the caller supplies the fact. The table gains no new state, and every test of
+the other cells still holds.
+
+<Exercise title="Complete the missing transitions" level={3}>
+
+A library hold request goes through these states: **waiting** (in the queue),
+**ready** (a copy is kept on the hold shelf), **collected**, **expired** (the
+copy was kept for 7 days and not collected), and **cancelled**. Someone drew
+this first version:
+
+<Diagram
+  id="hold-request-incomplete"
+  kind="state"
+  caption="A first, incomplete state diagram for a hold request"
+  code={`stateDiagram-v2
+  [*] --> Waiting : place hold
+  Waiting --> Ready : copy kept
+  Ready --> Collected : collect
+  Collected --> [*]`}
+>
+A hold starts as waiting when it is placed. When a copy is kept, it becomes
+ready. When it is collected, it becomes collected, which is final. Expired and
+cancelled are not drawn, and no other transitions are shown.
+</Diagram>
+
+The events are: _copy kept_, _collect_, _cancel_ (by the member), and _end of
+day_ (checked every night).
+
+1. Draw the state/event table for the five states and four events, and decide
+   every cell.
+2. Draw the completed diagram, with guards where needed.
+3. Which question would you have to ask the library?
+
+<Fragment slot="answer">
+
+1. One reasonable table:
+
+   | State ↓ / Event → | copy kept | collect   | cancel    | end of day                        |
+   | ----------------- | --------- | --------- | --------- | --------------------------------- |
+   | **waiting**       | ready     | refused   | cancelled | refused (nothing to check)        |
+   | **ready**         | refused   | collected | cancelled | expired, if kept 7 days or more   |
+   | **collected**     | refused   | refused   | refused   | refused                           |
+   | **expired**       | refused   | refused   | refused   | refused                           |
+   | **cancelled**     | refused   | refused   | refused   | refused                           |
+
+2. The completed diagram:
+
+<Diagram
+  id="hold-request-complete"
+  kind="state"
+  caption="The completed state diagram for a hold request"
+  code={`stateDiagram-v2
+  [*] --> Waiting : place hold
+  Waiting --> Ready : copy kept / record the day
+  Waiting --> Cancelled : cancel
+  Ready --> Collected : collect
+  Ready --> Cancelled : cancel / return copy to the shelf
+  Ready --> Expired : end of day [kept 7 days or more] / return copy to the shelf
+  Collected --> [*]
+  Cancelled --> [*]
+  Expired --> [*]`}
+>
+A hold starts as waiting. When a copy is kept, it becomes ready, and the day is
+recorded. A waiting hold can be cancelled. A ready hold can be collected; or
+cancelled, which returns the copy to the shelf; or, at the end of a day when the
+copy has been kept for 7 days or more, it expires, which also returns the copy
+to the shelf. Collected, cancelled, and expired are final.
+</Diagram>
+
+3. Questions the first diagram hid, and the table brought out:
+   - **Can a member cancel a ready hold?** The table says yes, but the library
+     must confirm it, and decide that the copy goes back on the shelf, or to the
+     next member waiting. That action involves other holds, so it belongs to a
+     coordinator, such as the `HoldQueue` from the invariants lesson, not to
+     one hold.
+   - **What happens to an expired hold?** Does the member go back to the
+     waiting queue, or must they place a new hold? The table above treats
+     expired as final.
+   - **Can a waiting hold expire**, for example after a year? If so, end of
+     day in waiting needs a guard and a transition too.
+
+Note the three final states. Expired, cancelled, and collected each mean the
+hold is over, but they are kept apart, because reports ("how many holds are
+never collected?") need the difference.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A state machine lists an object's states, the events it receives, and the
+  transitions between states, each written `event [guard] / action`.
+- A state/event table, with every state against every event, finds the
+  transitions a diagram forgot. Each refused cell is a test.
+- Hold the state in one variable whose type has exactly the diagram's states,
+  an `enum class`, not a set of `bool`s.
+- Translate the diagram with one member function per event and one `switch`
+  per function, with no `default:`, so the compiler warns about unhandled
+  states.
+- The state decides what is allowed; the data decides the details. Do not turn
+  every value into a state.
+
+## Related pages
+
+<RelatedPages />

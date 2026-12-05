@@ -1,0 +1,8 @@
+add_library(requirements_failures_lib STATIC jobs.cpp quota.cpp release_station.cpp)
+target_include_directories(requirements_failures_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(requirements_failures SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(requirements_failures PRIVATE requirements_failures_lib)
+
+lld_add_test(requirements_failures_tests SOURCES test_failures.cpp)
+target_link_libraries(requirements_failures_tests PRIVATE requirements_failures_lib)

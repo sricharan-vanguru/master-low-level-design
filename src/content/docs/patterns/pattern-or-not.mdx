@@ -1,0 +1,706 @@
+---
+title: Pattern, or a simple function, value type, or standard facility?
+description: Several classic patterns describe in classes what modern C++ says directly - a function passed as a value, a value that is one of a fixed set of types, a loop over a range, a struct with defaults, a value returned to the caller. This page takes six patterns in one small C++ shop program, puts each next to its simple form, says why the simple form fits there, and names the signs that the pattern would earn its place.
+pageId: PAT-30
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, PAT-21, PAT-16, PAT-03, PAT-20, PAT-19]
+concepts:
+  [
+    pattern or not,
+    lambda,
+    std::optional,
+    std::variant,
+    standard algorithms,
+    designated initializers,
+  ]
+related: [PAT-34, PRC-07, PAT-29, PRN-13, PAT-23]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. The example is original (examples/patterns/alternatives/simple-first), with six pairs, each a pattern form and a simple form, all compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the tests check that each pair gives the same results. The output shown is the example's recorded expected output, which the build compares against the program's real output. The exercise's scenarios are described in prose and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Six questions to ask before you write a pattern's classes.
+- How a lambda passed to a standard algorithm replaces a Strategy
+  hierarchy, and a range-for loop replaces a hand-written Iterator.
+- How a struct with defaults and designated initializers replaces a
+  Builder for plain settings.
+- How an `enum class` and a function that returns `std::optional`
+  replace a State hierarchy for a small, data-free life cycle.
+- How a `std::variant` of values replaces a class hierarchy for a
+  closed set of kinds.
+- How returning a value replaces an Observer that only ever has one
+  listener.
+- For each one, the signs that the pattern would be the better choice.
+
+<Callout kind="prerequisite">
+
+Read the [patterns overview](/patterns/) first. This page puts six
+patterns next to simpler forms, and assumes you have met them:
+[Strategy](/patterns/strategy/), [Iterator](/patterns/iterator/),
+[Builder](/patterns/builder/), [State](/patterns/state/),
+[Observer](/patterns/observer/), and the `std::variant` form on the
+[Visitor](/patterns/visitor/) page. Each pattern page already says when to
+use it and when not to; this page collects those decisions in one
+program, so you can compare them.
+
+</Callout>
+
+## Why a pattern can be more than the problem needs
+
+A design pattern is a named answer to a recurring problem, described
+with classes and their relationships. Some of those problems are about
+something C++ can already say in one line:
+
+- "pass a piece of behaviour to this function" is a lambda;
+- "this value is one of these few kinds" is an `enum class` or a
+  `std::variant`;
+- "visit each element that matches" is a loop or an algorithm;
+- "build a value with some settings left at their defaults" is a
+  struct with default member initializers;
+- "maybe there is no result" is `std::optional`;
+- "tell the caller what happened" is a return value.
+
+When the simple form says everything the problem needs, the pattern's
+classes are extra code to read, test, and keep in step; the
+[When patterns hurt](/patterns/when-patterns-hurt/) page shows where
+that leads when it happens across a whole program. The question
+is never "is this a pattern?" but "**what does the pattern give this
+problem that the simple form does not?**" Sometimes the answer is
+"a lot", and the pattern wins. This page shows both.
+
+## Six questions to ask first
+
+Before writing a pattern's classes, ask:
+
+| Question                                                                 | If yes, start with                                  |
+| ------------------------------------------------------------------------ | --------------------------------------------------- |
+| 1. Is the part that varies **one call**, chosen by the caller?           | a lambda or function parameter                      |
+| 2. Is the job a **loop over a collection**?                              | a range-for loop or a standard algorithm            |
+| 3. Is the object **plain settings**, each with a sensible default?       | a struct with default member initializers           |
+| 4. Is it a **life cycle** whose stages have **no data of their own**?    | an `enum class` and a transition function           |
+| 5. Is the set of kinds **fixed**, and each kind **data**?                | a `std::variant` of small structs                   |
+| 6. Is **only the caller** interested in the result, **right now**?       | a return value                                      |
+
+If you answer "no", or "yes, but…", read the "when the pattern earns
+its place" part of the matching section below. A "no" usually means
+the problem has the force that the pattern was made for.
+
+## The example: one shop, six pairs
+
+A small online shop sorts products, lists what is in stock, searches,
+tracks an order, charges for delivery, and prints a receipt. Each of
+these jobs is written twice in the example: once with a pattern (in
+`namespace pattern`) and once in the simple form. The tests check that
+each pair gives the same results.
+
+Every pair works on this struct:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="product.hpp" region="product" />
+
+`Product` is a plain **value**: public data members, a defaulted `==`,
+no invariant that a constructor must protect. `in_stock` is a free
+function, because it needs only the product's public data.
+
+## 1. Strategy, or a comparison passed to the algorithm
+
+**The pattern form.** The shop wants products sorted in different
+orders. A Strategy gives the order an interface, and one class per
+order:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="sorting.hpp" region="sort-pattern" />
+
+Look at how `sort_products` works:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="sorting.cpp" region="sort-pattern-impl" />
+
+It turns the strategy back into a lambda, because `std::stable_sort`
+**already takes the varying step as a parameter**. The comparison
+argument of a standard sort is the Strategy pattern, built into the
+library.
+
+**The simple form.** Pass the comparison directly:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="main.cpp" region="sort-simple" />
+
+<Walkthrough title="the two standard sorts">
+
+Both calls sort a **copy** of the catalogue, so the catalogue keeps its
+own order for the later sections.
+
+1. **By price.** `std::ranges::stable_sort(by_price, std::ranges::less{}, &Product::price_cents)`
+   reads as "sort `by_price`, comparing with less-than, and compare each
+   product's `price_cents`". The projection `&Product::price_cents` is
+   applied to both products before `less` is asked, so the sort never
+   compares whole products.
+2. **By rating, then price.** The lambda answers "does `a` go before
+   `b`?". If the ratings differ, the higher rating goes first, so it
+   returns `a.rating > b.rating`. Only when the ratings are equal does
+   it look at the prices, and the cheaper one goes first.
+
+With the five products in `main`:
+
+| Product      | Price | Rating | Place by price | Place by rating, then price |
+| ------------ | ----- | ------ | -------------- | --------------------------- |
+| kettle       | 29.99 | 4      | 4              | 4                           |
+| desk lamp    | 19.99 | 5      | 3              | 2                           |
+| notebook     | 4.99  | 4      | 2              | 3                           |
+| office chair | 89.99 | 3      | 5              | 5                           |
+| lamp bulb    | 2.99  | 5      | 1              | 1                           |
+
+The lamp bulb and the desk lamp both have 5 stars, so the tie-break
+puts the cheaper lamp bulb first; the same happens to the notebook and
+the kettle at 4 stars. These are the two lines the program prints
+first, under "Running the example" below.
+
+</Walkthrough>
+
+
+The first call uses a **projection**: `&Product::price_cents` tells
+`std::ranges::stable_sort` to compare the prices, with
+`std::ranges::less`. The second passes a lambda for a rule with a
+tie-break. Neither needs a name, a header, or a class.
+
+**Why the simple form fits here.** Each order is one call,
+`before(a, b)`, chosen at the call site and used once. The lambda sits
+next to the call, so a reader sees the rule where it is used. There is
+no object to own and no lifetime to think about.
+
+**When the pattern earns its place.**
+
+- The order is **stored and chosen later**, for example from a menu.
+  That is already a Strategy, held as a `std::function` or a table of
+  named comparisons. A class interface adds something only when the
+  next two points apply.
+- Each order is a **role with several related functions**: a name to
+  show, a comparison, a description, perhaps a key for caching. Several
+  functions that must stay consistent belong in one class, and that
+  is a Strategy.
+- The order is **provided by code you do not compile**, such as a
+  plug-in, which needs a stable interface.
+
+## 2. Iterator, or a range-for loop and an algorithm
+
+**The pattern form.** An iterator class with `has_next` and `next`,
+in the style of some other languages, walks the products in stock:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="stock.hpp" region="iterator-pattern" />
+
+Every use is a hand-written loop over it:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="stock.cpp" region="iterator-pattern-use" />
+
+<Walkthrough title="InStockIterator and names_in_stock">
+
+The iterator keeps one number, `index_`, and one promise: after the
+constructor and after every `next()`, `index_` stands on an in-stock
+product, or on the end of the vector. `skip_out_of_stock` keeps that
+promise by stepping past any product with no stock.
+
+1. **The constructor** stores a pointer to the vector, starts `index_`
+   at 0, and skips any out-of-stock products at the front.
+2. **`has_next()`** only checks `index_ < size`, which is enough
+   because of the promise.
+3. **`next()`** throws `std::out_of_range` if there is nothing left.
+   Otherwise it takes a reference to the product at `index_`, moves
+   `index_` on by one, skips again, and returns the reference it took
+   **before** moving. The reference points into the caller's vector,
+   which is why that vector must outlive the iterator.
+
+A trace with the catalogue in `main` (kettle 3 in stock, desk lamp 0,
+notebook 12, office chair 2, lamp bulb 40):
+
+| Step        | `index_` before | Returns      | `index_` after | `names` afterwards                         |
+| ----------- | --------------- | ------------ | -------------- | ------------------------------------------ |
+| constructor | 0               | -            | 0 (kettle)     | empty                                      |
+| `next()`    | 0               | kettle       | 2 (skips desk lamp) | `kettle`                              |
+| `next()`    | 2               | notebook     | 3              | `kettle, notebook`                         |
+| `next()`    | 3               | office chair | 4              | `kettle, notebook, office chair`           |
+| `next()`    | 4               | lamp bulb    | 5 (the end)    | `kettle, notebook, office chair, lamp bulb` |
+
+Now `has_next()` is `5 < 5`, false, and the loop ends. `count_in_stock`
+walks the same steps and counts 4. The simple form below gives the same
+two answers with no index and no promise to keep.
+
+</Walkthrough>
+
+
+**The simple form.** The products are in a `std::vector`, which
+already has iterators:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="stock.cpp" region="iterator-simple" />
+
+A range-for loop with an `if` says "for each product in stock".
+`std::ranges::count_if` says "how many are in stock" in one call, with
+the same `in_stock` function as its predicate.
+
+**Why the simple form fits here.** The collection is a standard
+container, and the order is its own order. The iterator class adds a
+borrowed pointer that must not dangle, a precondition on `next`, and a
+loop shape that no standard algorithm accepts. The range-for loop has
+none of these.
+
+**When the pattern earns its place.** The Iterator idea is still right
+when **your own type** holds the elements in a way callers should not
+see: a tree walked in order, results fetched page by page, a ring
+buffer. Then write it the C++ way, as the
+[Iterator](/patterns/iterator/) page shows: `begin()` and `end()` that
+return iterators, so that range-for loops and the standard algorithms
+work on it. A `has_next`/`next` class is the one form to avoid in
+C++, because nothing in the standard library can use it.
+
+## 3. Builder, or a struct with defaults
+
+**The pattern form.** A search has a text, an optional maximum price,
+an "in stock only" flag, and a limit. A Builder gives each one a
+setter:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="search.hpp" region="builder-pattern" />
+
+A call reads
+`SearchQueryBuilder{}.text("lamp").max_price_cents(2500).in_stock_only().build()`.
+
+**The simple form.** The query is plain settings, so make it a struct
+whose members all have defaults, and check it where it is used:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="search.hpp" region="query" />
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="main.cpp" region="query-usage" />
+
+C++20 **designated initializers** name each member that is set, and
+the rest keep their defaults. `std::optional<int>` says "there may be
+no maximum" without a magic value such as `-1`. The builder above
+builds exactly this struct, and the tests check that both give the
+same query.
+
+**Why the simple form fits here.** Every member is independent, every
+one has a sensible default, and there are no steps. The struct is
+shorter, can be compared with `==`, and can be copied and stored as
+it is. `search` calls `check` itself, so a bad query is
+refused whichever way it was made.
+
+The trade-off is that the struct has **no invariant**: anyone can set
+`limit = 0`, and the mistake is found only when the query is used. The
+Builder found it in `build()`. That is usually fine for settings that
+go straight into one function; it is not fine for an object that is
+stored and passed around for a long time.
+
+**When the pattern earns its place.**
+
+- The object must be **valid from the moment it exists**, and has many
+  members. A class whose constructor checks them is the first step; a
+  Builder helps when there are too many for one readable constructor.
+- Construction has **steps**: "add a header", "add another", then
+  "set the body and its type together", with checks between steps. A
+  struct can group the body and its type, but it cannot accumulate
+  repeated parts or check one step against another.
+- The same steps must produce **different products**, which is what
+  Builder was first described for.
+
+The [Builder](/patterns/builder/#the-simpler-alternative-designated-initializers)
+page makes the same choice for an HTTP request, and notes that the
+names must appear in declaration order.
+
+## 4. State, or an `enum class` and a function
+
+**The pattern form.** An order is placed, then paid, shipped, and
+delivered, and it can be cancelled before it ships. The State pattern
+gives each status a class, and the order holds the current one:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="order_status.hpp" region="state-pattern" />
+
+Five state classes and a base class, a `std::unique_ptr` per change
+of status, and the rules
+are spread across three `on` functions in the `.cpp` file.
+
+**The simple form.** The statuses have **no data of their own**, and
+each rule is one line. An `enum class` names them, and one function
+holds every rule:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="order_status.hpp" region="status" />
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="order_status.cpp" region="status-impl" />
+
+`after` returns `std::optional<OrderStatus>`: a next status, or
+"nothing", meaning the event is not allowed. The caller must look at
+the result before using it:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="main.cpp" region="status-usage" />
+
+<Walkthrough title="the order's history loop">
+
+`after` never changes anything; it only answers "what would the status
+be?". The loop decides what to do with the answer.
+
+1. `history` starts as `placed`.
+2. For each event, `after(status, event)` returns either a status or
+   `std::nullopt`. The `if` declares `next` and tests it in one step: an
+   optional that holds a value counts as true.
+3. If there is a next status, `*next` reads it out, `status` takes it,
+   and ` -> ` plus its name is added to `history`.
+4. If not, `status` stays as it was, and the refusal is recorded in
+   brackets.
+
+The events in `main` are pay, ship, cancel, deliver:
+
+| Event   | `status` before | `after` returns | `status` after |
+| ------- | --------------- | --------------- | -------------- |
+| pay     | placed          | paid            | paid           |
+| ship    | paid            | shipped         | shipped        |
+| cancel  | shipped         | `std::nullopt`  | shipped        |
+| deliver | shipped         | delivered       | delivered      |
+
+So `history` ends as `placed -> paid -> shipped (cancel refused) -> delivered`,
+the line the program prints. Cancel is refused because the `shipped`
+case only accepts `deliver`.
+
+</Walkthrough>
+
+
+**Why the simple form fits here.** All the rules fit on one screen,
+and they read like the state diagram. The status is a plain value: it
+can be stored in a database column, compared, and copied, and it needs
+no heap allocation. Because the `switch` has a case for every
+enumerator and no `default`, GCC and Clang warn (with `-Wall`) if a
+new status is added and not handled, so the compiler finds every place
+that needs a new rule.
+
+**When the pattern earns its place.** The [State](/patterns/state/)
+page names the signs: some stages have **data that means nothing in
+the others** (here, a tracking number once shipped, or a refund
+reference once cancelled), the rules of one stage are long enough for their own class
+and tests, or many operations each need a `switch` on the status.
+When only the data differs, the `std::variant` form on that page is
+the middle step; when the behaviour differs too, use the classes.
+With many states and uniform rules, a transition table in data is
+shorter still.
+
+## 5. A class hierarchy, or a `std::variant` of values
+
+**The pattern form.** Delivery can be to a home address, to a store
+for pickup, or to a parcel locker. A base class with two virtual
+functions, and one class per option:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="delivery.hpp" region="delivery-pattern" />
+
+Each option then lives behind a `std::unique_ptr<DeliveryOption>`,
+cannot be copied without a `clone` function, and cannot be compared
+without writing a comparison by hand.
+
+**The simple form.** The three options are a **fixed** set, and each
+is a little data. Make each one a struct, and the choice a
+`std::variant`:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="delivery.hpp" region="delivery" />
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="delivery.cpp" region="delivery-impl" />
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="main.cpp" region="delivery-usage" />
+
+<Walkthrough title="std::visit with overloaded">
+
+1. **The variant knows which struct it holds.** A `Delivery` made from
+   `Locker{"L-17"}` holds a `Locker`, and remembers that it does.
+2. **`overloaded{...}` builds one object from three lambdas.** It
+   inherits from each lambda's type and brings all three call operators
+   into one place, so the object can be called with a `HomeDelivery`, a
+   `StorePickup`, or a `Locker`, and C++ picks the matching lambda by
+   the argument's type, as it would for overloaded functions.
+3. **`std::visit(visitor, delivery)`** calls the visitor with a
+   reference to the struct inside the variant (nothing is copied out).
+   That runs exactly one lambda,
+   and its result becomes the result of `std::visit`.
+4. **Only home delivery needs the subtotal**, so only that lambda
+   captures `subtotal_cents`, by copy.
+
+With the subtotal 34.97 (3497 cents) that `main` uses:
+
+| Option                  | Lambda that runs              | Fee  |
+| ----------------------- | ----------------------------- | ---- |
+| `HomeDelivery`          | `3497 >= 5000` is false, so 499 | 4.99 |
+| `StorePickup`           | always 0                      | 0.00 |
+| `Locker`                | always `locker_fee`, 199      | 1.99 |
+
+With a subtotal of 5000, as the next line of `main` tries, home delivery
+is free: `5000 >= 5000` is true, so the fee is 0.
+
+</Walkthrough>
+
+
+**Why the simple form fits here.** A `Delivery` is a value: it is
+copied, compared with `==`, kept in a `std::vector` directly, and
+stored in an order directly, with no `std::unique_ptr` and no
+separate allocation for the option (the strings inside may still
+allocate). Both functions are in one place, and since `overloaded`
+(the helper from the [Visitor](/patterns/visitor/#the-stdvariant-form)
+page) has no catch-all case, adding a
+fourth option makes each `std::visit` that does not handle it fail to
+compile.
+
+**When the pattern earns its place.** When the set of kinds is
+**open**: delivery partners added by another team, or loaded at run
+time, need a base class that they can implement without editing the
+variant. The trade-off is the one the [Visitor](/patterns/visitor/#the-stdvariant-form)
+page describes: a variant makes adding an **operation** easy and
+adding a **kind** an edit to every visit; a class hierarchy is the
+reverse.
+
+## 6. Observer with one listener, or a returned value
+
+**The pattern form.** Checking out works out a receipt, and the
+receipt printer is told through an Observer:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="checkout.hpp" region="observer-pattern" />
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="main.cpp" region="observer-usage" />
+
+In this program, the printer is the **only** listener, it subscribes
+once, and it wants the receipt straight away. Yet the design must
+still answer Observer's questions: the printer must outlive its
+subscription (so it is declared first), and listeners must not
+subscribe or unsubscribe during `check_out`, a rule that only a
+comment enforces.
+
+**The simple form.** Return the receipt to the caller, who prints it:
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="checkout.hpp" region="receipt" />
+
+<CodeFromExample example="patterns/alternatives/simple-first" file="main.cpp" region="checkout-usage" />
+
+**Why the simple form fits here.** The caller is the one party that
+wants the result, and wants it now. A return value carries it with no
+borrowed pointers, no subscription, and no order of destruction to get
+right. `check_out` is also easier to test: call it, then compare the
+`Receipt` it returns, which has a defaulted `==`.
+
+**When the pattern earns its place.** When **several parts that the
+subject must not know about** react to the same event, and that list
+changes: a receipt printer, an e-mail sender, and stock updates,
+owned by different teams. The [Observer vs Mediator](/patterns/compare-observer-mediator/)
+page compares the shapes. Even with two known reactions, first try
+calling two functions from the code that made the receipt; reach for
+Observer when the subject must not depend on its listeners.
+
+## Running the example
+
+The program runs each simple form, then checks that its pattern form
+gives the same result:
+
+<ExampleOutput example="patterns/alternatives/simple-first" />
+
+Reading the output:
+
+- "cheapest first" comes from the projection, "best rated, then
+  cheapest" from the lambda. The desk lamp and the lamp bulb both have
+  five stars, so the cheaper bulb comes first. The `BestRatedThenCheapest`
+  class gives the same order.
+- Four of the five products are in stock; the desk lamp is not. The
+  loop, `count_if`, and the iterator class agree.
+- The search for lamps up to 25.00 that are in stock finds only the
+  lamp bulb, because the desk lamp is out of stock. The builder makes a
+  query equal to the struct, and a query with `limit = 0` is refused
+  by `check`, inside `search`.
+- The order goes from placed to paid to shipped, refuses the
+  cancellation (it has shipped), and is delivered. The State classes
+  end in the same status.
+- For an example subtotal of 34.97, under 50.00, home delivery costs 4.99;
+  pickup is free, and the locker costs 1.99. From 50.00, home delivery
+  is free. The class hierarchy gives the same fees and descriptions.
+- Three notebooks at 4.99 and a kettle at 29.99 make 44.96; the locker
+  adds 1.99. The printer told by the Observer prints the same text as
+  the caller that received the `Receipt`.
+
+## Summary table
+
+| Pattern form                  | Simple form                                  | Switch to the pattern when…                                                  |
+| ----------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------- |
+| Strategy interface            | a lambda or projection passed to the algorithm | each choice has several related functions, or comes from a plug-in          |
+| `has_next`/`next` iterator    | range-for loop, standard algorithm            | your own type hides its storage: give it `begin()` and `end()`              |
+| Builder                       | struct with defaults, designated initializers, `check` | the object needs an invariant from birth, or construction has steps    |
+| State classes                 | `enum class` and a function returning `std::optional` | stages have their own data, or long rules of their own                |
+| Class hierarchy               | `std::variant` of small structs               | the set of kinds is open to other teams or to run time                      |
+| Observer with one listener    | a returned value                              | several unknown parts react, and the subject must not depend on them        |
+
+## When the requirements change
+
+- **"Let users pick a sort order and remember it."** The order now has
+  a name that is saved and shown. A small `enum class SortOrder` and a
+  function that returns the comparison for each value keeps it simple;
+  it becomes a Strategy only if each order gains several functions.
+- **"Search from the URL's parameters."** Still a struct: the parser
+  fills its members one by one, then calls `check`. That is not a
+  Builder, because nothing needs to be enforced between steps.
+- **"Show the tracking number once an order has shipped."** The
+  `Shipped` stage now has data that the others do not. Either keep the
+  `enum class` and add a `std::optional<std::string> tracking_number`
+  to the order, which allows a placed order with a tracking number, or
+  move to the `std::variant` form of State, where only `Shipped` has
+  one. With several such fields, the variant form is safer.
+- **"A partner team adds same-day couriers."** The set of delivery
+  kinds is now open, so the `DeliveryOption` interface earns its place.
+- **"E-mail the receipt as well."** Two reactions, both known: call
+  `print` and `email` after `check_out` returns. If the list keeps
+  growing, or the code that checks out must not depend on the e-mail
+  service, introduce Observer then.
+
+## Common mistakes
+
+- **Replacing a pattern with a worse simple form.** A `switch` on the
+  same enum in ten functions is not simpler than State; it is the
+  problem State solves. Count the places that would change when a new
+  kind is added.
+- **A lambda that outlives what it captures.** A lambda stored for
+  later, with `[&]`, can dangle exactly like a borrowed pointer. The
+  simple forms here are used at once; when you store one, capture by
+  value or state who outlives whom.
+- **`std::optional` for an error with a reason.** `after` returns
+  "nothing" because there is only one reason an event is refused. When
+  the caller needs to know why, throw an exception with a message, or
+  return a type that holds the error.
+- **A struct for an object with rules.** Settings that go straight
+  into one function can be a struct. An object passed around and kept
+  for a long time should not let anyone break it; give it a
+  constructor that checks.
+- **Keeping both forms.** Once you choose, delete the other. The
+  example keeps both only so the tests can compare them.
+
+## C++ notes
+
+- **Designated initializers** (C++20) must name members in declaration
+  order. With `-Wextra`, GCC 11 warns about any member that a
+  designated initializer leaves out and that has **no** default member
+  initializer, even a `std::string`. That is why every member of
+  `SearchQuery` has one, written `= {}` where the default is empty.
+- **`switch` on an `enum class`** with no `default` gets a `-Wswitch`
+  warning for each missing enumerator. The function still needs
+  something after the `switch` (here a `throw`): an `enum class`
+  variable can hold a value that is not one of its enumerators, and
+  flowing off the end of a non-void function is undefined behaviour.
+  GCC warns about that path (`-Wreturn-type`); Clang 14 does not when
+  every enumerator has a case.
+- **Projections** such as `&Product::price_cents` work with the
+  `std::ranges` algorithms, and save writing a lambda that compares
+  one member.
+- **Range views** such as `std::views::filter` can express the
+  in-stock loop too. This example uses only the algorithms: with this
+  project's Clang 14 and the GCC 12 standard library that it uses,
+  `views::filter` does not compile.
+
+<Callout kind="later-standard">
+
+C++23 adds `std::expected<T, E>`, which holds either a value or an
+error, for functions such as `after` when the caller needs to know why
+something was refused. It also adds `std::unreachable()`, which can
+replace the `throw` after a `switch` that handles every enumerator;
+reaching it is undefined behaviour, so use it only when that truly
+cannot happen.
+
+</Callout>
+
+## Exercise
+
+<Exercise title="Pattern or not? Six decisions">
+
+For each situation, choose a pattern or a simpler form, and say what
+fact about the problem decides it. Where an object is shared or
+borrowed, say who owns it.
+
+1. A log viewer filters lines. Each screen passes its own filter, such
+   as "errors only" or "contains this word", and uses it once.
+2. A payment service supports cards, a wallet, and bank transfers.
+   Other teams add new providers as plug-ins, loaded at start-up. Each
+   provider must authorise, capture, and refund.
+3. A traffic light is red, green, or amber, and moves to the next
+   colour on a timer. The colours have no data of their own.
+4. A thumbnail generator takes a width, a height, a quality from 1 to
+   100, and an output format; each has a default.
+5. A spreadsheet cell changes. Charts, dependent formulas, and the undo
+   history must react; they are written by different teams, and more
+   kinds of reaction are planned.
+6. `find_user(id)` might find nobody. A colleague proposes a
+   `NullUser` class whose functions do nothing, so that callers need
+   no check.
+
+<Fragment slot="answer">
+
+1. **A lambda, or a `std::function` parameter if the filter is
+   stored.** The filter is one call, chosen by the caller, used at
+   once: question 1. A `LineFilter` interface would add a class per
+   filter for nothing. `std::ranges::copy_if` or a loop with the lambda
+   does the work. If the filter is stored, for example in a
+   `std::function`, and captures the search word, capture it by value
+   so the stored filter owns its copy. A filter used at once can
+   capture by reference.
+2. **An interface: the pattern earns its place.** Each provider is a
+   **role with three related functions**, and the set is **open**,
+   because other teams add providers without editing your code. A
+   `std::variant` would force them to edit it. The service owns each
+   provider as a `std::unique_ptr<PaymentProvider>`, created by the
+   plug-in loader at start-up. The plug-in library must stay loaded
+   until every provider it created has been destroyed, so the service
+   destroys its providers before the loader unloads the libraries.
+3. **An `enum class` and a `next` function.** A small life cycle with
+   no data per stage: question 4. `Color next(Color)` with a `switch`
+   is the whole design, and the compiler warns if a colour is added
+   and not handled. The timer calls `next`; the light owns its current
+   colour as a plain value.
+4. **A struct with defaults, and a check.** Plain settings, each with
+   a default: question 3. `ThumbnailOptions{.width = 200, .quality = 80}`
+   reads clearly. The generator checks the quality range when it is
+   called, or the struct becomes a class with a checking constructor
+   if options are stored and passed around. The format could be an
+   `enum class`, which needs no range check when callers use its
+   enumerators.
+5. **Observer.** Several reactions, owned by other teams, that the cell
+   must not know about, with more on the way: the "no" to question 6.
+   The cell owns its subscription list; each subscriber must
+   unsubscribe before it is destroyed, ideally through a subscription
+   object that does it in its destructor, as the
+   [Observer](/patterns/observer/) page shows. Re-entrancy (a formula
+   changing another cell while it is being told) needs a rule.
+6. **`std::optional<User>` (or a pointer that may be null), not a
+   Null Object.** "Nobody found" is a real answer that callers usually
+   must handle: showing "no such user" is not the same as doing
+   nothing. A `NullUser` would let a caller carry on as if it had
+   found someone, and hide the mistake. A Null Object fits when doing
+   nothing **is** the right behaviour for every caller, such as a
+   logger that discards messages in tests. With `std::optional<User>`,
+   the caller owns the copy it receives; if users are large and
+   owned by a cache, return `const User*`, borrowed from the cache,
+   and state how long it stays valid.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- Ask what the pattern **gives this problem** that a lambda, a loop, a
+  struct, an `enum class`, a `std::variant`, or a return value does
+  not.
+- The standard library already contains several patterns: a sort's
+  comparison is a Strategy, a container's iterators are an Iterator.
+- The simple forms work best for things that are **one call**,
+  **closed**, **plain data**, or **only the caller's business**.
+- Patterns earn their place when something is **open** to other code,
+  has **several related functions**, needs an **invariant**, or must
+  reach **listeners the subject must not know**.
+- Changing your mind later is cheap in both directions when the code
+  is small, so start simple and move to the pattern when a real
+  requirement asks for it.
+
+## Related pages
+
+<RelatedPages />

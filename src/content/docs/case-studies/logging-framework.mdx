@@ -1,0 +1,1776 @@
+---
+title: 'Case study: logging framework'
+description: A complete design of an in-process logging library in C++, from a one-line request to tested code. Named loggers with levels that change at run time, sinks behind one interface, formatters as functions, a message that cannot forge a line, an asynchronous sink with a bounded queue and a drop-or-wait policy, a flush and a shutdown that lose nothing, no global logger, and a later change, structured fields, JSON lines, and a rotating file.
+pageId: CS-04
+section: case-studies
+difficulty: intermediate
+prerequisites: [PAT-09, PAT-13, ADV-08]
+sidebar:
+  label: Logging framework
+concepts:
+  [
+    loggers and levels,
+    sinks,
+    formatters as functions,
+    log injection,
+    asynchronous sink,
+    bounded queue,
+    flush and shutdown,
+    avoiding a global singleton,
+    structured fields,
+    log rotation,
+  ]
+related: [ADV-15, PAT-05, PAT-09, PAT-13, ADV-08, ADV-05, ADV-07, PAT-21, CS-03]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: The problem statement, the clarifying answers, the requirements, and all code are original to this site. The example is examples/case-studies/logging-framework in two steps; each step compiles on its own with GCC 11 and Clang 14 at C++20 with warnings as errors, and its tests and demo pass under the gcc-debug, clang-debug, and asan-ubsan presets. The tests marked as concurrency tests pass under the tsan preset, and were run ten times in a row with no race reported in the library. The full-disk tests use /dev/full and were run on Linux. The compile errors and ambiguities described on the page were checked on both compilers, including a double or a const char* added to Value failing both visits. The claim that Clang warns about the bool conversion under -Wconversion and GCC 11 does not was checked. The flawed run loop was checked to hang ac_6_2, ac_6_3, and ac_7_3. The tests were checked by 34 hand-written mutations applied one at a time by a script; each made at least one step 2 test fail, two of them by hanging until a timeout. An independent review on 2026-11-19 checked the code, the claims, and the page; its corrections were applied (file write failures are now reported by the write that hit them and the file is reopened afterwards, the clock's thread safety is documented, the visits take exact types, the global logger example is labelled flawed with a corrected version, the queue bound and flush invariant were stated exactly, and the shutdown and block-or-drop explanations were corrected).
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- How to split a logging library into a few small parts, each with one
+  job: a **logger** that decides whether to log, a **log system** that
+  sends a record to the right places, **sinks** that write it, and
+  **formatters** that turn it into text.
+- Why the log system is an object that `main` makes and passes on,
+  not a global singleton, and what that buys in tests and at shutdown.
+- How a single unescaped newline lets a user write a fake line into
+  your log, and the small function that stops it.
+- How an asynchronous sink keeps a slow disk away from the threads
+  that log: a bounded queue, a worker thread, and a rule for what
+  happens when the queue is full.
+- How `flush` and shutdown can promise "everything accepted is
+  written", and how to test that promise without sleeping and hoping.
+- How a change (fields that a program can search, JSON lines, and a
+  file that rotates) lands in a few files, and how the compiler finds
+  some of the places for you.
+
+This page follows the order in
+[How to approach a case study](/case-studies/). It assumes
+[Decorator](/patterns/decorator/),
+[Chain of Responsibility](/patterns/chain-of-responsibility/), and
+[Backpressure](/advanced/backpressure/). The
+[Observability](/advanced/observability/) page covers what to log;
+this page builds the thing that logs it.
+
+## The request
+
+> "We need a logging library for our services."
+
+A logging library can mean a call that prints a line, a client for a
+log-collection service, or a full framework with configuration files
+and plug-ins. The first job is to find out what the team actually
+needs, and what must never go wrong.
+
+## Clarifying questions
+
+Each question is here because its answer changes the design.
+
+| Question                                                       | Answer (from the team)                                                                                                                                  | What it changes                                                                                  |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Who calls it?                                                  | Our own services: a payments service, an HTTP front end, background jobs. All C++, all in one process each.                                             | An in-process library. No network protocol, no other languages.                                  |
+| Where should the lines go?                                     | Warnings and errors to the console, for whoever is watching. Everything to a file, for later.                                                           | Several destinations, each with its own lowest level.                                            |
+| What must a line show?                                         | The time to the millisecond, in UTC; the level; which part of the program; the message. Short lines on the console.                                     | Two formats. Times in UTC with milliseconds.                                                     |
+| Can we turn on debug output for one part while it runs?        | Yes. When the HTTP code misbehaves we want its debug lines, but not everyone's.                                                                         | A level per named logger, changeable at run time.                                                |
+| Where is the file?                                             | On a network disk. Writes are usually fast, sometimes take a second.                                                                                    | Writing to the file must not happen on the thread that logs: an asynchronous sink.               |
+| If the disk stalls for a minute, what then?                    | Memory must not grow without limit. Losing some info lines is acceptable if we know how many. Errors must not be lost.                                  | A bounded queue. Below error: drop and count. Error: wait for room.                              |
+| If logging fails (disk full), may a payment fail?              | Never. Logging must not break the thing it reports on.                                                                                                  | Logging never throws into the caller. Failures are counted instead.                              |
+| What happens at shutdown?                                      | Lines that were logged must reach the file. The last lines before a shutdown are often the important ones.                                              | Flush and shutdown write everything already accepted.                                            |
+| Do your tests run several services in one test program?        | Yes, and each test wants to check what was logged.                                                                                                      | No global logger. Each test makes its own log system with a sink that keeps records in memory. |
+| Configuration files? Log levels from the environment?          | Not now. The program sets things up in `main`.                                                                                                          | No configuration parser. The routes are fixed when the system is made.                          |
+| How much do you log?                                           | A few thousand lines a second at peak, more with debug on. Most calls are debug lines that are switched off.                                            | A disabled call must be cheap, and must not build its message.                                  |
+
+Two answers shape most of the design. "A payment must never fail
+because of logging" turns every write into something that may fail
+quietly but must be counted. "Each test wants to check what was
+logged" rules out the usual shortcut, one global logger, before any
+code exists.
+
+## Scope
+
+**Confirmed:**
+
+- Named loggers, four levels, a level per logger that can change while
+  the program runs.
+- Destinations (sinks) with a lowest level each: console, file, and a
+  memory sink for tests.
+- Two text formats, with time in UTC to the millisecond.
+- An asynchronous sink with a bounded queue, a drop-or-wait rule, and
+  counts.
+- Flush and shutdown that write everything accepted.
+- Logging never throws into the caller.
+
+**Assumed** (to confirm with the team; see
+[Assumptions](/requirements/assumptions/)):
+
+- The text is UTF-8 or plain ASCII. The library does not check it.
+- Every sink is set up in `main`; none is added later.
+- One process writes each file.
+
+**Out of scope:** configuration files, sending logs over the network,
+hierarchical logger names (a level for `http` that also applies to
+`http.client`), log levels from environment variables, and file
+rotation (which arrives as a change, below).
+
+## Requirements
+
+**Functional requirements.**
+
+- **FR-1 Named loggers.** A component asks the log system for a logger
+  by name, such as `"payments"`. The same name always gives the same
+  logger.
+- **FR-2 Levels.** Four levels, `debug` < `info` < `warn` < `error`. A
+  logger passes on records at or above its level. Each logger's level
+  can be changed while the program runs.
+- **FR-3 Sinks.** The system sends each record to every sink whose
+  lowest level it reaches. Console and file sinks write lines; a memory
+  sink keeps records for tests.
+- **FR-4 Formats.** A full line (time, padded level, logger, message)
+  for files and a short line (level, logger, message) for the console.
+  A message can never produce a line of its own.
+- **FR-5 Asynchronous writing.** A sink can be wrapped so that records
+  are written on a thread of its own. Its queue is bounded. When it is
+  full, a record below a chosen level is dropped and counted; a record
+  at or above it waits for room.
+- **FR-6 Flush and shutdown.** `flush` returns once everything accepted
+  before it is written. Destroying the system writes everything
+  accepted.
+- **FR-7 Failures.** A logging call never throws. A failing sink does not
+  stop the other sinks, and each failure is counted.
+
+**Non-functional requirements.**
+
+- **NFR-1 Thread safety.** Any thread may log at any time. Lines never
+  interleave, and records from one thread reach a sink in the order
+  that thread logged them.
+- **NFR-2 Cheap when switched off.** A call below the logger's level
+  costs one atomic load and returns. A message passed as a function is
+  not built at all.
+- **NFR-3 Bounded memory.** An asynchronous sink's queue holds at most
+  its capacity of records. Beyond the queue there is only the record the
+  worker is writing and one copy for each caller waiting for room.
+- **NFR-4 Testable.** No global state. The clock is passed in, so a test
+  can check exact lines. Every thread that logs calls it, so it must be
+  safe to call from several threads at once.
+- **NFR-5 Safe output.** Text from users (names, URLs, errors from other
+  systems), which arrives in messages and later in field values, cannot
+  forge a line. Logger names come from the program's own code and are
+  written as they are. See
+  [Security boundaries](/advanced/security-boundaries/).
+
+NFR-2 is a design target, not a measurement: the code does one relaxed
+atomic load and returns, and this page has no timings.
+
+## Use cases and acceptance criteria
+
+The tests are named after these criteria. See
+[Use cases, user stories, and acceptance criteria](/requirements/use-cases/).
+
+**UC-1 A component logs a record.**
+
+- **AC-1.1** A logger passes on records at or above its level, and
+  drops those below it.
+- **AC-1.2** Asking for the same name twice gives the same logger; a
+  different name gives a different one.
+- **AC-1.3** Changing one logger's level takes effect at once and
+  changes no other logger.
+- **AC-2.1** Each sink gets exactly the records at or above its own
+  lowest level.
+- **AC-2.2** A record carries the logger's name, the level, the message,
+  and the time from the system's clock.
+- **AC-3.1** The two formats are exact, to the character.
+- **AC-3.2** A message with a newline in it still makes one line.
+- **AC-4.1** A message passed as a function is not built when the level
+  is off.
+- **AC-5.1** A file sink appends whole lines, also after the program
+  opens it again. A file that cannot be opened is an exception when the
+  sink is made.
+
+**UC-2 A slow destination.**
+
+- **AC-6.1** An asynchronous sink writes every record, in order, on a
+  thread that is not the caller's.
+- **AC-6.2** With the queue full, a record below `error` is dropped and
+  counted, and the caller does not wait.
+- **AC-6.3** With the queue full, an `error` waits for room and is
+  written; the queue never holds more than its capacity.
+
+**UC-3 Flush and shutdown.**
+
+- **AC-7.1** `flush` returns only once every record accepted before it is
+  written.
+- **AC-7.2** Destroying the log system writes everything accepted, with
+  no `flush` call.
+- **AC-7.3** Destroying an asynchronous sink writes what is still in its
+  queue before its thread stops.
+
+**UC-4 A destination fails.**
+
+- **AC-8.1** A sink that throws does not stop the other sinks, nothing
+  reaches the caller, and the failure is counted. The same holds for a
+  message function that throws, and for a failing flush.
+- **AC-8.2** A file that cannot be written (a full disk) fails the write
+  whose line it was, and that failure is counted at once. Once the disk
+  has room, the next write opens the file again and succeeds.
+
+
+## Invariants
+
+Each invariant names the code that keeps it. See
+[Invariants](/modeling/invariants/).
+
+- **INV-1 Nothing is lost without being counted.** For each
+  asynchronous sink, `accepted + dropped` equals the records offered to
+  it, and when a flush returns, `written + failed` is at least the
+  `accepted` count read when the flush began (equal to it if no one
+  logged meanwhile). Kept by
+  `AsyncSink::write` and `AsyncSink::run`, which change the counts under
+  the same lock as the queue.
+- **INV-2 The queue is bounded.** An asynchronous sink's queue never
+  holds more than `capacity` records. Kept by `AsyncSink::write`, which checks the
+  size and waits or drops under the lock.
+- **INV-3 Order and once.** Records one thread logs reach a sink once
+  each, in that thread's order. Kept by the single FIFO queue and the
+  single worker.
+- **INV-4 One record, one line.** Each record becomes exactly one line,
+  lines from different threads never mix, and no character in a
+  message can end the line. Kept by `escape_control` and by each
+  sink writing a whole line under its own lock.
+- **INV-5 Flush means written.** When `flush` returns, every record
+  accepted before the call has been written or has failed. Kept by
+  `AsyncSink::flush`, which waits for a target it reads on entry.
+- **INV-6 No exception reaches the caller.** Kept by `Logger::log`,
+  `LogSystem::dispatch`, and `LogSystem::flush`, which catch and count.
+- **INV-7 Lifetimes.** The log system outlives every component that holds
+  one of its loggers; a sink's target (a stream, a `Captured`) outlives
+  the sink; an asynchronous sink's thread stops before the sink it
+  writes to is destroyed. Kept by declaration order in `main`, and in
+  `AsyncSink` by starting the thread in the constructor's body and
+  joining it in the destructor's body.
+
+## Entities and relationships
+
+The nouns from the answers: _service, component, logger, name, level,
+message, line, time, console, file, disk, destination, format, queue,
+thread, shutdown, failure, test_. Filtered:
+
+- **Logger** is a named source of records with a level. Components hold
+  one. Becomes `Logger`.
+- **Level** is one of four ordered values. Becomes `enum class Level`.
+- **Record** is one log statement, complete: level, logger name,
+  message, time. A value, copied freely. Becomes `struct Record`.
+- **Destination** is where records go. The console, the file, and the
+  tests' memory are all "something that takes a record". Becomes the
+  `Sink` interface with `StreamSink`, `FileSink`, and `MemorySink`.
+- **Format** turns a record into a line. It has no state. Becomes a
+  function type, `Formatter`, not a class.
+- **Queue** and **thread** belong to the slow destination, not to the
+  logger. Becomes `AsyncSink`, a sink that wraps another sink.
+- **Line** is the formatter's output, a `std::string`. **Time** comes
+  from a `Clock`, a function the system calls.
+- **The whole library** needs an owner for the sinks and the loggers.
+  Becomes `LogSystem`, made in `main`.
+- **Failure** is a count on the system and on each asynchronous sink.
+- **Service**, **component**, **test**: callers. They see a `Logger&`.
+
+<Diagram
+  id="logging-classes"
+  kind="uml-class"
+  caption="Classes in step 1. Filled diamonds: owns. Plain arrow: refers to without owning"
+  code={`classDiagram
+  class Sink {
+    <<interface>>
+    +write(const Record&) void*
+    +flush() void*
+  }
+  class StreamSink {
+    -ostream& out_
+    -Formatter format_
+  }
+  class FileSink {
+    -ofstream out_
+    -Formatter format_
+  }
+  class MemorySink {
+    -Captured& into_
+  }
+  class AsyncSink {
+    -unique_ptr~Sink~ inner_
+    -deque~Record~ queue_
+    -AsyncStats stats_
+    -jthread worker_
+    +stats() AsyncStats
+  }
+  class Route {
+    +unique_ptr~Sink~ sink
+    +Level min
+  }
+  class LogSystem {
+    -vector~Route~ routes_
+    -map loggers_
+    -Clock clock_
+    -atomic failures_
+    +logger(string_view name) Logger&
+    +flush() void
+    +failures() uint64_t
+  }
+  class Logger {
+    -string name_
+    -atomic~Level~ level_
+    -LogSystem& system_
+    +log(Level, message) void
+    +set_level(Level) void
+  }
+  Sink <|.. StreamSink
+  Sink <|.. FileSink
+  Sink <|.. MemorySink
+  Sink <|.. AsyncSink
+  AsyncSink *-- "1" Sink : inner_ (owns)
+  LogSystem *-- "*" Route : routes_ (owns)
+  Route *-- "1" Sink : sink (owns)
+  LogSystem *-- "*" Logger : loggers_ (owns)
+  Logger --> LogSystem : system_ (refers to)`}
+>
+Sink is an interface with write and flush. StreamSink, FileSink,
+MemorySink, and AsyncSink each implement it. StreamSink refers to an
+output stream it does not own; FileSink owns its file; MemorySink
+refers to a Captured object it does not own. AsyncSink owns exactly one
+other Sink, the one it writes to, plus a queue of records, its counts,
+and a worker thread. LogSystem owns a list of Routes, each of which owns
+one Sink and holds the lowest level that sink wants. LogSystem also owns
+every Logger, kept in a map by name, a clock, and a failure count. Each
+Logger has a name and an atomic level, and refers back to the LogSystem
+that made it, without owning it.
+</Diagram>
+
+Ownership runs one way, from `main` down: `main` owns the `LogSystem`,
+which owns the routes and the loggers; each route owns a sink; an
+`AsyncSink` owns the sink it writes to. The only reference pointing
+back up is `Logger::system_`, and INV-7 says the system outlives every
+logger, which is true because the system owns them.
+
+## Class design
+
+The design below is step 1 of the example, the complete answer to FR-1
+… FR-7. Fields, JSON, and rotation are added in
+[When the requirements change](#when-the-requirements-change).
+
+### Records, levels, and time
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/record.hpp" region="record" />
+
+`Level` is an `enum class` declared in order, so "at or above `warn`" is
+`level >= Level::warn`. `Timestamp` is a `sys_time` in milliseconds, so
+the type says both "UTC" and "the precision a line shows". `Clock` is a
+`std::function`: `main` passes the system clock, and a test passes a
+lambda that returns a fixed time. That one choice makes every line a
+test checks predictable (NFR-4).
+
+`Record` is a plain aggregate with no behaviour. A sink needs nothing
+else to write a record, which is what lets an asynchronous sink copy it
+and write it later, on another thread, after the logger has moved on.
+
+### Sinks and formatters
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/sinks.hpp" region="sink" />
+
+The interface is two functions, but the comment is the real contract.
+Every sink may be called from several threads at once, so it protects
+its own state; a write is whole or throws; and a sink never logs
+through the system it serves (see
+[Concurrency and shutdown](#concurrency-and-shutdown) for why).
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/format.hpp" region="format" />
+
+A formatter is a `std::function` from a record to a string. Each sink is
+given one, so the console and the file can format the same record
+differently without the record knowing. `StreamSink::write` shows the
+order that matters:
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/sinks.cpp" region="stream-write" />
+
+Format first, then lock, then write one string. Formatting allocates and
+can be slow; doing it before the lock keeps the lock short. Writing the
+whole line, newline included, as one `<<` under the lock is what keeps
+lines from interleaving (INV-4).
+
+### Loggers
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/log_system.hpp" region="logger" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/log_system.cpp" region="logger-log" />
+
+A `Logger` has a name, a level, and a reference to its system. Its
+level is a `std::atomic<Level>`, because any thread can read it while
+another changes it. There are two ways to log:
+
+- `log.info("charged order 41")`: the message is a string. If the level
+  is off, the call does one atomic load and returns. The caller has
+  still built the string, though.
+- `log.debug([&] { return "cart " + cart.describe(); })`: the message is
+  a function. It is called only if the level is on, so a disabled debug
+  line costs nothing to build (AC-4.1).
+
+The template is constrained by `std::invocable`, so a string literal
+never matches it: a `const char[N]` is not callable and goes to the
+`string_view` overload.
+
+Both forms are `noexcept`, and both catch everything inside. The
+lambda's own exceptions are caught too, because the lambda runs inside
+the `try`. A string the caller builds is different: if
+`"charged order " + std::to_string(order)` throws `std::bad_alloc`, it
+throws in the caller's code, before `log` is entered. The library can
+promise only what happens inside its own functions.
+
+### The log system
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/log_system.hpp" region="log-system" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/log_system.cpp" region="dispatch" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/log_system.cpp" region="get-logger" />
+
+`LogSystem` owns the routes and the loggers.
+
+- **The routes are `const`** and set in the constructor. After that,
+  every thread reads them and none writes, so reading them needs no
+  lock. That is the reason "no sinks added later" was worth asking
+  about: allowing it would put a lock (or something cleverer) on every
+  log call.
+- **The loggers live in a `std::map`.** A `std::map` never moves its
+  nodes, so the `Logger&` that `logger()` returns stays valid while
+  other loggers are added. A `std::vector<Logger>` would move its
+  elements when it grows, and in fact it does not compile here at all:
+  `Logger`'s copy constructor is deleted (and it holds an atomic), so it
+  has no copy or move constructor, and GCC 11 rejects `emplace_back`
+  with "result type must be constructible from value type of input
+  range".
+- **`logger()` takes a lock.** It is meant to be called once, when a
+  component is made, not on every log call. A component keeps the
+  `Logger&`.
+- **`dispatch` is a loop, not a chain.** Every route whose lowest level
+  the record reaches gets the record. A sink that throws is counted, and
+  the loop goes on to the next sink (AC-8.1).
+
+<ClassOutline
+  id="logging-outline"
+  caption="The log system and its collaborators in step 1, with the owner of each member"
+  code={`class LogSystem // made in main; owns the sinks and the loggers
+- const std::vector<Route> routes_; // owned; fixed at construction, read without a lock
+- const Clock clock_; // owned; main passes system_now, tests a lambda
+- std::mutex loggers_mutex_; // guards loggers_ only
+- std::map<std::string, Logger, std::less<>> loggers_; // owned; nodes never move
+- std::atomic<std::uint64_t> failures_; // every caught failure
++ Logger& logger(std::string_view name); // made on first use; valid for the system's life
++ void flush() noexcept;
++ std::uint64_t failures() const noexcept;
++ void dispatch(const Record& record) noexcept; // private: every sink at or above its min
+class Logger // owned by the system; components hold a Logger&
+- const std::string name_;
+- std::atomic<Level> level_; // relaxed loads; changed at any time
+- LogSystem& system_; // not owned; outlives the logger
++ void log(Level level, std::string_view message) noexcept;
++ void log(Level level, F&& make_message) noexcept; // built only if enabled
++ void set_level(Level level) noexcept;
+struct Route
+- std::unique_ptr<Sink> sink; // owned
+- Level min; // the lowest level this sink wants
+class AsyncSink // a Sink that owns a Sink and a thread
+- const std::unique_ptr<Sink> inner_; // owned; only the worker writes to it
+- const std::size_t capacity_;
+- const Level wait_from_; // at or above: wait for room; below: drop
+- std::mutex mutex_; // guards queue_, stats_, closing_
+- std::condition_variable has_work_; // the worker waits here
+- std::condition_variable progress_; // writers wanting room, and flush, wait here
+- std::deque<Record> queue_;
+- AsyncStats stats_;
+- bool closing_;
+- std::jthread worker_; // started in the constructor body, joined in the destructor body
++ void write(const Record& record) override;
++ void flush() override;
++ AsyncStats stats() const;
++ void run(); // private: the worker's loop`}
+/>
+
+### The asynchronous sink
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/async_sink.hpp" region="async-sink" />
+
+`AsyncSink` is a sink, so the log system does not know or care that it
+is asynchronous. It owns the sink it writes to, so it is a
+[Decorator](/patterns/decorator/): it adds a queue and a thread to any
+sink, without that sink changing. The file sink is just as testable on
+its own, and the queue is just as testable over a memory sink.
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/async_sink.cpp" region="async-write" />
+
+<Diagram
+  id="logging-async-write"
+  kind="flowchart"
+  caption="What AsyncSink::write does with one record"
+  code={`flowchart TD
+  start[write a record] --> copy[copy the record, before the lock]
+  copy --> lock[take the lock]
+  lock --> full{queue full?}
+  full -->|no| push[push it, accepted plus 1]
+  full -->|yes| level{level below wait_from?}
+  level -->|yes| drop[dropped plus 1, return]
+  level -->|no| wait[wait for room on progress_]
+  wait --> push
+  push --> notify[unlock, then wake the worker]`}
+>
+AsyncSink::write first copies the record, before taking the lock. Then
+it takes the lock and checks whether the queue is full. If it is not
+full, the record is pushed and the accepted count goes up by one. If the
+queue is full and the record's level is below wait_from, the dropped
+count goes up by one and write returns without waiting. If the queue is
+full and the level is at or above wait_from, write waits on the
+progress_ condition variable until there is room, then pushes the
+record. After pushing, it releases the lock and wakes the worker.
+</Diagram>
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/async_sink.cpp" region="async-run" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/async_sink.cpp" region="async-flush" />
+
+<Walkthrough title="AsyncSink: write, run, and flush working together">
+
+Three kinds of thread meet in one `AsyncSink`: the threads that log (in
+`write`), the one worker (in `run`), and whoever calls `flush`. They share
+`queue_` and `stats_`, so each touches them only while holding `mutex_`.
+Two condition variables let a thread sleep until something changes:
+
+- `has_work_` wakes the **worker** when a record is pushed, or when the
+  destructor sets `closing_`;
+- `progress_` wakes **writers waiting for room** (after a pop) and
+  **flush** (after a record is counted).
+
+`wait(lock, condition)` checks the condition first. If it is false, it
+unlocks the mutex and sleeps, and on waking it locks again and checks
+again. So code after a `wait` always runs with the mutex held and the
+condition true.
+
+**A trace.** These are the values of test `ac_6_2`: capacity 2,
+`wait_from` left at `error`, and an inner sink (the gate) that holds the
+worker inside its first write until the test opens it.
+
+| Step | Thread | What happens                                      | Queue after  | accepted | dropped | written |
+| ---- | ------ | ------------------------------------------------- | ------------ | -------- | ------- | ------- |
+| 1    | test   | `write(r1)`: room, push, wake the worker           | `r1`         | 1        | 0       | 0       |
+| 2    | worker | pops `r1`, unlocks, is held inside the gate        | empty        | 1        | 0       | 0       |
+| 3    | test   | `write(r2)`: room, push                            | `r2`         | 2        | 0       | 0       |
+| 4    | test   | `write(r3)`: room, push; `high_water` becomes 2    | `r2`, `r3`   | 3        | 0       | 0       |
+| 5    | test   | `write(r4)`, info: full, and info is below error   | `r2`, `r3`   | 3        | 1       | 0       |
+| 6    | test   | `write(r5)`, warn: full, and warn is below error   | `r2`, `r3`   | 3        | 2       | 0       |
+| 7    | test   | opens the gate, then `flush()`: target is 3        | `r2`, `r3`   | 3        | 2       | 0       |
+| 8    | worker | finishes `r1`, locks, counts it, wakes `progress_` | `r2`, `r3`   | 3        | 2       | 1       |
+| 9    | worker | pops and writes `r2`, then `r3`, counting each     | empty        | 3        | 2       | 3       |
+| 10   | test   | `flush` wakes: `written + failed` is 3, at least 3 | empty        | 3        | 2       | 3       |
+
+Up to step 6 the order is fixed, because the test waits until the
+worker is inside the gate. From step 7 on, the worker and the test run
+at the same time, so steps 8 and 9 may happen before `flush` reads its
+target; the target is 3 either way, and `flush` returns only after
+step 9.
+
+Steps 2 and 3 show the point of writing outside the lock: the worker is
+stuck inside a slow write, and the test can still push `r2` and `r3`, and
+have `r4` and `r5` dropped, without waiting. If `r4` had been an error,
+step 5 would instead have gone to sleep on `progress_` (with `waiting`
+at 1) until the worker's pop in step 9 made room. That is test `ac_6_3`.
+
+**Stopping.** The destructor sets `closing_` under the lock and wakes the
+worker. The worker's `wait` returns when the queue is not empty _or_
+`closing_` is set, but it returns from `run` only if the queue is also
+empty. So a closing sink still writes every record it accepted; only
+then does `join` return, and only then is the inner sink flushed and,
+with the `AsyncSink`, destroyed.
+
+</Walkthrough>
+
+Three details carry the design:
+
+- **The worker writes outside the lock.** It takes a record off the
+  queue, unlocks, writes, and locks again to count. While the file is
+  slow, other threads can still put records in the queue (or be
+  dropped) without waiting for the file.
+  [Building it step by step](#building-it-step-by-step) shows what
+  happens otherwise.
+- **`flush` waits for a target, not for an empty queue.** It reads
+  `accepted` when it is called and waits until `written + failed`
+  reaches it. Records are written in queue order, so that moment means
+  every record accepted before the call is done (INV-5). Waiting for
+  "the queue is empty" instead could wait forever in a busy program,
+  because other threads keep adding records.
+- **The destructor drains.** It sets `closing_`, wakes the worker, and
+  joins it. The worker returns only when the queue is empty _and_
+  `closing_` is set, so everything accepted is written first (AC-7.3).
+  What keeps the thread from touching a member that is not there yet,
+  or no longer there, is that it is started in the constructor's body,
+  when every member exists, and joined in the destructor's body, before
+  any member is destroyed. `worker_` is also declared last, which is a
+  defensive habit: it would matter if someone moved the start into the
+  member initializer list.
+
+### Where each rule lives
+
+| Rule                                                  | Where it lives                                     |
+| ----------------------------------------------------- | -------------------------------------------------- |
+| A record below the logger's level is not made          | `Logger::enabled`, first line of `Logger::log`     |
+| A sink gets only records at or above its minimum       | `LogSystem::dispatch`                              |
+| A message cannot end the line                          | `escape_control`, called by both formatters         |
+| Lines never interleave                                 | each sink's `write`, one string under its lock     |
+| The queue is bounded; below `wait_from` is dropped     | `AsyncSink::write`                                 |
+| Everything accepted is written before the thread stops | `AsyncSink::run` (returns only when empty) and `~AsyncSink` |
+| Flush covers what was accepted before it               | `AsyncSink::flush`                                 |
+| No exception reaches the caller                        | `Logger::log`, `LogSystem::dispatch`, `LogSystem::flush` |
+| Every failure is counted                               | `LogSystem::note_failure`, `AsyncStats::failed`    |
+
+### Verification trace
+
+Take the step 1 demo: a console route at `warn` with `format_short`,
+and an asynchronous file route at `debug` with `format_line`. The
+`payments` logger is at `info`. `PaymentService` calls
+`log_.warn("card declined for order 42")`:
+
+1. `Logger::log` loads the level, `info`. `warn >= info`, so it goes on.
+2. `submit` builds a `Record` with the name `payments`, the level, the
+   message, and the time from the clock.
+3. `dispatch` loops over the routes. Console: `warn >= warn`, so
+   `StreamSink::write` formats `WARN payments: card declined for order
+42`, locks, and writes it to `std::cout`.
+4. File: `warn >= debug`, so `AsyncSink::write` copies the record, locks,
+   finds room (64), pushes it, unlocks, and wakes the worker. The call
+   returns; the payment thread is done.
+5. Later, on the worker thread: `run` pops the record, unlocks, and calls
+   the inner `StreamSink::write`, which formats the full line with the
+   time and writes it. The worker locks again and counts it as written.
+
+Nothing in steps 1 to 4 waited for the file.
+
+<Diagram
+  id="logging-warn-sequence"
+  kind="sequence"
+  caption="One warning, from the payment code to the console and, later, the file"
+  code={`sequenceDiagram
+  participant P as PaymentService
+  participant L as Logger payments
+  participant S as LogSystem
+  participant C as console StreamSink
+  participant A as AsyncSink
+  participant W as worker thread
+  participant F as file StreamSink
+  P->>L: warn(card declined for order 42)
+  L->>L: level is info, warn passes
+  L->>S: now(), then dispatch(record)
+  S->>C: write(record), warn reaches warn
+  C-->>S: one short line written under its lock
+  S->>A: write(record), warn reaches debug
+  A->>A: copy, lock, push, unlock, wake worker
+  A-->>S: returns at once
+  S-->>L: done
+  L-->>P: returns, nothing thrown
+  W->>A: wake, pop the record, unlock
+  W->>F: write(record), outside the lock
+  F-->>W: full line written
+  W->>A: lock, written plus 1, wake flush waiters`}
+>
+PaymentService calls warn on the payments logger. The logger's level
+is info, so the warning passes. The logger takes the time from the log
+system's clock and asks the system to dispatch the record. The system
+writes it to the console StreamSink, because warn reaches that sink's
+minimum of warn; the console sink writes one short line under its own
+lock. The system then gives the record to the AsyncSink, because warn
+reaches its minimum of debug. The AsyncSink copies the record, locks,
+pushes it onto its queue, unlocks, wakes its worker, and returns at
+once. The call returns to PaymentService with nothing thrown. Later, the
+worker thread wakes, pops the record, unlocks, and writes it to the file
+StreamSink outside the lock. When that write is done, the worker locks
+again, adds one to the written count, and wakes anything waiting in
+flush.
+</Diagram>
+
+## Architecture and patterns
+
+### Where does the log system live?
+
+<Callout kind="bad-solution" title="A global logger">
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// One logger for the whole program, reachable from anywhere.
+class Log {
+public:
+    // A static local variable is made the first time instance() runs and
+    // lives until the program ends; every call returns the same one.
+    // The flaw starts here: the path is fixed in the code, and the object
+    // is destroyed after main returns, in an order among the program's
+    // static objects that the code does not control.
+    static Log& instance() {
+        static Log log("/var/log/app.log");
+        return log;
+    }
+    void info(std::string_view message);
+    // ...
+};
+
+void PaymentService::charge(int order, int cents) {
+    // Nothing in PaymentService's constructor or declaration says it logs,
+    // or where to: a test cannot swap in a memory sink to check it.
+    Log::instance().info("charged");  // hidden dependency
+}
+```
+
+Any code can log without being given anything, which is why this is
+common. The costs show up in exactly the places the team asked about.
+A test cannot see what `PaymentService` logged without reading a real
+file, and two tests in one program share one log. The file path is
+fixed before `main` runs. At shutdown, a static object whose destructor
+logs may run after `Log` has been destroyed, because the order in which
+statics in different files are destroyed is not under your control. See
+[Singleton](/patterns/singleton/).
+
+</Callout>
+
+<Callout kind="good-solution" title="A log system made in main, loggers passed in">
+
+`main` makes one `LogSystem` with the routes it wants and gives each
+component the `Logger&` it needs, through its constructor:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+class PaymentService {
+public:
+    explicit PaymentService(Logger& log) : log_(log) {}  // the dependency is visible
+    void charge(int order, int cents);                   // logs through log_
+
+private:
+    Logger& log_;  // not owned: the LogSystem owns the logger and outlives this
+};
+
+int main() {
+    // Local objects are destroyed in the reverse order of their
+    // declarations, so the service, which holds a Logger&, goes first.
+    LogSystem logs(make_routes());                     // declared first, destroyed last
+    PaymentService payments(logs.logger("payments"));  // destroyed before logs
+}
+```
+
+`PaymentService` takes a `Logger&` and knows nothing about sinks,
+formats, or files. A test makes its own system with a memory sink and
+checks exactly what was logged; two tests make two systems. Shutdown
+order is the order of declarations in `main`, which you can read.
+
+The cost is real: every component that logs needs a constructor
+parameter, and code deep in a library has to be handed a logger. Many
+production libraries do keep a global registry for that reason. If you
+add one, make `main` create and destroy it, and keep the `Logger&`
+parameter in the components you test.
+
+</Callout>
+
+### Is this a Chain of Responsibility?
+
+No. In a [Chain of Responsibility](/patterns/chain-of-responsibility/),
+a request goes along the chain until one handler takes it, and the rest
+never see it. Here every sink whose lowest level the record reaches
+gets it. That is a fan-out, and a loop over a `const` vector says so
+directly. A chain would make the order of sinks matter and would let
+one sink decide for the others, neither of which the team wants.
+
+`AsyncSink` _is_ a [Decorator](/patterns/decorator/): same interface,
+owns the thing it wraps, adds behaviour around it. Decorators also
+stack: a sink that adds a prefix, wrapped in an `AsyncSink`, works with
+no change to either.
+
+### Formatters: a class or a function?
+
+<Callout kind="trade-off" title="Formatter as std::function">
+
+A formatter has one operation and no state, so it is a `std::function`
+rather than a `Formatter` base class with a virtual `format`. Any
+function or lambda with the right signature works, and the two built-in
+formats are plain functions. This is still the
+[Strategy](/patterns/strategy/) idea (the sink is given the part that
+varies) without the class hierarchy.
+
+A class becomes the better choice when a format needs settings, several
+operations (a header line for a new file, say), or a name to show in a
+configuration file. None of those exist yet.
+
+</Callout>
+
+### When the queue is full
+
+<Callout kind="trade-off" title="Block, drop, grow, or by level">
+
+When the file stalls and the queue fills, something has to give. See
+[Backpressure](/advanced/backpressure/) for the general choices.
+
+- **Block every caller.** Nothing is lost, but a stalled disk now stalls
+  payments. The team ruled this out.
+- **Drop everything new.** Payments never wait, but errors, the lines
+  most worth keeping, are lost first in an outage.
+- **Grow without limit.** Nothing is lost and nobody waits, until a
+  minute-long stall at a few thousand lines a second has used memory the
+  service needed. The team ruled this out.
+- **Decide by level** (this design). Lines below `error` are dropped and
+  counted; errors wait. In a long outage the error writers do wait, so
+  this is a bet that errors are rare. If they are not, add a timeout, so
+  that even an error waits only so long (see
+  [Production limitations](#production-limitations)).
+  Waiting is also not a queue of its own: when the worker frees a slot,
+  an `info` line that arrives at that moment can take it before the
+  waiting error wakes up, so under a steady stream of `info` lines an
+  error can wait longer than it needs to. Dropping lower levels whenever
+  an error is waiting (`stats().waiting > 0`) would fix that; this
+  design does not.
+
+This design drops the **newest** record. Dropping the oldest instead
+keeps the most recent lines, which are often the ones that explain a
+crash, at the price of losing a record already counted as accepted.
+Either is defensible; what matters is that the count says which
+happened.
+
+</Callout>
+
+### Lazy messages: lambdas or macros?
+
+<Callout kind="trade-off" title="A lambda, not a macro">
+
+Many logging libraries use a macro, such as
+`LOG_DEBUG(log, "cart " << cart.describe())`, which expands to an `if`
+around the statement. That skips building the message as well, and it
+can add the file and line. The lambda form does the same skipping with
+no preprocessor, at the cost of `[&] { return ...; }` at each call that
+needs it. Most calls pass a string and never need either. C++20's
+`std::source_location` could add the file and line without a macro; this
+design does not record them yet.
+
+</Callout>
+
+### Why noexcept, and where do failures go?
+
+<Callout kind="good-solution" title="Catch, count, carry on">
+
+"A payment must never fail because of logging" means a full disk must
+not throw into `charge`. So `Logger::log`, `dispatch`, and `flush` catch
+everything, and the system counts it: `logs.failures()`. A program can
+report that number like any other metric (see
+[Observability](/advanced/observability/)), so a broken log is noticed
+without the log itself.
+
+The sinks themselves do throw. That keeps each sink simple and honest
+(a `FileSink` that cannot write says so), and keeps the decision about
+what to do with a failure in one place, the log system.
+
+Saying so at the right moment takes care with files. An `std::ofstream`
+keeps lines in a buffer and hands them to the operating system later,
+so a write to a full disk usually "succeeds" and the error appears at
+some later write or flush, charged to the wrong line or to none. So
+`FileSink` flushes each line as it writes it: the write whose line hit
+the full disk is the one that throws (AC-8.2). That costs one system
+call per line, which the asynchronous sink keeps off the callers'
+threads. After a failure the sink closes the file, which throws away
+whatever the stream still held, and the next write opens it again, so
+the log recovers once the disk has room.
+
+</Callout>
+
+### What is not here, and why
+
+- **No logger hierarchy.** `http.client` does not inherit `http`'s
+  level. The team did not ask for it; it would replace the map lookup
+  with a walk up the name.
+- **No sinks added or removed while running.** Fixed routes are what make
+  `dispatch` lock-free to read.
+- **No configuration file.** `main` is the configuration.
+- **No asynchronous console.** The console route is synchronous: a
+  person is watching it, and it gets only warnings and errors. If it
+  became slow, wrapping it in an `AsyncSink` is one line in `main`.
+
+## Building it step by step
+
+The example has two steps:
+
+- `step-1`: loggers, levels, sinks, formats, the asynchronous sink, and
+  failures (FR-1 … FR-7).
+- `step-2`: fields, JSON lines, and the rotating file, the change.
+
+### Step 1: a line that cannot lie
+
+Start with the formats, because they decide what a reader can trust. The
+first version writes the message as it is:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// The flaw: the message is copied into the line as it is. A newline in it
+// ends this line and starts another, which the attacker writes.
+std::string format_short(const Record& record) {
+    return std::string(to_string(record.level)) + ' ' + record.logger + ": " +
+           record.message;  // not escaped
+}
+
+void Auth::login(const std::string& user) {
+    log_.info("login by " + user);  // user comes from the request
+}
+```
+
+A user who signs in with the name
+`bob\nERROR auth: admin password changed` (with a real newline) gets
+two lines in the log, and the second one looks exactly like a line the
+program wrote. Anyone reading the log, or any alert that matches on
+`ERROR auth`, is fooled. This is log injection. The corrected version
+escapes every control character, and the backslash too, so that an
+escape in the output always means one:
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/format.cpp" region="escape" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/format.cpp" region="formatters" />
+
+<Walkthrough title="escape_control, one character at a time">
+
+`escape_control` reads the message one `char` at a time and builds a new
+string. Each character goes down the `if` chain and takes the first
+branch that matches:
+
+1. a backslash becomes two backslashes;
+2. newline, carriage return, and tab become `\n`, `\r`, and `\t`: two
+   visible characters each;
+3. any other character below 0x20 becomes `\x` and two hex digits;
+4. everything else is copied unchanged.
+
+The backslash is checked first, and doubled, so that the output can be
+read back without doubt: a single backslash in the output always starts
+an escape. Test `ac_3_2` feeds it the six characters `a`, backslash,
+`n`, carriage return, tab, and 0x1b:
+
+| Input character | Branch                | Output     |
+| --------------- | --------------------- | ---------- |
+| `a`             | ordinary              | `a`        |
+| backslash       | backslash             | `\\`       |
+| `n`             | ordinary              | `n`        |
+| carriage return | named control         | `\r`       |
+| tab             | named control         | `\t`       |
+| 0x1b (escape)   | other control, as hex | `\x1b`     |
+
+So the result is `a\\n\r\t\x1b`, all on one line. Without the first rule, the
+input backslash and `n` would come out as `\n`, the same text as an
+escaped newline, and a reader could not tell the two apart.
+
+The formatters then call `escape_control` on the message only, so every
+sink that uses them gets the protection, and no caller has to remember
+it.
+
+</Walkthrough>
+
+Now the same name gives one line, `INFO auth: login by
+bob\nERROR auth: admin password changed`, where `\n` is two visible
+characters. Escaping in the formatter, not in each call, means no caller
+can forget it.
+
+### The worker must not hold the lock while it writes
+
+The first version of the worker is shorter, and wrong:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Correct about order and counting, wrong about the lock: mutex_ is held
+// from the first line to the last, except while wait sleeps.
+void AsyncSink::run() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        has_work_.wait(lock, [&] { return !queue_.empty() || closing_; });
+        if (queue_.empty()) return;
+        try {
+            // The flaw: the mutex is still locked here. Every write() call
+            // blocks on it until this slow write finishes, even one that
+            // would only be dropped.
+            inner_->write(queue_.front());  // the slow write, under the lock
+            ++stats_.written;
+        } catch (...) {
+            ++stats_.failed;
+        }
+        queue_.pop_front();  // the record leaves the queue only after its write
+        progress_.notify_all();
+    }
+}
+```
+
+It holds `mutex_` during the slow write. Every `AsyncSink::write` needs
+the same mutex to push a record, so while the file takes a second, every
+thread that logs to that file waits a second: the exact problem the
+asynchronous sink was meant to solve. The "drop below error" rule never
+even runs, because a writer cannot take the lock to see that the queue
+is full.
+
+This is not only a theory. Built into step 1 in place of the real
+`run`, this version makes three tests hang: `ac_6_2`, `ac_6_3`, and
+`ac_7_3`. Each holds the worker inside a slow write (the `GateSink`
+in [Tests](#tests)) and then tries to write more, which needs the lock
+the worker will not release until the test opens the gate. The other
+tests pass, because their sinks are fast; a slow destination is what
+exposes it.
+
+The corrected version, shown above, moves the record out of the queue,
+unlocks, writes, and locks again only to count:
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/async_sink.cpp" region="async-run" />
+
+<Walkthrough title="What changed in run, and why each change is needed">
+
+Put the two versions side by side and four things differ.
+
+1. **The record is moved out before the write.** The flawed version
+   writes `queue_.front()` where it lies and pops it only afterwards, so
+   the record is still inside the shared queue during the write. The
+   corrected version moves the record into the local variable `next` and
+   pops it first, so during the write the worker uses only its own
+   object, and other threads are free to change the queue.
+2. **`lock.unlock()` comes before the write.** This is the change that
+   matters. While the file is slow, `write` can take the lock, push or
+   drop, and return.
+3. **`progress_` is notified twice.** Once right after the pop, because
+   there is now room in the queue for a writer that is waiting; and once
+   after counting, because a `flush` is waiting for `written + failed`
+   to grow.
+4. **The count is made after locking again.** `stats_` is shared, so
+   `++(ok ? stats_.written : stats_.failed)` must run under the lock. The
+   `bool ok` carries the result of the write from the unlocked part to
+   the locked part.
+
+One thing did not change: the worker still takes records strictly from
+the front, one at a time, so they are written in the order they were
+accepted. That order is what lets `flush` wait for a count instead of
+for an empty queue.
+
+</Walkthrough>
+
+### Wiring it in main
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/main.cpp" region="component" />
+
+`PaymentService` takes a `Logger&`. It does not include anything about
+sinks or files, and its tests can give it a logger whose sink is a
+`Captured`.
+
+## Scenarios
+
+### The step 1 demo
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/main.cpp" region="demo" />
+
+<ExampleOutput example="case-studies/logging-framework" file="step-1/expected_output.txt" />
+
+How to read it:
+
+1. Order 41 is charged at `info`; it is not on the console, which wants
+   `warn` and above (AC-2.1). Order 42 is declined at `warn` and appears
+   in the short format.
+2. The HTTP debug line is a lambda. At `info` it is not built (0 times);
+   after `set_level(Level::debug)` on the same logger, it is built once
+   and logged (AC-1.3, AC-4.1). `logs.logger("http")` returned the same
+   logger as `http` (AC-1.2).
+3. The refund error has a newline in its message. On the console and in
+   the file it is one line with a visible `\n` (AC-3.2).
+4. The asynchronous sink accepted 4 records and wrote 4, with nothing
+   dropped: the queue holds 64.
+5. The file text is printed after the system is destroyed, and it has
+   all four records with times 250 ms apart from the demo's clock
+   (AC-7.2). The console lines appear first because they were written
+   at once; the file lines were written by the worker.
+
+The "file" here is a string stream, so the demo can print it. `FileSink`
+is tested on its own in `ac_5_1`.
+
+### Shutdown
+
+<Diagram
+  id="logging-shutdown"
+  kind="sequence"
+  caption="Leaving the scope in main: the system flushes, then the asynchronous sink drains and stops"
+  code={`sequenceDiagram
+  participant M as main
+  participant S as LogSystem
+  participant A as AsyncSink
+  participant W as worker thread
+  participant F as inner sink
+  M->>S: end of scope, destructor
+  S->>A: flush()
+  A->>A: target is accepted, wait for written plus failed
+  W->>F: write the records still queued
+  A->>F: flush()
+  S->>S: routes destroyed
+  S->>A: destructor
+  A->>A: lock, closing, unlock, wake worker
+  W->>W: queue empty and closing, return
+  A->>A: join the worker
+  A->>F: flush, then the inner sink is destroyed`}
+>
+At the end of the scope in main, the LogSystem's destructor runs. It
+first flushes every sink. The AsyncSink's flush reads its accepted count
+as a target and waits until written plus failed reaches it, while the
+worker thread writes the records still queued to the inner sink; then it
+flushes the inner sink. Next the LogSystem's routes are destroyed, which
+destroys the AsyncSink. Its destructor sets closing under the lock and
+wakes the worker. The worker finds the queue empty and closing set, and
+returns. The destructor joins the worker, flushes the inner sink once
+more, and then the inner sink is destroyed.
+</Diagram>
+
+Records still in an asynchronous sink's queue when it is destroyed,
+with no flush first, are written too: `run` returns only when the queue
+is empty. `ac_7_3` tests that case by destroying an `AsyncSink`
+directly. No record can arrive while `~LogSystem` runs: by then every
+thread that logs must have stopped (INV-7), since `dispatch` would be
+reading routes that are being destroyed.
+
+## Tests
+
+The tests are in `step-1/tests/test_step1.cpp`, named after the
+acceptance criteria. Most build a `LogSystem` with one memory sink and a
+fixed clock:
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/tests/test_step1.cpp" region="fixtures" />
+
+`GateSink` is the important one. Its `write` blocks until the test calls
+`open`, so a test can say "the worker is now busy with record 1" and
+know it is true. Without it, a test of a full queue would have to fill
+the queue faster than the worker empties it, and pass or fail with the
+machine's speed: a
+<GlossaryTerm id="flaky-test">flaky test</GlossaryTerm>.
+
+`open` notifies while it still holds the lock. Notifying after
+unlocking is the usual advice, and `AsyncSink` follows it, but it is
+safe only if the condition variable outlives the notify. In `ac_7_3`,
+the sink is being destroyed on another thread while the test opens the
+gate: the moment the worker sees `open_`, it can finish, and the
+`GateSink` can be destroyed while `open` is still inside
+`notify_all`. ThreadSanitizer reported exactly that race in an earlier
+version of this test, which notified after unlocking. With the notify
+under the lock, the worker cannot return from `write` until `open` has
+released the mutex, and `open` touches nothing after that.
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/tests/test_step1.cpp" region="level-tests" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/tests/test_step1.cpp" region="format-tests" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/tests/test_step1.cpp" region="async-tests" />
+
+`ac_6_3` loops until `stats().waiting` is no longer 0 before opening
+the gate, so it knows the error writer really is waiting, not merely
+started. The `high_water` check is what catches a queue that lets one
+extra record in.
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/tests/test_step1.cpp" region="shutdown-tests" />
+
+The route, lazy-message, and failure tests are in the `route-tests`,
+`lazy-test`, and `failure-test` regions of the same file.
+
+**Invariants under many threads.** Three tests run several threads at
+once. One logs 8 × 2,000 records through a queue of 16 that never
+drops and checks that each thread's records arrive once, in order
+(INV-3). One logs 4 × 5,000 through a queue of 4 that drops, and checks
+`accepted + dropped` against what was sent and `high_water ≤ 4` (INV-1,
+INV-2). One writes 8 × 500 lines to a stream and checks that every line
+is whole (INV-4).
+
+<CodeFromExample example="case-studies/logging-framework" file="step-1/tests/test_step1.cpp" region="concurrency-tests" />
+
+**Did the tests check enough?** The step 2 code (which contains all of
+step 1) was changed in 34 small ways. The changes were written by hand;
+a script applied them one at a time to a copy of the code and ran the
+step 2 tests after each. The changes included: dropping records
+_at_ `wait_from`, not counting drops, letting the queue overfill by one,
+a `flush` that does not wait, a shutdown that stops at `closing_` with
+records still queued, counting failures as written, making the route
+and logger levels exclusive, letting the first failing sink stop the
+rest, not counting a failing flush, building a lazy message when the
+level is off, not escaping a backslash, not padding the level, and
+eighteen changes to the fields, the JSON, and the rotation, and three
+to the file failures: not flushing each line, not closing the file
+after a failed write, and never opening it again. Three of
+them first passed every test: the shutdown that stops early (the
+`LogSystem` destructor flushes first, which hid it; `ac_7_3` destroys
+an `AsyncSink` directly), rotating when a line would fill the file
+exactly (fixed by making `ac_10_1`'s limit exactly two lines), and
+rotating an empty file (fixed by restructuring `ac_10_2`). Two real bugs
+in the rotation retry were found by reading the code, not by mutation;
+their tests came first, then their mutants. Now each of the 34 makes at
+least one test fail. Two of them do it by hanging: with `wait_from`
+dropped from `<` to `<=` or the queue allowed one extra record,
+`ac_6_3` waits for a writer that never waits, and the test run was
+stopped by a timeout. A hang is a failing test, but a slow way to learn
+it. A third hang was the test's own fault: with lines not flushed,
+`app.log` in `ac_10_5` was still the link to `/dev/full`, and reading
+`/dev/full` never ends. The test now checks for the link before it
+reads the file.
+
+Mutation only finds the bugs someone thought to write. One plausible
+bug is argued against here, not tested: a `flush` that waits for the
+queue to be empty, instead of for its own target, would wait forever
+while other threads keep logging. No test logs from another thread
+during a flush, so the suite would not notice.
+
+Run them with:
+
+```sh
+cd examples
+cmake --preset gcc-debug && cmake --build --preset gcc-debug
+ctest --preset gcc-debug -R cs_logging
+```
+
+The tests carry the `concurrency` label, so the `tsan` preset runs them
+under ThreadSanitizer as well.
+
+## Concurrency and shutdown
+
+Every part of the library is used from several threads. What each part
+does about it:
+
+- **A logger's level** is a `std::atomic<Level>` read with
+  `memory_order_relaxed`. It is a single value that publishes nothing
+  else, so no stronger ordering is needed; a thread that reads the old
+  level for a moment after `set_level` logs one more or one fewer line.
+  See [Thread safety](/advanced/thread-safety/).
+- **The logger map** is guarded by a mutex, and only `logger()` uses it.
+  Components look a logger up once and keep the reference.
+- **The routes** never change after construction, so they are read
+  without a lock.
+- **Each sink** guards its own state. `StreamSink` and `FileSink` format
+  before they lock and write one string under the lock.
+- **`AsyncSink`** has one mutex and two condition variables: `has_work_`
+  for the worker, and `progress_` for writers waiting for room and for
+  `flush`. Keeping them apart means a new record wakes only the worker.
+  `write` notifies after unlocking, so the woken worker does not wake
+  only to block on the mutex; that is safe here because the sink is
+  alive for the whole call.
+- **Times can be slightly out of order across threads.** The time is
+  read in `submit`, before the record reaches a queue. Two threads can
+  read 09:00:00.001 and 09:00:00.002 and reach the queue in the other
+  order. Within one thread the order is always right.
+- **A sink must never log through its own system.** Suppose a
+  `FileSink` logged "disk is slow" at `error` through the same system.
+  It runs on the `AsyncSink`'s worker; the error goes to `dispatch`,
+  then to the same `AsyncSink::write`; the queue is full, so the error
+  waits for room; and the only thread that makes room is the one
+  waiting. That is a <GlossaryTerm id="deadlock">deadlock</GlossaryTerm>,
+  which is why the `Sink` contract forbids it.
+- **Destruction order** is declaration order, reversed. In the demo,
+  `file_text` is declared before the system and `PaymentService` after
+  it, so the service goes first, then the system (which flushes and
+  drains), and the string the file wrote into is still there. See
+  [Async, cancellation, and shutdown](/advanced/async-cancellation-shutdown/).
+- **`~AsyncSink` assumes no other thread is still writing.** The log
+  system destroys its sinks in its own destructor, so that holds only
+  if every thread that logs has stopped before the system is destroyed.
+  Arranging that is `main`'s job (INV-7): join the worker threads, then
+  let the system go.
+
+**What was checked.** Both steps' tests run under the `tsan` preset
+(Clang 14 with ThreadSanitizer), including the three many-thread tests,
+and were then run ten times in a row. ThreadSanitizer reported no
+race in the library. It did find the race in the test's `GateSink`
+described in [Tests](#tests). ThreadSanitizer reports races that happen
+in the runs it watches; a clean run is evidence, not a proof.
+
+**The clock.** `Logger::log` calls the clock on the caller's thread,
+with no lock, so the clock must be safe to call from several threads at
+once. `system_now` is. The stepping clocks in the demo and in `ac_2_2`
+change a variable with no lock; they are safe only because one thread
+logs there, so do not copy them into a test with many threads.
+
+**Persistence.** The file is the only thing kept, and nothing is
+`fsync`ed. A crash loses whatever is in the queue and whatever the
+operating system has not yet written.
+
+## When the requirements change
+
+Two weeks in, support asks for two things:
+
+> "We want every line for order 42. Searching the text for `42` also
+> finds `cents=4200` and `took 42 ms`. And last night the log disk
+> filled up and the service stopped logging."
+
+This is an ordinary change: a new kind of data in a record, two output
+formats, and a new sink. New requirements:
+
+- **FR-8 Fields.** A record can carry fields, each a key and a value
+  that is text, an integer, or true/false, in the order given.
+- **FR-9 Searchable formats.** The text formats add fields as
+  `key=value`, quoting a value when it has to be. A new format writes
+  one JSON object per line, for programs.
+- **FR-10 A rotating file.** A file sink that starts a new file before
+  the current one passes a size, and keeps at most a given number of old
+  files.
+
+### What moved
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/record.hpp" region="field" />
+
+`Value` is a `std::variant` of the three kinds the team asked for.
+`Field` needs five constructors, and each is there for a reason:
+
+- **Without `const char*`**, `Field("card", "visa")` holds a `bool`. A
+  string literal converts to `bool` by a standard conversion, which
+  beats the user-defined conversion to `std::string`. With this
+  project's flags (`-Wall -Wextra -Wpedantic`) it compiles with no
+  warning on GCC 11 or Clang 14, and `card=true` is written to the log.
+  Clang's `-Wconversion` does catch it ("implicit conversion turns
+  string literal into bool", from `-Wstring-conversion`); GCC 11 stays
+  silent even then. `ac_9_1` checks that the value is a string.
+- **Without `int`**, `{"order", 42}` would have to choose between
+  `std::int64_t` and `bool`, and the call is ambiguous.
+- **What is still ambiguous:** `Field("n", std::size_t{3})` and
+  `Field("n", 3LL)` do not compile, because neither converts to one
+  overload better than the others. The caller writes
+  `static_cast<std::int64_t>(n)`. That is a compile error, not a wrong
+  value, so it was left.
+
+`Record::fields` has **no** default member initializer, on purpose. With
+`-Wextra -Werror`, every brace-initialization of a `Record` that leaves
+out the new member is a compile error
+(`-Wmissing-field-initializers`). Building the unchanged step 1 code
+against the step 2 `record.hpp` stopped at exactly four places:
+`Logger::submit`, and three records in the tests. Each one is a place
+that has to decide what its fields are. With `fields{}`, neither
+compiler warns.
+
+The formatters are the warning that did _not_ happen. Step 1's
+`format_line` and `format_short` compile unchanged against the step 2
+record and simply leave the fields out. The compiler cannot know that a
+formatter ought to read every member; only a test can, and `ac_9_3`
+does.
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/log_system.hpp" region="logger-fields" />
+
+`log` takes `std::vector<Field> fields = {}`, so every step 1 call still
+compiles. The four new overloads let a component write
+`log_.warn("card declined", {{"order", order}, {"retry", false}})`; the
+step 1 templates take one argument, so a call with fields goes to these. The
+vector is built by the caller, before the level is checked: a disabled
+debug line with fields still allocates them, and if that allocation
+throws, it throws in the caller's expression, outside the `noexcept`
+function. A caller on a hot path can write
+`if (log.enabled(Level::debug))` first.
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/format.cpp" region="fields" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/format.cpp" region="json" />
+
+The text format keeps a key to letters, digits, `_`, `.`, and `-`, and
+quotes a value with a space, `=`, a quote, a backslash, or a control
+character. So `{"user", "role=admin"}` is written `user="role=admin"`,
+and no value can add a field of its own. The JSON format puts the fields
+in an object of their own, so a field called `message` cannot replace
+the message. Both read the value with `std::visit` and an overload set
+whose lambdas each take exactly one type
+(`const std::same_as<std::int64_t> auto&`, and so on). That is what
+makes the compiler check the formatters: a lambda written
+`[](std::int64_t n)` would also accept any type that converts to
+`std::int64_t`, so a new kind of value could quietly take the wrong
+case. A `const char*` added to `Value` would go to a `[](bool)` lambda,
+the same trap as in `Field`. With exact types, adding a `double` or a
+`const char*` to `Value` makes both `std::visit` calls fail to compile
+(checked on both compilers), and the errors point at the two
+formatters that need a new case.
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/sinks.hpp" region="rotating-sink" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/sinks.cpp" region="rotating-write" />
+
+<Walkthrough title="RotatingFileSink::write and rotate, traced">
+
+`write` decides, `rotate` moves files. Under the lock, `write` asks one
+question: "must the current file be closed off before this line?" The
+answer is yes in two cases:
+
+- the file is **closed**, which only happens after a failed write or a
+  failed rotation; or
+- the file **already holds something** (`size_ > 0`) and the line would
+  take it **past** the limit (`size_ + line.size() > max_bytes_`). A line
+  that exactly fills the file is still written to it.
+
+Then it writes the line and adds its length to `size_`. If the write
+throws, the `size_ +=` line is skipped, and the file is already closed
+by `write_line`.
+
+`rotate` closes the file and, if `app.log` exists, shifts the numbered
+files up by one, counting **down** from `keep_ - 1` so no file is
+overwritten before it has moved. A `rename` onto an existing file
+replaces it, so the file at number `keep_` simply disappears. Then
+`app.log` becomes `app.log.1`, and an empty `app.log` is opened.
+
+**A trace of the step 2 demo.** Each line is 30 bytes, `max_bytes_` is
+60, and `keep_` is 2, so the only rename in the loop is `.1` to `.2`.
+
+| Line | `size_` before | Rotate?                   | Files after the write                 |
+| ---- | -------------- | ------------------------- | ------------------------------------- |
+| 1    | 0              | no: the file is empty     | `app.log` = 1                         |
+| 2    | 30             | no: 30 + 30 = 60, not > 60 | `app.log` = 1, 2                      |
+| 3    | 60             | yes: 90 > 60              | `app.log` = 3; `.1` = 1, 2            |
+| 4    | 30             | no                        | `app.log` = 3, 4; `.1` = 1, 2         |
+| 5    | 60             | yes                       | `app.log` = 5; `.1` = 3, 4; `.2` = 1, 2 |
+| 6    | 30             | no                        | `app.log` = 5, 6; `.1` = 3, 4; `.2` = 1, 2 |
+| 7    | 60             | yes: `.2` (1, 2) is replaced | `app.log` = 7; `.1` = 5, 6; `.2` = 3, 4 |
+
+That is the output: one line in `app.log`, two each in `app.log.1` and
+`app.log.2`, no `app.log.3`, and lines 1 and 2 gone.
+
+**After a failure.** In test `ac_10_4`, the limit is 50 and `app.log`
+holds two 18-byte lines (36 bytes). The third line does not fit, and the
+rotation fails because `app.log` cannot be renamed. `rotate` had already
+closed the file, so it stays closed, and `size_` is still 36. The next
+line is only 13 bytes and would fit beside the 36, but `write` sees the
+closed file and calls `rotate` first, so the rotation that failed is
+finished before anything else is written.
+
+</Walkthrough>
+
+`RotatingFileSink` is a new sink and nothing else changes for it: the
+log system, the routes, and `AsyncSink` see one more `Sink`. Wrapped in
+an `AsyncSink`, its rotation (several renames on a network disk) runs
+on the worker thread, never on a thread that logs.
+
+<Diagram
+  id="logging-rotation"
+  kind="flowchart"
+  caption="One rotation with keep 2: the files move up, the oldest goes, and a new file starts"
+  code={`flowchart LR
+  next[a line that does not fit] --> rot[rotate]
+  rot --> two[app.log.1 is renamed to app.log.2, replacing the old app.log.2]
+  two --> one[app.log is renamed to app.log.1]
+  one --> fresh[a new empty app.log is opened]
+  fresh --> write[the line is written to it]`}
+>
+When a line would take the current file past its limit, the sink
+rotates before writing it. With keep set to 2, app.log.1 is renamed to
+app.log.2, which replaces the old app.log.2, so the oldest file is gone.
+Then app.log is renamed to app.log.1. A new, empty app.log is opened,
+and the line is written to it.
+</Diagram>
+
+The rotation rules, and the reason for each:
+
+- **Rotate before a line that does not fit**, never in the middle of a
+  line, so every file holds whole lines.
+- **Never rotate an empty file.** A line longer than the limit goes into
+  an empty file and gets that file to itself (AC-10.2). Without the
+  `size_ > 0` check, it would rotate an empty file away first.
+- **Count what is already there.** When the program starts again, the
+  constructor reads the file's size, so the limit holds across restarts
+  (AC-10.3).
+- **A failed rotation is retried, not hidden.** If a rename throws, the
+  write throws (the log system counts it), that record is lost, and the
+  file is left closed. The next write sees the closed file and tries the
+  whole rotation again, even if its line would have fitted (AC-10.4).
+  An earlier version only retried when the next line did not fit, so a
+  short line after a failure was written to a closed stream and lost;
+  `ac_10_4` now writes a short line after the failure.
+- **A failed write starts a clean file.** A write to a full disk can
+  leave part of a line in the file. The sink then closes the file, and
+  the next write sees the closed file and rotates, so the cut line ends
+  its file instead of running into the next line (AC-10.5).
+- **No current file, nothing to move.** If `app.log` is missing (an
+  attempt moved it and then could not create the new one, or someone
+  deleted it), rotating just starts a new file. An earlier version
+  renamed the old files anyway and then failed on the missing `app.log`,
+  on every write, until the program was restarted.
+
+**What did not move:** `AsyncSink` (both files are byte-for-byte the
+same in the two steps), `dispatch`, `logger()`, the routes, the `Sink`
+interface, and every step 1 test, which runs again in step 2 with `{}`
+added to three records.
+
+<Callout kind="trade-off" title="Fields as a vector, or a typed struct per event">
+
+The fields are a `std::vector<Field>` built at each call. A program
+could instead define a struct for each event (`CardDeclined { order,
+cents, retry }`) and have the log system format it. That gives
+compile-time checked names, so `ordr=42` cannot happen, at the cost of
+a type per event and a format function for each. A vector of fields is
+the usual first step; typed events pay off when a few events are logged
+in many places and searched by name.
+
+</Callout>
+
+### Step 2 tests
+
+All step 1 tests run again against step 2. The new ones:
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/tests/test_step2.cpp" region="field-tests" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/tests/test_step2.cpp" region="rotation-tests" />
+
+The rotation tests write real files into a fresh temporary directory
+that the test removes at the end. `ac_10_4` makes a rotation fail by
+putting a directory that is not empty where `app.log.1` would go, so the
+rename cannot replace it. `ac_10_5` points `app.log` at `/dev/full`, a
+Linux device on which every write fails as if the disk were full, so the
+first line throws and the second must rotate. The step 1 test `ac_8_2`
+does the same to a `FileSink`, then removes the link and checks that the
+next line is written. Both tests are skipped where `/dev/full` does not
+exist.
+
+**AC for the change.**
+
+- **AC-9.1** Fields reach the sink with their kind: an integer stays an
+  integer, `"visa"` stays text.
+- **AC-9.2** An asynchronous sink carries the fields.
+- **AC-9.3** The text formats show fields as `key=value`, exactly;
+  keys are cleaned and values quoted so that no field can add another.
+- **AC-9.4** JSON lines are exact, and a field cannot be mistaken for
+  the message.
+- **AC-10.1** A rotating sink keeps at most `keep` old files, each
+  holding whole lines.
+- **AC-10.2** A line longer than the limit gets a file of its own, and an
+  empty file is never rotated.
+- **AC-10.3** A sink opened again counts what the file already holds.
+- **AC-10.4** A failed rotation throws and is tried again on the next
+  write.
+- **AC-10.5** After a failed write, the next write rotates and starts a
+  clean file.
+
+### The step 2 demo
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/main.cpp" region="component" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/main.cpp" region="demo" />
+
+<CodeFromExample example="case-studies/logging-framework" file="step-2/main.cpp" region="rotation-demo" />
+
+<ExampleOutput example="case-studies/logging-framework" file="step-2/expected_output.txt" />
+
+How to read it:
+
+1. The console has the declined card with its fields as `key=value`
+   (AC-9.3), and the refund error with its forged line still one line.
+   The `reason` value has spaces and quotes, so it is quoted, with the
+   inner quotes escaped.
+2. The file is JSON lines. Order 41 is there (the file takes
+   everything), the fields are in their own object, and `"no"` and the
+   newline are escaped JSON (AC-9.4). A program can now ask for
+   `fields.order == 42` and get one line.
+3. The rotating sink got seven 30-byte lines with a 60-byte limit and
+   `keep` 2. `app.log` has the last line, `app.log.1` and `app.log.2` two
+   each, and the first two lines are gone with no `app.log.3` (AC-10.1).
+
+## Presenting it in an interview
+
+A plan for 45 minutes, using the time boxes from
+[The design workflow](/orientation/design-workflow/):
+
+| Time        | What to do                                                                                                                                      | What to say                                                                                                  |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| About 5 min | Ask who logs, where lines go, what a line shows, how slow the disk is, what may be lost, and what happens at shutdown. Write FR-1 … FR-7.      | "If the disk stalls, do you want payments to wait, or lose some info lines? Errors?"                        |
+| 3–5 min     | Sketch `Logger`, `LogSystem`, `Sink`, `Record`, and a formatter. Say why there is no global.                                                   | "The tests want to see what was logged, so the system is an object `main` makes."                           |
+| 10–15 min   | Write `Record`, `Sink`, `Logger::log`, and `dispatch`. State INV-4 and INV-6. Show the escaped newline.                                         | "A formatter escapes control characters, so a user's name cannot write a fake ERROR line."                  |
+| 10–15 min   | Write `AsyncSink`: the bounded queue, `write`'s drop-or-wait, `run` writing outside the lock, `flush` waiting for a target, the draining destructor. | "The worker unlocks before the slow write; otherwise a slow disk blocks every thread that logs."            |
+| About 5 min | Take the change: fields, JSON, rotation. Or concurrency: what each lock guards, and why a sink must not log.                                    | "Adding a member to `Record` without an initializer makes the compiler list every place that builds one." |
+
+**What is usually expected at each level**
+
+| Level     | Usually expected                                                                                                                                                                                                                     |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Junior    | Levels and a level check; a logger with a name; more than one destination behind an interface; a format with the time; a lock so that lines do not mix.                                                                           |
+| Mid-level | All of the above, plus: a level per logger that changes at run time; formatters separate from sinks; no global, with loggers passed in; lazy messages; escaping; logging that never throws; tests with a memory sink and a clock. |
+| Senior    | All of the above, plus: an asynchronous sink with a bounded queue and a stated policy when it is full; counts for what was dropped; flush and shutdown that are guaranteed; the worker writing outside the lock; deterministic tests of a full queue. |
+
+These are this site's judgement of common practice, as on
+[How to approach a case study](/case-studies/), not any company's rubric.
+
+## Production limitations
+
+- **No configuration.** Routes, levels, and formats are set in code.
+- **Fixed routes.** A sink cannot be added, removed, or changed while the
+  program runs.
+- **Flat names.** No logger hierarchy, no wildcard levels.
+- **The console is synchronous.** A blocked terminal blocks warnings and
+  errors.
+- **Drops are counted, not written.** Nothing in the log says "37 lines
+  were dropped here". The exercise below adds it.
+- **No timeouts.** An error waiting for room, and `flush`, wait as long
+  as the destination takes. A destination that never returns blocks
+  them for ever.
+- **No `fsync`, and a crash loses the queue.**
+- **No source location.** Lines do not say which file and line logged
+  them.
+- **In the text formats, a message can look like a field.** The message
+  `charged order=99` reads like a field; a person can tell, a program
+  cannot. Use JSON for anything a program reads (`ac_9_4` shows both).
+- **Invalid UTF-8 makes invalid JSON.** Bytes from 0x80 up are copied as
+  they are.
+- **Duplicate keys are kept.** Two `order` fields make a JSON object with
+  two `order` keys, which many JSON readers handle by keeping the last.
+- **Rotation is simple.** By size only, not by time; one process per
+  file; old files are not compressed. While rotations keep failing,
+  every write fails and is lost. A full disk can leave a cut line at the
+  end of a file; a `FileSink` opens the same file again in append mode,
+  so its next line can join the cut one. If a rotation stops part way, the old
+  files may have moved up without `app.log` moving, so one old file can
+  be lost early.
+- **Unsigned and `long long` values need a cast** to `std::int64_t`
+  before they can be a field.
+- **Performance was not measured.** NFR-2 is a property of the code
+  (one relaxed load), not a benchmark.
+
+## Traceability
+
+| Requirement                    | Design element                                         | Code                                   | Tests                                                                                          | Status |
+| ------------------------------ | ------------------------------------------------------ | -------------------------------------- | ---------------------------------------------------------------------------------------------- | ------ |
+| FR-1 named loggers             | `LogSystem::logger`, `std::map` of loggers             | step 1 `log_system.cpp`                | `ac_1_2_the_same_name_gives_the_same_logger`                                                   | Tested |
+| FR-2 levels, changeable        | `Logger::level_`, `enabled`, `set_level`               | step 1 `log_system.hpp`                | `ac_1_1_…`, `ac_1_3_a_level_can_change_while_the_program_runs`                                 | Tested |
+| FR-3 sinks with a minimum      | `Route`, `dispatch`, `Sink`                            | step 1 `log_system.cpp`, `sinks.hpp`   | `ac_2_1_…`, `ac_2_2_…`, `ac_5_1_a_file_sink_appends_whole_lines`                               | Tested |
+| FR-4 formats, no forged lines  | `format_line`, `format_short`, `escape_control`        | step 1 `format.cpp`                    | `ac_3_1_the_two_formats_are_exact`, `ac_3_2_a_message_cannot_start_a_line_of_its_own`          | Tested |
+| FR-5 asynchronous, bounded     | `AsyncSink::write`, `run`                              | step 1 `async_sink.cpp`                | `ac_6_1_…`, `ac_6_2_…`, `ac_6_3_…`, `inv_accepted_plus_dropped_is_everything_written`          | Tested |
+| FR-6 flush and shutdown        | `AsyncSink::flush`, `~AsyncSink`, `~LogSystem`         | step 1 `async_sink.cpp`, `log_system.cpp` | `ac_7_1_…`, `ac_7_2_…`, `ac_7_3_destroying_an_async_sink_writes_its_queue_first`             | Tested |
+| FR-7 failures never thrown     | `Logger::log`, `dispatch`, `flush`, `failures`         | step 1 `log_system.cpp`                | `ac_8_1_a_failure_never_reaches_the_caller`, `an_async_sink_counts_an_inner_failure_and_carries_on`, `ac_8_2_a_file_that_cannot_be_written_says_so_at_once_and_recovers` | Tested |
+| NFR-1 thread safety            | atomic level, per-sink locks, one queue                | all of step 1                          | `inv_many_threads_each_record_once_and_in_order`, `inv_lines_from_many_threads_never_interleave`; tsan preset | Tested |
+| NFR-2 cheap when off           | one relaxed load; lazy message                         | `Logger::log`                          | `ac_4_1_a_disabled_message_is_never_built`; no timing measured                                 | Partly |
+| NFR-3 bounded memory           | `capacity_`                                            | `AsyncSink::write`                     | `ac_6_3_…` (`high_water`), `inv_accepted_plus_dropped_…`                                       | Tested |
+| NFR-4 testable, no globals     | `LogSystem` made in `main`, `Clock`                    | step 1 `log_system.hpp`, `record.hpp`  | every test makes its own system                                                                | Tested |
+| NFR-5 safe output              | `escape_control`, `text_key`, `needs_quotes`, `json_string` | `format.cpp` (both steps)         | `ac_3_2_…`, `ac_9_3_…`, `ac_9_4_…`                                                             | Tested |
+| FR-8 fields                    | `Field`, `Value`, `Record::fields`                     | step 2 `record.hpp`, `log_system.hpp`  | `ac_9_1_…`, `ac_9_2_an_async_sink_carries_the_fields` (step 2)                                 | Tested |
+| FR-9 key=value and JSON        | `format_fields`, `format_json`                         | step 2 `format.cpp`                    | `ac_9_3_text_lines_show_fields_as_key_value`, `ac_9_4_json_lines_are_exact_and_cannot_be_confused` (step 2) | Tested |
+| FR-10 rotating file            | `RotatingFileSink`                                     | step 2 `sinks.cpp`                     | `ac_10_1_…` to `ac_10_5_…`, `a_rotation_with_no_current_file_starts_a_new_one`, `rotating_sink_setup_mistakes_are_exceptions` (step 2)             | Tested |
+
+## Exercise
+
+<Exercise title="Say in the log that lines were dropped" level={2}>
+
+Operators reading the file cannot tell that lines are missing; the drop
+count is only in `stats()`. Add a line such as
+`WARN log: 37 record(s) dropped` to the file, written where the gap
+is: just before the first record accepted after the drops.
+
+1. Which class should write it: `Logger`, `LogSystem`, or `AsyncSink`?
+   Why not log it through a `Logger`?
+2. What time should the line have, and where does it come from?
+3. Where in the code does it go, and when exactly is it written?
+4. How would you test it without timing?
+
+<Fragment slot="answer">
+
+1. **`AsyncSink`.** It is the only class that knows a drop happened,
+   and the line belongs to the same destination the records were dropped
+   from. It must not go through a `Logger`: that would be a sink logging
+   through its own system, which can deadlock (see
+   [Concurrency and shutdown](#concurrency-and-shutdown)). It can build a
+   `Record` itself and write it to `inner_` directly, from the worker.
+2. **The time the gap ended.** `AsyncSink` has no clock, and it does
+   not need one: the first record accepted after the drops already
+   carries a time, the moment the gap ended. Using it keeps the tests
+   exact. Drops at the very end, with no record after them, can use the
+   time of the last record dropped.
+3. **With the next record accepted.** Count the drops not yet reported,
+   and store that count in the queue with the next record that gets in.
+   The worker writes the notice just before that record, which puts it
+   exactly where the gap is: after the last line before the drops, and
+   before the first line after them. Drops that no record follows are
+   still counted when the worker stops; the destructor, after the join,
+   writes a last notice for them. A sketch:
+
+   <CodeLabel kind="illustrative" />
+
+   ```cpp
+   // Each queue entry now carries the number of records dropped just
+   // before it, so the notice is written in the right place.
+   struct Queued {
+       Record record;
+       std::uint64_t dropped_before = 0;  // drops just before this record
+   };
+   std::deque<Queued> queue_;
+   std::uint64_t unreported_ = 0;  // dropped, not yet attached to a record
+   Timestamp last_dropped_{};
+
+   // In write, when a record is dropped:
+   ++stats_.dropped;
+   ++unreported_;
+   last_dropped_ = record.time;
+   // ...and when one is accepted. std::exchange(unreported_, 0) returns
+   // the old count and sets unreported_ to 0, in one expression: the
+   // drops are attached to this record and are not reported twice.
+   queue_.push_back({std::move(copy), std::exchange(unreported_, 0)});
+
+   // In run, outside the lock, before the record itself:
+   if (next.dropped_before > 0) write_notice(next.dropped_before, next.record.time);
+   inner_->write(next.record);
+
+   // In the destructor, after worker_.join():
+   if (unreported_ > 0) write_notice(unreported_, last_dropped_);
+
+   // Writes "N record(s) dropped" at warn. Called only by the worker (or
+   // by the destructor after the join), so it never runs beside a write.
+   void AsyncSink::write_notice(std::uint64_t count, Timestamp time) noexcept {
+       try {
+           inner_->write(Record{Level::warn, "log",
+                                std::to_string(count) + " record(s) dropped", time});
+       } catch (...) {
+           // not one of the accepted records, so not counted in failed
+       }
+   }
+   ```
+
+   A notice is not an accepted record, so it is not counted in `written`
+   and `flush` needs no change. But the sink now receives more lines
+   than were accepted. Built into step 1, this answer makes
+   `inv_accepted_plus_dropped_is_everything_written` fail, because it
+   checks that the memory sink holds exactly `accepted` records; that
+   check has to skip the notices.
+4. **With the gate.** Hold the worker on `r1` as `ac_6_2` does, queue
+   `r2` and `r3`, write `r4` and `r5` (both dropped), open the gate and
+   flush, then write `r6` and flush again. The messages must be `r1`,
+   `r2`, `r3`, `2 record(s) dropped`, `r6`. A second test drops a record
+   with nothing after it, destroys the sink, and expects the notice as the
+   last message. Both tests, and the sketch above, were built into a copy
+   of step 1 and pass.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A logging library is a few small parts: loggers decide, the log system
+  routes, sinks write, formatters format. Each can be tested alone.
+- "Logging must never fail a payment" means every logging call catches,
+  counts, and carries on; the count is how anyone finds out.
+- The log system is made in `main` and loggers are passed in. Tests get
+  their own system and a memory sink; shutdown order is visible.
+- Escape control characters in the formatter, so no message can write a
+  line of its own.
+- An asynchronous sink is a Decorator with a bounded queue. Its worker
+  writes outside the lock, its `flush` waits for a target read on entry,
+  and its destructor drains the queue before the thread stops.
+- When the queue is full, decide by level and count what is dropped.
+- A test sink that blocks until the test opens it makes "the queue is
+  full" a fact instead of a race.
+- Adding a member without a default lets the compiler list every place
+  that builds the struct; a `std::visit` whose lambdas take exact types
+  lists every place that must handle a new kind. Formatters that ignore
+  a new member are found only by tests.
+- A buffered file reports a full disk late. Flush each line, and close
+  and reopen after a failure, so the failure is charged to the right
+  line and the log recovers.
+
+## Related pages
+
+<RelatedPages />

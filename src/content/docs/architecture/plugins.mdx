@@ -1,0 +1,983 @@
+---
+title: Plugin architecture
+description: How a C++ program lets other people add features, here report formats, without changing the program. Covers what a host, a plugin API, and a plugin each own, a versioned plugin interface made of plain data and small abstract classes, an optional capability added in a later version, a registry that checks a plugin's name and version before creating it, one explicit list of plugins instead of self-registering globals, keeping a failing plugin from stopping the program, what changes when plugins are loaded from shared libraries at run time, and when a plain factory is enough.
+pageId: ARC-08
+section: architecture
+difficulty: advanced
+prerequisites: [ARC-03, CPP-10]
+concepts:
+  [
+    plugin architecture,
+    plugin API,
+    registration,
+    discovery,
+    interface versioning,
+    optional capabilities,
+    static registration,
+    dynamic loading,
+  ]
+related: [PAT-01, ARC-03, PRN-09, PRN-11, CPP-10, ARC-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Plugins, hosts, registries, extension points, interface versioning, and dynamic loading with dlopen and LoadLibrary are common terms; no text is reproduced and no product's plugin API is shown. The example is original (examples/architecture/plugins/report-plugins), reuses domain::Course from examples/architecture/enrollment/aggregate unchanged, and is compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. Every plugin in the example is linked into the program; dynamic loading is described only. The statements about -Wmissing-field-initializers were checked with a small separate test file on GCC 11.4 and Clang 14 with -Wall -Wextra -Wpedantic. The "switch on the format", self-registration, extern "C" entry point, and exercise answer code are illustrative and were not compiled.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a **host**, a **plugin API**, and a **plugin** each own, and
+  why the plugin API is the only part both sides see.
+- How to write a plugin interface in C++ from **plain data** and
+  small **abstract classes**, and how to classify each type in it.
+- How a **registry** checks a plugin's name and **version** before it
+  creates the plugin, and owns what it creates.
+- Why one **explicit list** of plugins is safer than plugins that
+  register themselves from global objects.
+- How to **add to an interface in a later version** without breaking
+  the plugins written for the earlier one.
+- What changes when plugins are **loaded at run time** from shared
+  libraries, and when a plain factory is all a program needs.
+
+<Callout kind="prerequisite">
+  This page uses virtual functions and abstract classes from
+  [Inheritance, virtual functions, and
+  interfaces](/cpp/inheritance-and-interfaces/), and libraries with a
+  public interface from [Modular
+  monolith](/architecture/modular-monolith/). A registry of makers is
+  introduced on [Factory Method](/patterns/factory-method/); this page
+  turns it into an extension point other people build against. Binary
+  compatibility is covered in more depth on [PImpl, ABI, versioning, and
+  compatibility](/advanced/pimpl-abi-versioning/).
+</Callout>
+
+## The problem: every format is the host's code
+
+The registrar's program prints a course roster. It started with text,
+then CSV was added for a spreadsheet, then Markdown for a wiki. Each
+format was another branch.
+
+<Callout kind="flawed-example" title="Flawed: the host knows every format">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// One function holds every format, as one `if` branch each. Each branch
+// reads domain::Course directly: its code, title, and seated students.
+std::string export_roster(const domain::Course& course, std::string_view format) {
+    if (format == "text") {
+        std::string out = course.code().text() + " " + course.title() + "\n";
+        // Only the seated students are listed: the waitlist is left out.
+        for (const domain::StudentId& student : course.seated()) out += "  " + student.text() + "\n";
+        return out;
+    }
+    // A second format is a second branch in the same function, so adding
+    // a format means editing, rebuilding, and releasing the host.
+    if (format == "csv") {
+        std::string out = "course,title,student,place\n";
+        for (const domain::StudentId& student : course.seated()) {
+            // The title is written as it is: a title with a comma, such as
+            // "Design, Part 1", splits into two fields and shifts the row.
+            out += course.code().text() + "," + course.title() + "," + student.text() + ",seated\n";
+        }
+        return out;  // and the waitlist, and quoting a title with a comma...
+    }
+    // No list of the formats there are, so this message cannot name them.
+    return "unknown format";
+}
+```
+
+</Callout>
+
+That works while one team writes every format. Then two departments
+ask for their own formats, which they want to write, test, and ship
+themselves. Now the problems show:
+
+- **Every new format changes the host.** A department cannot add a
+  format without editing, rebuilding, and releasing the program.
+- **A format sees the whole domain.** Each branch reads
+  `domain::Course` directly, so a change to the course breaks every
+  format, including the ones other people wrote.
+- **Nothing says what a format may rely on.** If the host changes how
+  it calls a format, there is no way to tell which formats were
+  written for the old way.
+- **One broken format breaks the program.** A format that throws ends
+  the export, or the program, for everybody.
+
+A **plugin architecture** turns this around. The host publishes a
+small **plugin API**: the data a plugin is given and the interface it
+implements. A **plugin** is code written against that API, which the
+host finds and uses **without naming it** in the host's own code. The
+host decides what to accept, and the plugin decides only how to do
+its one job.
+
+## Step 1: classify the parts
+
+Ask of each part: **who writes it**, **what does it know**, and **what
+makes it change**?
+
+| Part                                  | Written by          | Knows                                 | Changes when                         |
+| ------------------------------------- | ------------------- | ------------------------------------- | ------------------------------------ |
+| The domain (`domain::Course`)         | the program's team  | the rules                             | the rules change                     |
+| The plugin API (`report_api`)         | the program's team, as a promise | only itself              | rarely, and with a new version       |
+| A plugin (CSV, Markdown, ...)         | anyone              | the plugin API                        | its own format changes               |
+| The host (registry and export)        | the program's team  | the domain and the plugin API         | how plugins are accepted or used     |
+| The list of plugins                   | the program's team  | each plugin's entry point             | a plugin is added or removed         |
+
+The API is the only part on both sides, so it gets the most care: it
+holds **no host type and no domain type**, and it changes only by
+adding a new version. Inside it, each type is chosen for its job:
+
+- **The data a plugin is given**, `Row` and `Roster`, are plain
+  **structs** with public members. They have no rules to protect, and
+  a plugin only reads them, so getters would add nothing. They are
+  copies, so the domain can change without the plugins knowing.
+- **The plugin interface**, `ReportPlugin`, is an **abstract class**
+  with one pure virtual `render` and a **public virtual destructor**,
+  because the host owns each plugin through a
+  `std::unique_ptr<ReportPlugin>` and destroys it through that base.
+  `render` is `const`: making a report does not change the plugin.
+- **An optional capability**, `HasFileExtension`, is a second
+  abstract class. Its destructor is **protected and not virtual**,
+  because nobody destroys a plugin through it, and the protected
+  destructor makes `delete` through it a compile error.
+- **A plugin's introduction**, `PluginInfo`, is a value: a name, the
+  version the plugin was built against, and a function that creates
+  it. The host can read the first two **without creating** the plugin.
+
+## The plugin API
+
+The version comes first, so it is easy to find and to change:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="report_api/report_plugin.hpp"
+  region="version"
+/>
+
+The rest of the API is the data, the two interfaces, and the
+introduction:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="report_api/report_plugin.hpp"
+  region="plugin"
+/>
+
+- **The header includes only the standard library.** A plugin can be
+  written, built, and tested by someone who does not have the host's
+  source.
+- **`Roster` is what a report is made from, not what the course is.**
+  `place` is already worded ("waiting 1"), so every plugin shows the
+  same thing, and no plugin needs to know how a waitlist works.
+- **`render` returns a string.** The host decides where it goes, a
+  file or the screen, so a plugin is never handed a file and has no
+  reason to open one. Nothing stops code in the same process from
+  doing so anyway; the dynamic loading section comes back to trust.
+- **`create` is a `std::function`.** It is called once, by the host,
+  after the checks; until then, a plugin is only a name and a number.
+
+## A plugin
+
+Each plugin is its own small library with one entry point. The host
+sees only these functions:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="plugins/plugins.hpp"
+  region="plugin-entry-points"
+/>
+
+The CSV plugin, built against version 2, implements both interfaces:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="plugins/csv_report.cpp"
+  region="csv"
+/>
+
+<Walkthrough title="CSV quoting with field">
+
+CSV separates fields with commas, so a comma inside a value would split
+it in two. `field` protects each value before `render` joins them.
+
+1. **Is there anything to protect?** `find_first_of` looks for a comma,
+   a quote, a carriage return, or a newline. If there is none, the value
+   is returned unchanged. That is the usual case: `S1`, `CS101`, and
+   `seated` all come back as they went in.
+2. **Otherwise, wrap it.** `quoted` starts as one quote character.
+3. **Copy each character.** A quote inside the value is written twice;
+   that is how CSV tells "a quote that is part of the text" from "the
+   quote that ends the field". Every other character is copied as it is.
+4. **Close it** with one more quote.
+
+**A worked example**, from the plugin's first test. The title is
+`Design, "Part 1"`:
+
+| Step                   | What happens                                  | `quoted` so far           |
+| ---------------------- | --------------------------------------------- | ------------------------- |
+| check                  | the comma at index 6 is found, so quote it    | (not started)             |
+| start                  | the opening quote                             | `"`                       |
+| `Design, ` copied      | no quotes among them                          | `"Design, `               |
+| first `"`              | written twice                                 | `"Design, ""`             |
+| `Part 1` copied        |                                               | `"Design, ""Part 1`       |
+| second `"`             | written twice                                 | `"Design, ""Part 1""`     |
+| close                  | the closing quote                             | `"Design, ""Part 1"""`    |
+
+`render` then writes one line per row, for example
+`CS101,"Design, ""Part 1""",S1,seated`, which a spreadsheet reads as four
+fields, with the title back as `Design, "Part 1"`.
+
+</Walkthrough>
+
+- **The class is in an anonymous namespace**, so no other file can
+  name it, derive from it, or depend on its members. Only
+  `csv_report()`, outside that namespace, can create one.
+- **`field` is a free function**, also hidden. It is CSV's rule for
+  quoting, needs no object, and is tested through `render`.
+- **The class is `final`.** Nobody is meant to extend a plugin; they
+  write another one.
+
+The Markdown plugin was written against version 1, before
+`HasFileExtension` existed, and was never changed:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="plugins/markdown_report.cpp"
+  region="markdown"
+/>
+
+In the build, each plugin's CMake target links only `arch_report_api`,
+so the domain's headers are not on a plugin's include path. A plugin
+that tried to include `course.hpp` would not build.
+
+## The registry
+
+The registry is the host's side of the agreement. It owns one
+instance of each accepted plugin:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="host/registry.hpp"
+  region="registry"
+/>
+
+- **`add` returns a `Registration`, not `bool`.** The message is what
+  `main` prints, so a refused plugin says why.
+- **`find` returns a non-owning pointer, or null.** It points at the
+  plugin object itself, which the registry owns through
+  `std::unique_ptr` and never moves, so the pointer stays valid as
+  long as the registry does. There is no `remove`, so nothing
+  destroys a plugin earlier.
+- **`std::less<>`** lets `find` look up a `std::string_view` without
+  building a `std::string`.
+
+`add` checks the cheap things first, and creates the plugin last:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="host/registry.cpp"
+  region="add"
+/>
+
+<Walkthrough title="Registry::add">
+
+`add` is a row of gates. Each one either lets the plugin through or
+leaves at once with `return refuse(...)`, and nothing is stored until
+the last gate is passed.
+
+1. **Copy the name**, because every message uses it, and build the
+   helper `refuse`, which turns a reason into `{false, "refused NAME: reason"}`.
+2. **No name?** Refused: the user could never ask for it.
+3. **Name already taken?** Refused: the first plugin keeps its name.
+4. **Version outside 1 to 2?** Refused, and the plugin's `create` is
+   never called, so none of its code runs.
+5. **No factory?** Refused: an empty `std::function` has nothing to call.
+6. **Create it.** This is the first time the plugin's own code runs. If
+   it throws anything, the `catch` turns that into a refusal; if it
+   returns a null pointer, that is refused too.
+7. **Keep it.** `std::move(plugin)` hands the new object to the map.
+   From here the registry is its only owner, and `find` lends out plain
+   pointers to it.
+
+**Trace: what `main` registers.** These are the five calls in `main`, in
+order, and the messages it prints:
+
+| Call                        | Name       | Version | Gate that decides         | Message                                                         |
+| --------------------------- | ---------- | ------- | ------------------------- | --------------------------------------------------------------- |
+| `plugins::text_report()`    | `text`     | 2       | all passed                | `accepted text (API 2)`                                         |
+| `plugins::csv_report()`     | `csv`      | 2       | all passed                | `accepted csv (API 2)`                                          |
+| `plugins::markdown_report()`| `markdown` | 1       | all passed                | `accepted markdown (API 1)`                                     |
+| `plugins::csv_report()`     | `csv`      | 2       | 3: name already taken     | `refused csv: the name is already taken`                        |
+| `plugin_from_a_newer_sdk()` | `sheets`   | 3       | 4: version                | `refused sheets: built for API 3; this program supports 1 to 2` |
+
+The `sheets` factory throws if called. Because its message names the
+version, not "it failed to start", the trace shows the factory was
+never called.
+
+</Walkthrough>
+
+- **The version is checked before `create`.** A plugin built for
+  version 3 expects things this program does not have; creating it
+  could fail in ways that are hard to read, so it is never created.
+- **A factory that throws is refused**, whatever it throws, and the
+  other plugins still load. A department's plugin whose factory
+  throws does not stop the program from starting. Only exceptions are
+  contained this way: a plugin that dereferences a null pointer, or
+  calls `std::terminate`, still ends the program, because it runs in
+  the program's process.
+- **A name can be taken only once.** The first plugin keeps it. A
+  silent replacement would make the output depend on the order of
+  registration, which nobody would think to check.
+
+## Registration: one list
+
+Something must tell the registry which plugins exist. In this
+example, that is one function, called from `main`:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="host/builtin_plugins.cpp"
+  region="builtins"
+/>
+
+This is **static registration**: every plugin is linked into the
+program, and the list is written down. Adding a plugin is a new
+library, a declaration of its function in `plugins/plugins.hpp`, one
+line here, and two names in `CMakeLists.txt`: the list of
+plugin libraries, and the host's links. The host's registry and
+export code do not change, which is the point.
+
+The list is code the program's team owns, so it is also where a
+plugin can be left out of a build, or put first, without asking its
+author.
+
+<Callout kind="flawed-example" title="Flawed: each plugin registers itself">
+
+This is **illustrative** and was not compiled.
+
+```cpp
+// In csv_report.cpp: a global object whose constructor registers the plugin.
+namespace {
+// A lambda that is called at once (the `()` at the end), while the
+// program starts, before main. Its only job is the side effect of
+// calling add; the bool it returns is never used. Where it goes wrong:
+// it runs at a moment set by the build, against a registry that must
+// already exist, and only if the linker kept this file at all.
+const bool registered = [] {
+    global_registry().add(plugins::csv_report());
+    return true;
+}();
+}  // namespace
+```
+
+</Callout>
+
+It looks like it needs no list. It has three problems:
+
+- **Initialization order across files is not specified.** The order
+  in which global objects in different source files are initialized
+  is unspecified, so this can run before the registry it uses exists,
+  unless `global_registry()` creates it on first use. Even then, the
+  order of registration follows the link order, so with "the first
+  plugin keeps the name", which of two plugins with the same name wins
+  can change when the build changes. An implementation may also delay
+  this initialization until something in the same file is used, which
+  for a self-registering file may be never.
+- **The linker can drop it.** When a plugin is in a **static
+  library**, and nothing refers to anything in its object file, the
+  linker can leave that file out, with its registration. The format
+  silently does not exist, and only in some programs.
+- **There must be a global registry.** A test can still build its
+  own registry, but the global one is filled as well, and every
+  program that links the plugin gets it, whether it wants it or not.
+
+[Factory Method](/patterns/factory-method/) shows the same warning
+for a registry of makers. The explicit list costs one line per
+plugin, and in return the order, the set, and the failures are all
+visible in one place.
+
+## Using a plugin
+
+The host gives a plugin a copy of what it needs, never the domain
+itself:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="host/export_roster.hpp"
+  region="export"
+/>
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="host/export_roster.cpp"
+  region="export-rules"
+/>
+
+<Walkthrough title="One export, from main to a plugin and back">
+
+Follow `> export csv` from the output through the modules. The course is
+CS101, "Software Design", two seats, with S1 and S2 seated and S3
+waiting.
+
+1. **`main` (the program)** calls `host::export_roster(registry, "csv",
+   course)`. It lends all three: the registry and the course by `const`
+   reference, the format as a `std::string_view`. Nothing is copied yet.
+2. **`export_roster` asks the registry** with `registry.find("csv")`. The
+   map finds the `csv` entry and returns a plain pointer to the
+   `CsvReport` object. The registry still owns it, through its
+   `std::unique_ptr`; `export_roster` only borrows it for this call.
+3. **The host crosses the boundary with a copy.** `to_report(course)`
+   builds a `Roster`: course `CS101`, title `Software Design`, capacity
+   2, rows `S1 seated`, `S2 seated`, `S3 waiting 1`. This is the
+   boundary: from here on, the plugin sees only `report_api` types, never
+   `domain::Course`.
+4. **The optional capability.** `dynamic_cast` finds that `CsvReport` also
+   is a `HasFileExtension`, so `suffix` is `.csv` and the file name is
+   `roster-CS101.csv`.
+5. **The plugin does its work.** `render(roster)` returns the header line
+   and three lines, one per row.
+6. **Back to `main`.** `export_roster` returns
+   `"roster-CS101.csv\n"` followed by the report; `main` prints it after
+   `> export csv`. The local `Roster` is destroyed as the function
+   returns; the plugin object stays in the registry for the next export.
+
+**Who owns what during the call:**
+
+| Object                  | Owner                                             | Lives until                    |
+| ----------------------- | ------------------------------------------------- | ------------------------------ |
+| `course`                | `main`, a local                                   | `main` returns                 |
+| `registry`              | `main`, a local                                   | `main` returns                 |
+| the `CsvReport` object  | the registry, through `std::unique_ptr`           | the registry is destroyed      |
+| `plugin` (the pointer)  | nobody: it only borrows                           | `export_roster` returns        |
+| `roster` (the copy)     | `export_roster`, a local                          | `export_roster` returns        |
+| the returned text       | `main`, as a temporary it prints                  | the end of the print statement |
+
+**The other three exports take different turns.** For `markdown`, step 4
+gets `nullptr`, because a version 1 plugin is not a `HasFileExtension`,
+so the file is `roster-CS101.txt`. For `text`, the plugin's own
+extension is also `.txt`. For `xml`, step 2 gets `nullptr`, and the
+function returns at once with the sorted names joined by commas:
+`unknown format 'xml'; try csv, markdown, text`. No `Roster` is built
+and no plugin runs. If a plugin threw in step 4 or 5, a `catch` would
+turn it into a message such as `the broken plugin failed: template
+missing`, as the last export test checks.
+
+</Walkthrough>
+
+- **An unknown format lists the known ones**, from `names()`, so the
+  message stays right as plugins are added.
+- **The extension is an optional capability.** `dynamic_cast` asks
+  whether this plugin also implements `HasFileExtension`. The text
+  and CSV plugins do; the version 1 Markdown plugin cannot, and gets
+  `.txt`. Even in version 2 the interface is optional, so the host
+  must always handle both.
+- **A failure in the plugin ends this export, not the program.** The
+  roster is copied first, by the host's own code, outside the `try`.
+  Everything inside it calls the plugin, `file_extension` as well as
+  `render`, and the host did not write that code, so it treats the
+  plugin's exceptions as a reported failure, like any other input it
+  does not control.
+- **`file_extension` returns a `std::string_view`**, so the API's
+  comment states the rule a plugin must follow: the text must outlive
+  the call. A literal or a member does; a temporary `std::string`
+  would compile and leave the host reading freed memory.
+
+The parts and what each one depends on:
+
+<Diagram
+  id="arc-plugins-components"
+  kind="component"
+  caption="Static plugins: the plugins and the host both depend on the plugin API; only the host depends on the domain, and in the host only the list of plugins names the plugins"
+  code={`flowchart LR
+  Main["main"]
+  List["add_builtin_plugins<br/>the one list"]
+  Reg["Registry<br/>checks and owns"]
+  Exp["export_roster<br/>copies and calls"]
+  Dom["domain Course"]
+  API["report_api<br/>data, interfaces, version"]
+  P["plugins<br/>text, csv, markdown"]
+  Main -->|creates| Reg
+  Main -->|calls| List
+  Main -->|exports with| Exp
+  List -->|calls entry points of| P
+  List -->|add PluginInfo| Reg
+  Exp -->|find| Reg
+  Exp -->|reads| Dom
+  Exp -->|render Roster| API
+  Reg -->|owns instances through| API
+  P -.->|implements| API`}
+>
+A component diagram with seven boxes. main creates the Registry,
+calls add_builtin_plugins, the one list, and exports with
+export_roster. The list calls the entry
+points of the plugins, text, csv, and markdown, and adds each
+PluginInfo to the Registry, which checks and owns. export_roster finds
+a plugin in the Registry, reads the domain Course, and calls render
+with a Roster through report_api, the data, interfaces, and version.
+The Registry owns the instances through report_api. The plugins
+implement report_api, shown as a dashed arrow. No arrow goes from the
+plugins to the host or to the domain, and in the host only the list
+names the plugins.
+</Diagram>
+
+(`main` also calls `plugins::csv_report()` once, to show that a
+second plugin with a taken name is refused; that call is only for the
+demonstration.)
+
+## Versioning the interface
+
+A plugin API is a promise to people whose code you cannot change. The
+version number says which promise a plugin was built against, and the
+host's range says which promises it still keeps. In this example:
+
+- **Version 1** had `Row`, `Roster`, `ReportPlugin`, and `PluginInfo`.
+- **Version 2 added `HasFileExtension`.** It did not change
+  `ReportPlugin`, so version 1 plugins still compile, still work, and
+  are still accepted; the host gives them a default.
+- **Version 3 does not exist yet.** A plugin claiming it is refused,
+  because it may rely on something this host does not have.
+
+In this example the number is a literal each plugin's author writes,
+such as `{"markdown", 1, ...}`: it records which promise the author
+wrote and tested against, even though every plugin is compiled
+against the current header. Writing `report_api::version` there
+instead would claim the newest version on every rebuild, whether or
+not the author checked the plugin against it. With dynamic loading,
+where each plugin is compiled once against the header it shipped
+with, `report_api::version` compiled into the plugin is the right
+value. A plugin that claims a version newer than the host, like
+`sheets` below, really happens only then, or when plugins are built
+from a newer copy of the API than the host's.
+
+The rule that made version 2 safe: **add, do not change.** Each kind
+of change has a different cost. "Rebuilt" means the plugin is
+compiled again against the new header; "not rebuilt" means an old,
+already compiled plugin is loaded by the new host, which only
+happens with dynamic loading.
+
+| Change to the API                               | Plugin rebuilt         | Plugin not rebuilt                        |
+| ----------------------------------------------- | ---------------------- | ----------------------------------------- |
+| Add a new optional interface                    | works                  | works; the host sees it is missing        |
+| Add a pure virtual function to `ReportPlugin`   | does not compile       | breaks                                    |
+| Add a virtual function with a default body      | works                  | breaks: the plugin's compiled class has no slot for it |
+| Add a member to `Roster`                        | works if it has a default member initializer | not guaranteed: undefined, even if it seems to work |
+| Change what `place` means                       | compiles, but wrong    | runs, but wrong                           |
+
+- **A new member needs a default.** The example builds with
+  `-Wextra -Werror`, and `-Wextra` includes
+  `-Wmissing-field-initializers`: code that builds a `Roster` with
+  braces and leaves out the new member stops compiling. With GCC 11.4
+  that includes designated initializers; with Clang 14 only
+  positional ones. A member declared with a default, such as
+  `std::string made_on = {};`, gave no warning with either. A plugin
+  that is not rebuilt is worse off: its compiled code still assumes
+  the old type. A member added at the end may seem to work when only
+  read through `const Roster&`, but the program is then using two
+  different definitions of one type, which is undefined behaviour,
+  and a member inserted in the middle, or one added to `Row`, breaks
+  outright.
+- **The last row is why the number matters even with static
+  plugins.** The compiler catches a changed signature; it does not
+  catch a changed meaning. If "waiting 1" became "1" in version 3,
+  every plugin written for version 2 would print the wrong thing.
+- **Dropping a version** is raising `oldest_supported`. Do it on
+  purpose, announce it a release ahead, and let the refusal message
+  say what to do.
+- **A plugin can implement more than one version's interfaces**,
+  which is how optional capabilities grow: a later version adds
+  another small interface, and a plugin implements it when its
+  author updates it.
+
+<Callout kind="trade-off" title="Optional capabilities and dynamic_cast">
+
+Asking with `dynamic_cast` keeps `ReportPlugin` small and each
+capability separate, as on [the Interface Segregation
+Principle](/principles/isp/). The cost is that every capability is a
+branch in the host, kept for as long as older plugins are accepted,
+and `dynamic_cast` needs run-time type information. A host that wants
+neither can make the capability data instead: a `PluginInfo` that
+carried the extension as a string could be read without creating
+anything. That is often simpler when the capability is data, not
+behaviour, but it has to be designed in from the start: adding a
+member to `PluginInfo` later breaks every plugin's entry point that
+builds one with braces, such as `return {"csv", 2, ...};`, for the
+reason the table gives.
+
+</Callout>
+
+## Loading plugins at run time
+
+Every plugin in this example is linked into the program. That covers
+plugins written by other teams in the same organization, who can send
+a change to the list. It does not cover plugins that must be added
+**after the program is built**: by a customer, from a directory, or
+without a new release. Those are loaded from **shared libraries** at
+run time, and that changes several things. The example does not do
+this; the rest of this section describes it.
+
+<Callout kind="advanced" title="Dynamic loading: what changes">
+
+- **Discovery.** The host looks for plugin files, for example every
+  shared library in a `plugins` directory, or the files a
+  configuration file lists, and opens each one with `dlopen` on
+  POSIX systems or `LoadLibrary` on Windows.
+- **The entry point.** The host looks up one function by name, with
+  `dlsym` or `GetProcAddress`. It is declared `extern "C"`, so its
+  name is not changed by C++ name mangling and the host can ask for
+  it by a fixed string. It must also be exported from the library:
+  with `__declspec(dllexport)` on Windows, and with default visibility
+  where a build hides symbols with `-fvisibility=hidden`.
+- **The ABI.** A C++ class, `std::string`, `std::function`, or an
+  exception crossing the boundary works only if the host and the
+  plugin agree on how those are laid out and handled: in practice,
+  the same compiler, standard library, and relevant build options.
+  Many plugin systems therefore put a **C interface** at the boundary,
+  a struct of function pointers plus a version number, and wrap it in
+  C++ classes on each side.
+- **Type information.** Whether `dynamic_cast` and `catch` work for
+  types defined in another shared library depends on the platform and
+  on how that type information is exported. Check your toolchain's
+  rules instead of assuming; an explicit query, such as a function
+  that returns the extension, avoids the question.
+- **Lifetime.** A plugin's code must stay loaded while any object it
+  created exists. Destroy every instance before calling `dlclose` or
+  `FreeLibrary`; in a C++ registry, that means declaring the library
+  handles **before** the instances, so they are destroyed **after**
+  them.
+- **Trust.** Loading a library runs its code, with all the program's
+  rights. A plugin can crash the host or read its memory. Load only
+  from directories that untrusted users cannot write to, and run
+  plugins you do not trust in a separate process.
+
+This is **illustrative** and was not compiled. It shows only the shape
+of an entry point, written against the C++ API for brevity, which
+assumes the same compiler and standard library on both sides:
+
+```cpp
+// In the plugin's shared library.
+// extern "C" gives the function a plain, unmangled name, so the host can
+// find it by the text "lld_report_plugin" after loading the library.
+// The return type is still a C++ type, which is the shortcut the text
+// above warns about.
+extern "C" report_api::PluginInfo* lld_report_plugin() {
+    // A function-local static: built the first time the function is
+    // called, and it lives until the program ends (or the library is
+    // unloaded), so the pointer returned below stays valid until then.
+    static report_api::PluginInfo info = plugins::csv_report();
+    return &info;
+}
+```
+
+</Callout>
+
+With dynamic loading, the registry's checks and refusal messages keep
+their purpose, but two things change. The version must be read
+**before any C++ type is touched**, through a C function such as
+`extern "C" int lld_report_api_version()`, because reading
+`PluginInfo::name`, a `std::string`, from a library built with a
+different standard library is already undefined. And the registry
+owns the library handles as well as the instances, in the order the
+lifetime bullet gives.
+
+## Running it
+
+`main` registers the built-in plugins, then tries a second CSV plugin
+and one built for version 3:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="main.cpp"
+  region="newer-plugin"
+/>
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="main.cpp"
+  region="main"
+/>
+
+<ExampleOutput example="architecture/plugins/report-plugins" />
+
+Reading the output:
+
+- **Three plugins are accepted**, two at version 2 and Markdown at
+  version 1, all with the same host.
+- **The second `csv` is refused** and the first one keeps the name.
+- **`sheets` is refused by its version.** Its factory would throw if
+  called, and `add` would then say "it failed to start". The message
+  names the version instead, so the factory never ran.
+- **Markdown's file is `roster-CS101.txt`**: a version 1 plugin has no
+  extension, and the host's default applies.
+- **`xml` lists the formats there are**, sorted, from the registry.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="arc-plugins-outline"
+  caption="The plugin API, one plugin, and the host; members summarized"
+  code={`interface report_api::ReportPlugin // version 1, owned through unique_ptr
++ virtual ~ReportPlugin();
++ virtual std::string render(const Roster& roster) const = 0;
+interface report_api::HasFileExtension // version 2, optional
++ virtual std::string_view file_extension() const = 0;
+- ~HasFileExtension(); // protected, not virtual
+class report_api::PluginInfo // a struct, read before create
++ std::string name;
++ int api_version;
++ std::function<std::unique_ptr<ReportPlugin>()> create;
+class report_api::Roster // a struct of plain data, a copy
++ std::string course; // and title, capacity
++ std::vector<Row> rows;
+class plugins::CsvReport // final, hidden, implements both interfaces
++ std::string render(const report_api::Roster& roster) const override;
++ std::string_view file_extension() const override;
+class host::Registry // filled at start-up, then read
++ Registration add(report_api::PluginInfo info);
++ const report_api::ReportPlugin* find(std::string_view name) const; // non-owning, or null
++ std::vector<std::string> names() const;
+- std::map<std::string, std::unique_ptr<report_api::ReportPlugin>, std::less<>> plugins_;`}
+/>
+
+## Testing each part
+
+A plugin is tested through its API alone, with no host and no domain.
+This is what another team's tests look like:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="tests/test_plugins.cpp"
+  region="plugin-tests"
+/>
+
+The registry is tested with a small fake plugin, `Echo`, so its
+tests do not depend on any real format. One test checks that a
+refused plugin is **never created**, by recording whether its factory
+ran:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="tests/test_registry.cpp"
+  region="registry-tests"
+/>
+
+The export tests check the copy into `Roster`, the default extension
+for a version 1 plugin, and that a failing plugin produces a message:
+
+<CodeFromExample
+  example="architecture/plugins/report-plugins"
+  file="tests/test_export.cpp"
+  region="export-tests"
+/>
+
+## Static or dynamic plugins
+
+| Question                                  | Static (this example)                 | Dynamic (shared libraries)                  |
+| ----------------------------------------- | ------------------------------------- | ------------------------------------------- |
+| Who can add a plugin?                     | anyone who can change the build       | anyone who can put a file where the host looks |
+| When is a plugin added?                   | when the program is built             | when the program starts, or later           |
+| What catches an incompatible plugin?      | the compiler, and the version for meaning | only the version check and the ABI      |
+| What may cross the boundary?              | any C++ type                          | what both sides agree on; often only C types |
+| A broken plugin                           | caught by the build and tests, if they cover it; can still crash the program | can crash the program, and may never have been tested with this host |
+| Testing                                   | ordinary unit tests                   | also needs tests that load the real files   |
+
+## When it fits
+
+- **Other people add features**, of one kind, through one narrow
+  interface: report formats, importers, payment methods, editor
+  commands, rules for each department.
+- **Those people release on their own schedule**, so the host must
+  keep working with plugins written for an older interface.
+- **The extension point is small and stable**: "render this roster"
+  is unlikely to change, so a promise about it is cheap to keep.
+- **Customers must add features without a new release**, which is
+  when dynamic loading is worth its cost.
+
+<Callout kind="trade-off" title="When a factory is enough">
+
+If one team writes every format and releases them together, there is
+nobody to keep a promise to. A map from names to makers, as on
+[Factory Method](/patterns/factory-method/), gives the same
+extensibility in the code, without a separate API, a version number,
+or refusal rules. That is also how the [Open/Closed
+Principle](/principles/ocp/) is usually met: an extension point
+where change is expected, not a plugin system. Build the plugin API
+when a second party, with its own schedule, needs it.
+
+</Callout>
+
+It fits badly when:
+
+- **Plugins need the whole domain.** If a "plugin" must read and
+  change courses, students, and billing, the API becomes the domain,
+  and every domain change is a breaking change. That is a module,
+  as on [Modular monolith](/architecture/modular-monolith/), not a
+  plugin.
+- **The host must control what plugins do in detail.** A plugin
+  decides how to do its job; if every step is checked or overridden,
+  a configuration file or a set of options is simpler.
+
+## Common mistakes
+
+- **Passing domain objects to plugins.** Every domain change becomes
+  a plugin API change. Pass a copy made for the plugin.
+- **Changing an interface in place.** Adding a pure virtual function
+  to `ReportPlugin` breaks every existing plugin at once. Add a new
+  interface, and a new version.
+- **No version, or a version that is not checked.** Without it, a
+  plugin written for another interface fails somewhere deep inside
+  the host, instead of being refused with a message.
+- **Creating a plugin to find out whether it is acceptable.** Its
+  constructor may already rely on what the host lacks. Check the name
+  and version first.
+- **Letting a plugin's failure end the program.** A plugin is input
+  the host does not control. Refuse a plugin that fails to start, and
+  report one that fails while working.
+- **Self-registering globals.** The order is unspecified, the linker
+  can drop them, and they need a global registry.
+- **Unloading a library while its objects exist.** With dynamic
+  loading, destroy the instances first.
+
+## When the requirements change
+
+- **A department wants a PDF format.** It writes a plugin against
+  version 2, with its own tests, and the program's team adds one line
+  to the list and two names to the build. Nothing else in the host
+  changes.
+- **Reports must include the date they were made.** That is a change
+  to the API: a new version, and a way to give older plugins what
+  they expect. The exercise below works through it.
+- **Customers must add formats without a new release.** The entry
+  points move into shared libraries found in a directory, and the
+  boundary needs the care described in the dynamic loading section.
+  The registry and its checks stay.
+- **A plugin must not see students' names.** The host decides what
+  goes into `Roster`, so it can hide or replace names before the copy
+  is made, for every plugin at once.
+
+## Exercise
+
+<Exercise title="Version a plugin interface" level={3}>
+
+Version 3 of the report API must support two new needs:
+
+- A report may show **the date it was made**, which the host knows
+  and plugins do not.
+- A plugin may give a **display name** for a menu, such as "Comma
+  separated (CSV)"; plugins that do not give one are shown by their
+  name.
+
+Plugins built against version 1 and version 2 must keep working
+without being changed.
+
+1. For each need, decide whether it is an addition to `Roster`, a new
+   optional interface, or a change to `ReportPlugin`, and say why.
+2. What changes in the host: the version constants, the registry, and
+   `export_roster`?
+3. Write the tests you would add, by name and what each checks.
+4. A year later, the team wants to stop supporting version 1. What do
+   they change, and what does a version 1 plugin see?
+
+<Fragment slot="answer">
+
+1. **The date is data the host gives, so it goes into `Roster`**, as
+   a new member with a default: `std::string made_on = {};`. Plugins
+   that do not read it need no change when they are rebuilt, and code
+   that builds a `Roster` with braces, such as the plugin tests'
+   `sample`, still compiles under `-Wextra -Werror`. Without the
+   default it would not, as the versioning table explains. With
+   dynamic loading, plugins that are not rebuilt would be using a
+   different definition of `Roster`, so a separate `RosterV3` passed
+   through a new interface would be the safe choice.
+
+   **The display name is data too**, and a `PluginInfo` member would
+   let a menu be built without creating any plugin. But adding a
+   member to `PluginInfo` breaks every plugin's entry point, which
+   builds one with braces, unless it has a default; and changing the
+   one type every plugin builds is the riskiest change to make. So
+   make it **an optional capability**: a new interface
+   `HasDisplayName` with
+   `virtual std::string_view display_name() const = 0;` and a
+   protected destructor, like `HasFileExtension`. **Neither need
+   changes `ReportPlugin`**: adding a pure virtual function there
+   would stop every existing plugin from compiling.
+
+2. `version` becomes 3, and `oldest_supported` stays 1. The registry
+   does not change: its range check reads the constants.
+   `export_roster` does not change either; `to_report`, which it
+   calls, fills `made_on`. A menu asks each plugin with `dynamic_cast`
+   for `HasDisplayName`, and uses the name when it is missing.
+
+   This is **illustrative** and was not compiled:
+
+   ```cpp
+   std::string menu_label(std::string_view name, const report_api::ReportPlugin& plugin) {
+       const auto* named = dynamic_cast<const report_api::HasDisplayName*>(&plugin);
+       return named != nullptr ? std::string{named->display_name()} : std::string{name};
+   }
+   ```
+
+3. Tests that pin down the promise:
+
+   - `a_version_3_plugin_is_accepted` and
+     `a_version_4_plugin_is_refused_before_it_is_created`.
+   - `a_version_1_plugin_is_still_accepted_and_gets_the_default_extension`,
+     using the unchanged Markdown plugin.
+   - `a_plugin_without_a_display_name_is_shown_by_its_name`, and one
+     with a display name that shows it.
+   - `the_roster_carries_the_date_it_was_made`, on `to_report`.
+
+   Raising `version` also changes an existing expectation: the
+   registry test that expects "accepted echo (API 2)" uses
+   `report_api::version`, so its message becomes "API 3". A test that
+   breaks when the promise changes is doing its job; update it on
+   purpose.
+
+4. They raise `oldest_supported` to 2. The registry then refuses the
+   Markdown plugin with "refused markdown: built for API 1; this
+   program supports 2 to 3", and the program still starts. Before
+   that release, they tell plugin authors, and the Markdown plugin is
+   rebuilt against version 3 and declares it; it may now implement
+   `HasFileExtension` too. The host's `.txt` default stays, because
+   `HasFileExtension` is optional in versions 2 and 3 as well. The
+   tests that relied on a version 1 plugin,
+   `a_version_1_plugin_gets_the_default_extension` and the Markdown
+   line of `each_plugin_declares_the_version_it_was_built_against`,
+   change with it.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A **plugin architecture** has a **host**, a **plugin API** both
+  sides see, and **plugins** the host uses without naming them in its
+  own code.
+- Make the API **plain data** copied for the plugin, and **small
+  abstract classes**: no host type and no domain type.
+- Give each plugin a **version** and a **factory**, and have the
+  registry check the name and version **before creating** it.
+- Prefer **one explicit list** of plugins to self-registering
+  globals.
+- **Add, do not change**: new needs become new optional interfaces or
+  new data, in a new version, and the host keeps a default for older
+  plugins.
+- Treat a plugin as **input the host does not control**: refuse one
+  that fails to start, and report one that fails while working.
+- **Dynamic loading** adds discovery, an `extern "C"` entry point, ABI
+  and type information limits, library lifetime, and trust. Use it
+  only when plugins must be added after the program is built.
+- If one team writes every extension, a **factory** is enough.
+
+## Related pages
+
+<RelatedPages />

@@ -1,0 +1,858 @@
+---
+title: Security-sensitive boundaries
+description: How to design the place where a C++ program takes in data it cannot trust. Builds a gateway for binary uploads from field meters, with a parser that cannot read outside its input or be tricked by integer wrap-around, an allow-list for identifiers, a secret type that does not leak, narrow interfaces that grant the least power needed, and a gateway that fails closed; shows a flawed parser's real crashes under the sanitizers, and tests it all with every truncation, a mutation sweep, and a scratch fuzzing run.
+pageId: ADV-16
+section: advanced
+difficulty: advanced
+prerequisites: [ARC-12]
+concepts:
+  [
+    trust boundary,
+    input validation,
+    allow-list,
+    buffer overflow,
+    integer overflow,
+    least privilege,
+    secrets handling,
+    fail closed,
+    fuzzing,
+  ]
+related: [ARC-12, ARC-04, ADV-15, ADV-03, CPP-14, CPP-15]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules and common secure-design practice in our own words; no text is reproduced. Trust boundary, allow-list, least privilege, fail closed, and fuzzing are common terms. The meter protocol, the gateway, the requirements, and the exercise are invented for teaching, and the protocol is not a real one. The example (examples/advanced/security/input-boundary) is original and is compiled, run, and tested with GCC 11.4, with its own standard library, and Clang 14, which uses GCC 12's standard library on this machine, and with AddressSanitizer and UndefinedBehaviorSanitizer and ThreadSanitizer. The demo output shown is the example's recorded expected output, which the build compares with the program's real output. The flawed parser's behaviour, with and without sanitizers, and both fuzzing runs were observed in scratch programs on this machine, as the sections say; the fuzzing tool is libFuzzer as shipped with Clang 14. This page is not a security audit, and the example is not a complete defence; it names, without testing, the protections it leaves to other layers. An independent review led to corrections in the least-privilege and fail-closed prose (an interface is not a sandbox, append takes any device ID, a sink must store all or nothing, which MemorySink now does), notes on optional, allow-lists, hashed token storage, and duplicates across packets, and the fuzzing entry point shown on the page; the reviewer reproduced the flawed-parser and fuzzing observations independently, and the -Wconversion observation was checked with both compilers.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a <GlossaryTerm id="trust-boundary" /> is, how to find the ones
+  in a design, and why the code at a boundary deserves different rules
+  from the code behind it.
+- How to parse untrusted binary input in C++ so that no input,
+  however hostile, can make the parser read outside its buffer,
+  allocate without limit, or be fooled by integer wrap-around.
+- Why an allow-list beats a block-list, and why a parser should accept
+  nothing it does not fully understand.
+- How to design interfaces for **least privilege**: each part gets
+  only the powers it needs, so a logic bug in it can do only so much;
+  and why that is not a sandbox.
+- How to handle secrets in a type that resists the common leaks, and
+  what such a type cannot promise.
+- What **failing closed** means, and how to test all of this,
+  including with a fuzzer.
+
+<Callout kind="prerequisite" title="Before you start">
+  [API contracts and validation
+  placement](/architecture/api-contracts-and-validation/) explains
+  where each kind of check belongs; this page assumes it and goes
+  further, to input that is not just wrong but hostile. It also uses
+  `std::span` and `std::byte`, `std::variant` for results, and the
+  sanitizers from [Build basics](/cpp/build-basics/).
+</Callout>
+
+## The problem: data from people you have never met
+
+A power company has thousands of electricity meters in the field.
+Every fifteen minutes each meter measures how much energy was used,
+and a few times a day it sends its readings to the company's
+**gateway** over the internet. The gateway checks each upload and
+passes the readings on to storage, where billing uses them.
+
+The meters are not the only ones who can reach the gateway. Anyone on
+the internet can send it bytes. Some senders are honest meters with a
+bug; some are curious; some want to crash the gateway, read other
+customers' data, or make their own meter report less energy than it
+used. The gateway's code is the first, and sometimes the only, thing
+standing between those bytes and the billing system.
+
+That changes the question the code must answer. Behind the gateway,
+the question is "is this correct?". At the gateway, it is **"what is
+the worst thing this input could make my code do?"**
+
+## Trust boundaries
+
+A **trust boundary** is a place where data or control passes from a
+part of the system you trust less to one you trust more. Typical ones:
+
+- **A network connection**, as here. Anything can arrive.
+- **A file** that a user, another program, or an attacker could have
+  written: an upload, a configuration file in a shared directory, a
+  document someone sent you.
+- **A plugin, or any code loaded at run time**, as [Plugin
+  architecture](/architecture/plugins/) discusses.
+- **A process with fewer privileges** asking one with more to do
+  something on its behalf.
+- **Environment variables and command-line arguments** of a program
+  that runs with more rights than the person starting it.
+
+Finding them is a design activity: draw where data comes from and
+where it goes, and mark each place where the next part trusts the
+data more than its source deserves. The boundary is where checks are
+**required**; everywhere behind it, code may rely on what was checked.
+
+<Diagram
+  id="adv-security-trust-boundary"
+  kind="component"
+  caption="Untrusted bytes cross one boundary, into the gateway. Only parsed, authenticated packets go further, and the gateway reaches the trusted side only through narrow interfaces."
+  code={`flowchart LR
+  subgraph Untrusted["untrusted: the internet"]
+    M["honest meters"]
+    A["broken or hostile senders"]
+  end
+  subgraph Gateway["trust boundary: the gateway"]
+    P["parse_packet<br/>bounds, limits, allow-list"]
+    G["Gateway::receive<br/>authenticate, fail closed"]
+    P --> G
+  end
+  subgraph Trusted["trusted: behind the gateway"]
+    CS["CredentialStore"]
+    ST["reading store"]
+    AU["audit log"]
+  end
+  M -->|"bytes"| P
+  A -->|"bytes"| P
+  G -->|"TokenVerifier: verify only"| CS
+  G -->|"ReadingSink: append only"| ST
+  G -->|"AuditLog: record only"| AU`}
+>
+  Three zones. On the untrusted side, the internet, are honest meters
+  and broken or hostile senders; both send bytes to parse_packet. The
+  trust boundary is the gateway, which holds parse_packet, which
+  checks bounds, limits, and an allow-list, and passes its result to
+  Gateway::receive, which authenticates and fails closed. On the
+  trusted side are the CredentialStore, the reading store, and the
+  audit log. Gateway::receive reaches each through one narrow
+  interface: TokenVerifier, which can only verify, to the
+  CredentialStore; ReadingSink, which can only append, to the reading
+  store; and AuditLog, which can only record, to the audit log.
+</Diagram>
+
+## Requirements
+
+| #   | Requirement                                                                   | Design consequence                                                                      |
+| --- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| R1  | No input can make the gateway read or write outside its buffers               | Every read goes through a bounds-checked reader; no length from the input is trusted  |
+| R2  | No input can make the gateway use unbounded memory or time                    | A size limit checked first; every count limited before it is used                       |
+| R3  | Only packets that are entirely valid are accepted                             | Allow-lists, exact lengths, no trailing bytes; anything unexpected is rejected          |
+| R4  | Only known meters with the right token can store readings                     | Authentication before anything is stored; one reply for "unknown" and "wrong"          |
+| R5  | Secrets are not leaked through logs, copies, or timing                        | A `Secret` type that does not print, copy, or compare early                             |
+| R6  | A logic bug in the gateway can do as little harm as possible                  | The gateway gets narrow interfaces: verify, append, record                              |
+| R7  | Any failure, planned or not, rejects the packet                               | One `noexcept` entry point; unexpected exceptions become "try later", nothing stored    |
+
+## The wire format
+
+Meters send a small binary packet. Numbers are big-endian:
+
+| Bytes      | Field               | Rules                                    |
+| ---------- | ------------------- | ---------------------------------------- |
+| 2          | magic               | the characters `MR`                      |
+| 1          | version             | `1`                                      |
+| 1, then n  | device ID length, ID | 1 to 32 characters from `a-z`, `0-9`, `-` |
+| 1, then n  | token length, token | 16 to 64 bytes                           |
+| 2          | reading count       | 1 to 100                                 |
+| 8 each     | readings            | offset in seconds (unsigned 32-bit), then value in thousandths of a kWh (signed 32-bit) |
+
+Offsets start at 0, increase strictly, and stay within one day.
+Nothing may follow the last reading. A real meter would authenticate
+with a key and a vetted cryptographic protocol, as the callout below
+explains; this page uses a token to keep the focus on the boundary.
+
+## Step 1: the parser that trusts its input
+
+The quickest parser copies fields where the format says they are. This
+one was compiled and run in a scratch program with both compilers,
+with and without the sanitizers; both compilers built it at `-Wall
+-Wextra -Wpedantic` without a single warning.
+
+<Callout kind="flawed-example" title="Flawed: the lengths in the packet are believed">
+
+```cpp
+// Fixed-size storage for one parsed packet: room for a 32-character ID plus
+// the '\0' that ends a C string, and for at most 100 values.
+struct RawPacket {
+    char device_id[33];
+    std::uint16_t count;
+    std::int32_t values[100];
+};
+
+// Flawed: trusts the lengths in the packet.
+// data and size describe the input; the result goes into out. Apart from
+// size < 4, the only length check is the broken one just before the
+// readings, so the reads of the ID, the token length, and the count all
+// assume the packet is as long as it claims to be.
+bool parse_flawed(const unsigned char* data, std::size_t size, RawPacket& out) {
+    if (size < 4 || data[0] != 'M' || data[1] != 'R' || data[2] != 1) return false;
+    std::size_t pos = 3;
+    const std::uint8_t id_length = data[pos++];  // 0 to 255, chosen by the sender
+    // Wrong twice: id_length is never compared with 32, the room in
+    // device_id, and never compared with size, the bytes actually there.
+    std::memcpy(out.device_id, data + pos, id_length);  // up to 255 bytes into 33
+    out.device_id[id_length] = '\0';  // index up to 255 in a 33-element array
+    pos += id_length;
+    // data[pos] may already be past the end of the input: nothing checked.
+    pos += 1 + data[pos];  // skip the token
+    // Two more unchecked reads, of the 16-bit count.
+    out.count = static_cast<std::uint16_t>((data[pos] << 8) | data[pos + 1]);
+    pos += 2;
+    // The one real length check, and it is broken: the product is an int,
+    // but storing it in 16 bits keeps only its low 16 bits, so 8193 * 8 =
+    // 65544 becomes 8. Note also that count is never compared with 100.
+    const std::uint16_t needed = out.count * 8;  // wraps when count >= 8192
+    if (size - pos < needed) return false;
+    // Runs out.count times: past the end of the input when needed wrapped,
+    // and past the end of values whenever count is over 100.
+    for (std::uint16_t i = 0; i < out.count; ++i) {
+        const unsigned char* r = data + pos + 8 * i;  // reading i starts here
+        // Bytes 4 to 7 of the reading are the value, big-endian.
+        out.values[i] = static_cast<std::int32_t>(
+            (std::uint32_t{r[4]} << 24) | (r[5] << 16) | (r[6] << 8) | r[7]);
+    }
+    return true;
+}
+```
+
+</Callout>
+
+It parses an honest packet correctly. It even has a length check. What
+the scratch runs showed:
+
+- **The wrapping count.** A packet that claims 8193 readings and
+  carries one passes the check: `out.count * 8` is computed as an
+  `int`, 65544, and storing it in a 16-bit `needed` keeps only the low
+  16 bits, which are 8, exactly the size of the one reading that is
+  there. The loop then reads 8193 readings. Without sanitizers, both
+  builds crashed with a segmentation fault (exit 139); with
+  AddressSanitizer, both reported a **heap-buffer-overflow**, a read
+  past the end of the input. A crash is the lucky outcome: the same
+  loop also writes past the end of `values`.
+- **The long device ID.** A 200-character ID makes `memcpy` write 200
+  bytes into a 33-byte array. The program printed a normal result and
+  exited 0, with and without AddressSanitizer: the overflow stayed
+  inside the `RawPacket` object, overwriting `count` and `values`,
+  which AddressSanitizer does not check. Only UndefinedBehaviorSanitizer
+  reported anything, and only for the terminator write; Clang's build
+  reported "index 200 out of bounds for type 'char[33]'", and GCC's
+  said the same with its own spacing. Memory corruption that produces a
+  plausible answer is the most dangerous kind.
+- **A bug nobody listed.** A fuzzer, run on this function in a scratch
+  build (see the testing section), found a third bug almost at once,
+  within its first 50,000 inputs: in a packet that ends early, `data[pos]` reads the token's
+  length past the end of the input. AddressSanitizer reported a
+  heap-buffer-overflow on the "skip the token" line.
+
+No compiler warning helps here: even with `-Wconversion` added, which
+warns about many narrowing conversions, neither compiler flagged the
+line that stores `out.count * 8` in 16 bits. The function has one
+check where it needs one before every read.
+That is the pattern of most parsing bugs: the code was written for the
+packets its author imagined, and the attacker sends a different one.
+
+## Step 2: a reader that cannot go out of bounds
+
+The fix is not more care in each line; it is a design in which the
+unsafe line is hard to write. All reads go through one small class:
+
+<CodeFromExample example="advanced/security/input-boundary" file="byte_reader.hpp" region="reader" />
+
+- **A view, not a pointer and a size.** `std::span<const std::byte>`
+  keeps the buffer and its length together. `std::byte` is not a
+  number, so the bytes cannot be used in arithmetic by accident; the
+  reader converts them explicitly with `std::to_integer`.
+- **One check, in one place.** `take(n)` is the only function that
+  moves the position, and it refuses any `n` larger than what is left.
+  Everything else is built on it, so the check cannot be forgotten.
+- **The check cannot overflow.** `n > remaining()` compares two sizes
+  that are both valid. The tempting `pos_ + n > bytes_.size()` adds a
+  number from the input to a position, and for a large enough `n` the
+  sum wraps around to something small and passes. With a position of
+  at most 1024 and a one-byte length that cannot happen, but the safe
+  form costs
+  nothing and stays safe when a later version reads a 64-bit length.
+- **Failure is explicit.** Every read returns `std::optional`, and a
+  failed read consumes nothing. That makes failure hard to ignore, not
+  impossible: `[[nodiscard]]` only warns when a result is thrown away,
+  and `*` on an empty optional is still undefined behaviour. The
+  parser uses `*in.u32()` for the readings without checking each one,
+  and that is safe only because the exact-length check just before
+  guarantees the bytes are there; its comment says so, because a
+  later edit that moved the check would make those reads unsafe.
+- **Byte order is explicit.** Numbers are built with shifts from
+  bytes, in the order the format defines, not copied with `memcpy`
+  into an integer, which would depend on the machine's byte order and
+  on alignment.
+
+## Step 3: a parser that accepts only what it understands
+
+The result types and limits:
+
+<CodeFromExample example="advanced/security/input-boundary" file="packet.hpp" region="packet" />
+
+The parser:
+
+<CodeFromExample example="advanced/security/input-boundary" file="packet.cpp" region="parse" />
+
+<Walkthrough title="parse_packet">
+
+`parse_packet` walks through the packet once, from the first byte to the
+last, and the reader's position only moves forward. Here is the honest
+packet the demo sends first (`PacketSpec{}` in `wire.hpp`), 59 bytes,
+with the position at which each field starts:
+
+| Bytes   | Field          | Value in the honest packet                       |
+| ------- | -------------- | ------------------------------------------------ |
+| 0 to 1  | magic          | `M` `R`                                          |
+| 2       | version        | 1                                                |
+| 3       | ID length      | 7                                                |
+| 4 to 10 | device ID      | `meter-7`                                        |
+| 11      | token length   | 21                                               |
+| 12 to 32 | token         | `correct-horse-battery`                          |
+| 33 to 34 | reading count | `00 03`, which is 3                              |
+| 35 to 58 | readings      | (0, 1500), (900, 1620), (1800, -40): 8 bytes each |
+
+1. **Size.** 59 is not more than 1024, so parsing starts. A 2000-byte
+   input stops here with `too_large`, before a single byte is read.
+2. **Magic and version.** `take(2)` returns a view of bytes 0 and 1, and
+   the position moves to 2. `u8()` reads the version and moves it to 3.
+3. **Device ID.** `u8()` gives 7, which is between 1 and 32, so
+   `take(7)` returns bytes 4 to 10, and `std::all_of` checks each of the
+   seven characters against the allow-list. The position is now 11.
+4. **Token.** The length 21 is between 16 and 64; `take(21)` returns
+   bytes 12 to 32. The position is now 33.
+5. **Count and exact length.** `u16()` reads `00 03`: `(0 << 8) | 3`,
+   so 3. That is between 1 and 100. `expected` is 3 times 8, 24, and
+   `remaining()` is 59 minus 35, also 24: neither fewer nor more.
+6. **Readings.** The loop runs 3 times and reads two `u32` values each
+   time. The offsets 0, 900, 1800 start at 0 and increase, so every
+   `in_order` is true. The last value arrives as `FF FF FF D8`, which the
+   `static_cast` turns into -40.
+7. **The result.** Only now are the ID and the token copied out of the
+   input, into a `std::string` and a `Secret`, and the readings vector is
+   moved into the `Packet`.
+
+Two hostile packets from the demo, followed the same way:
+
+- **Cut off after 20 bytes.** Steps 2 and 3 succeed and the token
+  length 21 is read at byte 11, so the position is 12. Only 8 bytes are
+  left, so `take(21)` refuses, nothing is consumed, and the result is
+  `truncated`. The reader never looks past the 20 bytes it was given.
+- **The wrapping count, 43 bytes.** Everything up to the count is
+  honest. `u16()` reads 8193, which is more than 100, so the result is
+  `bad_reading_count`. The multiplication `count * 8` that broke the
+  flawed parser is never reached.
+
+</Walkthrough>
+
+The order of the checks is a design:
+
+- **Size first** (R2). Before anything else, the packet must be at
+  most `max_packet_bytes`. Every later check is then bounded too, so
+  no input can make parsing expensive.
+- **Limit, then use.** The count is compared with `max_readings`
+  before it is multiplied or used to reserve memory. After that check,
+  `count * 8` is at most 800, computed in `std::size_t`, so it cannot
+  wrap; the flawed version did the multiplication before it knew the
+  count was reasonable, and in a 16-bit type.
+- **Exact length.** The remaining bytes must be exactly the readings:
+  fewer is `truncated`, more is `trailing_bytes`. Accepting extra bytes
+  "to be lenient" means two programs can read the same packet
+  differently, which is how attackers slip data past one check and
+  into another system.
+- **Allow-lists, not block-lists** (R3). The device ID may contain only
+  `a-z`, `0-9`, and `-`. A block-list, "no newlines, no quotes", is
+  always one character short: it forgets the tab, the null byte, or
+  the Unicode character that some later system treats as special. An
+  allow-list also removes whole classes of problems for every later
+  part that logs the ID or uses it as a file name or a database key.
+  It does not replace their own defences: a database query still
+  passes the ID as a parameter, never by joining strings, and this
+  list even allows an ID that starts with `-`, which a command-line
+  tool would read as an option.
+- **Signed values from unsigned bytes.** The value field is read as an
+  unsigned 32-bit number and converted to `std::int32_t`. Since C++20
+  that conversion is defined to wrap the way two's complement does, so
+  `0xFFFFFFFF` becomes `-1` on every compiler; before C++20 it was
+  implementation-defined.
+- **Semantic checks too.** Offsets must start at zero, increase, and
+  stay within a day. They are cheap, they need nothing but the packet,
+  and they stop a meter from sending the same reading twice in one
+  packet. Duplicates across packets, such as a retry after
+  `try_later`, need deduplication or replay protection, which this
+  gateway does not have.
+- **A `Packet` only at the end.** The function returns `ParseError` at
+  the first problem. Code that receives a `Packet` knows every rule
+  above holds, which is the "parse, don't validate" idea from [API
+  contracts and validation
+  placement](/architecture/api-contracts-and-validation/).
+
+<Callout kind="trade-off" title="Detailed errors, but not for the sender">
+  `ParseError` says exactly what was wrong, which is what operators
+  and tests need. The sender is told only "malformed", as Step 5
+  shows. Detailed replies help honest developers debug, and help
+  attackers probe the parser one check at a time. A common compromise
+  is detailed errors in a test or development mode, or for
+  authenticated callers only.
+</Callout>
+
+## Step 4: secrets
+
+A token is a secret, and secrets leak in boring ways: printed in a
+log line, copied into a crash report, left in freed memory, or
+revealed by how long a comparison takes. A type can close some of
+those doors:
+
+<CodeFromExample example="advanced/security/input-boundary" file="secret.hpp" region="secret" />
+
+<CodeFromExample example="advanced/security/input-boundary" file="secret.cpp" region="secret-impl" />
+
+- **It prints as `<secret>`.** Code that writes a `Packet`'s token to a
+  log by mistake writes nothing useful. A type with no `operator<<`
+  would make that a compile error instead, which is stricter; this
+  one chooses not to break generic code that prints whatever it is
+  given.
+- **It cannot be copied.** Every copy is one more place the bytes live,
+  and one more to wipe. A move transfers the bytes without copying
+  them, and moves are `noexcept`.
+- **It compares in time that does not depend on where the bytes
+  differ.** An early-exit comparison, such as `==` on strings, stops
+  at the first different byte. An attacker who can time many attempts
+  can then guess the secret one byte at a time, because a right first
+  byte takes slightly longer to reject. `equals` looks at every byte
+  and decides at the end. The **length** is still revealed, which is
+  usual; tokens of one fixed length avoid even that.
+- **It wipes its bytes when it is destroyed.** A plain loop that
+  writes zeros to memory about to be freed may be removed by the
+  optimiser, because no one reads the zeros. Writing through a
+  `volatile` pointer is the usual portable way to keep the writes.
+
+<Callout kind="warning" title="What a Secret type cannot promise">
+  None of these properties was verified at the machine-code level for
+  this page, and each has limits. A compiler is allowed to turn the
+  comparison loop back into one with an early exit; cryptographic
+  libraries provide comparisons written to resist that, such as
+  OpenSSL's `CRYPTO_memcmp`, and on glibc, `explicit_bzero` is a wipe
+  the compiler will not remove. The bytes also exist outside the
+  object: in the network buffer they arrived in, in the
+  `std::vector<std::byte>` the demo builds, and in any copy the
+  operating system made. The type makes accidents less likely; it
+  does not make a process memory dump safe.
+</Callout>
+
+<Callout kind="advanced" title="Real authentication">
+  A shared token sent in every packet is a stand-in. Anyone who sees
+  one packet can replay it, and anyone who sees the token can forge
+  any packet. Real devices usually authenticate with a per-device key
+  inside a vetted protocol, such as TLS with client certificates, or
+  sign each message with a message authentication code, which also
+  stops replays when it covers a counter or a time. Use a maintained
+  cryptographic library for all of it. Writing your own cryptography
+  is the classic way to have a design that looks right and is not.
+  None of these were used or tested here.
+</Callout>
+
+## Step 5: least privilege, and failing closed
+
+The gateway needs to do three things on the trusted side: check a
+token, store readings, and tell the operators what happened. It gets
+exactly those three powers, each as its own interface:
+
+<CodeFromExample example="advanced/security/input-boundary" file="gateway.hpp" region="ports" />
+
+This is **least privilege** applied to interfaces (R6). The
+credential store can also add devices, and the reading store could
+read, change, and delete readings, but the gateway cannot reach any of
+that: it holds a `const TokenVerifier&` and a `ReadingSink&`, not the
+store objects. A logic bug in the gateway's code can then only check
+tokens, append readings, and write audit lines. Notice that `append`
+takes any device ID: nothing in these types ties it to a successful
+`verify`, so a gateway with the checks in the wrong order could still
+store readings for a device it never authenticated. A stronger design
+has `verify` return a small `AuthenticatedDevice` value that only a
+verifier can create, and has `append` require one; it was not built
+here.
+
+These types limit what code that is correct but mistaken can do. They
+are not a sandbox: an attacker who corrupts memory inside the process
+can reach anything the process can, whatever the types say, which is
+why process isolation, in the table below, is a separate layer. The same thinking applies at every scale: a process that runs
+as a user with no rights, a database account that can only insert, a
+file opened read-only.
+
+The gateway itself:
+
+<CodeFromExample example="advanced/security/input-boundary" file="gateway.hpp" region="gateway" />
+
+<CodeFromExample example="advanced/security/input-boundary" file="gateway.cpp" region="receive" />
+
+<Walkthrough title="Gateway::receive">
+
+Every call ends in exactly one of five ways. Which one depends on how far
+the packet gets:
+
+1. **The parser refuses it.** `std::get_if` finds a `ParseError`, the
+   audit log gets its name (for example `truncated`), and the device is
+   told `malformed`. Nothing else is called.
+2. **The token does not match.** The packet parsed, so `std::get` takes
+   the `Packet` out of the variant, but `verify` returns false. The audit
+   log gets the device ID, and the device is told `unauthorized`. The
+   same happens for a device the store does not know.
+3. **Everything passes.** `append` stores the readings, and the reply is
+   `accepted` with the number of readings, 3 for the honest meter.
+4. **The store is down.** `append` throws `StorageUnavailable`. The
+   rest of the `try` block is skipped, the first `catch` runs, and the
+   reply is `try_later`.
+5. **Anything else throws.** For example, `parse_packet` runs out of
+   memory and throws `std::bad_alloc`. The `catch (...)` runs, and the
+   reply is again `try_later`.
+
+In every path except 3, `append` either was never called or threw, and
+the `ReadingSink` contract says a sink that throws has stored nothing. The
+`packet` reference is only used inside the `try` block, while `parsed`,
+the variant it points into, is still alive.
+
+</Walkthrough>
+
+- **Parse, then authenticate, then act.** Nothing the device sent
+  reaches storage until the packet is fully parsed and its token
+  verified. Parsing first is safe only because parsing is bounded and
+  has no side effects; with a message authentication code, the code
+  would be checked over the raw bytes before the content is trusted.
+- **Fail closed** (R7). `receive` is `noexcept`, and every path that
+  does not end in `accepted` stores nothing, because the
+  `ReadingSink` contract says a sink stores all of the readings or
+  none; `MemorySink` builds its batch first, so that nothing it does
+  after storing the first reading can throw. An exception nobody
+  planned for, such as a failed allocation, becomes `try_later`: never
+  an accidental acceptance, and never a crash caused by an exception
+  that escapes. It does not help with bugs that do not throw, such as
+  a read out of bounds, which is what Steps 2 and 3 are for. The opposite, **failing open**, is
+  the classic security bug: "if the permission check throws, carry
+  on".
+- **Say little to the caller.** An unknown device and a wrong token get
+  the same reply, so the gateway cannot be used to find out which
+  device IDs exist. The specific reason goes to the audit log, for
+  people who are allowed to see it.
+- **Never log the secret.** The audit records the device ID, which the
+  allow-list made safe, and never the token.
+
+The adapters behind the ports, including the credential store:
+
+<CodeFromExample example="advanced/security/input-boundary" file="adapters.hpp" region="credentials" />
+
+<CodeFromExample example="advanced/security/input-boundary" file="adapters.hpp" region="audit" />
+
+`CredentialStore::verify` looks up the device and compares the token
+with `Secret::equals`. An unknown device returns sooner than a wrong
+token, so the two may still be told apart by timing, even though the
+replies are the same; comparing against a dummy secret for unknown
+devices narrows that gap, although the lookup's own time can still
+vary. The store also keeps the tokens themselves, so anyone who reads
+it learns every token. Real systems store a hash of each token, or a
+keyed hash with a key only the server holds, and compare hashes; a
+leaked store then reveals no tokens, and every value compared has the
+same length. The audit adapter writes any byte that is
+not a visible ASCII character, and any quote or backslash, as `\xHH`,
+and quotes a value that needed escaping. The parser's allow-list already
+keeps device IDs clean, so this is **defence in depth**: if a later
+change logs a value the parser did not check, it still cannot forge a
+line, as [Observability](/advanced/observability/) explains for logs
+in general.
+
+## Step 6: running it
+
+<CodeFromExample example="advanced/security/input-boundary" file="main.cpp" region="composition" />
+
+The demo sends eight packets: an honest one, one cut off after 20
+bytes, the wrapping count from Step 1, a wrong token, an unknown
+device, a device ID with a newline that tries to add a fake audit
+line, 2000 bytes of zeros, and an honest packet while the store is
+down. The wrapping one is built like this:
+
+<CodeFromExample example="advanced/security/input-boundary" file="main.cpp" region="wrap-attack" />
+
+<ExampleOutput example="advanced/security/input-boundary" />
+
+- Each hostile packet is rejected at the first check it fails, and the
+  sender learns only `malformed` or `unauthorized`.
+- The wrapping count, which crashed the flawed parser, is rejected as
+  `bad_reading_count` before any arithmetic.
+- The newline never reaches the audit log: the allow-list rejects the
+  ID first.
+- With the store down, the honest meter is told `try_later`, and
+  nothing is stored. Only the first packet's three readings are kept.
+
+## Testing a boundary
+
+A boundary's tests are mostly about input that should be rejected, and
+about proving that rejection is safe. All of these run in the
+sanitizer build too, where any read outside a buffer fails the test.
+
+<CodeFromExample example="advanced/security/input-boundary" file="tests/test_parser.cpp" region="parser-tests" />
+
+`every_cut_off_packet_is_rejected` parses every prefix of an honest
+packet, from zero bytes to one short of the whole, so every "the
+input ends here" path runs at least once. The ID test lists IDs a
+block-list would let through: uppercase, a space, a newline, and a
+UTF-8 `é`, as well as an empty ID and one that is a character too
+long.
+
+<CodeFromExample example="advanced/security/input-boundary" file="tests/test_parser.cpp" region="mutation-test" />
+
+The mutation test changes each byte of an honest packet to five
+values chosen to hit the edges: zero, one, the largest positive and
+smallest negative 8-bit values, and all ones. It checks no particular
+result, only that whatever happens is safe. It is a small,
+deterministic cousin of fuzzing.
+
+<CodeFromExample example="advanced/security/input-boundary" file="tests/test_secret.cpp" region="secret-tests" />
+
+The `static_assert`s make "cannot be copied" part of the build: if
+someone adds a copy constructor or a copy assignment, the test file
+stops compiling.
+
+<CodeFromExample example="advanced/security/input-boundary" file="tests/test_gateway.cpp" region="gateway-tests" />
+
+These check the gateway's promises from the outside: malformed packets
+never reach the verifier, "unknown" and "wrong" look the same, a sink
+that fails before storing anything leaves nothing stored and the
+reply is `try_later`, and the token never reaches the audit log.
+
+**Fuzzing.** A fuzzer generates inputs by the million, keeps the ones
+that reach new code, and mutates them further. For this page, a
+fuzzing entry point for `parse_packet` was written in a scratch file,
+compiled with Clang 14 and its libFuzzer, and run on this machine. It
+is not part of the example, because it needs Clang and a separate
+build:
+
+```cpp
+// Scratch fuzzing entry point for parse_packet; not part of the example.
+#include "packet.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+// libFuzzer calls this function once for every input it generates, with
+// a pointer to the bytes and their count. extern "C" gives it the plain
+// name the fuzzer looks for.
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+    // Views the fuzzer's bytes as std::byte, the type parse_packet takes.
+    const std::span bytes(reinterpret_cast<const std::byte*>(data), size);
+    static_cast<void>(meters::parse_packet(bytes, meters::Limits{}));
+    return 0;  // the sanitizers report any problem
+}
+```
+
+It was built with `clang++ -std=c++20 -g -O1
+-fsanitize=fuzzer,address,undefined` together with `packet.cpp` and
+`secret.cpp`, and run with `-max_len=1100`, a little over the size
+limit. In 60 seconds it ran about 17.5 million inputs and found no
+problem. The same setup, run on the flawed parser from Step 1, found
+the out-of-bounds token-length read almost at once. A clean fuzzing
+run is evidence, not proof; parsers exposed to the internet are
+usually fuzzed continuously, not once.
+
+## Other layers of defence
+
+The gateway is one layer. These belong to others, and were not built
+or tested here:
+
+| Layer                 | What it adds                                                                   |
+| --------------------- | ------------------------------------------------------------------------------ |
+| Transport security    | TLS, so packets cannot be read or changed on the way                            |
+| Rate limiting         | Stops one sender from using all of the gateway's time, even with valid packets, and limits how fast anyone can guess tokens |
+| Process isolation     | The gateway runs as a user with no rights, or in a sandbox, so a bug that escapes the code still cannot reach much |
+| Compiler hardening    | Stack protectors, position-independent executables, and similar compiler and linker options, which make exploiting a memory bug harder |
+| Monitoring            | A rise in `unauthorized` or `malformed` events is often the first sign of an attack ([Observability](/advanced/observability/)) |
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-security-gateway-outline"
+  caption="The boundary: a bounded reader, a secret, narrow ports, and a gateway that fails closed"
+  code={`class meters::ByteReader // a view of untrusted bytes; never reads past the end
++ explicit ByteReader(std::span<const std::byte> bytes) noexcept;
++ std::size_t remaining() const noexcept;
++ std::optional<std::span<const std::byte>> take(std::size_t n) noexcept; // nullopt if fewer remain
++ std::optional<std::uint8_t> u8() noexcept;
++ std::optional<std::uint16_t> u16() noexcept; // big-endian
++ std::optional<std::uint32_t> u32() noexcept;
+class meters::Secret // move-only; prints as <secret>; wiped on destruction
++ explicit Secret(std::span<const std::byte> bytes);
++ bool equals(std::span<const std::byte> other) const noexcept; // no early exit
+class meters::Gateway // the trust boundary
++ Gateway(const TokenVerifier& verifier, ReadingSink& sink, AuditLog& audit, Limits limits) noexcept;
++ Reply receive(std::span<const std::byte> bytes) noexcept; // fails closed
+- const TokenVerifier& verifier_; // verify only
+- ReadingSink& sink_; // append only
+- AuditLog& audit_; // record only
+- Limits limits_;`}
+/>
+
+## When to be this careful
+
+| Situation                                                    | How careful                                                                                   |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| Input from a network, from users, or from files others wrote | All of this page: bounded reading, limits first, allow-lists, fail closed, fuzzing            |
+| Data from another component of the same program              | Contracts and invariants, as in [API contracts](/architecture/api-contracts-and-validation/); not hostile-input defences |
+| A file your own program wrote, in a directory only it can write | Check versions and sizes, since files get corrupted; full hostile-input rigour is optional |
+| A quick internal tool on trusted data                        | Ordinary correctness; but code is copied, so the parser may meet the internet later            |
+
+The last row is a real risk: a parser written for trusted files is
+reused for uploads, and its assumptions travel with it. If a parser
+might ever see outside data, it is cheaper to write it for that from
+the start.
+
+## Common mistakes
+
+- **Trusting a length from the input.** Every length, count, and offset
+  in a packet is a number an attacker chose. Check it against what is
+  really there, and against a limit, before using it.
+- **Checking after the arithmetic.** `count * size` in a small type
+  wraps before the check sees it. Limit first, then compute in a type
+  that cannot overflow.
+- **Block-lists.** They always miss something. Say what is allowed.
+- **Being lenient.** Accepting trailing bytes, unknown versions, or
+  "close enough" values gives attackers room, and makes two parsers
+  disagree.
+- **Telling the caller why.** "Unknown device" versus "wrong token"
+  lets anyone list your devices.
+- **Logging secrets**, or comparing them with `==`.
+- **Failing open.** A check that is skipped when it throws is no check.
+- **Giving the boundary code the whole database.** Give it the one
+  operation it needs.
+- **Writing your own cryptography.** Use a maintained library.
+- **Testing only honest input.** The interesting cases at a boundary
+  are the hostile ones; generate them.
+
+## When the requirements change
+
+- **"Version 2 of the packet adds a firmware field."** Add a separate
+  parsing path for version 2, with its own exact rules; keep rejecting
+  unknown versions. Never let a version 1 packet be "parsed as
+  version 2 with defaults".
+- **"Meters may send up to 10,000 readings."** Raise the limit, and
+  check that every computation that uses the count still cannot
+  overflow; 10,000 × 8 still fits easily in `std::size_t`. Raise
+  `max_packet_bytes` with it, and think about time per packet.
+- **"Operators want to see the rejected bytes."** Log a size and a
+  short hexadecimal prefix, escaped, in the audit log only; never a
+  whole packet, which may contain a valid token.
+- **"Let meters update their own token."** That is a new power, and it
+  deserves its own narrow interface, its own authentication rules,
+  and its own audit event; do not widen `TokenVerifier`.
+
+## Exercise
+
+<Exercise title="Find the boundary flaws" level={3}>
+
+A colleague wrote a handler for a "rename my meter" request. The
+request is text: a device ID, a token, and a new display name, sent
+over the network. Find every problem, say which requirement it breaks,
+and say how you would fix it. The code is a sketch and was not
+compiled.
+
+```text
+Rename(request):
+    parts = split(request.text, ",")          // id,token,name
+    device = database.find(parts[0])
+    if device == null:
+        reply "no such device " + parts[0]
+        return
+    if device.token != parts[1]:
+        log("bad token " + parts[1] + " for " + parts[0])
+        reply "wrong token"
+        return
+    if parts[2] contains "<" or ">" or "'":
+        reply "bad name"
+        return
+    char buffer[64]
+    copy(buffer, parts[2])                    // display names are short
+    try:
+        database.execute("UPDATE meters SET name='" + buffer + "' WHERE id='" + parts[0] + "'")
+    except:
+        log("update failed, accepting anyway")
+    reply "ok"
+```
+
+<Fragment slot="answer">
+
+1. **`parts[1]` and `parts[2]` may not exist.** A request with no
+   commas makes the code read past the end of `parts`. Check the
+   number of parts first, and require exactly three: a comma in the
+   name would make a fourth part that the code silently ignores, the
+   kind of leniency R3 forbids (R1, R3).
+2. **"no such device" versus "wrong token"** tells anyone which IDs
+   exist, and echoing `parts[0]` back may reflect hostile text into
+   whatever displays the reply. Use one reply for both, with no echo
+   (R4).
+3. **`!=` on tokens** is an early-exit comparison; use a constant-time
+   comparison, through a `Secret`-like type (R5).
+4. **The token is logged** on failure, and the log would then hold
+   near-misses of real tokens, or real tokens typed into the wrong
+   field. Log the device ID, checked, and never the token (R5).
+5. **The name check is a block-list.** It misses `"`, `;`, `\`,
+   newlines, control characters, and everything else no one thought
+   of. Define what a display name may contain, such as letters,
+   digits, spaces, and `-`, with a maximum length, and reject the rest
+   (R3).
+6. **`copy` into `char buffer[64]`** has no length check: a long name
+   overflows the stack buffer, the same bug as the device ID in Step 1.
+   Check the length first, or do not copy at all; use a
+   `std::string` (R1).
+7. **The SQL is built by joining strings**, so a name or ID containing
+   a quote can change the statement: **SQL injection**. Even a perfect
+   allow-list is the wrong defence here; use the database library's
+   **parameterised statements**, which pass values separately from
+   the SQL text (R3).
+8. **The handler has the whole database.** It needs one operation,
+   "rename this device", which deserves a narrow interface; the
+   generic `execute` gives any bug in this code every power the
+   database account has (R6).
+9. **"update failed, accepting anyway"** fails open: the caller is
+   told `ok` when nothing changed. Reply "try later" and do not
+   pretend (R7).
+10. **No size limit on the request** at all, before splitting it into
+    parts, so one huge request costs as much memory and time as the
+    sender wants (R2).
+11. **The token is sent with the request**, presumably in clear text if
+    the connection is not encrypted; the transport needs TLS, and
+    better authentication than a token in a text field (see "Real
+    authentication" above).
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A trust boundary is where data passes from a less trusted source to
+  more trusted code. Find them by following the data; they are where
+  checks are required.
+- At a boundary, ask what the worst input could make the code do.
+  Every length and count in the input was chosen by someone else.
+- Read untrusted bytes through one bounds-checked reader, check sizes
+  and counts against limits before any arithmetic, use allow-lists,
+  and accept nothing you do not fully understand.
+- Keep secrets in a type that does not print, copy, or compare
+  early, and know what it cannot protect against. Use maintained
+  libraries for real cryptography.
+- Give boundary code only the powers it needs, through narrow
+  interfaces, and make it fail closed.
+- Test with hostile input: every truncation, systematic mutations, the
+  sanitizers, and a fuzzer.
+
+## Related pages
+
+<RelatedPages />

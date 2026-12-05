@@ -1,0 +1,8 @@
+add_library(patterns_null_object_lib STATIC logger.cpp customers.cpp import.cpp)
+target_include_directories(patterns_null_object_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_null_object SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_null_object PRIVATE patterns_null_object_lib)
+
+lld_add_test(patterns_null_object_tests SOURCES test_null_object.cpp)
+target_link_libraries(patterns_null_object_tests PRIVATE patterns_null_object_lib)

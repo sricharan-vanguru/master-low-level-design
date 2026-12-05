@@ -1,0 +1,723 @@
+---
+title: Decorator
+description: How the Decorator pattern adds behaviour to an object by wrapping it in another object with the same interface, so that optional steps can be combined in any order without a class for every combination. Shown with a C++ chain of byte sinks, where each decorator owns the sink it wraps through std::unique_ptr, and where changing the order of compression and encryption changes the result.
+pageId: PAT-09
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-00, PRN-04]
+concepts:
+  [decorator pattern, wrapping, forwarding, ownership of the wrapped object, order of decorators]
+related: [PAT-26, PAT-13, PAT-06, PAT-08, PAT-21, PRN-09]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Decorator is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The data-stream example is original (examples/patterns/decorator/data-stream). Its compression is run-length encoding and its encryption is a repeating-key XOR; both are stand-ins chosen because they can be checked by hand, and the XOR is not secure. The before-version, the Sink, MemorySink, and decorator classes, and their tests are compiled, run, and tested. These claims were checked in a scratch program in /tmp that is not kept in the repo, with GCC 11.4 and Clang 14 under AddressSanitizer and UndefinedBehaviorSanitizer - reading back compress-then-encrypt output in the wrong order gives 271 bytes that are not the record; a CountingSink placed directly around the MemorySink counts 6 bytes for the example's record.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Decorator pattern is for: adding a step to an object's work,
+  such as compressing, encrypting, counting, logging, or retrying,
+  **without changing its class** and without a new class for every
+  combination of steps.
+- How a decorator works: it has the same interface as the object it
+  wraps, does its own step, and passes the call on.
+- Who owns what: here each decorator owns the object it wraps through
+  `std::unique_ptr`, and the client owns the outermost one.
+- Why **the order of decorators matters**, and how to see the order in
+  the code that builds the chain.
+- When a simpler tool, such as a wrapper function or one class with
+  options, is enough.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read
+[how to study design patterns](/patterns/) and
+[composition and interfaces](/principles/composition-and-interfaces/):
+a decorator is an object that holds another object through an
+interface and adds to its work. It also uses `std::unique_ptr` and
+`std::move`; see [smart pointers](/cpp/smart-pointers/).
+
+</Callout>
+
+## The problem
+
+A backup tool writes records to storage. Customers choose how:
+
+1. **FR-1** Records can be **compressed**, so that they take less space.
+2. **FR-2** Records can be **encrypted**, with a key the customer
+   chooses.
+3. **FR-3** The tool reports how many bytes the app wrote, for
+   billing, whichever steps are chosen.
+4. **FR-4** Every combination of the steps must work, including none,
+   and what was written must be readable again.
+
+More steps are expected: a checksum, and sending the bytes over the
+network instead of to a file.
+
+To keep the example checkable by hand, compression here is
+**run-length encoding**, which replaces a run of equal bytes with a
+count and the byte, and encryption is **XOR with a repeating key**.
+
+<Callout kind="warning">
+
+XOR with a repeating key is **not encryption** in any real sense: it
+is easy to break. It stands in for encryption here only because its
+output is easy to check. Real code must use a reviewed cryptography
+library, and real compression would use a library such as zlib. The
+design on this page would not change.
+
+</Callout>
+
+## The straightforward solution
+
+One class does the writing, and an options struct says which steps to
+run:
+
+<CodeFromExample example="patterns/decorator/data-stream" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/decorator/data-stream" file="before.cpp" region="before-impl" />
+
+<CodeFromExample example="patterns/decorator/data-stream" file="main.cpp" region="before-usage" />
+
+With two fixed steps that never change, this is fine, and easier to
+read than what follows. It starts to hurt as the requirements grow:
+
+- **The order is fixed in the code.** Compression always comes first,
+  which is right for these two steps (the output below shows why). But a
+  customer who needs a step between them, or a counting step at a
+  particular point, needs a change to `RecordWriter`.
+- **Every new step edits the same function.** A checksum is a third
+  `if` in `write`, with its own state in the class. Each step's tests
+  run through every other step's code.
+- **The steps cannot be reused.** Sending the bytes over the network
+  needs a second writer, and the compression and XOR loops would be
+  copied into it.
+- **FR-3 has no good home.** Counting the bytes the app wrote is one
+  more member and one more line in `write`, mixed in with the others.
+
+<CodeFromExample
+  example="patterns/decorator/data-stream"
+  file="test_stream.cpp"
+  region="before-tests"
+/>
+
+A second approach, a subclass for each combination
+(`CompressedWriter`, `EncryptedWriter`, `CompressedEncryptedWriter`),
+is worse: three steps already make eight classes, and the order is
+still fixed in each.
+
+## Step 1: sort the data and the functions
+
+| Data or job                          | Belongs to                         | Why                                                                   |
+| ------------------------------------ | ---------------------------------- | --------------------------------------------------------------------- |
+| accept bytes                         | every kind of destination and step | the one operation the whole chain shares: the interface, `Sink`       |
+| append bytes to storage              | the destination                    | the real work, at the end of the chain: `MemorySink` here             |
+| run-length encode the bytes          | the compression step               | its own class; it needs nothing from the others                       |
+| the key, and where in the key we are | the encryption step                | state that only XOR uses; it must carry on from one write to the next |
+| the number of bytes seen             | the counting step                  | state that only counting uses                                         |
+| the sink to pass the bytes on to     | every step                         | shared by all steps: a base class for decorators                      |
+| which steps, in which order          | the code that builds the chain     | a decision about configuration, made in one place                     |
+
+The last row is the important one. In the before-version, the order of
+the steps was a fact about `RecordWriter`. Here it becomes a fact about
+**how the objects are put together**.
+
+## The pattern
+
+<GlossaryTerm id="decorator-pattern">Decorator</GlossaryTerm> adds behaviour to an object by
+wrapping it in another object that has the **same interface**. The wrapper does its own work before
+or after the call, and forwards the call to the object it wraps. Because the wrapper has the same
+interface, it can itself be wrapped, so steps stack up in any number and any order, and the client
+cannot tell a plain object from a decorated one.
+
+Its participants:
+
+- The **component**: the interface the client uses. Here, `Sink`.
+- The **concrete component**: the object that does the real work.
+  Here, `MemorySink`.
+- The **decorator**: a component that holds another component and
+  forwards to it. Here, `SinkDecorator`.
+- The **concrete decorators**: each adds one step. Here, `RleSink`,
+  `XorSink`, and `CountingSink`.
+
+<Diagram
+  id="decorator-sink-classes"
+  kind="uml-class"
+  caption="Every sink has write; a decorator is a sink that owns the next sink and passes bytes on to it"
+  code={`classDiagram
+  class Sink {
+    <<interface>>
+    +write(string_view bytes) void*
+  }
+  class MemorySink {
+    -string* out_
+    +write(string_view bytes) void
+  }
+  class SinkDecorator {
+    <<abstract>>
+    -unique_ptr~Sink~ next_
+    #next() Sink&
+  }
+  class RleSink {
+    +write(string_view bytes) void
+  }
+  class XorSink {
+    -string key_
+    -size_t position_
+    +write(string_view bytes) void
+  }
+  class CountingSink {
+    -size_t count_
+    +write(string_view bytes) void
+    +count() size_t
+  }
+  Sink <|.. MemorySink
+  Sink <|-- SinkDecorator
+  SinkDecorator <|-- RleSink
+  SinkDecorator <|-- XorSink
+  SinkDecorator <|-- CountingSink
+  SinkDecorator *-- "1" Sink : next_ (owns)`}
+>
+  A class diagram. Sink is an interface with one pure virtual function, write, which takes a string
+  view of bytes. MemorySink implements Sink and holds a pointer to a string it appends to.
+  SinkDecorator derives from Sink, is abstract, holds a unique pointer to a Sink called next_, and
+  has a protected function next that returns it. RleSink, XorSink, and CountingSink derive from
+  SinkDecorator, and each overrides write. XorSink also holds a key and a position in the key;
+  CountingSink holds a count and has a count function. A filled-diamond composition line from
+  SinkDecorator to Sink, with multiplicity 1, shows that every decorator owns exactly one sink, the
+  next one in the chain.
+</Diagram>
+
+The loop in the diagram is what makes chains possible: a
+`SinkDecorator` **is** a `Sink`, and it **owns** a `Sink`, which may be
+another decorator.
+
+At run time, `main` builds this chain:
+
+<Diagram
+  id="decorator-sink-chain"
+  kind="flowchart"
+  caption="The chain main builds: each object owns the next one, the bytes flow the same way, and the last sink borrows main's string"
+  code={`flowchart LR
+  C(["main: unique_ptr to Sink"]) -->|owns| K["CountingSink<br/>counts 24"]
+  K -->|owns, writes 24 bytes| R["RleSink<br/>compresses"]
+  R -->|owns, writes 6 bytes| X["XorSink<br/>encrypts"]
+  X -->|owns, writes 6 bytes| M["MemorySink"]
+  M -->|appends, borrows| F[("string file")]`}
+>
+  A flowchart of the objects in main's chain, from left to right. A unique pointer to Sink in main
+  owns a CountingSink, which counts 24 bytes. The CountingSink owns an RleSink and writes 24 bytes
+  to it. The RleSink compresses and writes 6 bytes to the XorSink it owns. The XorSink encrypts and
+  writes 6 bytes to the MemorySink it owns. The MemorySink appends them to a string called file,
+  which main owns and the MemorySink only borrows. Every arrow except that last one is both
+  ownership and the direction the bytes travel.
+</Diagram>
+
+## The C++ implementation
+
+### The component and the concrete component
+
+<CodeFromExample example="patterns/decorator/data-stream" file="sink.hpp" region="sink" />
+
+- `Sink` is the interface: one function. Keeping it small matters,
+  because every decorator must pass on **every** function of it.
+- `Sink` deletes copying, which makes every sink neither copyable nor
+  movable. That blocks `*a = *b` through two `Sink&`s, which would copy
+  only the base part (slicing), and it means a chain cannot be copied
+  by accident. Not being movable costs nothing here, because sinks live
+  behind `std::unique_ptr`, which moves the pointer.
+- `Sink`'s destructor is virtual. The chain is destroyed through
+  `std::unique_ptr<Sink>`, which deletes a `CountingSink` or a
+  `MemorySink` through a `Sink*`; without a virtual destructor, that
+  would be undefined behaviour.
+- `MemorySink` borrows the string it appends to. It stands in for a
+  file, so that the example and the tests can read what was written.
+
+### The decorator base
+
+<CodeFromExample
+  example="patterns/decorator/data-stream"
+  file="decorators.hpp"
+  region="decorator"
+/>
+
+`SinkDecorator` holds what every decorator has in common: the next
+sink, owned through `std::unique_ptr`, and a check that there is one.
+`SinkDecorator` does not override `write`, so it is abstract already;
+its `protected` constructor states the intent that it is only a base.
+
+The base class is a convenience, not a requirement. Each decorator
+could hold its own `std::unique_ptr<Sink>`. The base earns its place
+when the interface has more than one function: if `Sink` grew a
+`flush`, the base could forward it once for every decorator, and each
+decorator would override only the functions it changes.
+
+### The concrete decorators
+
+<CodeFromExample example="patterns/decorator/data-stream" file="decorators.hpp" region="rle" />
+
+<CodeFromExample example="patterns/decorator/data-stream" file="decorators.cpp" region="rle-impl" />
+
+<Walkthrough title="RleSink::write">
+
+The outer loop visits the input one **run** at a time; the inner loop
+measures how long the current run is.
+
+1. `i` is where the current run starts. `run` starts at 1, because the
+   byte at `i` is a run of one by itself.
+2. The inner loop grows `run` while three things hold: there is a byte
+   after the run (`i + run < bytes.size()`), the count still fits in one
+   byte (`run < 255`), and that byte equals the first byte of the run.
+   The first test comes first on purpose: `&&` stops at the first
+   `false`, so `bytes[i + run]` is never read past the end.
+3. The run is stored as two bytes, the count and the byte, and `i` jumps
+   past the whole run.
+4. When `i` reaches the end, the encoded bytes go to `next().write`.
+
+A trace for `rle.write("aaab")`, as in the first test:
+
+| `i` | inner loop                                        | `run` | appended  |
+| --- | ------------------------------------------------- | ----- | --------- |
+| 0   | `bytes[1]`, `bytes[2]` are `a`; `bytes[3]` is `b` | 3     | `03`, `a` |
+| 3   | `i + run` is 4, the end: does not run             | 1     | `01`, `b` |
+| 4   | outer loop ends                                   |       |           |
+
+So the next sink receives four bytes, `03 61 01 62` in hexadecimal. For
+300 `x`s, the first run stops at 255 because of `run < 255`, giving
+`ff 78`; the second starts at `i` = 255 and runs to the end, 45 bytes,
+giving `2d 78`. `long_runs_are_split_at_255` checks exactly this.
+
+</Walkthrough>
+
+<CodeFromExample example="patterns/decorator/data-stream" file="decorators.hpp" region="xor" />
+
+<CodeFromExample example="patterns/decorator/data-stream" file="decorators.cpp" region="xor-impl" />
+
+<Walkthrough title="XorSink::write across two writes">
+
+`write` copies the bytes into `mixed`, because a `std::string_view` is
+read-only, then changes each byte of the copy in place through
+`char& byte`. Each byte is XORed with `key_[position_]`, and
+`position_` moves on by one, wrapping to 0 after the last key byte.
+
+`position_` is a member, so it is **not** reset when `write` returns.
+Here is `the_key_keeps_its_place_across_writes`, with the key `k3y`
+(bytes `6b 33 79`):
+
+| call          | byte   | `position_` | key byte | result |
+| ------------- | ------ | ----------- | -------- | ------ |
+| `write("ab")` | `a` 61 | 0           | `k` 6b   | `0a`   |
+|               | `b` 62 | 1           | `3` 33   | `51`   |
+| `write("cd")` | `c` 63 | 2           | `y` 79   | `1a`   |
+|               | `d` 64 | 0           | `k` 6b   | `0f`   |
+
+The stored bytes are `0a 51 1a 0f`, the same as `xor_with("abcd", "k3y")`.
+If `position_` were a local variable starting at 0 in each call, the
+second write would use `k` and `3` and store `08 57` instead, and
+`xor_with` could no longer read the data back.
+
+</Walkthrough>
+
+<CodeFromExample example="patterns/decorator/data-stream" file="decorators.hpp" region="counting" />
+
+<CodeFromExample
+  example="patterns/decorator/data-stream"
+  file="decorators.cpp"
+  region="counting-impl"
+/>
+
+Every `write` has the same shape: do this step's work, then call
+`next().write(...)`. None of them knows what `next()` is: a file,
+another decorator, or a whole chain.
+
+- `RleSink` changes the bytes and has no state of its own.
+- `XorSink` changes the bytes and **has state**: the place in the key
+  carries on from one `write` to the next, so that two writes give the
+  same bytes as one write of both. A test checks this.
+- `CountingSink` does not change the bytes; it only watches them. A
+  decorator can add a step that has nothing to do with the bytes'
+  content.
+
+Reading the data back is the reverse journey, with the steps undone in
+reverse order:
+
+<CodeFromExample example="patterns/decorator/data-stream" file="codec.hpp" region="codec" />
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="decorator-sink-outline"
+  caption="The sinks: the Sink interface, the MemorySink at the end of every chain, the decorator base, three decorators, and the functions that read the data back"
+  code={`interface Sink // the component: not copyable
++ virtual void write(std::string_view bytes) = 0;
+class MemorySink final // the concrete component: the end of every chain
+- std::string* out_; // borrowed: must outlive the sink
++ explicit MemorySink(std::string& out);
+class SinkDecorator // the decorator base: owns the next sink
+- std::unique_ptr<Sink> next_; // never null
++ explicit SinkDecorator(std::unique_ptr<Sink> next); // protected; throws if null
++ Sink& next(); // protected
+class RleSink final // compresses: run-length encoding
++ explicit RleSink(std::unique_ptr<Sink> next);
+class XorSink final // "encrypts": XOR with a repeating key; not secure
+- std::string key_; // never empty
+- std::size_t position_; // carries on across writes
++ XorSink(std::unique_ptr<Sink> next, std::string key); // throws for an empty key
+class CountingSink final // watches: counts the bytes that reach it
+- std::size_t count_;
++ explicit CountingSink(std::unique_ptr<Sink> next);
++ std::size_t count() const;
+namespace global // not a real namespace: free functions at file scope
++ std::string rle_decode(std::string_view encoded); // throws for bad data
++ std::string xor_with(std::string_view bytes, std::string_view key);`}
+/>
+
+The outline leaves out the `write` overrides of the concrete sinks.
+
+## Ownership and lifetime
+
+- **The chain is owned from the outside in.** `main` owns the
+  outermost sink; each decorator owns the next one; the last decorator
+  owns the `MemorySink`. Destroying the outermost sink destroys the
+  whole chain. Nothing in it is shared, so `std::unique_ptr` says
+  exactly what happens.
+- **The chain is built from the inside out.** The `MemorySink` is
+  created first, then each decorator is created around the one before.
+  So the **last** decorator written in the code is the **first** to see
+  the bytes. Read the construction from the outside (the left) in.
+- **The storage outlives the chain.** `MemorySink` borrows the string,
+  and `main` declares the string before the chain, so the chain is
+  destroyed first.
+- **A wrapped decorator's own functions are hidden.** Once
+  `CountingSink` is inside the chain, `main` holds only a
+  `std::unique_ptr<Sink>`, and `Sink` has no `count()`. `main` keeps a
+  reference, `counter`, taken before the `CountingSink` was moved into
+  the chain. It observes without owning, and stays valid as long as the
+  chain does, because moving a `std::unique_ptr` does not move the
+  object it points to.
+- **A constructor that throws loses what it was given.** The
+  decorators take the next sink **by value**, so ownership passes at
+  the call. If `XorSink`'s constructor then refuses an empty key, the
+  sink it was given is destroyed with it. That is acceptable here: a
+  caller who passes a bad key gets no chain either way, and keeps no
+  references into it. Compare [Composite](/patterns/composite/), where
+  a refused `add` had to leave the node with its caller.
+- **Stateful decorators cannot be shared.** An `XorSink` remembers its
+  place in the key, so one `XorSink` must not be used for two
+  different files. Each file gets its own chain.
+- **Threads:** nothing here locks. One chain belongs to one thread at a
+  time.
+
+## Check
+
+<CodeFromExample example="patterns/decorator/data-stream" file="main.cpp" region="usage" />
+
+<Walkthrough title="One write through the chain">
+
+**Building it.** In the second chain, the innermost `std::make_unique`
+runs first, because a function's arguments are worked out before the
+function is called. So the `MemorySink` is created first, then the
+`XorSink` that takes ownership of it, then the `RleSink`, then the
+`CountingSink`. `counting` owns the outermost one.
+
+**Keeping a way in.** `counter` is a reference taken while `counting`
+still has the type `std::unique_ptr<CountingSink>`. The next line moves
+the pointer into `sink`, a `std::unique_ptr<Sink>`, and through that
+type there is no `count()`. Moving a `std::unique_ptr` moves only the
+pointer: the `CountingSink` stays at the same address, so `counter`
+stays valid for as long as the chain lives.
+
+**The single call `sink->write(record)`.** Each sink does its step, then
+calls `next().write` on the one it owns:
+
+| sink           | receives           | does                   | passes on           |
+| -------------- | ------------------ | ---------------------- | ------------------- |
+| `CountingSink` | the 24-byte record | `count_` becomes 24    | the same 24 bytes   |
+| `RleSink`      | the 24 bytes       | three runs of 8        | `08 61 08 62 08 63` |
+| `XorSink`      | those 6 bytes      | XOR with `k 3 y k 3 y` | `63 52 71 09 3b 1a` |
+| `MemorySink`   | those 6 bytes      | appends them to `file` | (nothing: the end)  |
+
+So `counter.count()` is 24 and `file.size()` is 6. Reading back undoes
+the last step first: `xor_with(file, key)` gives `08 61 08 62 08 63`
+again, and `rle_decode` turns that into the record.
+
+**The other order.** In `reordered`, `XorSink` is outermost. It turns
+the record into `0a 52 18 0a 52 18 0a 52 1b 09 51 ...`, where no byte
+equals the one beside it. `RleSink` then sees 24 runs of length 1 and
+writes two bytes for each: 48.
+
+</Walkthrough>
+
+<ExampleOutput example="patterns/decorator/data-stream" />
+
+Read the output against the requirements:
+
+- `compressed: 08 61 08 62 08 63` is eight `a`s (`61` in hexadecimal),
+  eight `b`s, and eight `c`s: 24 bytes as 6 (FR-1).
+- `compress, then encrypt: 24 in, 6 out`. The `CountingSink` is the
+  outermost sink, so it counts the 24 bytes the app wrote, not the 6
+  that were stored (FR-3).
+- `read back` undoes the steps in reverse: decrypt, then decompress,
+  and the record comes back (FR-4).
+- `encrypt, then compress: 24 in, 48 out`. The same two decorators in
+  the other order make the record **twice as large**. XOR with a
+  three-byte key turns `aaaaaaaa` into a repeating three-byte pattern
+  with no two equal bytes next to each other, so every run is one byte
+  long, and run-length encoding writes two bytes for each.
+
+The order of decorators is part of the design, not a detail. Compress
+before you encrypt: good encryption makes its output look random, and
+random bytes do not compress.
+
+<Callout kind="warning">
+
+"Compress, then encrypt" is the usual order, but it is not a safe rule
+in every case. When data an attacker controls is compressed together
+with a secret, the compressed size can reveal the secret, and real
+attacks on web traffic have used exactly that. Security-sensitive
+designs need a security review, not a rule from a design-pattern page.
+
+</Callout>
+
+<CodeFromExample example="patterns/decorator/data-stream" file="test_stream.cpp" region="tests" />
+
+- Each decorator is tested on its own, wrapped around a `MemorySink`.
+  `RecordWriter` could test compression alone too, but only by going
+  through the class that also holds every other step.
+- `the_order_changes_the_result` pins the 6 against 48 bytes.
+- `the_key_keeps_its_place_across_writes` checks `XorSink`'s state.
+- `a_wrapped_decorator_stays_reachable_through_an_observer` puts
+  `CountingSink` **inside** an `RleSink`, and it counts 2 bytes for a
+  write of `aaaa`: a decorator sees only what reaches it.
+
+### Limits of the example
+
+- `RleSink` encodes each `write` on its own, so a run split across two
+  writes is stored as two runs. The data can still be read back, but it
+  compresses less well than it could. A real compressor buffers, and
+  then the interface needs a `flush` or `finish` so that the last bytes
+  are not lost, which every decorator would have to pass on.
+- Run-length encoding makes data with few repeats **larger**, up to
+  twice the size. Real compression formats fall back to storing such
+  data as it is.
+- `rle_decode` and `xor_with` read a whole string at once. A real
+  reader would be a chain of its own, of "sources" wrapping each other
+  in the reverse order.
+
+## Other forms in C++
+
+- **A wrapper function.** When only one call needs a step, a function
+  that does the step and calls the original is enough. When the
+  interface has one function, a `std::function` can be wrapped in a
+  lambda that captures the next one, which is Decorator without the
+  classes. A step with state, like `XorSink`'s place in the key, needs
+  a `mutable` lambda, and `std::function` requires a copyable callable,
+  so the lambda cannot capture a `std::unique_ptr`.
+- **Decorating at compile time.** A decorator can be a class template
+  that holds the next sink **by value**, such as
+  `Rle<Xor<MemorySink>>`. There are no virtual calls and no heap
+  allocations, but each chain is a separate type fixed when the program
+  is compiled. Choosing from configuration would mean compiling every
+  combination the customers might ask for, and their number grows fast.
+- **The standard library's streams** make the same idea possible. A
+  `std::ostream` writes through a `std::streambuf`; a custom
+  `std::streambuf` that holds another `std::streambuf`, changes the
+  bytes, and passes them on is a decorator. The standard library does
+  not provide such a filtering buffer itself.
+
+## When to use it
+
+- **Optional steps that combine freely**: compression, encryption,
+  checksums; logging, timing, retrying, or caching around a service;
+  borders and scroll bars around a widget.
+- **The order of the steps varies**, or is chosen from configuration.
+- **The class being extended cannot or should not change**: it comes
+  from a library, or several teams depend on it.
+- **Each step should be testable alone**, against a simple fake of the
+  interface.
+
+## When not to use it
+
+- **The steps are fixed.** If every record is always compressed and
+  then encrypted, one function that does both is clearer, and a chain
+  of objects is ceremony.
+- **The interface is wide.** A decorator must pass on every function of
+  the interface. With twenty functions, each decorator is mostly
+  forwarding code, and a forgotten one silently skips the step. Narrow
+  the interface first, or decorate a smaller one.
+- **The step must see inside the object.** A decorator sees only the
+  interface. If the step needs private data, it belongs in the class,
+  or the class needs a different design.
+- **Callers need the concrete type.** A decorated object is a
+  different object. Code that compares addresses or uses
+  `dynamic_cast` to find the concrete class sees the outermost
+  decorator, and gets a different answer.
+
+## Costs
+
+- **More objects.** Each step is one allocation when the chain is
+  built, and one virtual call per `write`. `RleSink` and `XorSink` also
+  build a new `std::string` on every `write`. For a backup tool this is nothing next to the work of
+  compressing; for very small, very frequent calls, measure.
+- **The order is easy to get wrong**, as the output shows, and the
+  compiler cannot check it. Build chains in one place, with the order
+  written down, and test the chains that ship.
+- **Debugging steps through every layer.** A stack trace through four
+  decorators is longer than one through a single function.
+- **The interface is harder to change.** Adding a function to `Sink`
+  means every decorator must handle it, which is why `SinkDecorator`
+  exists.
+
+## Common misuse
+
+- **Decorators that change the meaning of the interface.** A
+  "decorator" whose `write` sometimes drops data, or that needs the
+  client to call extra functions in a certain order, breaks the promise that it can be
+  used wherever a `Sink` can. If the interface must change, that is an
+  [Adapter](/patterns/adapter/).
+- **Decorators that depend on each other.** A `CountingSink` that only
+  works when placed right after an `RleSink` is not a free step. If two
+  steps always go together, make them one decorator.
+- **Building chains everywhere.** If every caller builds its own chain,
+  the order is decided in many places. Build them in one function, or
+  in `main`.
+- **`std::shared_ptr` for the next sink "in case someone needs it".**
+  Two chains sharing one stateful sink interleave their bytes. Share
+  only when there is a real reason, and then say so in the types.
+
+## When the requirements change
+
+- **"Add a checksum."** A new decorator, `ChecksumSink`. None of the
+  existing classes change, and only the code that builds the chain
+  decides where it goes.
+- **"Send the bytes over the network."** A new concrete component,
+  `SocketSink`. Every decorator works with it unchanged.
+- **"Use real compression."** Replace `RleSink`'s body with a call to a
+  compression library. It will need to buffer, which means adding a
+  `finish` step to `Sink`. `SinkDecorator` can forward it for the
+  decorators that do not buffer; a buffering decorator must override it
+  to write out its own buffer first, and then forward it.
+- **"Let customers choose steps in a config file."** A function that
+  reads the configuration and builds the chain from the inside out.
+  This is exactly what the before-version could not do.
+
+## Exercise
+
+<Exercise title="Reorder the decorators and explain">
+
+Answer using the example's record (`aaaaaaaabbbbbbbbcccccccc`, 24
+bytes) and key (`k3y`).
+
+1. The storage team wants to bill by the bytes that **reach the
+   file**, not the bytes the app wrote. Where should `CountingSink`
+   go in the compress-then-encrypt chain, and what will it count?
+2. Explain in your own words why encrypt-then-compress writes 48 bytes.
+3. A colleague reads back compress-then-encrypt output with
+   `xor_with(rle_decode(file), key)`. What happens, and why is no
+   error reported?
+4. A `ChecksumSink` must detect damage to the stored bytes. Where in
+   the chain should it go? Where would it go if it had to check that
+   the record was decrypted correctly instead?
+
+<Fragment slot="answer">
+
+**1.** Innermost, wrapped directly around the `MemorySink`:
+
+```cpp
+std::string file;
+// Built inside out: the CountingSink wraps the MemorySink directly, so it
+// sees exactly the bytes that are stored.
+auto counting = std::make_unique<CountingSink>(std::make_unique<MemorySink>(file));
+const CountingSink& stored = *counting;  // observer: the chain owns it
+// XorSink takes ownership of the CountingSink; RleSink, outermost, wraps
+// the XorSink. A write now goes RleSink, XorSink, CountingSink, MemorySink.
+RleSink chain{std::make_unique<XorSink>(std::move(counting), "k3y")};
+chain.write(record);
+// stored.count() is 6: RLE made 6 bytes, and XOR keeps the length
+```
+
+It counts 6, the bytes after compression and encryption. The same
+class counts something different depending only on where it is.
+
+**2.** Run-length encoding gains only when equal bytes are next to each
+other. XOR with `k3y` mixes each `a` with `k`, then `3`, then `y`, so
+the 24 bytes become a three-byte repeating pattern in which no byte
+equals its neighbour. Every run has length 1, and each costs two bytes: 48.
+
+**3.** The steps are undone in the wrong order. `rle_decode` reads the
+**encrypted** bytes as counts: the count `08` was XORed with `k`, `y`,
+and `3` in turn, and reads as 99, 113, and 59. So it produces 271
+bytes, and `xor_with` turns them into 271 wrong bytes. Nothing fails,
+because XOR accepts any bytes and these counts happen to be valid: no
+count became 0, and XOR keeps the length, so the six bytes still made
+three pairs. A scratch program confirmed the 271 bytes. This is why
+the reading code should be built from the same configuration as the
+writing chain, and why a checksum helps.
+
+**4.** To detect damage to stored bytes, the checksum must cover what
+is stored: put it **innermost**, next to the `MemorySink`, after
+encryption. To check that decryption gave back the right record, it
+must cover the original bytes: put it **outermost**, before
+compression, and check it after reading back. Both are reasonable, and
+they answer different questions, which is the point: the position of a
+decorator is part of what it means. A checksum catches accidental
+damage only. Someone who changes the stored bytes on purpose can
+recompute it; protecting against that needs authenticated encryption
+or a message authentication code from a cryptography library.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Adapter** changes an object's interface; Decorator keeps it and
+  adds behaviour. See [Adapter](/patterns/adapter/).
+- **Composite** has the same shape, a component that holds components,
+  but a composite holds many children to make a group, and a decorator
+  holds exactly one to add a step. See
+  [Composite](/patterns/composite/).
+- **Proxy** also wraps an object behind the same interface, but to
+  control access to it (loading it late, checking permissions, or
+  reaching it over a network), not to add steps. See [Proxy](/patterns/proxy/) and [Decorator vs Proxy](/patterns/compare-decorator-proxy/).
+- **Chain of Responsibility** also passes a call along a chain of
+  objects, but each handler decides whether it is the one that handles
+  the request, and the request may be handled by none of them. A
+  decorator chain always ends in one real component, and each
+  decorator adds to the work rather than claiming it (a caching
+  decorator may skip the inner call, but only to give the same answer faster). See
+  [Chain of Responsibility](/patterns/chain-of-responsibility/).
+- **Strategy** changes how an object does its work from the inside, by
+  swapping a part it uses; Decorator changes it from the outside, by
+  wrapping. See [Strategy](/patterns/strategy/).
+
+## Summary
+
+- Decorator adds a step to an object's work by wrapping it in an object
+  with the **same interface**, which does its step and passes the call
+  on.
+- Because decorators are components themselves, they stack in any
+  number and any order, and the client cannot tell.
+- In C++, let each decorator own the next object through
+  `std::unique_ptr`; build the chain from the inside out, and keep an
+  observer reference if you need a wrapped decorator's own functions.
+- **Order matters**: compress-then-encrypt stored 6 bytes, and
+  encrypt-then-compress stored 48. Build chains in one place.
+- Keep the interface narrow, because every decorator must pass on every
+  function of it. For fixed steps, one plain function is simpler.
+
+## Related pages
+
+<RelatedPages />

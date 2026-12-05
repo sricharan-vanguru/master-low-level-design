@@ -1,0 +1,332 @@
+---
+title: RAII and resource management
+description: How RAII ties a resource such as a file, lock, or connection to an object's lifetime, so it is released on every path out of a scope, including early returns and exceptions; with a small file wrapper and a scope guard.
+pageId: CPP-06
+section: cpp
+difficulty: beginner
+prerequisites: [CPP-02, CPP-05]
+concepts:
+  [RAII, resource, acquire, release, destructor, scope guard, exception safety, non-copyable]
+related: [CPP-07, ADV-02, PAT-31]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from the C++20 rules for destructors and stack unwinding and the standard RAII idiom. Examples are original (examples/cpp/raii/file-handle, examples/flawed/raii/manual-close). No external sources consulted.
+---
+
+import Callout from '../../../components/Callout.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What a resource is, and why releasing it by hand goes wrong.
+- How RAII ties a resource to an object's lifetime.
+- How to write a small RAII class, and why it must not be copyable.
+- Why RAII makes code safe when exceptions are thrown.
+
+## Resources and the cleanup problem
+
+A **resource** is anything a program acquires and must later give back: memory,
+an open file, a lock, a network connection, a database transaction, even a
+"maintenance mode" flag that must be switched off again. Forgetting to give it
+back is a **leak**: the file stays open, the lock stays held, and eventually
+something runs out or blocks.
+
+Here is cleanup done by hand, with the C library's `fopen` and `fclose`:
+
+<CodeFromExample example="flawed/raii/manual-close" file="manual_close.cpp" region="manual" />
+
+The happy path closes the file. The other two paths out do not: the early return
+for a negative count, and the exception for an impossible count. Each leaks an
+open file handle, and the text already written stays in a buffer that `fclose`
+would have flushed. It may not reach the disk until the program exits, or at all
+if the program crashes.
+
+The real problem is structural. With manual cleanup, **every path out of the
+function must remember every resource**. Adding one more early return, or calling
+one more function that might throw, can create a new leak, and nothing warns you.
+
+## RAII: the destructor does the cleanup
+
+The previous lessons established two facts. A destructor runs automatically when
+an object's lifetime ends, and a local object's lifetime ends on **every** path
+out of its scope: falling off the end, `return`, `break`, or an exception passing
+through. (The exception is a program that is ended abruptly, for example by
+`std::abort`, or by an exception that no `catch` handles, in which case unwinding
+is not guaranteed.) <GlossaryTerm id="raii">RAII</GlossaryTerm> uses those facts:
+
+- **Acquire the resource in a constructor**, and store it in the object.
+- **Release it in the destructor.**
+
+Now the resource is released exactly when the owning object is destroyed, on every
+path, without anyone remembering to do it. The name, _Resource Acquisition Is
+Initialization_, describes the first half; the second half (release in the
+destructor) is the part that matters most.
+
+Here is a small RAII class for a C file handle:
+
+<CodeFromExample example="cpp/raii/file-handle" file="file.hpp" region="file" />
+
+<CodeFromExample example="cpp/raii/file-handle" file="file.cpp" region="file-impl" />
+
+Read it as an ownership design:
+
+- **The constructor acquires or throws.** If `fopen` fails, the constructor
+  throws, so no `File` object exists with a null handle. Every member function can
+  rely on the invariant "the handle is open", and the destructor can call
+  `fclose` without checking.
+- **The destructor releases.** It is the only place `fclose` appears.
+- **Copying is deleted.** If a `File` could be copied, two objects would hold the
+  same handle, and both destructors would close it: a double release, which is
+  undefined behaviour. `= delete` makes copying a compile error. Because the copy
+  operations are declared, `File` is not movable either for now. (Moving the
+  handle to a new owner is safe; the Rule of Zero and Rule of Five lesson shows how
+  to add it.)
+
+<Callout kind="trade-off">
+For real programs, `std::ofstream` and `std::ifstream` already are RAII file
+classes, and you should use them. `File` is written here because wrapping a C
+handle yourself is the clearest way to see the idiom, and because many C
+libraries (for sockets, databases, graphics) give you handles that need exactly
+this treatment.
+</Callout>
+
+## RAII in action, including an exception
+
+<CodeFromExample example="cpp/raii/file-handle" file="main.cpp" region="usage" />
+
+<Walkthrough title="write_report, called twice">
+
+`main` calls `write_report` twice with the same path. Follow what happens to
+the file each time.
+
+1. **First call, `fail_halfway` is `false`.** The constructor of `report` opens
+   the file for writing, which empties it. Both lines are written (into the C
+   library's buffer). The function reaches its closing brace, `report` goes out
+   of scope, and `~File` calls `fclose`, which flushes the buffer to disk.
+2. **Reading it back.** `File(path, "r")` is a temporary: it opens the file,
+   `read_all()` returns both lines, and the temporary is destroyed at the `;`,
+   closing the file again.
+3. **Second call, `fail_halfway` is `true`.** Opening with `"w"` empties the
+   file again. The first line is written. Then the `throw` leaves the function
+   before the second `write`. As the exception travels out, C++ destroys every
+   local object in the scopes it leaves, so `report` is destroyed and `~File`
+   closes the file, flushing the first line.
+4. **The `catch` in `main`** runs only after that cleanup. It prints the
+   message, and the program carries on normally.
+5. **Reading it back again** shows only the first line, which proves the file
+   was closed (and flushed) even though the function never reached its end.
+
+| Moment                             | File contents on disk       |
+| ---------------------------------- | --------------------------- |
+| after the first call returns       | `loans: 3` and `overdue: 1` |
+| second call: just after it opens   | empty                       |
+| second call: after `~File` runs    | `loans: 3`                  |
+
+</Walkthrough>
+
+<ExampleOutput example="cpp/raii/file-handle" />
+
+The second call to `write_report` throws halfway. On the way out of
+`write_report`, the exception destroys `report`, whose destructor closes the file,
+which also writes the buffered first line to disk. The partial report shows that
+line. Nothing in `write_report` mentions cleanup at all.
+
+Each `File(path, "r").read_all()` also uses RAII: the temporary `File` opens the
+file, the contents are read, and the temporary is destroyed (closing the file) at
+the end of the statement.
+
+<Diagram
+  id="raii-scope-exit"
+  kind="sequence"
+  caption="RAII: the File destructor releases the handle whether write_report returns normally or throws"
+  code={`sequenceDiagram
+  participant caller as main
+  participant fn as write_report
+  participant file as File report
+  participant os as C library
+  caller->>fn: call
+  fn->>file: construct
+  file->>os: fopen
+  fn->>file: write first line
+  alt normal path
+    fn->>file: write second line
+    fn-->>caller: return
+  else exception thrown
+    fn-->>caller: exception propagates
+  end
+  Note over fn,file: on either path, report goes out of scope
+  file->>os: fclose (destructor)`}
+>
+`main` calls `write_report`, which constructs the `File` named `report`; the
+constructor calls `fopen`. `write_report` writes the first line. Then there are
+two alternatives. On the normal path, it writes the second line and returns. If
+an exception is thrown instead, the exception propagates towards the caller. On
+either path, `report` goes out of scope, so its destructor runs and calls
+`fclose`, releasing the file. In the exception case this happens during
+unwinding, before the caller's `catch` block starts.
+</Diagram>
+
+<GlossaryTerm id="raii">RAII</GlossaryTerm> is why C++ code rarely has
+`try`/`finally` blocks (C++ has no `finally` at all): the cleanup lives in
+destructors, so a function only needs `try` and `catch` where it can actually
+handle an error. [Exception safety and failure
+atomicity](/advanced/exception-safety/) builds on this.
+
+## Testing that resources are released
+
+Releasing a resource is behaviour, so test it. For a file, the observable effect
+of closing is that buffered text reaches the disk, so the tests write in an inner
+scope and then read the file back:
+
+<CodeFromExample example="cpp/raii/file-handle" file="test_raii.cpp" region="tests" />
+
+The second test throws in the middle of the scope and checks that the first line
+was still written. The last test checks the exercise answer below. The same tests
+also run under AddressSanitizer, which reports memory leaks when the program
+ends; it does not track every kind of handle, so the file-content checks matter.
+
+## RAII beyond memory and files
+
+The idiom fits any "begin" that needs a matching "end":
+
+- **Locks.** `std::lock_guard` and `std::scoped_lock` lock a mutex when
+  constructed and unlock it when destroyed (the concurrency lessons).
+- **Memory.** `std::vector`, `std::string`, and `std::unique_ptr` free their
+  memory in their destructors (the smart pointers lesson).
+- **Transactions.** An object can roll back a database transaction in its
+  destructor unless `commit()` was called first.
+- **Temporary state.** A _scope guard_ restores a setting when a scope ends, as in
+  the exercise below.
+
+## When to write an RAII class, and when not
+
+Write one when you work with a resource that has an explicit release function and
+no standard wrapper: a C library handle, an operating system resource, or a
+begin/end pair in your own design.
+
+Do not write one when a standard type already does the job: `std::fstream` for
+files, `std::vector` or `std::unique_ptr` for memory, `std::lock_guard` for
+mutexes. And do not use RAII for work that can fail in ways the caller must hear
+about. A destructor cannot usefully throw (it is `noexcept` by default, so an
+escaping exception terminates the program), so it cannot report failure to its
+caller. If releasing can fail meaningfully (for example, the final write of a file that
+must be complete), also offer an explicit `close()` that reports the error, and
+let the destructor clean up quietly if `close()` was never called.
+
+## Common mistakes
+
+- **Manual release in every path.** It works until someone adds a path. Put the
+  release in a destructor.
+- **A copyable resource owner.** Two copies release the same resource twice.
+  Delete the copy operations (or define them to duplicate the resource properly).
+- **Acquiring in an `init()` function instead of the constructor.** The object can
+  then exist without its resource, and every function must check.
+- **Throwing from a destructor.** Destructors are `noexcept` by default; an
+  exception escaping one terminates the program.
+- **An unnamed guard.** `MaintenanceWindow{catalog};` creates a temporary that is
+  destroyed at the semicolon, so the guarded work is not covered. (With
+  parentheses, `MaintenanceWindow(catalog);` is even parsed as declaring a new
+  variable named `catalog`, which here fails to compile.) Always give the guard a name:
+  `MaintenanceWindow window(catalog);`.
+
+## When a requirement changes
+
+New requirement: _"Reports must be written to a temporary file and only renamed to
+the final name if the whole report was written."_
+
+With RAII, this is a small new class: a `TemporaryFile` that creates the
+temporary file in its constructor, offers `commit()` to rename it to the final
+name, and deletes the temporary file in its destructor if `commit()` was never
+called. `write_report` gains one call to `commit()` at its end. Every failure
+path, including exceptions, now deletes the half-written file automatically. With
+manual cleanup, each early return and each possible exception would need its own
+delete call.
+
+<Exercise title="Convert manual cleanup to RAII" level={2}>
+
+A catalog must be switched into maintenance mode while it is reindexed, and back
+afterwards. Here is the current code:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+// Several paths leave this function, and only the last one remembers to
+// call end_maintenance().
+bool reindex(Catalog& catalog) {
+    catalog.begin_maintenance();
+    if (!rebuild_title_index(catalog)) return false;  // stuck in maintenance
+    rebuild_author_index(catalog);                    // may throw: stuck again
+    catalog.end_maintenance();
+    return true;
+}
+```
+
+The `Catalog` class is:
+
+<CodeFromExample example="cpp/raii/file-handle" file="maintenance.hpp" region="catalog" />
+
+1. Write an RAII class that guarantees `end_maintenance()` is called.
+2. Rewrite `reindex` to use it.
+3. Should the class be copyable? Why or why not?
+
+<Fragment slot="answer">
+
+1. A scope guard that begins maintenance in its constructor and ends it in its
+   destructor. It is compiled and tested with this page's examples:
+
+<CodeFromExample example="cpp/raii/file-handle" file="maintenance.hpp" region="window" />
+
+2. `reindex` no longer mentions ending maintenance:
+
+<CodeLabel kind="illustrative" />
+
+```cpp
+bool reindex(Catalog& catalog) {
+    // Begins maintenance now; ~MaintenanceWindow ends it when `window` goes
+    // out of scope, on whichever path the function is left.
+    const MaintenanceWindow window(catalog);
+    if (!rebuild_title_index(catalog)) return false;  // window ends maintenance
+    rebuild_author_index(catalog);                    // even if this throws
+    return true;
+}
+```
+
+3. **No.** A copy would call `end_maintenance()` a second time when it is
+   destroyed. For a flag that is harmless, but it is wrong in principle (the
+   maintenance would end when the _first_ copy is destroyed, while the second still
+   believes it is active), and for a real resource it would be a double release.
+   Deleting the copy operations makes the mistake a compile error.
+
+Notice also that `MaintenanceWindow` does not own the catalog. It observes it
+through a pointer (never null), and the catalog must outlive the guard, which is
+true whenever the guard is a local variable in a function that receives the
+catalog by reference.
+
+</Fragment>
+</Exercise>
+
+## Summary
+
+- A resource is anything acquired that must be released: memory, files, locks,
+  connections, temporary state.
+- RAII acquires in a constructor and releases in the destructor, so release
+  happens on every path out of a scope, including exceptions.
+- RAII classes must not be copyable unless copying the resource is meaningful.
+- Use standard RAII types where they exist; write your own for C handles and your
+  own begin/end pairs.
+- Destructors must not throw; offer an explicit function when release can fail
+  in a way callers must know about.
+
+## Related pages
+
+<RelatedPages />

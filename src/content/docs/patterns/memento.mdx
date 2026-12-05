@@ -1,0 +1,589 @@
+---
+title: Memento
+description: How the Memento pattern saves an object's state so it can be restored later, without letting the code that keeps the saved copies see or change what is inside them. Shown with C++ undo and redo for a drawing canvas, using value-type snapshots, a strong exception guarantee for undo, and an honest look at what keeping whole copies costs.
+pageId: PAT-18
+section: patterns
+difficulty: intermediate
+prerequisites: [PAT-14]
+concepts:
+  [
+    memento pattern,
+    originator,
+    caretaker,
+    snapshot,
+    strong exception guarantee,
+  ]
+related: [PAT-14, CS-13, PAT-04, PAT-16, CPP-09]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Memento is one of the widely known object-oriented design patterns; its intent is paraphrased, not quoted. The editor-snapshots example is original (examples/patterns/memento/editor-snapshots). The before-version, Canvas, Canvas::Snapshot, History, and their tests are compiled, run, and tested; static_asserts check that a snapshot is copyable, not default-constructible, and nothrow-movable. The example counts shape copies held by the history; it does not measure memory. The exercise answer (a History limited with std::deque) was compiled against the example's canvas and run in a scratch program in /tmp, not kept in the repo, with GCC 11.4 and AddressSanitizer and UndefinedBehaviorSanitizer; it kept 3 undo steps of 5 and left 2 shapes after undoing all it could.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- What the Memento pattern is for: saving an object's state so that it
+  can be put back later, as undo, "revert to saved", or a checkpoint
+  before a risky step.
+- How to do it **without breaking encapsulation**: the object makes its
+  own snapshots, and the code that keeps them cannot read or change
+  what is inside.
+- Which state belongs in a snapshot and which does not, and why
+  restoring must still leave the object valid.
+- What whole-state snapshots cost in memory, and the usual ways to
+  reduce it.
+
+<Callout kind="prerequisite">
+
+This page assumes you have read [Command](/patterns/command/), which
+builds undo by recording each change and how to reverse it. Memento is
+the other main way to build undo, and the two are compared below. It
+also uses `friend` and nested classes; see
+[classes and access](/cpp/classes-and-access/).
+
+</Callout>
+
+## The problem
+
+A small vector drawing editor holds shapes on a canvas, each with an
+id, a kind, and a position, and the canvas has a background colour.
+The user can also zoom and select a shape.
+
+1. **FR-1** Undo and redo every change to the **document**: adding,
+   moving, or removing a shape, and changing the background.
+2. **FR-2** Zoom and selection are **view** settings: undo does not
+   change them. But after an undo, the selection must not name a shape
+   that no longer exists.
+3. **FR-3** When the canvas gains new document state later (layers, a
+   title, a grid size), undo must cover it without anyone remembering to
+   update the undo code.
+4. **C-1** (constraint) Only the canvas may change the document. The
+   undo history must not be a back door around the canvas's rules, such
+   as "every shape id is unique".
+
+## The straightforward solution
+
+Let the history copy what it needs from the canvas, through public
+getters and setters:
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="main.cpp" region="before-usage" />
+
+The first line of the output, under [Check](#check), shows the result:
+the background is still blue after the undo.
+
+- **The history must know every field.** When the background colour
+  was added, the history was not updated, so undo silently ignores it
+  (FR-3 fails). Nothing in the compiler connects the two classes.
+- **`set_shapes` is a public door into the canvas.** Any code can now
+  replace the shapes, including with two shapes that share an id, and
+  `next_id_` does not know (C-1 fails).
+- **Some state is missing that the history cannot even see.**
+  `next_id_` is private, so it is never saved. Here that only means ids
+  are skipped after an undo, but the history cannot restore what it
+  cannot read.
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="test_memento.cpp" region="before-tests" />
+
+## The pattern
+
+<GlossaryTerm id="memento-pattern">Memento</GlossaryTerm> lets an
+object make a snapshot of its own state, which other code keeps but
+cannot open, and later hand the snapshot back to be restored.
+
+Its participants:
+
+- The **originator**: the object whose state is saved. It makes
+  snapshots and restores from them, and is the only code that knows
+  what they contain. Here, `Canvas`.
+- The **memento**: the snapshot. To everyone except the originator, it
+  is an opaque value. Here, `Canvas::Snapshot`.
+- The **caretaker**: keeps snapshots and decides when to save and
+  restore, without looking inside. Here, `History`.
+
+The originator decides **what** is saved; the caretaker decides
+**when** and **how many**. That split is what fixes the before-version:
+the one class that knows the fields is the one that saves them.
+
+<Diagram
+  id="memento-canvas-classes"
+  kind="uml-class"
+  caption="Canvas makes and reads snapshots; History keeps them without seeing inside"
+  code={`classDiagram
+  class Canvas {
+    -Document document_
+    -optional~int~ selected_
+    -int zoom_
+    +add(kind, x, y) int
+    +move(id, dx, dy) void
+    +remove(id) void
+    +set_background(colour) void
+    +select(id) void
+    +set_zoom(percent) void
+    +save() Snapshot
+    +restore(snapshot) void
+  }
+  class Snapshot {
+    -Document document_
+    +shape_count() size_t
+  }
+  class Document {
+    +vector~Shape~ shapes
+    +Colour background
+    +int next_id
+  }
+  class History {
+    -vector~Snapshot~ undo_
+    -vector~Snapshot~ redo_
+    +checkpoint(canvas) void
+    +undo(canvas) bool
+    +redo(canvas) bool
+  }
+  Canvas *-- Document : document_
+  Snapshot *-- Document : a copy
+  Canvas ..> Snapshot : save() makes, restore() reads
+  History *-- "0..*" Snapshot : owns
+  History ..> Canvas : uses during each call`}
+>
+A class diagram with four boxes. Canvas holds a Document, an optional
+selected id, and a zoom level; its functions are add, move, remove, set_background, select, set_zoom, save, which returns a Snapshot, and
+restore, which takes one. Snapshot holds its own Document and has one
+public function, shape_count. Document is a plain struct with a vector
+of shapes, a background colour, and the next id to hand out. History
+holds two vectors of snapshots, for undo and redo, and has checkpoint,
+undo, and redo, each taking a canvas. Filled-diamond lines show that
+the canvas owns its document and that each snapshot owns a copy of one.
+A dashed arrow from Canvas to Snapshot shows that save makes snapshots
+and restore reads them. A filled-diamond line from History to Snapshot
+shows that the history owns any number of snapshots. A dashed arrow
+from History to Canvas shows that the history uses a canvas only during
+each call, and keeps no pointer to it.
+</Diagram>
+
+## The C++ implementation
+
+### The originator and the memento
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="canvas.hpp" region="canvas" />
+
+- **All undoable state is in one private struct, `Document`.** Saving
+  copies the struct, so a field added to `Document` later is saved and
+  restored without any other change (FR-3). The view state, `selected_`
+  and `zoom_`, is deliberately outside it (FR-2).
+- **`Snapshot`'s contents are private, and `Canvas` is its friend.**
+  Only `Canvas` can make a snapshot or read one. The caretaker can
+  store, copy, and hand back snapshots, and nothing else (C-1).
+- **`Snapshot` offers one public query, `shape_count`.** A memento may
+  show harmless facts about itself, such as a size or a label for an
+  undo menu, as long as it does not expose the state it protects.
+- **`Snapshot` is a value type.** It holds a copy of the document, not
+  a pointer to the canvas, so it stays valid after more edits, and even after the canvas is destroyed. Nothing ties it to the canvas that made it: it can be restored into a different `Canvas`. It is copyable and movable, and moving
+  it cannot throw (a `static_assert` in the tests checks this).
+- **`Snapshot` is defined after `Canvas`.** It holds a `Document` by value, so it must be defined after `Document` is complete. It could go inside `Canvas`, after the private section; defining it after `Canvas` keeps the class's interface short. `Canvas` declares `class Snapshot;` first so that `save` and `restore` can name it.
+- **Access works in one direction only.** `Snapshot` may use the private type `Canvas::Document` because a nested class is a member of `Canvas`, with the same access as any other member. `Canvas` has no special access to `Snapshot`'s private members, which is why `Snapshot` declares `friend class Canvas`.
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="canvas.cpp" region="canvas-impl" />
+
+- **`save` is a copy.** It is `const`: making a snapshot does not change
+  the canvas.
+- **`restore` copies first, then moves.** If copying the shapes throws
+  (for example, `std::bad_alloc`), the canvas is unchanged. The move into `document_` cannot throw: moving a `std::vector` with the default allocator is `noexcept`, and a `static_assert` in `restore` checks this for the whole `Document`. Together, that is the **strong
+  exception guarantee**: a restore either happens completely or not at
+  all.
+- **Restoring repairs the view** (FR-2). If the selected shape is not
+  in the restored document, the selection is cleared. A memento
+  restores the state it holds, but the originator must still make sure
+  that everything else agrees with it.
+
+### The caretaker
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="history.hpp" region="history" />
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="history.cpp" region="history-impl" />
+
+<Walkthrough title="History::step, and the two lists in the Check run">
+
+`step(from, to, canvas)` moves one snapshot's worth of history from one
+list to the other. Undo calls it as `step(undo_, redo_, canvas)`, redo as
+`step(redo_, undo_, canvas)`.
+
+1. **Nothing to do?** If `from` is empty, return `false` at once. Nothing
+   has been touched.
+2. **Make room in `to`.** If `to` is full (`size() == capacity()`), reserve
+   double the space (at least 1). This is the only allocation the final
+   `push_back` could need, so it is done now, while nothing has changed.
+3. **Save the present.** `canvas.save()` copies the current document into
+   `current`. This can throw too, and still nothing has changed.
+4. **Restore the past.** `canvas.restore(from.back())` copies the newest
+   snapshot in `from` into the canvas. `restore` is all or nothing: if it
+   throws, the canvas is as it was, and so are both lists.
+5. **Move the lists.** Push `current` onto `to` (there is room, and moving a
+   snapshot cannot throw), then pop the restored snapshot off `from`.
+
+Steps 1 to 4 may fail but change nothing that was not put back; step 5
+cannot fail. That ordering is what gives the strong guarantee.
+
+Here are the two lists during the Check run below. "C" is the circle (id 1)
+and "S" the square (id 2). Each entry in square brackets is one snapshot,
+oldest first. Every snapshot on `undo_` has a white background, because all
+four checkpoints were made before the background turned blue.
+
+| After                      | `undo_`                            | `redo_`                              | Canvas            |
+| -------------------------- | ---------------------------------- | ------------------------------------ | ----------------- |
+| the four edits             | [no shapes] [C(10,10)] [C(10,10) S] [C(15,30) S] | empty                  | C(15,30) S, blue  |
+| first `undo`               | [no shapes] [C(10,10)] [C(10,10) S] | [C(15,30) S, blue]                  | C(15,30) S, white |
+| second `undo`              | [no shapes] [C(10,10)]             | [C(15,30) S, blue] [C(15,30) S, white] | C(10,10) S, white |
+| `redo`                     | [no shapes] [C(10,10)] [C(10,10) S] | [C(15,30) S, blue]                  | C(15,30) S, white |
+
+At the end there are 3 + 1 = 4 snapshots, holding 0 + 1 + 2 + 2 = 5 shapes,
+which is the last line of the output. The zoom (150) is in none of them.
+
+</Walkthrough>
+
+- **`checkpoint` is called before each change**, not after: the snapshot
+  holds the state the change is about to replace. A new change also
+  clears the redo list, since redoing an old future on top of a new
+  change makes no sense.
+- **Undo and redo are one function, `step`, with the lists swapped.**
+  Undo saves the current state on the redo list and restores the
+  newest undo snapshot; redo does the reverse.
+- **`step` keeps the strong guarantee too.** It makes room in `to` first, if needed, then saves the current state, both before anything changes. It grows `to` by doubling, because `reserve(size() + 1)` may allocate exactly one more slot each time, and a run of undos would then reallocate on every step.
+  Then it restores, which is all or nothing. The final `push_back`
+  cannot fail: the room is already there, and moving a snapshot cannot
+  throw. If any step throws, the canvas and both lists are as they were,
+  and the user can simply try again.
+- **The history keeps no pointer to the canvas.** Each call takes the
+  canvas by reference for the length of the call, so there is no
+  lifetime to manage between them.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="memento-canvas-outline"
+  caption="The canvas (originator), its snapshot (memento), and the history (caretaker)"
+  code={`class Canvas // the originator: owns the document and the view
+- Document document_; // shapes, background, next_id: everything undo covers
+- std::optional<int> selected_; // view: not undone
+- int zoom_; // view: not undone
++ int add(std::string kind, int x, int y); // returns the new id
++ void move(int id, int dx, int dy); // throws std::out_of_range
++ void remove(int id); // throws std::out_of_range
++ void set_background(Colour colour);
++ void select(int id); // throws std::out_of_range
++ void set_zoom(int percent);
++ Snapshot save() const;
++ void restore(const Snapshot& snapshot); // strong guarantee; clears a stale selection
+class Canvas::Snapshot // the memento: an opaque value; Canvas is a friend
+- explicit Snapshot(Document document); // private: only Canvas can make one
+- Document document_; // a copy
++ std::size_t shape_count() const; // the only public query
+class History // the caretaker: never looks inside a snapshot
+- std::vector<Canvas::Snapshot> undo_;
+- std::vector<Canvas::Snapshot> redo_;
++ void checkpoint(const Canvas& canvas); // before each change; clears redo
++ bool undo(Canvas& canvas); // false if there is nothing to undo
++ bool redo(Canvas& canvas); // false if there is nothing to redo
++ std::size_t snapshots() const;
++ std::size_t shapes_held() const;`}
+/>
+
+The outline leaves out the read-only getters (`shapes`, `background`,
+`selected`, `zoom`), `Canvas::find`, `History::step`, and the
+`Document` and `Shape` structs.
+
+### Following one undo
+
+<Diagram
+  id="memento-undo-sequence"
+  kind="sequence"
+  caption="Undo: the history saves the current state for redo, then hands the canvas its newest snapshot"
+  code={`sequenceDiagram
+  participant Editor as editor code
+  participant History
+  participant Canvas
+  Editor->>History: undo(canvas)
+  History->>History: reserve room in redo_
+  History->>Canvas: save()
+  Canvas-->>History: snapshot of the current document
+  History->>Canvas: restore(newest in undo_)
+  Canvas->>Canvas: copy, then move into document_
+  Canvas->>Canvas: clear the selection if its shape is gone
+  History->>History: push the saved snapshot onto redo_
+  History->>History: pop the newest from undo_
+  History-->>Editor: true`}
+>
+A sequence diagram with three participants: the editor code, History,
+and Canvas. The editor calls undo on the history, passing the canvas.
+The history first reserves room in its redo list. It calls save on the
+canvas, which returns a snapshot of the current document. It then calls
+restore on the canvas with the newest snapshot in its undo list. The
+canvas copies that snapshot's document and moves the copy into its own,
+then clears its selection if the selected shape no longer exists. Back
+in the history, the saved snapshot is pushed onto the redo list and the
+newest undo snapshot is removed. undo returns true to the editor.
+</Diagram>
+
+## Check
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/memento/editor-snapshots" />
+
+Read the output against the requirements:
+
+- **The first undo turns the background white again** (FR-1): the
+  change the before-version could not undo. The circle is still at
+  (15, 30), because that was an earlier change.
+- **The second undo moves the circle back** to (10, 10); **redo**
+  moves it to (15, 30) again, with the background still white, because
+  the background change is now one step further forward on the redo
+  list.
+- **The zoom stays at 150 throughout** (FR-2). It is view state and
+  was never in a snapshot.
+- **`4 snapshots holding 5 shape copies`.** Three on the undo list
+  (holding 0, 1, and 2 shapes) and one on the redo list (2 shapes). Each
+  snapshot holds a whole copy of the document, which is the cost
+  discussed below.
+
+<CodeFromExample example="patterns/memento/editor-snapshots" file="test_memento.cpp" region="tests" />
+
+- `the_view_is_not_undone_but_stays_valid` undoes the adding of a
+  selected shape: the zoom stays, and the selection is cleared.
+- `the_id_counter_is_part_of_the_snapshot` shows that `next_id` comes
+  back with the document. After undoing the only add, id 1 is free
+  again, and the next shape gets it. The old shape 1 is gone from the document, and the next checkpoint clears the redo list, so nothing in the canvas or the history refers to it. Code outside that kept id 1 would now name the new shape. If that matters, keep the counter outside `Document`, so that it only grows; ids stay unique either way.
+- `a_new_change_clears_redo` checks that there is no redo after a new
+  change.
+
+## What it costs
+
+Every snapshot here is a **whole copy of the document**. With _s_
+shapes and _h_ undo steps, the history holds about _s_ × _h_ shapes.
+For a canvas of a few hundred shapes and a hundred undo steps, that is
+tens of thousands of small structs, which most programs can afford. For
+a large image, a long text, or a game world, it may not be.
+
+The usual ways to reduce it:
+
+| Approach                                                                                     | Saves memory by                                     | Costs                                                                   |
+| -------------------------------------------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Limit the history** to the last _N_ steps (see the exercise)                               | forgetting old snapshots                            | the user cannot undo past _N_                                           |
+| **Record changes instead** of states: [Command](/patterns/command/)                         | storing only what each step changed                 | every change needs a correct reverse                                    |
+| **Share unchanged parts** between snapshots, for example holding `std::shared_ptr<const Shape>` | copying pointers, not shapes, for what did not change | more complex code; every shared part must be immutable           |
+| **Save only part of the state** that a step can change                                       | smaller snapshots                                   | the originator must know which part each step touches                   |
+
+None of these is measured here: the example counts shape copies, not
+bytes. Measure the real program before deciding that snapshots are too
+expensive.
+
+### Memento or Command?
+
+| Question                              | Memento                                      | Command                                         |
+| ------------------------------------- | -------------------------------------------- | ----------------------------------------------- |
+| What is stored per step?              | the whole state (or a large part of it)      | what the step did, and how to reverse it        |
+| What must each change provide?        | nothing: call `checkpoint` before it         | a correct `undo`, for every kind of change      |
+| A change that is hard to reverse      | easy: the old state is just restored         | hard: the command must save what it destroys    |
+| Large state, small changes            | expensive                                    | cheap                                           |
+| Knowing what each step did | not by itself; the caller must supply a label (see below) | yes: "moved circle 1", for an undo menu         |
+
+They combine well: a command that cannot reverse its change, such as a
+filter applied to an image, can keep a memento of the part it changed.
+
+## When to use it
+
+- An object's state must be **saved and restored**: undo, "revert",
+  checkpoints, cancelling a dialog, rolling back after a failed step.
+- The state is **private**, and should stay so: you do not want
+  getters and setters for everything just so that a history class can
+  copy it.
+- The state is **small enough to copy**, or can be shared cheaply, as
+  measured in the program you have.
+
+## When not to use it
+
+- **The state is already a public value.** If a `struct Settings` is
+  meant to be read and written by anyone, keep a copy of it: that is a
+  memento without the ceremony.
+- **The state is large and the changes are small.** Record the changes
+  instead ([Command](/patterns/command/)).
+- **The state includes things you cannot copy**: open files, network
+  connections, other threads. A snapshot of a file handle does not
+  restore the file. Save a description of such things (a path, an
+  address) and reopen them, or leave them out of the snapshot.
+- **The state is shared with other objects.** Restoring one object's
+  snapshot can leave others out of step with it. Snapshot all of them
+  together, or rethink who owns that state.
+
+## Costs
+
+- **Memory**, as above: whole copies add up.
+- **The originator must decide what is document and what is view.**
+  Getting it wrong either undoes too much (undo changes the zoom) or
+  too little (undo misses a field).
+- **Restoring must keep the object valid.** Everything that is not in
+  the snapshot must still agree with what is, like the selection here.
+- **The caretaker must save at the right moments.** A change made without a `checkpoint` before it merges into the previous step. And a checkpoint whose change then fails (for example, `move` throws `std::out_of_range` for an unknown id) leaves an undo step that does nothing, and has already cleared redo. If changes can fail, save first and keep the snapshot only on success: take `canvas.save()`, make the change, then hand the snapshot to the history.
+
+## Common misuse
+
+- **Getters and setters "for the history".** A public `set_state` with
+  everything in it is not a memento; it is a public door into the
+  object (the before-version).
+- **A memento that holds pointers into the originator.** A snapshot of `std::vector<Shape*>` points at the shapes that will change next, or that may already be destroyed (after `remove`, or when the vector reallocates). Restoring it brings back their current values at best, and dangling pointers at worst. Copy values, or share only immutable
+  ones.
+- **Saving the view with the document.** Undo then jumps the zoom and
+  selection around with every step.
+- **Restoring with a weaker guarantee than you think.** Assigning a
+  large structure in place can fail halfway on some types. Copy first,
+  then move or swap, as `restore` does.
+
+## When the requirements change
+
+- **"Add layers."** Add `std::vector<Layer>` to `Document`. Saving and
+  restoring cover it with no other change (FR-3).
+- **"Show the undo history as a list: 'Move circle', 'Change
+  background'."** Store a label with each snapshot in `History`, given
+  by the caller of `checkpoint`. The snapshot itself does not need to
+  change.
+- **"Save the document to a file."** A snapshot is not a file format.
+  Write a separate save function, with a versioned format, so that old
+  files still open after `Document` changes.
+- **"Undo used too much memory on large drawings."** Limit the
+  history, or share unchanged shapes between snapshots; see the table
+  above.
+
+## Exercise
+
+<Exercise title="Limit the history size">
+
+Change `History` so that it keeps at most _N_ undo steps, given when it
+is constructed. When a new checkpoint would make the history hold more
+than _N_, the oldest one is forgotten.
+
+1. Which container would you use for the undo list, and why?
+2. Write the new `checkpoint`, and keep `undo` and `redo` working.
+   Explain whether `undo` still has the strong exception guarantee.
+3. What should happen if _N_ is 0?
+4. After five changes with _N_ = 3, the user presses undo until it
+   stops. How many shapes are left, if each change added one?
+
+<Fragment slot="answer">
+
+**1.** `std::deque`: it can remove the oldest element from the front in
+constant time, and add to the back. A `std::vector` would have to shift
+every snapshot along with `erase(begin())`, which moves every remaining snapshot each time: cheap moves, but _O_(_N_) per checkpoint. (A fixed-size ring buffer, like the one on the
+[Iterator](/patterns/iterator/) page, would also work.)
+
+**2.**
+
+```cpp
+// A history that keeps at most `limit` undo snapshots. std::deque (a
+// double-ended queue) can drop the oldest snapshot from the front cheaply.
+class History {
+public:
+    // Refuses a limit of 0: a history that can keep nothing is a mistake.
+    explicit History(std::size_t limit) : limit_{limit} {
+        if (limit == 0) {
+            throw std::invalid_argument("a history must keep at least one snapshot");
+        }
+    }
+
+    // Save first; only then, if the list has grown past the limit, forget
+    // the oldest. The list is never longer than limit_ after this returns.
+    void checkpoint(const Canvas& canvas) {
+        undo_.push_back(canvas.save());
+        if (undo_.size() > limit_) {
+            undo_.pop_front();  // forget the oldest
+        }
+        redo_.clear();
+    }
+
+    bool undo(Canvas& canvas) { return step(undo_, redo_, canvas); }
+    bool redo(Canvas& canvas) { return step(redo_, undo_, canvas); }
+
+private:
+    // The same job as the example's step, without reserve (a deque has
+    // none). It pushes the current state first, and undoes that push if
+    // the restore throws, so a failure still changes nothing.
+    static bool step(std::deque<Canvas::Snapshot>& from,
+                     std::deque<Canvas::Snapshot>& to, Canvas& canvas) {
+        if (from.empty()) {
+            return false;
+        }
+        to.push_back(canvas.save());  // may throw; nothing else has changed
+        try {
+            canvas.restore(from.back());
+        } catch (...) {     // `...` catches an exception of any type
+            to.pop_back();  // put `to` back as it was
+            throw;          // a bare `throw;` passes the same exception on to the caller
+        }
+        from.pop_back();
+        return true;
+    }
+
+    std::size_t limit_;
+    std::deque<Canvas::Snapshot> undo_;
+    std::deque<Canvas::Snapshot> redo_;
+};
+```
+
+`std::deque` has no `reserve`, so the trick in the example (make room
+first, so the last `push_back` cannot fail) is not available. Instead,
+`step` pushes the current state first, and takes it off again if the
+restore throws. `pop_back` cannot throw, so the strong guarantee still
+holds. The redo list is not limited here: it can only hold what was
+undone, which is at most _N_ steps.
+
+**3.** A history that keeps nothing cannot undo anything. Either refuse
+it, as above, or accept it as "undo is off" and document that. What you
+should not do is accept 0 and then keep one anyway.
+
+**4.** Two. The first two checkpoints were forgotten, so three undos
+remove the last three shapes, and the first two stay. A scratch program
+built on the example's canvas printed "undo steps kept: 3" and "undone
+3, shapes left 2".
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Command** builds undo from changes instead of states, and the two
+  combine; see [Memento or Command?](#memento-or-command) and
+  [Command](/patterns/command/).
+- **Prototype** also copies an object, but to make a new one, not to
+  restore an old state. See [Prototype](/patterns/prototype/).
+- **Iterator**'s ring buffer is a natural container for a history with
+  a fixed limit. See [Iterator](/patterns/iterator/).
+
+## Summary
+
+- Memento saves an object's state as an opaque value that others keep
+  but cannot open, so the object can be restored without exposing its
+  internals.
+- The originator decides what is saved; the caretaker decides when and
+  how many.
+- In C++, a nested snapshot class with private contents and the
+  originator as a friend gives exactly that access. Keep the undoable
+  state in one struct, so a new field is saved automatically.
+- Keep view state out of the snapshot, and make restore leave the
+  object valid, with the strong exception guarantee when you can.
+- Whole copies cost memory. Limit the history, share unchanged parts,
+  or record changes with Command when the state is large.
+
+## Related pages
+
+<RelatedPages />

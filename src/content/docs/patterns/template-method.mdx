@@ -1,0 +1,640 @@
+---
+title: Template Method
+description: Write the steps of an algorithm once, in a base-class function that derived classes cannot change, and let each derived class supply only the steps that differ. Shown with a C++ member import from CSV and key-value text, using the non-virtual interface idiom, with the costs of inheritance and how the same design looks with Strategy.
+pageId: PAT-22
+section: patterns
+difficulty: intermediate
+prerequisites: [CPP-10, PAT-21]
+concepts:
+  [
+    template method pattern,
+    algorithm skeleton,
+    primitive operation,
+    hook,
+    non-virtual interface idiom,
+    fragile base class,
+  ]
+related: [PAT-21, PAT-27, PAT-29, CPP-10, CPP-11, PRN-05, PRN-10]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Template Method is one of the widely known object-oriented design patterns, and the non-virtual interface idiom is a widely used C++ practice; both are explained here without quoting any source. The member-import example is original (examples/patterns/template-method/data-import); the two copied import functions and the template-method version are compiled and run, and tests pin how the copies drifted apart. The Strategy version in the exercise answer is a design outline, not compiled code.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Template Method solves, shown before the pattern is named:
+  several procedures that follow the **same steps** and differ in a few
+  of them, and the bugs that appear when each is written separately.
+- How to separate the **fixed** steps from the steps that **vary**.
+- The parts of the pattern: the **template method**, the **primitive
+  operations** a derived class must supply, and **hooks** it may
+  override.
+- The C++ **non-virtual interface** idiom: a public non-virtual function
+  that calls private virtual ones.
+- Why inheritance makes this design **fragile**, and when the
+  [Strategy](/patterns/strategy/) version is better.
+
+<Callout kind="prerequisite">
+
+This page assumes you know virtual functions, `override`, `final`, and
+pure virtual functions from
+[inheritance and interfaces](/cpp/inheritance-and-interfaces/), and the
+[Strategy](/patterns/strategy/) pattern, which this page compares
+against at the end.
+
+</Callout>
+
+## The problem
+
+A gym is moving its member list into a new system. Members arrive in
+two formats: a CSV export from the old website, and blocks of
+`key: value` lines sent by a partner gym.
+
+**Requirements:**
+
+1. **FR-1** Import members from **CSV** (one line per member,
+   `id,name,email`; the first line may be a header) and from
+   **key-value blocks** (one block per member, blocks separated by a
+   blank line).
+2. **FR-2** Every member must have a positive whole-number id, a name
+   that is not empty, and an email that contains `@`.
+3. **FR-3** Ids are unique. A record whose id is already in the
+   directory is rejected.
+4. **FR-4** A record that breaks a rule, or cannot be read, is
+   **reported** with its position and a reason. The rest of the input is
+   still imported.
+5. **FR-5** Blank lines are ignored.
+
+FR-2 to FR-5 are the same for every format. Only reading the text
+differs. (Reading the id as a positive number is part of reading the
+text, so it is the one FR-2 rule each format applies, through a shared
+helper.) That sentence, "the same except for…", is the signal for this
+pattern.
+
+<CodeFromExample example="patterns/template-method/data-import" file="member.hpp" region="member" />
+
+**Where Template Method shows up in requirements.** Listen for "every
+import (export, report, payment) **must**…", followed by a list of
+steps, then "the only difference is how we read (write, format) it". In
+code, the signal is two or more functions with the **same shape**: the
+same loop, the same checks, the same bookkeeping, with a few lines that
+differ in the middle. The pattern is common in import and export code,
+report generators, and frameworks that call your code at fixed points;
+in application code, a function that takes the varying step as a
+parameter is often enough.
+
+## The straightforward solution
+
+The first version has one function per format. The CSV import came
+first; the key-value import was written later by copying it and
+changing the parsing:
+
+<CodeFromExample example="patterns/template-method/data-import" file="before.cpp" region="before-csv" />
+
+<CodeFromExample example="patterns/template-method/data-import" file="before.cpp" region="before-key-value" />
+
+Read them side by side. They have drifted apart:
+
+| Step                    | `import_csv`                         | `import_key_value`                                   |
+| ----------------------- | ------------------------------------ | ---------------------------------------------------- |
+| Split into records      | lines                                | blocks                                               |
+| Skip a header           | yes, on the first line               | not needed                                           |
+| Read one record         | three comma-separated fields         | `key: value` lines                                   |
+| Empty name (FR-2)       | rejected                             | **accepted**: the check was never copied              |
+| Email without `@`       | rejected                             | rejected                                             |
+| Duplicate id (FR-3)     | rejected and reported                | **`directory.add` throws**, and the import stops halfway |
+
+The last row is the worst. `MemberDirectory::add` throws
+`std::invalid_argument` on a duplicate, and `import_key_value` catches
+only `ParseError`. So a duplicate stops the whole import, and the
+members before it are already stored while the ones after it are not.
+Nobody wrote that on purpose; the second copy simply missed a check.
+These tests pin both differences:
+
+<CodeFromExample example="patterns/template-method/data-import" file="test_import.cpp" region="before-tests" />
+
+This is the cost of duplicated **steps**, not just duplicated lines:
+every rule that applies to all formats lives in each copy, and each copy
+can get it wrong separately. The
+[DRY page](/principles/dry-kiss-yagni/) calls this duplicated
+knowledge.
+
+## Step 1: separate the fixed steps from the varying ones
+
+List the steps of one import and ask, for each, whether it is the same
+for every format:
+
+| # | Step                                          | Same for every format?                       | Who should own it           |
+| - | --------------------------------------------- | -------------------------------------------- | --------------------------- |
+| 1 | Split the text into records                   | no: lines or blocks                          | each format                 |
+| 2 | Skip a header record                          | no, but most formats have none               | each format, with a default |
+| 3 | Read one record into a `Member`               | no                                           | each format                 |
+| 4 | Check the name, email, and duplicate id (FR-2, FR-3) | **yes**                               | written once                |
+| 5 | Store the member, or report why not (FR-4)    | **yes**                                      | written once                |
+| – | The order of the steps, and the loop          | **yes**                                      | written once                |
+
+The fixed parts include the **order**: no format may store a member
+before checking it. So the code that runs the steps must be written
+once, and a format must not be able to change it.
+
+## The pattern
+
+<Callout kind="good-solution" title="Template Method, in one sentence">
+
+Write the steps of an algorithm once, in a base-class function that
+derived classes cannot change, and let each derived class supply only
+the steps that differ.
+
+</Callout>
+
+That is the <GlossaryTerm id="template-method-pattern">Template Method pattern</GlossaryTerm>.
+
+| Role                     | What it does                                                         | In this example                       |
+| ------------------------ | -------------------------------------------------------------------- | ------------------------------------- |
+| **Template method**      | The fixed steps, in order; not virtual                               | `Importer::run`                       |
+| **Primitive operations** | Steps every derived class **must** supply; pure virtual              | `split_records`, `parse_record`       |
+| **Hook**                 | A step with a default that a derived class **may** override          | `is_header` (default: no header)      |
+| **Concrete classes**     | Supply the steps for one variant                                     | `CsvImporter`, `KeyValueImporter`     |
+
+The name has nothing to do with C++ templates. "Template" here means a
+fixed outline with blanks for the derived classes to fill in.
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="template-method-importer-outline"
+  caption="The base class owns the steps and the order; each format fills in only its own steps"
+  code={`class Importer // abstract base
++ ImportReport run(std::string_view text, MemberDirectory& directory) const; // the template method; not virtual
++ virtual ~Importer() = default;
++ virtual std::vector<std::string_view> split_records(std::string_view text) const = 0; // private: a primitive operation
++ virtual Member parse_record(std::string_view record) const = 0; // private: throws ParseError
++ virtual bool is_header(std::size_t index, std::string_view record) const; // private: a hook, default false
+class CsvImporter final // is an Importer
++ std::vector<std::string_view> split_records(std::string_view text) const override; // private; lines
++ bool is_header(std::size_t index, std::string_view record) const override; // private; "id," on line 1
++ Member parse_record(std::string_view record) const override; // private; id,name,email
+class KeyValueImporter final // is an Importer
++ std::vector<std::string_view> split_records(std::string_view text) const override; // private; blocks
++ Member parse_record(std::string_view record) const override; // private; key: value lines`}
+/>
+
+In this outline, the note "private" marks the **private** member
+functions, because in this design the virtual steps are private. None of these classes has a
+data member: an importer holds no state between calls. The protected
+constructor and copy operations of `Importer` are left out.
+
+<Diagram
+  id="template-method-entities"
+  kind="flowchart"
+  caption="Two formats are an Importer; run uses the directory and creates a report; main uses the formats"
+  code={`flowchart TB
+  MN["main"] -.->|uses| CI
+  MN -.->|uses| KI
+  CI["CsvImporter"] ==>|is a| IM["Importer<br/>run: the fixed steps"]
+  KI["KeyValueImporter"] ==>|is a| IM
+  IM -.->|checks and adds to| MD["MemberDirectory"]
+  IM -->|creates| RP["ImportReport"]`}
+>
+A thick arrow means "is a" (implements or inherits), a dashed arrow
+means "uses", and a solid arrow means flow or creation. CsvImporter and
+KeyValueImporter each have a thick arrow labelled "is a" to Importer,
+whose run function holds the fixed steps. Importer has a dashed arrow
+labelled "checks and adds to" to MemberDirectory and a solid arrow
+labelled "creates" to ImportReport. main has dashed "uses" arrows to
+CsvImporter and KeyValueImporter.
+</Diagram>
+
+## The C++ implementation
+
+### The base class: steps fixed, blanks private
+
+<CodeFromExample example="patterns/template-method/data-import" file="importer.hpp" region="importer" />
+
+This layout is the <GlossaryTerm id="non-virtual-interface">non-virtual interface</GlossaryTerm> idiom (often shortened to
+NVI):
+
+- **The public function is not virtual.** Callers call `run`, and every
+  call goes through the same steps. No derived class can override `run`
+  and skip the checks.
+- **The virtual functions are private.** A derived class can still
+  **override** a private virtual function; C++ allows it, because
+  overriding is about which function runs, not about who may call it.
+  But only `Importer`'s own code can **call** the steps, so nobody can
+  call `parse_record` on its own and store the result without the
+  checks.
+- **A step is `protected` instead** only when a derived class must call
+  the base version of it, for example to add to a default instead of
+  replacing it. No step here needs that.
+
+### The template method itself
+
+<CodeFromExample example="patterns/template-method/data-import" file="importer.cpp" region="run" />
+
+The comments number the steps from the table in Step 1. Steps 1–3 are
+calls to virtual functions; steps 4 and 5 are ordinary code that every
+format shares. `problem_with`, in an unnamed namespace in the same file,
+holds the name, email, and duplicate-id checks, once. The id itself is
+read by `parse_id`, a helper in `text.hpp` that both formats call inside
+`parse_record`; it throws `ParseError` for text that is not a positive
+number.
+
+`run` catches only `ParseError`, the one exception that means "this
+record is bad". A bad record is expected, so it is reported and the
+loop goes on (FR-4). Anything else, such as `std::bad_alloc`, means the
+import itself failed; it is not caught, and it leaves `run`. So does an
+exception from `split_records`, which runs before the loop.
+
+### The formats
+
+<CodeFromExample example="patterns/template-method/data-import" file="formats.hpp" region="formats" />
+
+<CodeFromExample example="patterns/template-method/data-import" file="formats.cpp" region="csv-impl" />
+
+<CodeFromExample example="patterns/template-method/data-import" file="formats.cpp" region="key-value-impl" />
+
+<Walkthrough title="KeyValueImporter::parse_record">
+
+`run` hands `parse_record` one block at a time. Take the second block of
+the key-value input in `main.cpp`:
+
+```text
+id: 6
+name: Eli Moss
+```
+
+1. **Read every line into the map.** `split(record, '\n')` gives two
+   lines. For `id: 6`, `find(':')` returns 2, so the key is the text
+   before position 2, `id`, and the value is everything after it, ` 6`,
+   trimmed to `6`. The second line adds `name` → `Eli Moss`. A line with
+   no colon would throw `ParseError` with "expected 'key: value'" at
+   once.
+2. **Check that the three keys are there.** The loop asks for `id`, then
+   `name`, then `email`. The first two are found; `email` is not, so it
+   throws `ParseError` with "missing email".
+3. **`run` catches it.** The block is reported as record 2, "missing
+   email", which is the line you see in the output below, and `run` goes
+   on to the third block.
+
+When all three keys are present, the last line builds the `Member`:
+`parse_id` turns the text `6` into the number 6 (or throws if it is not a
+positive number), and the name and email are copied into the member.
+Nothing here checks for an empty name, a missing `@`, or a duplicate id.
+That is on purpose: those checks are step 4 of `run`, shared by every
+format, so this function cannot forget them the way the copied function
+did.
+
+</Walkthrough>
+
+Each format is now only about reading text. `KeyValueImporter` does not
+override `is_header`, so it gets the default. Both classes are `final`:
+nothing should derive from a format, and `final` says so.
+
+<Diagram
+  id="template-method-run-sequence"
+  kind="sequence"
+  caption="One call to run on a CsvImporter: the base class calls the format's steps, then does the shared steps itself"
+  code={`sequenceDiagram
+  participant M as main
+  participant I as Importer::run
+  participant C as CsvImporter steps
+  participant D as MemberDirectory
+  M->>I: run(csv_text, directory)
+  I->>C: split_records(text)
+  C-->>I: lines
+  loop each record that is not empty
+    I->>C: is_header(i, record)
+    C-->>I: true only for line 1
+    I->>C: parse_record(record)
+    C-->>I: Member, or throws ParseError
+    I->>D: contains(id)
+    D-->>I: bool
+    I->>D: add(member), if every check passed
+  end
+  I-->>M: ImportReport`}
+>
+main calls Importer::run with the CSV text and the directory. run calls
+the CsvImporter's split_records and gets the lines back. Then, for each
+record that is not empty, run calls is_header (true only for the first line) and
+parse_record, which returns a Member or throws ParseError. run asks the
+directory whether the id is already there, and calls add only if every
+check passed. Finally run returns the ImportReport to main. Importer::run
+and the CsvImporter steps are the same object; the diagram shows them
+apart to make clear which code runs.
+</Diagram>
+
+## Ownership and lifetime
+
+| Object                | Owner                                  | Lives                                        |
+| --------------------- | -------------------------------------- | -------------------------------------------- |
+| The input text        | the caller                             | at least until `run` returns                 |
+| Each record           | nobody: a `std::string_view` into the text | only inside `run`                        |
+| Each `Member`         | `run`, then the directory              | moved into the directory when stored         |
+| The directory         | the caller                             | `run` borrows it through a reference         |
+| The importers         | the caller                             | no data members; one `const` importer can run many imports |
+
+The records are views into the caller's text, so they cost no copying.
+That is safe because they never leave `run`. It is also a contract on
+every format: `split_records` must return views into `text` itself. A
+format that built a local `std::string` and returned views into it
+would hand `run` dangling views, and the compiler would not notice. A
+`Member` holds its own
+`std::string` copies of the fields, so nothing stored in the directory
+points into the input text. If a member kept a `std::string_view` into
+the input instead, the directory would dangle as soon as the caller
+freed the text.
+
+`Importer` has a **public virtual destructor** because a program might
+choose a format at run time and hold it as
+`std::unique_ptr<Importer>`. Deleting a `CsvImporter` through that
+pointer must run the right destructor.
+
+## Trace: importing the CSV
+
+The input has a header and five members:
+
+1. `split_records` returns 7 records: 6 lines and the empty string after
+   the final newline.
+2. Record 1, `id,name,email`: `is_header` returns true → skipped.
+3. Record 2, `1,Kim Lee,kim@example.com`: parsed, checks pass →
+   stored; imported = 1.
+4. Record 3, `2,Sam Roy,sam.example.com`: parsed; no `@` → rejected,
+   "email has no '@'".
+5. Record 4, `3,,ana@example.com`: parsed; empty name → rejected.
+6. Record 5, `1,Kim Again,…`: parsed; id 1 is in the directory →
+   rejected, "duplicate id 1". The import **continues**.
+7. Record 6, `4,Lee Park`: `parse_record` throws `ParseError` → rejected,
+   "expected 3 fields, found 2".
+8. Record 7 is empty → skipped (FR-5). `run` returns the report.
+
+## Check
+
+<CodeFromExample example="patterns/template-method/data-import" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/template-method/data-import" />
+
+The key-value import now rejects the duplicate id 5 and carries on,
+which the copied function could not do.
+
+<CodeFromExample example="patterns/template-method/data-import" file="test_import.cpp" region="tests" />
+
+`every_format_gets_the_same_checks` runs the very inputs that broke the
+copied function, through `KeyValueImporter`. The duplicate is rejected
+and the member after it is imported; the empty name is refused. Those
+two bugs are now impossible to reintroduce in one format only, because
+no format contains those checks. The rule a format can still get wrong
+is the one it applies itself: a new format that read the id without
+`parse_id` could accept id 0. Everything that is written in `run` is
+safe from that; everything left to the formats is not. The guarantee
+also covers only the import path: other code could still call
+`directory.add` directly.
+
+## The cost: inheritance is a tight coupling
+
+Template Method uses **inheritance**: each format is an `Importer`.
+That couples the formats to the base class more tightly than you might
+expect. This is often called the <GlossaryTerm id="fragile-base-class">fragile base class</GlossaryTerm> problem.
+
+- **The formats depend on how the base calls them.** A format's steps
+  are written assuming `run` calls `split_records` once and then
+  `parse_record` once per record. Suppose someone later changes `run` to
+  parse every record twice, once to count and once to store. A format
+  whose `parse_record` writes to a log would now log everything twice.
+  Nothing in the types warns about it.
+- **Every format must fit the skeleton.** A JSON array cannot be split
+  into records without parsing it. A JSON importer would have to parse
+  inside `split_records` and then parse again in `parse_record`, or
+  break the skeleton.
+- **Variations multiply.** If a second step also varied, for example
+  whether a rejected record stops the import or is skipped, **and** the
+  format is CSV or key-value, inheritance needs a class per combination.
+  Composition keeps each axis separate (see the exercise).
+- **The format is fixed for the life of the object.** A `CsvImporter`
+  is always CSV. That is rarely a problem for an import, but it is for
+  behaviour that must change while running.
+
+None of these hurt **here**: the skeleton is short and stable, the
+formats are owned by the same team, and there are two of them. That is
+the situation where Template Method is a good fit.
+
+<Callout kind="warning" title="C++ trap: never run the template method from a constructor">
+
+While a base-class constructor or destructor runs, the object is not
+yet (or no longer) a derived object, so a virtual call made then runs
+the **base** version, never the override. If `Importer`'s constructor
+called `run`, `run` would call the pure virtual `split_records`, which
+is undefined behaviour. In our test on Linux, with GCC and Clang and
+their usual warning flags (`-Wall -Wextra`), calling a pure virtual
+function **directly** in a constructor drew a warning from both
+compilers, and GCC's build then failed to link. Calling it
+**indirectly**, through `run`, drew no warning; both programs compiled
+and then stopped with "pure virtual method called". Static analysers
+can catch some indirect cases, but do not rely on it.
+Call the template method only on a fully built object, as `main` does.
+
+</Callout>
+
+## Template Method or Strategy?
+
+Both patterns let one piece of code keep fixed steps while another
+supplies the varying part. The difference is **how** the varying part is
+attached:
+
+| Question                                  | Template Method                              | Strategy                                       |
+| ----------------------------------------- | -------------------------------------------- | ---------------------------------------------- |
+| How is the varying part supplied?         | by **inheriting** and overriding steps       | by **holding** an object that does the job     |
+| Who owns the fixed steps?                 | the base class                               | the context class                              |
+| Can the variant change at run time?       | no: it is the object's class                 | yes: swap the object                           |
+| Can two kinds of variation combine?       | only with a class per combination            | yes: hold two strategy objects                 |
+| Can the varying part be tested alone?     | only through `run`, since the steps are private (often enough) | yes: it is an ordinary object |
+| How many types?                           | fewer: the base and one class per variant     | one more: the strategy interface              |
+
+A rule of thumb: prefer **Strategy** when the variation could change at
+run time, could combine with another variation, or should be tested on
+its own. Choose **Template Method** when the skeleton must be enforced,
+the variants are few and stable, and the varying steps need little
+state. The exercise below converts this page's design to Strategy so
+that you can compare them directly.
+
+## When to use Template Method, and when not to
+
+**Use it when:**
+
+- several procedures share the **same steps in the same order**, and
+  the shared steps include rules that must never be skipped;
+- the steps that vary are few, small, and fit one skeleton;
+- the variants belong to the same codebase and change together with the
+  base class.
+
+**Do not use it when:**
+
+- there is **one** variant. A plain function is clearer.
+- the variants differ only in **data**: a tab-separated import differs
+  from CSV only in the separator character. Make the separator a
+  constructor parameter of `CsvImporter`; do not add a class.
+- one or two **callbacks** would do. A function that takes the varying
+  steps as parameters, for example
+  `run_import(text, directory, split, parse)` with `std::function`
+  parameters, gives the same guarantee with no class hierarchy at all.
+- the variation must change at run time, or several variations combine.
+  Use Strategy.
+
+## Costs and alternatives
+
+| Approach                                    | Good for                                               | Costs                                                           |
+| ------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------- |
+| Copied functions, one per variant           | a one-off script                                       | shared rules drift apart, as the table above shows             |
+| Template Method with NVI                    | a fixed skeleton with rules that must not be skipped   | inheritance coupling; the variant is fixed per object           |
+| One function with callback parameters       | one or two varying steps, no state                     | long parameter lists if the steps grow                          |
+| Strategy (the skeleton holds a format object) | variants that combine, change at run time, or are tested alone | one more interface; the context must manage the object's lifetime |
+
+## Common misuse
+
+- **Making the template method virtual.** Then a derived class can
+  override `run` and skip the checks, and the pattern's one guarantee is
+  gone.
+- **Public virtual steps.** Callers can then call `parse_record`
+  directly and store the result without the checks. Keep them private.
+- **A hook for every line of the skeleton** "for flexibility". Each hook
+  is another way a derived class can break the algorithm, and another
+  thing to test. Add one when a variant needs it.
+- **Deep hierarchies.** `CsvImporter` → `CsvWithHeaderImporter` →
+  `QuotedCsvWithHeaderImporter` is a sign that the variations should be
+  data (constructor parameters) or separate objects.
+- **Derived classes that must remember to call the base version** of a
+  step. That is a rule the compiler cannot check. If a step has a part
+  that must always run, move that part into the template method.
+
+## When a requirement changes
+
+**"Also accept tab-separated files."** This differs from CSV only in one
+character. Give `CsvImporter` a constructor parameter
+`char separator = ','` and a data member to store it, and use it in both
+`is_header` (the header starts with `id` and the separator) and
+`parse_record`. The importer now has one piece of state, set once and
+never changed, so a `const` importer can still run many imports. No
+new class, no new step.
+
+**"Write every rejection to the audit log."** This applies to every
+format, so it goes into the fixed part: one change in `run`, next to
+`report.rejected.push_back`. No format changes. This is the payoff of
+the pattern.
+
+**"Partner files may arrive compressed."** Decompressing is not a step
+of reading members; it happens before the import. Decompress, then pass
+the text to `run`. Adding a `decompress` hook to `Importer` would mix a
+transport concern into the parsing skeleton.
+
+## Exercise
+
+<Exercise title="Convert the import to Strategy, and compare" level={2}>
+
+1. Redesign the import so that the fixed steps live in a class that
+   **holds** a format object instead of being inherited. Sketch the
+   format interface and the class that runs the steps. Who owns the
+   format?
+2. The partner gym asks for a **strict** mode: stop at the first
+   rejected record and import nothing more, while the website import
+   keeps reporting and carrying on. Now there are three formats (CSV,
+   key-value, and a new fixed-width format) and two ways to handle a
+   rejection. How many classes does each design need, and why?
+3. Which design would you keep for this gym's import, and why? (More
+   than one answer can be justified; say what would change your mind.)
+
+<Fragment slot="answer">
+
+**1.**
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="template-method-exercise-answer"
+  caption="One possible answer: the format becomes a strategy; the fixed steps move into a final class that holds it"
+  code={`interface RecordFormat // the strategy: only how to read text
++ virtual std::vector<std::string_view> split_records(std::string_view text) const = 0;
++ virtual bool is_header(std::size_t index, std::string_view record) const; // default false
++ virtual Member parse_record(std::string_view record) const = 0; // throws ParseError
++ virtual ~RecordFormat() = default;
+class Importer final // the context: the same fixed steps as run() today
+- const RecordFormat& format_; // not owned; must outlive the importer
++ explicit Importer(const RecordFormat& format);
++ ImportReport run(std::string_view text, MemberDirectory& directory) const;`}
+/>
+
+`CsvFormat` and `KeyValueFormat` implement `RecordFormat`. The steps of
+`Importer::run` are unchanged; it calls `format_.split_records(text)`
+and so on. The format's functions are now **public**, because another
+class calls them; the guarantee that nobody skips the checks now comes
+from `Importer` being the only code that stores members, not from
+access control. Ownership is a choice: the formats are stateless, so a
+reference to one that lives in `main` is enough. If importers were
+created and kept in many places, owning it through
+`std::unique_ptr<RecordFormat>` would avoid the lifetime rule.
+
+**2.** With Strategy, the rejection handling becomes a second, separate
+object, for example a `RejectionPolicy` interface with `KeepGoing` and
+`StopAtFirst`, and `Importer` holds one format and one policy: 3 + 2 = 5
+classes, and any format works with any policy. With Template Method,
+the policy is also a step of the skeleton, so each **combination** is
+its own derived class (`StrictCsvImporter`, and so on): 3 × 2 = 6. In
+general, _a_ formats and _b_ policies cost _a_ + _b_ classes with
+Strategy and _a_ × _b_ with inheritance, and each new axis multiplies
+again. (A source such as "a file or a network stream" would not be a
+second axis here: getting the text happens before `run` is called.)
+
+**3.** For the gym today, either is defensible. Template Method is
+slightly shorter, there are two formats, and the skeleton is stable,
+so the page keeps it. You would switch to Strategy if a second axis
+of variation appeared (the rejection policy, as in question 2), if the format had
+to be chosen and changed while running, or if you wanted to test each
+format's parsing directly without going through `run`.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **Strategy:** varies the whole algorithm, or one job, through an
+  object the context holds; Template Method varies steps through
+  inheritance. See [Strategy](/patterns/strategy/), and
+  [Strategy vs State vs Template Method](/patterns/compare-strategy-state-template/).
+- **Factory Method:** a template method whose varying step is "create
+  an object", so the base class can use an object without knowing its
+  concrete type. See [Factory Method](/patterns/factory-method/).
+- **Hooks and callbacks:** a function that takes `std::function`
+  parameters is the lightweight, composition-based form of the same
+  idea.
+
+## Summary
+
+- Template Method writes the **fixed steps once**, in a base-class
+  function, and lets derived classes supply only the steps that
+  **vary**.
+- Use the C++ **non-virtual interface** idiom: public non-virtual
+  template method; private virtual steps; a hook is a virtual step with
+  a default.
+- It removes a real bug class: shared rules that drift apart between
+  copied procedures.
+- It couples variants to the base class through inheritance: they
+  depend on how and when the base calls them, cannot change at run
+  time, and multiply when variations combine.
+- Never call the template method from a constructor or destructor.
+- Prefer Strategy when variants combine, change while running, or
+  should be tested alone; prefer a parameter when variants differ only
+  in data.
+
+## Related pages
+
+<RelatedPages />

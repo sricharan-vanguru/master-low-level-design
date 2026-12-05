@@ -1,0 +1,8 @@
+add_library(principles_greeting_lib STATIC greeting.cpp sender.cpp overbuilt.cpp)
+target_include_directories(principles_greeting_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(principles_greeting SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(principles_greeting PRIVATE principles_greeting_lib)
+
+lld_add_test(principles_greeting_tests SOURCES test_greeting.cpp)
+target_link_libraries(principles_greeting_tests PRIVATE principles_greeting_lib)

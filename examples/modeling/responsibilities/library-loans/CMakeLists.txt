@@ -1,0 +1,8 @@
+add_library(modeling_loans_lib STATIC catalog.cpp member_account.cpp loan_ledger.cpp loan_desk.cpp)
+target_include_directories(modeling_loans_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(modeling_loans SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(modeling_loans PRIVATE modeling_loans_lib)
+
+lld_add_test(modeling_loans_tests SOURCES test_library_loans.cpp)
+target_link_libraries(modeling_loans_tests PRIVATE modeling_loans_lib)

@@ -1,0 +1,8 @@
+add_library(patterns_overuse_lib STATIC loans.cpp before.cpp reminders.cpp)
+target_include_directories(patterns_overuse_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(patterns_overuse SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(patterns_overuse PRIVATE patterns_overuse_lib)
+
+lld_add_test(patterns_overuse_tests SOURCES test_reminders.cpp)
+target_link_libraries(patterns_overuse_tests PRIVATE patterns_overuse_lib)

@@ -1,0 +1,690 @@
+---
+title: Strategy
+description: Put each way of doing one job behind a common interface, so the code that needs the job done can be given any of them and can switch between them. Shown with a C++ help desk that assigns tickets by round robin, least busy, or skill, in three C++ forms (a virtual interface, std::function, and a template parameter), with how to choose between them and when a plain switch is better.
+pageId: PAT-21
+section: patterns
+difficulty: beginner
+prerequisites: [PAT-00, CPP-13]
+concepts:
+  [
+    strategy pattern,
+    context,
+    concrete strategy,
+    algorithm chosen at run time,
+    std::function strategy,
+    template policy,
+    strategy state and ownership,
+  ]
+related: [PAT-00, PAT-22, PAT-20, PAT-27, PRN-04, PRN-09, CPP-13, CS-05]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general software design practice in our own words. Strategy is one of the widely known object-oriented design patterns; its intent is paraphrased here, not quoted. The help-desk example is original (examples/patterns/strategy/ticket-assignment); the switch-based version, the interface form, the std::function form, and the template form are all compiled, run, and compared by tests. The exercise answer is a design outline, not compiled code.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- The problem Strategy solves, shown before the pattern is named: one
+  job that can be done in several ways, chosen while the program runs.
+- How to decide which **data members** belong to the class that needs
+  the job done and which belong to one way of doing it.
+- The parts of the pattern (the **context**, the **strategy**, and the
+  **concrete strategies**) and how they map to C++ types.
+- Who **owns** a strategy, how long it lives, and what happens to its
+  state when it is replaced.
+- Three ways to write a strategy in C++: a **virtual interface**, a
+  **`std::function`**, and a **template parameter**, and how to choose.
+- When **not** to use Strategy: a `switch` or a plain function is often
+  the better design.
+
+<Callout kind="prerequisite">
+
+This page assumes you can read a virtual interface and a function
+template; [templates and polymorphism](/cpp/templates-and-polymorphism/)
+covers both. It also builds on
+[composition and interfaces](/principles/composition-and-interfaces/),
+where an interface was placed at a
+<GlossaryTerm id="variation-point">variation point</GlossaryTerm>, and
+on the [open/closed principle](/principles/ocp/). Strategy is the name
+for that shape when the thing that varies is **how one job is done**.
+
+</Callout>
+
+## The problem
+
+A company's support desk receives tickets from customers and gives each
+one to an agent. Different teams want tickets handed out differently.
+
+**Requirements:**
+
+1. **FR-1** Each incoming ticket goes to exactly one **available** agent.
+2. **FR-2** A team chooses how tickets are assigned:
+   - **round robin:** agents take turns;
+   - **least busy:** the agent with the fewest open tickets, the
+     earliest in the list on a tie;
+   - **skill match:** the least busy agent who has the skill the ticket
+     needs ("billing", "network"); if no such agent is available, the
+     least busy agent of all.
+3. **FR-3** A team lead can **change the rule while the desk is
+   running**. Tickets already assigned keep their agent.
+4. **FR-4** If nobody is available, the ticket is not assigned; the
+   caller keeps it and tries again later.
+5. **FR-5** An agent's count of open tickets goes up by one when they
+   are given a ticket and down by one when they resolve one.
+
+The data is simple. An agent has a name, a list of skills, whether they
+are available, and how many tickets they have open. A ticket has an id,
+a subject, and the skill it needs:
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="desk_types.hpp" region="data" />
+
+**Where Strategy shows up in requirements.** Listen for wording like
+"teams **choose how**…", "can be **changed while running**", "customers
+on the premium plan get a **different rule**", or "the partner team
+will **add their own** method". Each says that one job has several
+interchangeable ways of being done, and that the choice is made outside
+the code that needs the job done. In code, the signal is a `switch` on a
+"mode" or "kind" value that keeps growing, especially when some data
+members are used by only one `case`. Strategy is one of the patterns
+that comes up most often in application design, but a `switch` or a
+function parameter is enough more often still.
+
+## The straightforward solution
+
+The obvious design keeps every rule inside the desk and picks one with a
+`switch`:
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="before.hpp" region="before" />
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="before.cpp" region="before-assign" />
+
+The two helpers it calls are shared by every version on this page.
+`least_busy` finds the least busy available agent, optionally with a
+skill. `record_assignment` gives the ticket to the chosen agent and adds
+one to their count:
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="desk_types.hpp" region="helpers" />
+
+This version works, and a test later on this page checks that the final
+design assigns the same agents as this `switch`, rule by rule. Its limits show up when you
+look at who owns what:
+
+- **`next_` is not the desk's data.** It records whose turn it is, which
+  only round robin cares about. When the rule is least busy, `next_` is
+  a member that means nothing but still has to be kept, copied, and
+  explained. When the team switches back to round robin, it resumes
+  from a stale turn.
+- **Every new rule edits the desk.** A rule "by customer tier" means a
+  new enumerator, a new `case`, and probably new members that only that
+  `case` uses. The desk's code, and its tests, change for every rule
+  any team invents.
+- **A rule cannot be tested on its own.** To check round robin's
+  wrap-around, you must build a desk, set the rule, and assign several
+  tickets through it.
+- **A rule cannot come from outside.** If another team wants a rule of
+  their own, they must edit `HelpDesk`.
+
+<Callout kind="trade-off" title="When the switch is the right design">
+
+If there are two or three rules, none of them has state of its own, the
+same team owns all of them, and no new rule is expected, the `switch` is
+**simpler** and you should keep it. The compiler warns when an
+enumerator is missing from a `switch` with no `default:` (with `-Wall`
+in GCC and Clang), and a reader sees every rule in one place. Strategy
+pays off when rules carry their own state, are added by other people, or
+must be tested on their own. FR-3 alone does not decide it: the
+`switch` version can change its rule while running too, by changing
+the `enum` value. Here, round robin's own state, and the wish to test
+each rule alone and to let other teams add rules, are the forces that
+tip the balance.
+
+</Callout>
+
+## Step 1: sort the data and the functions
+
+Before naming any pattern, ask of each data member and each function:
+**who needs it, and for which rule?**
+
+| Data member      | Who uses it                                | Where it belongs                             |
+| ---------------- | ------------------------------------------ | -------------------------------------------- |
+| `agents_`        | every rule reads it; the desk changes it   | the desk: it owns the agents and their counts |
+| `rule_`          | the desk, to pick a branch                 | replaced by "the rule object the desk holds" |
+| `next_`          | round robin only                           | **round robin**: it is that rule's own state |
+
+| Function or need                   | Who needs it                    | Where it belongs                               |
+| ---------------------------------- | ------------------------------- | ---------------------------------------------- |
+| choose an agent for a ticket       | the desk, through whichever rule | one function per rule, same signature           |
+| give the ticket and count it (FR-5) | the desk, for every rule        | the desk: the count must be right whatever the rule |
+| check the rule chose sensibly      | the desk                        | the desk: it must not trust every rule blindly  |
+| make an agent unavailable, resolve | the team lead, the agent        | the desk                                       |
+
+Two decisions fall out of these tables:
+
+1. **A rule chooses; the desk assigns.** If each rule also updated the
+   counts, every rule would have to get FR-5 right, and one buggy rule
+   could break the counts for everyone. So a rule only returns **which**
+   agent, and the desk does the rest, in one place.
+2. **Each rule's state lives in the rule.** `next_` moves into round
+   robin. When round robin is not in use, its state does not exist.
+
+## The pattern
+
+<Callout kind="good-solution" title="Strategy, in one sentence">
+
+Put each way of doing one job behind a common interface, so the code
+that needs the job done can be given any of them, can switch between
+them, and does not change when a new one is added.
+
+</Callout>
+
+The <GlossaryTerm id="strategy-pattern">Strategy pattern</GlossaryTerm>
+has three roles, plus the code that picks one:
+
+| Role                  | What it does                                      | In this example                        |
+| --------------------- | ------------------------------------------------- | -------------------------------------- |
+| **Context**           | Needs the job done; holds one strategy and calls it | `HelpDesk`                           |
+| **Strategy**          | The interface every way of doing the job shares   | `AssignmentRule`, with `choose`        |
+| **Concrete strategy** | One way of doing the job, with its own state      | `RoundRobin`, `LeastBusy`, `SkillMatch` |
+| **Client**            | Picks a concrete strategy and gives it to the context | `main` (in a real system: settings) |
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="strategy-help-desk-outline"
+  caption="The context owns one rule through the strategy interface; each concrete rule keeps only its own state"
+  code={`interface AssignmentRule // the strategy
++ virtual std::optional<std::size_t> choose(const Ticket& ticket, std::span<const Agent> agents) = 0;
+class RoundRobin final // implements AssignmentRule
+- std::size_t next_ = 0; // whose turn it is
++ std::optional<std::size_t> choose(const Ticket& ticket, std::span<const Agent> agents) override;
+class LeastBusy final // implements AssignmentRule; no state
++ std::optional<std::size_t> choose(const Ticket& ticket, std::span<const Agent> agents) override;
+class SkillMatch final // implements AssignmentRule; no state
++ std::optional<std::size_t> choose(const Ticket& ticket, std::span<const Agent> agents) override;
+class HelpDesk final // the context
+- std::vector<Agent> agents_;
+- std::unique_ptr<AssignmentRule> rule_; // owned; never null
++ HelpDesk(std::vector<Agent> agents, std::unique_ptr<AssignmentRule> rule);
++ std::optional<std::string> assign(const Ticket& ticket);
++ void set_rule(std::unique_ptr<AssignmentRule> rule);
++ void set_available(std::string_view agent_name, bool available);
++ void resolve(std::string_view agent_name);
++ std::span<const Agent> agents() const;`}
+/>
+
+The outline leaves out `AssignmentRule`'s virtual destructor and its
+protected constructor and copy operations; they are in the code below.
+
+<Diagram
+  id="strategy-help-desk-entities"
+  kind="flowchart"
+  caption="HelpDesk owns its agents and one AssignmentRule; three rules implement it; rules only read the agents; main creates the rule"
+  code={`flowchart TB
+  MN["main<br/>the client"] -.->|creates| RR
+  MN -.->|uses| HD
+  HD["HelpDesk<br/>context"] -->|owns 1| AR["AssignmentRule<br/>strategy interface"]
+  HD -->|owns 0..*| AG["Agent<br/>data"]
+  RR["RoundRobin<br/>next_"] ==>|implements| AR
+  LB["LeastBusy"] ==>|implements| AR
+  SM["SkillMatch"] ==>|implements| AR
+  AR -.->|reads| AG`}
+>
+A solid arrow means "owns", a dashed arrow means "uses", and a thick
+arrow means "implements". HelpDesk, the context, has a solid arrow
+labelled "owns 1" to the AssignmentRule strategy interface and a solid
+arrow labelled "owns 0..*" to Agent, which is plain data. RoundRobin
+(which holds next_), LeastBusy, and SkillMatch each have a thick arrow
+labelled "implements" to AssignmentRule. AssignmentRule has a dashed
+arrow labelled "reads" to Agent. main, the client, has a dashed arrow
+labelled "creates" to RoundRobin and a dashed arrow labelled "uses" to
+HelpDesk. No arrow points from HelpDesk to a concrete rule.
+</Diagram>
+
+## The C++ implementation
+
+### The strategy interface
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="assignment_rule.hpp" region="strategy" />
+
+Each choice in this signature is deliberate:
+
+- **It returns an index, not an agent.** The rule says **which**; the
+  desk assigns. An `std::optional` says "nobody" without a magic value
+  such as `-1`.
+- **It takes `std::span<const Agent>`.** A rule sees every agent but
+  cannot change one. That is how the type system enforces "a rule
+  chooses; the desk assigns".
+- **It takes the whole `Ticket`.** Today only skill match reads it. If a
+  later rule needs the customer's plan, `Ticket` gains a field and the
+  interface does not change.
+- **It is not `const`.** Round robin must remember whose turn it is, so
+  choosing changes it. A `const` function would force that state into a
+  `mutable` member, which hides the fact that calling `choose` has an
+  effect.
+- **Copying is protected.** As on the earlier interface pages, this
+  stops code from copying only the base part of a rule (slicing).
+
+### The concrete strategies
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="rules.hpp" region="rules" />
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="rules.cpp" region="rules-impl" />
+
+<Walkthrough title="RoundRobin::choose">
+
+`next_` is the index of the agent whose turn it is. Each call tries the
+agents in turn order, at most once each, and picks the first available one.
+
+1. **The candidate on each step** is `(next_ + step) % agents.size()`.
+   `%` is the remainder after division, so counting past the last index
+   wraps back to 0. With 3 agents and `next_` = 2, the steps try 2, 0, 1.
+2. **The first available candidate wins.** `next_` becomes the index after
+   them (again wrapped with `%`), and the index is returned.
+3. **Nobody available.** After `agents.size()` steps every agent has been
+   tried once; the loop ends, `std::nullopt` is returned, and `next_` is
+   left as it was.
+
+Here is the first test further down this page, with Asha, Ben, and Chen at indexes 0,
+1, and 2:
+
+| Call | `next_` before | Ben available? | Tries   | Returns | `next_` after |
+| ---- | -------------- | -------------- | ------- | ------- | ------------- |
+| 1    | 0              | yes            | 0       | 0 (Asha) | 1            |
+| 2    | 1              | no             | 1, 2    | 2 (Chen) | 0            |
+| 3    | 0              | no             | 0       | 0 (Asha) | 1            |
+
+`LeastBusy` and `SkillMatch` keep no state, so they give the same answer
+for the same agents every time. `SkillMatch` first asks for the least busy
+agent with the ticket's skill, and only if there is none asks again with
+no skill, which means anyone available.
+
+</Walkthrough>
+
+Each rule is a few lines, and each can be tested with a plain
+`std::vector<Agent>` and no desk at all. `next_` now lives in the only
+class that uses it.
+
+### The context
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="help_desk.hpp" region="context" />
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="help_desk.cpp" region="context-impl" />
+
+`assign` is one line: ask the rule, then record the result.
+`record_assignment` (shown earlier) checks the rule's answer, so a rule
+that returns an index out of range, or an agent who is not available,
+is refused with `std::logic_error` instead of corrupting the counts.
+
+## Ownership and lifetime
+
+| Object          | Owner                                   | Lives                                        |
+| --------------- | --------------------------------------- | -------------------------------------------- |
+| The agents      | `HelpDesk`, by value in a `std::vector` | as long as the desk                          |
+| The current rule | `HelpDesk`, through `std::unique_ptr`  | until `set_rule` replaces it, or the desk is destroyed |
+| Each ticket     | the caller                              | the rule and the desk only borrow it during `assign` |
+
+**Why `std::unique_ptr`?** The desk is the only user of its rule, and
+the rule's state (round robin's turn) belongs with that desk. Two other
+choices are possible, and both are worse here:
+
+- **A reference, `AssignmentRule& rule_`.** The desk would not own the
+  rule, so the caller must keep it alive for as long as the desk uses it.
+  FR-3's `set_rule` would also be awkward, because a reference cannot be
+  changed to refer to something else.
+- **`std::shared_ptr<AssignmentRule>`.** Two desks could then share one
+  round-robin rule, and its turn counter would mix their agents'
+  indexes. Shared ownership is usually right only for a rule with no
+  state, and then a plain value or a function is simpler still.
+
+**What happens to a rule's state when it is replaced?** `set_rule`
+destroys the old rule. If a team switches from round robin to least
+busy and back, the new `RoundRobin` starts with the first agent again.
+That is acceptable here; if it were not, the desk would keep both rules
+and switch between them rather than recreate them.
+
+**`set_rule` during `assign`?** Not possible in this single-threaded
+example: `assign` calls `choose` and returns before anything else runs.
+If several threads used one desk, `assign` and `set_rule` would need a
+mutex; this example does not try to be thread-safe.
+
+## Trace: one morning at the desk
+
+1. `main` creates the desk with Asha (billing), Ben (network), and Chen
+   (billing, network), and a `RoundRobin` rule → all counts 0;
+   `next_` = 0.
+2. Tickets 1, 2, 3 arrive. Round robin chooses indexes 0, 1, 2 → Asha 1,
+   Ben 1, Chen 1; `next_` = 0.
+3. Ben goes offline, and the team lead calls `set_rule` with a
+   `SkillMatch` → the `RoundRobin` is destroyed; counts unchanged.
+4. Ticket 4 needs billing. Asha and Chen have it, both with 1 ticket;
+   Asha is earlier → Asha 2.
+5. Ticket 5 needs network. Ben is offline, so only Chen qualifies →
+   Chen 2.
+6. Ticket 6 needs no skill. Asha and Chen both have 2; Asha is earlier
+   → Asha 3.
+7. Everyone goes offline. Ticket 7 → `choose` returns `nullopt`, nothing
+   changes, and `assign` returns `nullopt` (FR-4).
+
+## Check
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="main.cpp" region="usage" />
+
+<ExampleOutput example="patterns/strategy/ticket-assignment" />
+
+The last two parts of the output come from the other two C++ forms,
+shown in the next section.
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="test_assignment.cpp" region="tests" />
+
+The first three tests check each rule with plain data and no desk,
+which the `switch` version could not do. The next three check the
+desk's own job, including a deliberately broken rule to prove the desk
+refuses a bad choice. The broken rule is a few lines in the test file:
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="test_assignment.cpp" region="broken-rule" />
+
+The last two tests compare the designs. One runs the same tickets
+through all three forms **and** the old `switch` with round robin; the
+other runs the new `LeastBusy` and `SkillMatch` classes against the
+`switch`'s matching branches. Both agree on every ticket, so for these
+inputs the redesign changed the structure without changing an
+assignment.
+
+## Three ways to write a strategy in C++
+
+The interface is one way to write a strategy. C++ gives you two more,
+and each fits different forces.
+
+### A `std::function`
+
+When a strategy is **one function call**, it can be any callable:
+a lambda, a function, or an object with `operator()`.
+`std::function` holds whichever one it is given.
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="function_form.hpp" region="function-form" />
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="function_form.cpp" region="function-form-impl" />
+
+The round-robin lambda keeps its turn in a captured variable, `next`,
+and is marked `mutable` so that calling it can change that variable.
+The real strength of this form is a rule written **where it is used**,
+with no class to declare:
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="main.cpp" region="function-usage" />
+
+Two things to know about `std::function`:
+
+- **It copies.** `std::function` requires a copyable callable and copies
+  it when it is copied. A copy of the round-robin function has its **own**
+  `next`, so two desks given copies take turns independently, and a
+  copy made mid-morning starts from the turn it was copied at. Usually
+  that is what you want. The state is shared only if the lambda
+  captures it by reference, by pointer, or through a `std::shared_ptr`.
+- **An empty `std::function` throws `std::bad_function_call`** when it is
+  called, so the desk refuses an empty one up front, just as the
+  interface form refuses a null pointer.
+
+### A template parameter
+
+When the rule is fixed for the whole program (one desk that is always
+least busy, or a test that always uses one rule), the choice can be
+made when the program is compiled:
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="template_form.hpp" region="template-form" />
+
+<CodeFromExample example="patterns/strategy/ticket-assignment" file="main.cpp" region="template-usage" />
+
+The concept `AssignmentPolicy` states what a rule must provide. Any type
+with a matching `choose` qualifies; it does not need to derive from
+anything. The same `RoundRobin` and `LeastBusy` classes work here
+because they happen to have that function. The standard library uses
+this form all the time: the comparison you pass to `std::sort`, or the
+`Compare` parameter of `std::map`, is a strategy chosen at compile time.
+
+### How to choose
+
+| Question                                   | Virtual interface             | `std::function`                     | Template parameter                  |
+| ------------------------------------------ | ----------------------------- | ----------------------------------- | ----------------------------------- |
+| Chosen when?                               | while running                 | while running                       | when compiling                      |
+| Can the desk switch rules (FR-3)?          | yes                           | yes                                 | no: `HelpDesk<LeastBusy>` is a different type from `HelpDesk<RoundRobin>` |
+| More than one function per strategy?       | yes, naturally                | awkward: one call per `std::function` | yes                                 |
+| A one-off rule written in place?           | needs a class                 | yes: a lambda                       | yes, but the desk's type changes    |
+| Where the rule's state lives               | members of the rule object    | variables captured by the lambda    | members of the rule, held by value  |
+| Run-time cost per call                     | a virtual call                | an indirect call; may allocate when created | none extra; the call can be inlined |
+| Code size and build time                   | one desk                      | one desk                            | one copy of the desk per rule type, all in headers |
+
+**Rules of thumb:**
+
+- Use the **virtual interface** when strategies are classes with state
+  or with more than one function, or when they are added by other
+  modules or teams. It is the most explicit form, and the one this page
+  uses for the main design.
+- Use **`std::function`** when the strategy is one call and callers
+  should be able to pass a lambda: callbacks, small rules, tests.
+- Use a **template parameter** when the choice never changes while the
+  program runs and the call is in a loop hot enough to matter, which
+  you should measure, not assume.
+
+<Callout kind="advanced" title="Going deeper: what std::function does underneath">
+
+`std::function` hides the type of the callable it holds behind a
+uniform interface; the technique is called [type
+erasure](/advanced/type-erasure/). To do that it
+may store a large callable on the heap, so creating one can allocate.
+Many implementations store small callables, such as a lambda that
+captures nothing or one `std::size_t`, inside the `std::function` itself
+without allocating, but the standard does not guarantee it. C++23 adds
+`std::move_only_function` for callables that cannot be copied.
+
+</Callout>
+
+## When to use Strategy, and when not to
+
+**Use it when:**
+
+- one job has several ways of being done, and the choice is made
+  outside the code that needs it (by a setting, a user, a team lead);
+- some ways of doing the job have **state of their own**;
+- each way should be testable alone, or written by someone who cannot
+  edit the context;
+- new ways are expected, and adding one should not mean editing tested
+  code. (Changing the choice while running is easy with a Strategy, but
+  an `enum` can do that too, so on its own it is not a reason.)
+
+**Do not use it when:**
+
+- there is **one** way of doing the job today, "in case" there are more
+  later. That is
+  <GlossaryTerm id="speculative-generality">speculative generality</GlossaryTerm>;
+  see [the cost of unnecessary abstraction](/principles/cost-of-abstraction/);
+- there are a few fixed, stateless variants that one team owns. A
+  `switch` over an enumeration, or one function with a parameter, is
+  simpler and the compiler checks it;
+- the variants differ only in **data**, such as a rate or a threshold.
+  Pass the number; do not make a class per number.
+- what changes is the object's own **stage in a lifecycle** (pending,
+  paid, shipped), and the object moves itself from one stage to the
+  next. That is the [State pattern](/patterns/state/): in Strategy, the **client** picks the
+  algorithm, and the algorithm does not replace itself.
+
+## Costs and alternatives
+
+| Approach                         | Good for                                           | Costs                                                     |
+| -------------------------------- | -------------------------------------------------- | --------------------------------------------------------- |
+| `switch` on an enumeration       | few fixed, stateless variants owned by one team    | every new variant edits the context; per-variant state leaks into the context |
+| A parameter (a number, a flag)   | variants that differ only in data                  | none, until the variants differ in logic                  |
+| Strategy, virtual interface      | variants with state, added by others, switched at run time | one interface and one class per variant; an owner to decide; a virtual call |
+| Strategy, `std::function`        | one-call variants, lambdas, callbacks              | copies its callable; may allocate; only one call per object |
+| Strategy, template parameter     | a choice fixed at compile time; hot loops          | cannot switch at run time; code in headers; longer builds |
+
+## Common misuse
+
+- **Passing the whole context to the strategy.** If `choose` took a
+  `HelpDesk&`, every rule could call every desk function, including
+  `assign`. Pass only what the rule needs, as read-only data.
+- **Letting the strategy do the context's job.** If each rule updated
+  the counts itself, FR-5 would be implemented once per rule. Keep the
+  invariant in the context.
+- **A strategy interface that grows a function for each new rule.** If
+  skill match needed `set_skill_table()` and round robin needed
+  `reset()`, every rule would carry functions it does not use. Give the
+  data to the constructor of the rule that needs it; keep the interface
+  to the one job
+  ([interface segregation](/principles/isp/)).
+- **Moving the `switch` instead of removing it.** Some code must still
+  turn a setting such as `"skill-match"` into a `SkillMatch` object.
+  That is fine **once**, at the point where the program is wired
+  together. It is a problem only if the same `switch` appears again
+  wherever a rule is needed.
+- **One strategy object shared by contexts that each assume it is
+  theirs.** A stateful rule shared between two desks mixes their state,
+  as described under ownership.
+
+## When a requirement changes
+
+**"Premium customers go to the agent who handled their last ticket."**
+`Ticket` gains a `customer` field. A new `ReturningAgent` rule keeps a
+`std::map` from customer to agent name as its own state, and falls back
+to least busy. The interface does not change, because it already
+receives the whole ticket. The desk does not change at all. One
+caution: `choose` runs **before** the desk checks and records the
+choice, so if the desk refuses it, the rule has remembered an
+assignment that never happened. The rule must therefore treat its map
+as a hint (fall back when the remembered agent is unavailable), not as
+the truth. One open question goes to the team lead: should the rule
+remember customers after it is replaced?
+
+**"Never give anyone more than five open tickets, whatever the rule."**
+This is not a new way of choosing; it is a limit on **every** way. Put
+it in the desk, next to the check in `record_assignment`, or wrap any
+rule in a `CappedRule`. The wrapper holds the wrapped rule as a
+`std::unique_ptr<AssignmentRule>`. Because a rule returns an **index**
+into the list it is given, the wrapper cannot simply remove the agents
+at the limit: that would shift the indexes. It must copy the list and
+mark those agents unavailable, then pass the copy on, which costs a copy
+on every call. The desk is the simpler home for this limit; the wrapper
+is a preview of the Decorator pattern, and shows that a wrapper must
+respect the interface's contract exactly.
+
+**"Assignment must be the same on every server in the cluster."**
+Round robin's turn now has to be shared between processes. That is no
+longer a low-level design question about one class; it belongs to the
+system's architecture, and the rule would read the turn from a shared
+store.
+
+## Exercise
+
+<Exercise title="Add a strategy and pick a form" level={2}>
+
+1. The billing team wants a **"specialists first"** rule: give the
+   ticket to an available agent whose **only** skill is the ticket's
+   skill; if there is none, use skill match. Sketch the class. Does it
+   need state? Does anything else change?
+2. For each situation, choose the virtual interface, `std::function`,
+   or a template parameter, and say why:
+   1. A command-line tool that replays last month's tickets through
+      least busy to produce a report. The rule never changes.
+   2. A test that needs a rule which always picks agent 2.
+   3. A plug-in system where another company ships rules in a library
+      that is loaded by the desk.
+3. A colleague suggests making `AssignmentRule::choose` take
+   `HelpDesk&` "so rules can do anything". What would you say?
+
+<Fragment slot="answer">
+
+**1.**
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="strategy-exercise-answer"
+  caption="One possible answer: a new rule that reuses skill match for its fallback"
+  code={`class SpecialistsFirst final // implements AssignmentRule
+- SkillMatch fallback_; // owned by value; SkillMatch has no state
++ std::optional<std::size_t> choose(const Ticket& ticket, std::span<const Agent> agents) override;`}
+/>
+
+`choose` looks for the least busy available agent whose `skills` list
+has exactly one entry, equal to `ticket.skill`; if there is none, it returns
+`fallback_.choose(ticket, agents)`. It has no state of its own. Nothing
+else changes: not the interface, not the desk, not the other rules.
+Only the code that turns a team's setting into a rule object learns the
+new name.
+
+**2.**
+
+1. First ask whether you need a strategy at all: the tool always uses
+   least busy, and `LeastBusy` has no state, so calling the
+   `least_busy` helper directly is simplest. If the tool should accept
+   any rule, **a template parameter** fits: the rule is fixed for the whole run,
+   and replaying a month of tickets is the kind of loop where avoiding
+   an indirect call could matter. Honestly, the interface would also be
+   fine; measure before choosing for speed.
+2. **`std::function`**, with a lambda written in the test:
+   `[](const Ticket&, std::span<const Agent>) { return std::optional<std::size_t>{2}; }`.
+   A test-only class would also work; the lambda is shorter and sits
+   next to the check that uses it.
+3. **The virtual interface.** The rules are compiled separately by
+   someone else and chosen while the program runs, so the choice cannot
+   be made at compile time. Rules from another company may also need
+   state and more than one function later. (Loading libraries at run
+   time has its own problems, such as matching compiler versions; they
+   are beyond this page.)
+
+**3.** Passing the desk gives every rule access to everything the desk
+can do, including `assign` and `set_rule`, so a rule could break FR-5 or
+replace itself. It also makes every rule depend on `HelpDesk`, so the
+rules can no longer be tested with plain data. Ask what the rule needs
+to **read**, and pass that. Here, it is the ticket and the agents.
+
+</Fragment>
+
+</Exercise>
+
+## Related patterns
+
+- **State:** the same shape (an object holding one of several
+  interchangeable objects), but the held object represents the
+  context's current stage, and the stages switch from one to another
+  themselves. See [State](/patterns/state/), and
+  [Strategy vs State vs Template Method](/patterns/compare-strategy-state-template/), which solves one problem with all three.
+- **Template Method:** varies steps of an algorithm through
+  **inheritance** from a base class that fixes the order of the steps;
+  Strategy varies the whole algorithm through **composition**. See
+  [Template Method](/patterns/template-method/).
+- **Decorator:** wraps an object to add behaviour while keeping its
+  interface, as `CappedRule` would.
+- **Factory Method:** a common way to turn a setting into the right
+  concrete strategy. See [Factory Method](/patterns/factory-method/).
+
+## Summary
+
+- Strategy puts each way of doing one job behind one interface, so the
+  context can be given any of them and can switch at run time.
+- Sort data and functions first: state used by one variant belongs to
+  that variant; invariants that every variant must respect belong to
+  the context.
+- **A strategy chooses or computes; the context acts.** Pass it
+  read-only data, not the context.
+- The context usually **owns** its strategy through `std::unique_ptr`;
+  replacing the strategy destroys its state.
+- In C++, choose between a **virtual interface** (stateful,
+  multi-function, run-time), **`std::function`** (one call, lambdas), and
+  a **template parameter** (fixed at compile time).
+- A `switch` over a few fixed, stateless variants is often the better
+  design. Use Strategy when the forces are present, not because the
+  pattern exists.
+
+## Related pages
+
+<RelatedPages />

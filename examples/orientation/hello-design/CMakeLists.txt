@@ -1,0 +1,8 @@
+add_library(hello_design_lib STATIC reading_list.cpp)
+target_include_directories(hello_design_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+lld_add_example(hello_design SOURCES main.cpp EXPECTED_OUTPUT expected_output.txt)
+target_link_libraries(hello_design PRIVATE hello_design_lib)
+
+lld_add_test(hello_design_tests SOURCES test_reading_list.cpp)
+target_link_libraries(hello_design_tests PRIVATE hello_design_lib)

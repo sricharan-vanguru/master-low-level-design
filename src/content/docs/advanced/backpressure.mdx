@@ -1,0 +1,797 @@
+---
+title: Backpressure and bounded queues
+description: How to design C++ code where producers can be faster than consumers without running out of memory or hiding the overload. Covers bounded blocking queues, the choice between blocking, rejecting, and dropping when a queue is full, producer and consumer contracts, closing a queue for shutdown, and limiting concurrent use of a scarce resource with std::counting_semaphore and RAII permits.
+pageId: ADV-08
+section: advanced
+difficulty: advanced
+prerequisites: [ADV-07]
+concepts:
+  [
+    backpressure,
+    bounded queue,
+    overflow policy,
+    producer contract,
+    consumer contract,
+    high-water mark,
+    std::counting_semaphore,
+    RAII permit,
+    resource pool,
+  ]
+related: [ADV-07, ADV-05, ADV-06, REQ-07, PAT-32, CPP-06, CPP-13]
+contentStatus: complete
+reviewStatus: reviewed
+cppStatus: validated
+provenance:
+  sources: []
+  notes: Written from general C++ and concurrency practice in our own words. The behavior of std::condition_variable and std::counting_semaphore follows the standard library's specification. The upload, sensor, audit, and export scenarios, the requirements, and the exercise are invented for teaching. The example (examples/advanced/concurrency/bounded-queue) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer (Clang 14); the output shown is the example's recorded expected output, which the build compares with the program's real output. The Clang warning quoted on this page came from building an earlier version of the example's tests. During review we confirmed two claims by experiment. A version of the queue with one condition variable and notify_one hung in every run we tried (5 of 5), and a small program that binds a reference to optional::value() on a temporary is reported by AddressSanitizer as stack-use-after-scope with both compilers. The unbounded-queue snippet is illustrative and was not compiled. The growth figures in the first section are arithmetic on invented rates, not measurements.
+---
+
+import Callout from '../../../components/Callout.astro';
+import ClassOutline from '../../../components/ClassOutline.astro';
+import CodeFromExample from '../../../components/CodeFromExample.astro';
+import Diagram from '../../../components/Diagram.astro';
+import ExampleOutput from '../../../components/ExampleOutput.astro';
+import Exercise from '../../../components/Exercise.astro';
+import GlossaryTerm from '../../../components/GlossaryTerm.astro';
+import RelatedPages from '../../../components/RelatedPages.astro';
+import Walkthrough from '../../../components/Walkthrough.astro';
+
+## What you will learn on this page
+
+- Why a queue between threads must have a **limit**, and what
+  **backpressure** is.
+- The three things a full queue can do: **block** the producer,
+  **reject** the new item, or **drop** an old one, and how to choose.
+- How to write the **producer and consumer contracts** of a queue, and
+  how **closing** a queue shuts a pipeline down.
+- How to limit how many threads use a **scarce resource** at once with
+  `std::counting_semaphore`, wrapped in an RAII permit.
+
+<Callout kind="prerequisite">
+  This page builds on [Asynchronous work, cancellation, and
+  shutdown](/advanced/async-cancellation-shutdown/), whose worker pool has a
+  queue with no limit, and on [Thread safety and
+  synchronization](/advanced/thread-safety/) for condition variables with a
+  predicate. RAII, used for the permits, is introduced in
+  [RAII](/cpp/raii/).
+</Callout>
+
+[Thread safety](/advanced/thread-safety/) described three concurrency
+concerns: **correctness** (shared state stays consistent),
+**coordination** (threads hand work to each other), and **scarcity**
+(limited resources are shared without being overwhelmed). This page is
+about the third. A queue lets a fast thread hand work to a slow one
+without waiting. That is its value, and also its danger: the fast
+thread never learns that the slow one is falling behind.
+
+## The problem: a queue that only grows
+
+The worker pool on the previous page queues every job it is given. If
+jobs arrive at 1,000 a second and the workers finish 800 a second, the
+queue grows by 200 a second. After an hour it holds 720,000 jobs, and a
+job added then waits 15 minutes (720,000 ÷ 800 a second) before it
+starts; every further hour adds another 15 minutes. Nothing fails until the
+process runs out of memory, long after the overload began, and far
+from its cause.
+
+```cpp
+// An unbounded queue: correct under the rules of the earlier pages, but
+// it has no limit, so a slow consumer makes it grow without end.
+class EventQueue {
+public:
+    void push(Event event) {
+        {
+            const std::scoped_lock lock(mutex_);  // guards events_
+            events_.push_back(std::move(event));  // never says no
+        }  // unlocked before waking a consumer
+        not_empty_.notify_one();
+    }
+    // ...
+private:
+    std::mutex mutex_;
+    std::condition_variable not_empty_;  // consumers wait here
+    std::deque<Event> events_;           // no size limit: the problem
+};
+```
+
+This code is illustrative and was not compiled.
+
+Nothing in this class is a data race or a deadlock. It is correct by
+the rules of the earlier pages, and still wrong, because it has no
+answer to one question: **what happens when the consumer cannot keep
+up?** "Keep everything" is an answer, but a bad one chosen by default.
+
+<GlossaryTerm id="backpressure">Backpressure</GlossaryTerm> is the
+answer made explicit: when the consumer falls behind, that fact
+travels back to the producers, which then wait, give up, or lose
+something on purpose. A **bounded queue** is the simplest way to get
+it. It holds at most a fixed number of items, and its `push` must say
+what happens when it is full.
+
+## The requirements
+
+A photo service has three streams of work, each with one consumer
+thread, and one slow outside service:
+
+- **Q1. Uploads.** A user's request asks for a thumbnail. If the
+  thumbnail queue is full, the user should hear "busy, try again" at
+  once, not wait with a spinning page.
+- **Q2. Sensor readings.** A device reports its temperature many
+  times a second. The display shows the latest values; old readings
+  are worthless once newer ones exist.
+- **Q3. Audit events.** Every change to a photo's permissions is
+  written to an audit log. None may be lost, even if the log writer is
+  slow.
+- **Q4.** Memory used by the queues is **bounded**, whatever the
+  producers do.
+- **Q5.** Overflow is **visible**: the service can report how full each
+  queue has been and how many items were refused or dropped.
+- **Q6.** At shutdown, consumers **finish what is queued** and then
+  stop.
+- **Q7.** Exports go to an outside service that allows at most **two
+  connections at once** from this program.
+
+## Step 1: classify the overflow decision
+
+The first three requirements are the same question with three
+different answers. What to do when full is not a property of queues;
+it is a decision about **what the items are worth** and **who can
+wait**:
+
+| Policy          | When full, `push`...                         | The producer...                          | What is lost                    | Fits                        |
+| --------------- | -------------------------------------------- | ---------------------------------------- | ------------------------------- | --------------------------- |
+| **Block**       | waits until a consumer makes room            | slows down to the consumer's speed       | nothing; the producer's time     | Q3: every item matters, and the producer can wait |
+| **Reject**      | returns at once, refusing the new item       | learns at once, and decides what to do   | the new item, unless the caller kept a copy | Q1: a caller who can be told "busy" |
+| **Drop oldest** | discards the oldest item to make room        | never waits and is never refused         | old items, counted               | Q2: only recent items matter |
+
+There are other policies, such as dropping the **newest** item
+instead, or blocking for at most a time limit and then rejecting. They
+are variations of these three. Each one moves the cost of overload
+somewhere: onto the producer's time (block), onto the producer's
+caller (reject), or onto the data (drop). No policy makes the cost
+disappear; the only choice is where it lands.
+
+The member functions classify as usual. `push` is a command for
+producers; `pop` is a command for consumers, which also returns what
+it took; `close` is a lifecycle command; `stats` is a query.
+
+## The design
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="bounded_queue.hpp" region="policy" />
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="bounded_queue.hpp" region="queue" />
+
+- **The policy is fixed when the queue is made.** One queue carries one
+  kind of item, and the decision about that kind belongs to the code
+  that builds the queue, not to each producer. A producer cannot
+  choose the wrong policy at one call site.
+- **`push` returns a `PushResult` and is `[[nodiscard]]`.** Under the
+  reject policy, ignoring the result means losing an item without
+  noticing. Under the block policy the only refusal is `closed`. In the
+  demo that cannot happen, because the producer's own guard is the only
+  thing that closes the queue, so the demo discards the result with
+  `static_cast<void>(queue.push(item))`, which says so. In general a
+  producer must handle `closed` too.
+- **The contracts are in the header.** The producer contract says when
+  `push` may wait. The consumer contract says what `std::nullopt`
+  means: closed and empty. Consumers that loop until they see
+  `std::nullopt` together receive, each exactly once, every accepted
+  item that was not later dropped. With several consumers, no single
+  one sees every item, and under drop oldest an accepted item can still
+  be dropped later.
+- **Two condition variables.** Producers wait for "not full" and
+  consumers wait for "not empty". With one condition variable shared
+  by both, a `notify_one` meant for a consumer could wake a producer
+  instead, which would find the queue still full and go back to
+  sleep, while the consumer that could have made progress keeps
+  sleeping. Both sides can be waiting at once because a woken thread is
+  not necessarily the next to run: with room for one item, two
+  producers and a consumer can all be asleep after a few interleavings.
+  If the wrong one gets the last notification, every thread sleeps, a
+    deadlock. (A version with one condition variable and `notify_one`,
+  room for one item, and three producers and three consumers hung in
+  every run we tried.) One condition variable with `notify_all` would be
+  correct, but it wakes every thread for every change.
+- **`std::is_nothrow_move_constructible_v<T>`** is required, so that
+  moving an item into or out of the queue cannot fail halfway.
+- **`QueueStats` is copied out under the lock** (Q5), as in [Thread
+  safety](/advanced/thread-safety/): the high-water mark, the drop
+  count, and the reject count are one consistent picture.
+
+<Callout kind="trade-off" title="A policy per queue, or a function per policy?">
+
+The alternative design gives one queue three functions, such as
+`push_or_wait`, `try_push`, and `push_dropping_oldest`, and lets each
+producer choose. That is more flexible: one producer could wait while
+another gives up. It also makes every call site a place to get the
+policy wrong, and mixes items whose loss was acceptable with items
+whose loss was not. Choose per-call functions when producers really
+have different needs for the same items; otherwise, decide once.
+
+</Callout>
+
+### Pushing
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="bounded_queue.hpp" region="push" />
+
+<Walkthrough title="BoundedQueue::push, one policy at a time">
+
+Every call starts the same way: lock `mutex_`. What follows depends on
+the policy, which never changes after the queue is made.
+
+1. **Block only: wait for room.** `not_full_.wait` returns at once if
+   the queue is closed or has room. Otherwise it releases `mutex_` and
+   sleeps, as one step, until a `pop` or `close` notifies `not_full_`
+   (or it wakes spuriously); then it locks `mutex_` again and checks
+   again. If another producer took the room first, or nothing changed,
+   it goes back to sleep. When it returns, the mutex is held and the
+   queue is closed or has room.
+2. **Closed? Refuse.** Under every policy, a closed queue returns
+   `PushResult::closed`. The early `return` unlocks `mutex_` as `lock`
+   is destroyed.
+3. **Full?** Under block this cannot be true any more, because step 1
+   waited for room. Under the other two policies:
+   - **reject** counts the refusal and returns `PushResult::rejected`;
+   - **drop oldest** appends the new item, moves the oldest one out into
+     `discarded`, removes the moved-from shell, and counts a drop.
+4. **Not full:** append the item.
+5. **Record the high-water mark**, close the block (unlocking
+   `mutex_`), then wake one consumer with `notify_one`.
+
+The readings queue in the demo has room for three and the drop oldest
+policy. Pushing 1 to 5 goes like this:
+
+| Push | Queue before | Full? | What happens                         | Queue after | Result                |
+| ---- | ------------ | ----- | ------------------------------------ | ----------- | --------------------- |
+| 1    | empty        | no    | appended                             | 1           | `accepted`            |
+| 2    | 1            | no    | appended                             | 1 2         | `accepted`            |
+| 3    | 1 2          | no    | appended                             | 1 2 3       | `accepted`            |
+| 4    | 1 2 3        | yes   | 4 appended (briefly 1 2 3 4), 1 dropped | 2 3 4    | `accepted_after_drop` |
+| 5    | 2 3 4        | yes   | 5 appended (briefly 2 3 4 5), 2 dropped | 3 4 5    | `accepted_after_drop` |
+
+The high-water mark ends at 3: it is updated after the drop, so the
+brief fourth item never counts. `dropped` ends at 2. Popping after the
+close gives 3, 4, 5, as the demo's output shows.
+
+</Walkthrough>
+
+- **Only the block policy waits.** Its predicate includes `closed_`, so
+  a producer stuck behind a full queue wakes when the queue is closed,
+  and gets `PushResult::closed` instead of waiting forever.
+- **Reject counts and returns** while it still holds the lock. The
+  item, owned by the parameter, is destroyed after the lock has been
+  released.
+- **A refused item is gone.** Because `push` takes the item by value, a
+  rejected or closed item is destroyed, and a move-only item, such as a
+  `std::unique_ptr`, cannot be tried again. A caller that may retry
+  must keep its own copy, or the queue must hand the item back, for
+  example with a `try_push(T& item)` that moves from `item` only when it
+  accepts it.
+- **Drop oldest adds before it removes.** If `push_back` throws, for
+  example because the deque cannot allocate, nothing has been
+  discarded: the strong guarantee from [Exception
+  safety](/advanced/exception-safety/). Inside the lock the deque
+  briefly holds one item more than its capacity, which no other thread
+  can see.
+- **The discarded item is destroyed after the lock is released.** Its
+  contents are moved into `discarded`, a local declared before the
+  lock, and released when `push` returns. Only the moved-from shell
+  left in the deque is destroyed inside the lock, by `pop_front`, which
+  is normally trivial. An item's destructor is code the queue does not
+  control, so its real work does not run under the queue's mutex.
+- **The high-water mark** is updated on every accepted push. It is the
+  one number that shows how close the queue came to its limit, even if
+  it is empty when someone looks. It never goes down, so a monitor that
+  wants "the highest this minute" needs a way to read and reset it.
+
+### Popping, closing, and reading the numbers
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="bounded_queue.hpp" region="pop" />
+
+- **`pop` waits for an item or for the close.** Once closed, it keeps
+  returning items until the queue is empty, and only then
+  `std::nullopt`. That is how Q6 is met: closing does not discard.
+- **`pop` notifies one producer** after it releases the lock: one item
+  out means room for one item in. Producers are not woken in the order
+  they started waiting; a condition variable promises no fairness. Under the policies that never wait,
+  nobody is waiting, and the notification costs little.
+- **`close` wakes everyone.** Every waiting producer must return
+  `closed`, and every waiting consumer must recheck, so this is a
+  `notify_all` on both condition variables.
+- **Closing is the shutdown signal of a pipeline.** Following the
+  order from [Asynchronous work, cancellation, and
+  shutdown](/advanced/async-cancellation-shutdown/), the producers stop
+  first, then the queue is closed, then the consumer drains it and
+  returns, and only then is it joined.   The close must happen on every
+  path, which the guard below makes sure of.
+
+<Diagram
+  id="adv-bounded-queue-sequence"
+  kind="sequence"
+  caption="Block policy: a producer waits at a full queue until the consumer makes room, and close lets the consumer drain and stop"
+  code={`sequenceDiagram
+  participant P as Producer
+  participant Q as BoundedQueue, capacity 2
+  participant C as Consumer
+  P->>Q: push(1), accepted
+  P->>Q: push(2), accepted, now full
+  P->>Q: push(3)
+  Note over P,Q: full, so the producer waits on not_full
+  C->>Q: pop()
+  Q-->>C: item 1
+  Q->>P: notify not_full
+  Q-->>P: push(3) accepted
+  P->>Q: close()
+  Note over Q,C: close notifies everyone, no consumer is waiting here
+  C->>Q: pop()
+  Q-->>C: item 2
+  C->>Q: pop()
+  Q-->>C: item 3
+  C->>Q: pop()
+  Q-->>C: nullopt, closed and empty
+  Note over C: the consumer loop ends`}
+>
+The queue has room for two items, and its policy is block. The
+producer pushes items 1 and 2, which fill it. Its push of item 3 finds
+the queue full, so the producer waits. The consumer pops item 1, which
+makes room, and the queue notifies a waiting producer; the push of
+item 3 is accepted. The producer then closes the queue; close
+notifies every waiting thread, although here no consumer is waiting,
+because the queue still holds two items. The consumer keeps popping: it gets item 2, then item 3, and then, because the
+queue is closed and empty, `std::nullopt`, which ends its loop. No item
+was lost, and the queue never held more than two.
+</Diagram>
+
+### Closing on every path
+
+If a producer throws before it calls `close`, the queue is never
+closed. The consumer waits in `pop` forever, and the `std::jthread`
+that owns it waits forever to join it: the program hangs instead of
+reporting the error. Closing is cleanup, so it belongs in a
+destructor:
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="bounded_queue.hpp" region="close-on-exit" />
+
+- **Declare the guard after the consumers' threads.** Locals are
+  destroyed in reverse order, so the guard closes the queue first, and
+  the threads are joined after it, once their consumers have drained
+  the queue and returned.
+- **The guard does not own the queue.** It holds a pointer to a queue
+  that must outlive it, like the permits below.
+
+
+## A scarce resource: permits, not a queue
+
+Q7 is a different kind of limit. Nothing is waiting in a line; the
+limit is on how many threads may **use something at the same time**.
+The tool for that is a **counting semaphore**: a counter of free
+permits, where taking one waits while the counter is zero, and giving
+one back wakes a waiter.
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="slots.hpp" region="slots" />
+
+<Walkthrough title="The life of one Permit">
+
+Take `Slots export_slots(2)` from the demo: the semaphore starts with 2
+free permits.
+
+1. **`export_slots.acquire()`** calls `free_.acquire()`. If a permit is
+   free, the count drops by one (from 2 to 1 for the first export) and the
+   call returns at once; if the
+   count is 0, the thread sleeps until another thread releases one.
+2. **`return Permit(*this)`** builds a `Permit` holding a pointer to
+   `export_slots`. The caller writes
+   `const flow::Slots::Permit permit = export_slots.acquire();`, and
+   since C++17 that `Permit` is built straight into `permit`, with no
+   copy or move.
+3. **The export runs** while `permit` exists. The slot is in use for
+   exactly as long as `permit` is alive.
+4. **`permit` is destroyed** at the end of its scope. Its destructor
+   sees a non-null pointer and calls `free_.release()`: the count goes
+   back up by one, and a thread sleeping in step 1 can wake and take it.
+
+With `try_acquire()`, step 1 never sleeps, and the `Permit` is moved into
+the returned `std::optional`. A move hands the pointer to the new
+`Permit` and leaves `nullptr` in the old one, so only one of them
+releases the slot. If anything throws while the export runs, step 4
+still happens as the exception leaves the scope (as long as something
+catches it), which is the whole reason for the `Permit` class.
+
+</Walkthrough>
+
+- **`std::counting_semaphore<>`** starts with `count` permits.
+  `acquire` takes one, waiting if there is none; `release` gives one
+  back; `try_acquire` takes one only if it can do so at once.
+- **The count is checked.** The semaphore's constructor requires a
+  count from 0 to `max()`, and anything else is undefined behavior. So
+  `Slots` checks it first, in a helper called from the member
+  initializer list, and throws `std::invalid_argument` for a count
+  below 1 or above `max()`. With the standard library used here (libstdc++),
+  `max()` is 2,147,483,647, although the parameter is a
+  `std::ptrdiff_t`.
+- **A raw semaphore is easy to leak.** A function that calls
+  `acquire()` and then throws before `release()` loses a permit for
+  good; lose two, and Q7's limit of two blocks every export forever.
+  So `Slots` hands out a `Permit`, an RAII object whose destructor
+  releases, as [RAII](/cpp/raii/) recommends for every resource.
+- **A `Permit` can be moved but not copied**, like a
+  `std::unique_lock`: there is exactly one owner of each permit. The
+  moved-from permit holds a null pointer and releases nothing.
+- **`[[nodiscard]]` on the class** warns when a caller writes
+  `slots.acquire();` alone, which would wait for a permit and give it
+  back on the same line. The attribute does not reach through
+  `std::optional`, so `try_acquire` is marked `[[nodiscard]]` itself.
+- **`try_acquire` is the reject policy for a resource**: a caller who
+  must not wait gets `std::nullopt` and decides what to do. The
+  standard allows `try_acquire` to fail now and then even when a
+  permit is free, so treat `std::nullopt` as "not now", not as "all
+  taken".
+- **A permit must outlive the use of the resource**, and the `Slots`
+  object must outlive every permit, because each permit points to it.
+
+<Callout kind="trade-off" title="A semaphore counts; a pool hands out objects">
+
+A semaphore says **how many** may proceed, not **which** resource each
+one gets. If the two connections are real objects, each caller needs
+one particular connection, and the design becomes a **pool of
+objects**: a fixed set of connections, a container of the free ones,
+and a lease that puts its connection back when destroyed. A bounded
+queue of free connections with the block policy is one way to build
+it. [Null Object and Object Pool](/patterns/null-object-and-object-pool/)
+covers that pattern. Use a semaphore when the resource is outside the
+program, such as the other service's connection limit, and you only
+need to count.
+
+</Callout>
+
+<Diagram
+  id="adv-backpressure-components"
+  kind="component"
+  caption="Three bounded queues, each with the policy its items need, and two permits in front of the slow export service"
+  code={`flowchart LR
+  R[Request threads] -- thumbnail requests --> U[uploads queue, reject]
+  R -- permission changes --> A[audit queue, block]
+  D[Device reader] -- readings --> S[readings queue, drop oldest]
+  U --> UT[thumbnail worker]
+  A --> AW[audit writer]
+  S --> SD[display]
+  E[Export threads] -- acquire a permit --> P[Slots, 2 permits]
+  P --> X[outside export service]
+  U -. rejected .-> R`}
+>
+Request threads put thumbnail requests in the uploads queue, whose
+policy is reject; when it is full, the request thread is told at once
+and can answer the user. Request threads also put permission changes
+in the audit queue, whose policy is block, so no audit event is lost
+and the request thread waits if the audit writer falls behind. A
+device reader puts readings in the readings queue, whose policy is
+drop oldest, so the display always gets the newest readings. Each
+queue has its own consumer: the thumbnail worker, the audit writer,
+and the display. Separately, export threads must acquire one of two
+permits from a `Slots` object before they talk to the outside export
+service, so at most two exports use it at once.
+</Diagram>
+
+## Running it
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="main.cpp" region="main" />
+
+<ExampleOutput example="advanced/concurrency/bounded-queue" />
+
+- **The third upload is rejected** at once (Q1), and the program could
+  answer the user.
+- **Readings 1 and 2 are dropped** to make room for 4 and 5 (Q2); the
+  queue keeps the three newest.
+- **All 20 audit events arrive, in order** (Q3), although the producer
+  is much faster than the consumer, which sleeps a millisecond per
+  event. The producer could push only as fast as the consumer made
+  room, and the queue never held more than its capacity (Q4).
+- **The guard closes the audit queue** at the closing brace, and the
+  consumer stops once it has drained the queue (Q6). The `std::jthread`
+  is joined after the guard is destroyed and before `received` is
+  read. If a push threw, the guard would still close the queue as the
+  exception left the block, so the consumer would stop and be joined
+  instead of hanging. (An exception that is never caught ends the
+  program, and whether locals are destroyed first is then up to the
+  implementation; the guard helps wherever the exception is caught.)
+- **Never more than two exports ran at once** (Q7). The program checks
+  the limit rather than printing the largest number seen, because how
+  many exports overlapped depends on scheduling.
+
+## Testing
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="tests/test_bounded_queue.cpp" region="policy-tests" />
+
+- **Each policy** is tested on its own: reject refuses a third item
+  and accepts again after a pop; drop oldest keeps 3, 4, and 5 and
+  counts two drops.
+- **Blocking is tested by what cannot happen.** Once the producer has
+  pushed twice into a queue with room for two, its third push cannot
+  finish until something is popped. The test waits a little and
+  checks that the count is still 2. That check cannot fail if the
+  queue is correct, whatever the timing; a queue that did not block
+  would make it fail almost always.
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="tests/test_bounded_queue.cpp" region="close-tests" />
+
+- **Close lets consumers drain**: items pushed before the close come
+  out, then `std::nullopt`, and a push after the close is refused.
+- **Close wakes blocked threads.** The test gives a producer a full
+  queue and a consumer an empty one, waits, then closes both. The
+  sleep makes it likely, not certain, that both are already waiting.
+  If one is not, it finds the queue closed when it arrives, and the
+  test still passes: the result is the same either way, so the test is
+  not flaky, but it does not always test the wakeup.
+- **The queue is closed even when a producer throws.** A producer
+  holds a `CloseOnExit` guard and throws partway through. The consumer
+  still receives the items pushed before the throw, then `std::nullopt`,
+  and its thread can be joined. Without the guard, that join would wait
+  forever.
+
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="tests/test_bounded_queue.cpp" region="concurrent-tests" />
+
+- **Four producers and three consumers** move 8,000 items through a
+  queue with room for 8. The test collects every item the consumers
+  received, sorts them, and checks that they are exactly 0 to 7,999:
+  every item arrived, and none arrived twice. It also checks that each
+  consumer saw each producer's items in the order that producer
+  sent them, and that the high-water mark never passed 8. Items from
+  different producers may interleave in any way, so that is all the
+  test can require.
+- **The order of joins matters.** The producers' threads are joined
+  first, then the queue is closed, then the consumers are joined:
+  closing earlier would refuse items that producers were still sending.
+
+<CodeFromExample example="advanced/concurrency/bounded-queue" file="tests/test_bounded_queue.cpp" region="slots-tests" />
+
+- **The semaphore's limit**: eight threads take permits from three
+  slots 200 times each, and none ever finds more than three inside.
+- **A count below one is refused** with `std::invalid_argument`, so a
+  misconfigured limit fails at startup instead of blocking every
+  caller.
+- **A permit survives an exception**: after a throw inside the
+  permit's scope, the one slot is free again.
+
+<Callout kind="warning" title="A test that read a destroyed object">
+
+An earlier version of these tests checked results with
+`LLD_CHECK_EQ(queue.pop().value(), 1)`. That compiled cleanly with
+GCC 11.4. Clang 14 refused it:
+
+```text
+error: object backing the pointer will be destroyed at the end of the full-expression [-Werror,-Wdangling-gsl]
+```
+
+The check macro binds its argument to a `const auto&`. `pop()` returns
+a temporary `std::optional`, `value()` on a temporary returns a
+reference into it, and the temporary is destroyed at the end of that
+statement, while the macro still holds the reference. The fix compares
+the optional itself: `LLD_CHECK(queue.pop() == 1)`. Building with two
+compilers caught a dangling reference that one compiler accepted.
+AddressSanitizer catches it too, at run time: when we ran a small
+program with the same pattern under both compilers, it reported
+`stack-use-after-scope`. Binding a reference straight to the temporary,
+as in `const auto& r = queue.pop();`, would extend the temporary's life
+to match the reference; binding it to a reference that a member
+function returns does not.
+
+</Callout>
+
+Every test also runs under the `tsan` preset, and ThreadSanitizer
+reports nothing for them. As on the earlier pages, that is evidence
+about the interleavings the tests produced, not proof about all of
+them.
+
+## The design at a glance
+
+{/* prettier-ignore */}
+<ClassOutline
+  id="adv-bounded-queue-outline"
+  caption="A bounded queue with one overflow policy, and RAII permits over a counting semaphore"
+  code={`class flow::BoundedQueue<T> // safe; T must be nothrow move constructible
++ BoundedQueue(std::size_t capacity, WhenFull policy); // throws std::invalid_argument for 0
++ PushResult push(T item); // nodiscard; waits only under WhenFull::block
++ std::optional<T> pop(); // waits; nullopt only once closed and empty
++ void close(); // refuse new items, wake every waiter
++ QueueStats stats() const; // a consistent copy
++ std::size_t capacity() const noexcept;
+- mutable std::mutex mutex_;
+- std::condition_variable not_full_; // producers wait here
+- std::condition_variable not_empty_; // consumers wait here
+- std::deque<T> items_; // guarded by mutex_
+- bool closed_; // guarded by mutex_
+- QueueStats stats_; // guarded by mutex_
+- const std::size_t capacity_;
+- const WhenFull policy_;
+class flow::Slots // safe; a fixed number of permits
++ explicit Slots(std::ptrdiff_t count); // throws std::invalid_argument unless 1 <= count <= max()
++ Permit acquire(); // nodiscard; waits for a free slot
++ std::optional<Permit> try_acquire(); // nodiscard; nullopt if none is free, rarely even if one is
+- std::counting_semaphore<> free_;
+class flow::Slots::Permit // move only; releases its slot when destroyed
+- Slots* slots_; // null after a move
+struct flow::QueueStats // a value
++ std::size_t size;
++ std::size_t high_water;
++ std::size_t dropped;
++ std::size_t rejected;
+class flow::CloseOnExit<T> // closes the queue when destroyed; not copyable
++ explicit CloseOnExit(BoundedQueue<T>& queue) noexcept;
+- BoundedQueue<T>* queue_;`}
+/>
+
+## When this design fits, and when it does not
+
+A bounded queue with a chosen policy fits when:
+
+- **Producers and consumers run at different speeds**, at least for a
+  while, and memory must stay bounded (Q4).
+- **The cost of overload has an obvious place to land**: on producers
+  that can wait, on callers that can be told no, or on items that can
+  be lost.
+- **Work moves in one direction**, from producers to consumers, with no
+  answer expected on the same path.
+
+Something else fits better when:
+
+- **The producer needs the answer before it continues.** Then it is a
+  function call, perhaps on another thread with a future, as on the
+  previous page; a queue adds delay and nothing else.
+- **The limit is on simultaneous use, not on waiting work.** Use
+  permits, as in `Slots`.
+- **One thread does everything.** If one thread both produces and
+  consumes, a blocking queue can wait for itself. A plain container
+  is enough.
+- **The capacity cannot be chosen.** A bound must come from something:
+  memory per item, how long an item may wait before it is useless, or
+  how large a burst must be absorbed. A number picked without a reason
+  will be wrong, and should be measured, made configurable, and
+  reported (Q5). A first estimate comes from the arrival rate and the
+  longest acceptable wait: at 800 items a second, a wait of at most half
+  a second means about 400 items queued (800 × 0.5). A count is not a
+  memory bound when item sizes vary; then bound the bytes, or the size
+  of each item, as well.
+
+
+## Common mistakes
+
+- **An unbounded queue between threads of different speeds.** The
+  overload is hidden until memory runs out.
+- **Blocking a thread that must not block**, such as a thread that
+  answers users or holds a lock that others need. Use reject there.
+- **Dropping items silently.** Count drops and rejections, and report
+  them; an overload no one can see will not be fixed.
+- **One condition variable for "not full" and "not empty"**, with
+  `notify_one`. It can wake the wrong side.
+- **A consumer that stops at the first empty queue.** Empty does not
+  mean finished; only closed and empty does.
+- **Closing the queue before every producer has stopped.** Late items
+  are refused, and under the block policy they were items that must not
+  be lost.
+- **A semaphore without RAII.** One early return or exception leaks a
+  permit, and the limit quietly shrinks.
+- **Closing only on the success path.** If a producer throws before it
+  calls `close`, the consumers wait forever and joining them hangs.
+  Close from a destructor, as `CloseOnExit` does.
+- **A cycle of blocking queues.** If thread A pushes into a queue that
+  thread B drains, and B pushes into a queue that A drains, both queues
+  can fill while each thread waits for the other. That is a deadlock.
+  Break the cycle, or make one direction reject instead of block.
+
+## When the requirements change
+
+- **"Wait for room, but not for more than 50 milliseconds."** Add a
+  `push_for(item, timeout)` that uses `not_full_.wait_for` with the
+  same predicate, and returns `rejected` if the time runs out. It is
+  the block and reject policies combined.
+- **"A burst of 10,000 items at startup is normal."** Either raise the
+  capacity to absorb the burst, if memory allows, or let the producer
+  wait during startup only. The choice depends on whether the burst is
+  worth its memory, not on the queue.
+- **"Audit events from administrators must never wait behind others."**
+  Two queues, or a queue with priorities. Decide what happens to the
+  low-priority items when high-priority ones never stop, or they may
+  starve.
+- **"Write audit events in batches of 100."** Add a `pop_up_to(n)`
+  that waits for at least one item and returns as many as are there,
+  up to `n`, so the consumer pays for one write per batch. Taking
+  several items frees several places, so it must wake producers with
+  `notify_all`, or with one `notify_one` per item taken; a single
+  `notify_one` would leave the other waiting producers asleep.
+- **"The export service now allows five connections, set by
+  configuration."** `Slots` takes its count at construction, so the
+  composition root reads the setting. A count that must change while
+  the program runs needs a different design.
+
+## Exercise
+
+<Exercise title="Choose a policy per scenario" level={2}>
+
+For each scenario, choose **block**, **reject**, **drop oldest**, or
+**a semaphore** (permits for simultaneous use), and say why. Then say
+what would change your answer.
+
+1. A payment service puts every completed payment on a queue for the
+   thread that writes the accounting ledger.
+2. A map shows the positions of delivery vans. Each van sends its
+   position every second.
+3. A web form asks for a PDF report to be generated. Generating one
+   takes about 20 seconds.
+4. A request handler writes debug log lines to a queue for a logging
+   thread. Requests must never slow down because of logging.
+5. A program calls a partner's API, whose contract allows at most four
+   requests in flight at once from each customer. All of this program's
+   calls are made for one customer.
+
+<Fragment slot="answer">
+
+**1. Block.** A lost payment record is a lost record of money, so
+nothing may be dropped or refused silently. The producer can wait: the
+payment has already been made, and recording it a little later is
+acceptable. **What would change it:** if the producer is the thread
+answering the customer, waiting there makes customers wait for the
+ledger writer. Then reject with a durable fallback (write the record
+to local storage and retry later), and treat any rejection as an
+alarm. And if a record must survive a crash, no in-memory queue is
+enough; the record must be stored before the payment is confirmed.
+
+**2. Drop oldest**, and better still, one slot per van. Only the
+latest position of each van matters; a position from ten seconds ago
+is worse than none. With one shared queue, a van that sends too often
+can push every other van's latest position out; one slot per van, where
+a new position replaces that van's old one, keeps every van on the
+map. **What would change it:** if the positions are
+also used to bill distance driven, then every position matters, and
+that use needs its own queue with the block policy.
+
+**3. Reject.** The user is waiting for an answer, and "the report
+queue is full, try again in a minute" is better than a page that hangs
+for minutes. A small capacity, for example the number of reports that
+can be generated in a minute or two, keeps the wait honest. **What
+would change it:** if reports are emailed instead of shown, the user is
+not waiting, and the request can be accepted into durable storage
+instead.
+
+**4. Drop**, with a count. Debug lines are worth less than the requests
+that produce them. Dropping the oldest keeps the most recent context,
+which is usually the useful part when something goes wrong; dropping
+the newest is cheaper and also acceptable. Either way, count the drops
+and log the count, so a gap in the log is explained. Dropping still
+takes the queue's mutex for a moment, so "never slow down" means "never
+wait for the logging thread", not "cost nothing". **What would
+change it:** audit or security logs are not debug logs; they need the
+block policy, or storage that cannot fall behind.
+
+**5. A semaphore with four permits**, wrapped in an RAII permit as
+`Slots` does. The limit is on simultaneous use, not on waiting work.
+Whether a caller waits for a permit (`acquire`) or gives up
+(`try_acquire`) is a separate choice, made the same way as above: can
+the caller wait? **What would change it:** if the program needs one
+long-lived connection per request slot, it is a pool of connection
+objects, not just a count.
+
+</Fragment>
+
+</Exercise>
+
+## Summary
+
+- A queue between threads of different speeds needs a **limit**, or
+  overload shows up late, as memory exhaustion. **Backpressure** makes
+  the consumer's slowness reach the producers.
+- When full, a queue can **block**, **reject**, or **drop**. Each puts
+  the cost of overload somewhere: on the producer's time, on its
+  caller, or on the data. Choose per kind of item.
+- Write the **producer and consumer contracts** in the header: when
+  `push` waits, and what the end of the stream looks like.
+- **Closing** the queue is the shutdown signal: producers stop, the
+  queue closes, consumers drain, then they are joined.
+- Make overflow **visible**: a high-water mark and counts of drops and
+  rejections.
+- For a limit on **simultaneous use**, use `std::counting_semaphore`,
+  always through an RAII permit.
+
+## Related pages
+
+<RelatedPages />
