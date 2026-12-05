@@ -23,12 +23,13 @@ reviewStatus: reviewed
 cppStatus: validated
 provenance:
   sources: []
-  notes: Written from general C++ and software design practice in our own words. Ownership, borrowing, back-references, and identifiers in place of pointers are common ideas; the three-edge notation and the rules are this site's way of presenting them. The document model and its requirements are invented for teaching. The example is original (examples/advanced/ownership/document-model), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The AddressSanitizer report for the stored-pointer bug was produced by compiling that snippet as a separate file against the example with GCC 11.4 and Clang 14 and running it. The exercise snippets and the fix for C were compiled the same way and run under AddressSanitizer, and the answer reports what happened. The flawed design, the central store, the weak_ptr variant, and the callback in the advanced callout are illustrative and were not compiled.
+  notes: Written from general C++ and software design practice in our own words. Ownership, borrowing, back-references, and identifiers in place of pointers are common ideas; the three-edge notation and the rules are this site's way of presenting them. The document model and its requirements are invented for teaching. The example is original (examples/advanced/ownership/document-model), compiled, run, and tested with GCC 11.4 and Clang 14, and with AddressSanitizer and UndefinedBehaviorSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The AddressSanitizer report for the stored-pointer bug was produced by compiling that snippet as a separate file against the example with GCC 11.4 and Clang 14 and running it. The exercise snippets and the fix for C were compiled the same way and run under AddressSanitizer, and the answer reports what happened. Both observations were rerun on 2026-12-05 in scratch programs that are not kept in the repository; the rerun confirmed the stored-pointer report and the results for B, C, the fix for C, and D, and gave a different report for A, which the answer states. The flawed design, the central store, the weak_ptr variant, and the callback in the advanced callout are illustrative and were not compiled.
 ---
 
 import Callout from '../../../components/Callout.astro';
 import ClassOutline from '../../../components/ClassOutline.astro';
 import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
 import Diagram from '../../../components/Diagram.astro';
 import ExampleOutput from '../../../components/ExampleOutput.astro';
 import Exercise from '../../../components/Exercise.astro';
@@ -84,7 +85,9 @@ A first design that "just uses pointers" looks reasonable:
 
 <Callout kind="flawed-example" title="Flawed: every relationship is a pointer">
 
-This is **illustrative** and was not compiled.
+This was not compiled.
+
+<CodeLabel kind="flawed" />
 
 ```cpp
 struct Section;  // declared first, so Paragraph can point at one
@@ -488,13 +491,15 @@ the right object, and the tests check exactly that. But the rule lets
 the document change how it stores paragraphs later, and it is easy to
 follow: **borrow, use, drop, then change**.
 
-Breaking the rule is undefined behavior. This keeps a borrowed pointer
+Breaking the rule is undefined behaviour. This keeps a borrowed pointer
 across a deletion:
 
 <Callout kind="flawed-example" title="Flawed: a borrowed pointer kept across a change">
 
 This was compiled as a separate file against the example and run with
 AddressSanitizer, under GCC 11.4 and Clang 14.
+
+<CodeLabel kind="flawed" />
 
 ```cpp
 const doc::ParagraphId id = document.add_paragraph(0, "text");
@@ -510,7 +515,7 @@ std::cout << paragraph->id().value << '\n';   // the paragraph is gone
 Under both compilers, AddressSanitizer stopped the program with a
 **heap-use-after-free** report on the last line. Without a sanitizer,
 the same program may print the old value, print garbage, or crash; the
-behavior is undefined, so no result is reliable. This is why the
+behaviour is undefined, so no result is reliable. This is why the
 example's tests also run under the sanitizer build.
 
 Three habits follow from the rule:
@@ -567,7 +572,7 @@ sections own paragraphs through `std::shared_ptr`, and let comments hold
 
 <Callout kind="trade-off" title="Why not weak_ptr for comments and links?">
 
-This is **illustrative** and was not compiled.
+<CodeLabel kind="illustrative" />
 
 ```cpp
 // Needs every Paragraph to be owned through a std::shared_ptr. A weak_ptr
@@ -584,7 +589,7 @@ also changes the graph. A paragraph has one owner, its section, but
 `std::shared_ptr` says it may have many, and any code that calls
 `lock()` and keeps the result keeps a deleted paragraph alive. If its
 section was deleted too, the paragraph's back-pointer now dangles, and
-any use of `section()` through it is undefined behavior. The id keeps the true single owner and
+any use of `section()` through it is undefined behaviour. The id keeps the true single owner and
 can be saved to a file. Use `std::weak_ptr` when ownership is
 genuinely shared already, as on [Smart pointers](/cpp/smart-pointers/).
 
@@ -618,7 +623,7 @@ everything at once; here it only means the single owner.)
 
 <Callout kind="good-solution" title="A central store owns every node; edges are ids">
 
-This is **illustrative** and was not compiled.
+<CodeLabel kind="illustrative" />
 
 ```cpp
 // One owner for every node; the edges between nodes are ids, so no task
@@ -806,6 +811,8 @@ These snippets, and the fix for C, were compiled against the example
 as a separate test file with GCC 11.4 and Clang 14 and run with
 AddressSanitizer; the answer says what happened.
 
+<CodeLabel kind="flawed" />
+
 ```cpp
 // A: take a reference to the first section's title, delete that section,
 // then print the title.
@@ -846,13 +853,14 @@ if (const doc::Paragraph* p = document.find(selected.paragraph)) {
 
 - **A is a lifetime bug.** `title` refers to a string inside the
   section, and `remove_section` destroys the section. Reading `title`
-  is undefined behavior. When we ran it, the program stopped under
-  AddressSanitizer with both compilers, but with a report of a bad
-  memory read (SEGV), not a use-after-free: the read happens inside
-  the standard library's compiled `std::string` code, which is not
-  instrumented, so the sanitizer could not see that the memory was
-  freed, and the crash depended on what the freed memory held. Fix:
-  copy it first,
+  is undefined behaviour. When this was rerun on 2026-12-05, the
+  program stopped under AddressSanitizer with both compilers, with a
+  **heap-use-after-free** report on the line that prints `title`. An
+  earlier run, made while the page was written, reported a bad memory
+  read (SEGV) instead; that scratch program is not kept, so the
+  difference could not be checked. The exact report can change with the
+  build and with what the freed memory holds; either way, the program
+  read memory it no longer owned. Fix: copy it first,
   `const std::string title = document.section(0).title();`.
 - **B breaks the rule but works today.** The move does not change the
   paragraph's address, so `first` still refers to the right object.
@@ -866,6 +874,8 @@ if (const doc::Paragraph* p = document.find(selected.paragraph)) {
   paragraph: after removing the paragraph at `i`, the next one moves
   down to `i`, and `++i` passes over it. Two empty paragraphs in a row
   leave the second, which is what happened when we ran it. Fix both by collecting first, then changing:
+
+  <CodeLabel kind="illustrative" />
 
   ```cpp
   // Pass 1 only reads: it borrows the section and collects ids, which stay

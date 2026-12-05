@@ -90,6 +90,28 @@ Extends the article template with:
 - Requirement-change exercise.
 - "Related patterns" with a one-line distinction each.
 
+## 3a. Comparison page template
+
+For pages that compare patterns already taught on their own pages
+(PAT-24 – PAT-26, PAT-28). They reuse those pages' examples and do not
+repeat their problem, intent, or tests. Sections, in order:
+- What you will learn on this page.
+- The short answer: one paragraph or bullet per pattern saying which
+  decision it hides or where its decision lives, and a one-line test.
+- Side by side: the patterns' examples, or a table, with the same
+  identifiers as the pattern pages.
+- Questions that tell them apart (or a "Choosing" decision diagram).
+- Ownership in C++ for each pattern, linking to the pattern pages.
+- Where they meet: how they combine and the cases that blur. This
+  replaces a separate "Common mistakes" section, since the usual
+  mistake on these pages is confusing the patterns.
+- When neither (or none) is needed.
+- Exercise with an answer.
+- Summary, then Related pages.
+
+A comparison page has no requirement-change section of its own; the
+pattern pages carry it.
+
 ## 4. Case-study template
 
 Case studies follow the delivery framework (ORI-03): requirements →
@@ -140,8 +162,16 @@ always stubbed behind an interface.
   regions. Do not paste code that diverges from the source.
 - Every code block shows a validation label (Verified / Compiled /
   Illustrative / Flawed) as defined in docs/technical-plan.md §6.
+  `CodeFromExample` adds it for example code. A hand-written block is
+  never Verified or Compiled: put `<CodeLabel kind="illustrative" />`
+  (a sketch or fragment) or `<CodeLabel kind="flawed" />` (a mistake shown
+  on purpose, including exercise code to be fixed) on the line before it.
+  `scripts/check-content.ts` fails on a ```` ```cpp ```` block without one.
 - Flawed examples live under `examples/flawed/`, are labeled at the top
-  of the snippet, and are followed by the corrected version.
+  of the snippet, and are followed by the corrected version. Exception:
+  the start points of practice exercises (`examples/practice/**/start`,
+  `examples/practice/smells/flawed`) stay next to their solutions, with
+  `kind: flawed` in `example.json`.
 
 ## 6. Diagram policy
 
@@ -160,8 +190,11 @@ always stubbed behind an interface.
     objects exchange messages and a trace would be hard to follow.
   - **State diagram** (`kind="state"`): states and labelled transitions.
   - **Flowchart / component** sketches for processes and modules.
-  - UML class-diagram notation is explained once (MOD-08) and not used
-    elsewhere; `kind="class"` is retired.
+  - **UML class diagram** (`kind="uml-class"`, D-017): taught in MOD-08;
+    may be used on any page where it shows structure more clearly than a
+    class outline or entity sketch (pattern participants, a case study's
+    class model). Class outlines and entity sketches stay the default for
+    new diagrams. `kind="class"` is retired.
 - Every diagram has: an `id`, a caption stating what it shows, and a text
   equivalent that conveys the same information (relationships, sequence
   of messages, states and transitions), not merely "a diagram of X".

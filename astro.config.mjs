@@ -13,6 +13,11 @@ export default defineConfig({
   base,
   // Root-relative Markdown links in pages get the base added at build time.
   markdown: { processor: satteri({ mdastPlugins: [baseLinksPlugin(base)] }) },
+  // Mermaid's main chunk is about 660 kB and is loaded only on pages with a
+  // diagram (src/scripts/diagrams.ts), so the 500 kB default warning is
+  // expected there. The limit is raised just above it so any other large
+  // chunk, or a much larger Mermaid, still warns (P10-T-06).
+  vite: { build: { chunkSizeWarningLimit: 700 } },
   integrations: [
     starlight({
       title: 'C++ Low-Level Design',

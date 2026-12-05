@@ -2,13 +2,16 @@
 
 ## Current status
 
-- Phase: 9 — Practice and assessments: complete (2026-12-01). Phases 1–9 complete. Phase 10 not started: the user asked to stop after Phase 9.
+- Phase: 10 — Audit and release: complete except the user's manual publishing steps (started 2026-12-05). Phases 1–9 complete.
 - Approved stack: Astro 7 + Starlight 0.43, MDX, TypeScript 6, static (D-001).
 - Approved C++ standard: C++20, GCC 11.4 + Clang 14 (D-003).
 - Approved curriculum: docs/curriculum.md (D-012).
 - Working mode: the user approved continuing batch by batch without stopping
   for approval (D-012); still no commit, push, or deploy.
-- Current batch: none. P9-B1 – P9-B7 complete and independently reviewed 2026-12-01. Next: Phase 10 (audit and release), waiting for the user's go-ahead.
+- Latest batch: P10-R (independent review and final acceptance) complete
+  2026-12-05; Phase 10 is complete except the user's manual publishing
+  steps (docs/deployment.md). Not deployed.
+- Earlier: P10-B1a (technical audit) complete 2026-12-05; findings in docs/quality-audit.md (0 critical, 1 high, 2 medium, 10 low; none fixed yet). Next: P10-B1b (content audit). P9-B1 – P9-B7 complete and independently reviewed 2026-12-01.
   Phase 6 (P6-B1 – P6-B7) complete. Phase 5 (P5-B1 – P5-B16) complete; Phase 4 and rework R-B1 – R-B6 complete.
 - Reviews: from 2026-11-18 the independent page reviews (D-013) use the
   Opus model, at the user's request.
@@ -1685,6 +1688,8 @@ extra topics. Plan:
   interactions); alternatives and limits on every page.
 - Not verified: Mermaid drawing in a browser, visual layout,
   screen-reader output; no browser on this machine.
+  (Superseded: headless Chromium checks were run in P10-B1a and P10-F1;
+  see "Phase 10 batches". Screen-reader output is still untested.)
 
 ## Phase 5 validation (2026-11-18, all actually run)
 
@@ -1700,6 +1705,8 @@ extra topics. Plan:
   reviewer, Opus from 2026-11-18, per D-013, not a human expert).
 - Not verified: Mermaid drawing in a browser, visual layout,
   screen-reader output; no browser on this machine.
+  (Superseded: headless Chromium checks were run in P10-B1a and P10-F1;
+  see "Phase 10 batches". Screen-reader output is still untested.)
 
 ## Phase 3 validation (2026-11-17, all actually run)
 
@@ -1714,6 +1721,8 @@ extra topics. Plan:
   `complete` / `reviewed` (AI reviewer, per D-013, not a human expert).
 - Not verified: Mermaid drawing in a browser (only parsing is checked),
   visual layout, screen-reader output; no browser on this machine.
+  (Superseded: headless Chromium checks were run in P10-B1a and P10-F1;
+  see "Phase 10 batches". Screen-reader output is still untested.)
 
 ## Phase 2 validation (2026-11-17, all actually run)
 
@@ -1742,6 +1751,8 @@ extra topics. Plan:
   redraw, button clicks/localStorage in a real browser, mobile menu,
   visual layout at narrow widths, screen-reader output. Storage logic is
   unit-tested with fake and throwing storage.
+  (Superseded: headless Chromium checks were run in P10-B1a and P10-F1;
+  see "Phase 10 batches". Screen-reader output is still untested.)
 
 ## Phase 1 validation (2026-11-17, all actually run)
 
@@ -1766,10 +1777,16 @@ extra topics. Plan:
 
 - Build warnings (harmless): sitemap skipped because `SITE_URL` is not
   set; "Entry docs → 404 was not found" (Starlight uses its default 404);
-  Vite chunk-size warning for Mermaid chunks (loaded only on diagram pages).
-- `npm audit`: 2 low-severity advisories in `katex` (Mermaid dependency,
-  not used).
-- Client-side features need a manual browser check (see How to review).
+  the Vite chunk-size warning for the Mermaid chunk is silenced by
+  `chunkSizeWarningLimit: 700` (P10-F1; documented in SETUP.md §8).
+- `npm audit`: 2 low-severity advisories (GHSA-238p-pmpm-9mq7 in `katex`,
+  reported for `katex` and `mermaid`). Accepted in P10-F1: the fix needs
+  Mermaid 12 (breaking), and the diagrams use no math. Revisit with a
+  Mermaid 12 decision; record in docs/maintenance.md when it is written.
+- Client-side features: headless Chromium checks were run in P10-B1a and
+  P10-F1 (165 pages, 25/25 keyboard interactions) and are kept as
+  `npm run test:browser:pages` / `test:browser:interact`. Not covered:
+  other browsers, screen readers.
 - The user environment sets `NODE_TLS_REJECT_UNAUTHORIZED=0`, which
   disables TLS certificate verification for npm/Node; every command prints
   a warning. Not changed by the project.
@@ -1777,16 +1794,17 @@ extra topics. Plan:
   `~/.npm`); npm cache redirected to `.tools/npm-cache`.
 - `clang-format`, `clang-tidy`, `cppcheck` not installed; not run.
 - `prompts/phase-01-foundation` lacks the `.md` extension.
-- Without git, GitHub Pages deployment (D-008) needs revisiting.
+- Without git, GitHub Pages deployment (D-008) needs revisiting. P10-F4
+  prepared `.github/workflows/deploy.yml` and docs/deployment.md; the owner
+  must create the repository, push, and enable Pages. Not deployed.
 - `LLD_CHECK_EQ` binds `const auto&` to its arguments, so
   `LLD_CHECK_EQ(f().member, x)` refers into a destroyed temporary. Caught
   twice in P3-B10/B11 (Clang `-Wdangling-gsl`, ASan); tests now copy into
   locals first. Possible fix (not made; harness is approved): copy the
   values inside the macro.
 - `example.json` `kind` values are not validated by any check.
-- astro.config.mjs imports `@astrojs/markdown-satteri`, which is
-  installed as a dependency of `astro` but not listed in package.json;
-  add it explicitly if an install ever stops hoisting it.
+- Resolved in P10-F1: `@astrojs/markdown-satteri` is now declared in
+  package.json (`^0.4.10`).
 
 ### P8-B2 — CS-02 vending machine (complete, 2026-11-19)
 
@@ -2694,6 +2712,8 @@ extra topics. Plan:
 - Limitations: the client script was type-checked and built but not run
   in a browser here (no browser available); keyboard use relies on
   native inputs and buttons and was not tested with a screen reader.
+  (Superseded: headless Chromium checks were run in P10-B1a and P10-F1;
+  see "Phase 10 batches".)
   After the review both pages are `contentStatus: complete`,
   `reviewStatus: reviewed`.
 - Independent Opus review: (1) must-fix, client script: each quiz element
@@ -2711,7 +2731,8 @@ extra topics. Plan:
   the linked sections; no wrong answer key found. `npm run validate`
   exit 0 (107 tests, 157 content pages, 0 broken links, 238 diagrams,
   search checks, ctest 356/356). The script was still not run in a
-  browser.
+  browser. (Superseded: headless Chromium checks were run in P10-B1a and
+  P10-F1; see "Phase 10 batches".)
 
 ### P9-B2 — PRC-03, PRC-04 (complete, 2026-12-01)
 
@@ -2744,6 +2765,8 @@ extra topics. Plan:
   links, 238 diagrams, search checks pass, ctest 356/356). Built pages
   have 25 and 21 fieldsets.
 - Limitations: not run in a browser.
+  (Superseded: headless Chromium checks were run in P10-B1a and P10-F1;
+  see "Phase 10 batches".)
 - Independent Opus review: all 46 questions checked against the linked
   sections; no wrong answer key found. Fixed explanations: PRC-04 q16
   option b wrongly said declaring the workers first starts them before
@@ -3035,6 +3058,8 @@ extra topics. Plan:
   diagrams, search checks passed, ctest 377/377). Built HTML: 38
   fieldsets/legends, 114 radios all labelled, status live region present.
   Client script not run in a browser (none available).
+  (Superseded: headless Chromium checks were run in P10-B1a and P10-F1;
+  see "Phase 10 batches".)
 - Independent Opus review: fixed the "round down" comment on `pounds` in
   both alerts headers (it rounds toward zero); the task 2 text that said
   six files were written (five are, plus a missing-file test); the task 3
@@ -3056,7 +3081,8 @@ extra topics. Plan:
   passed, ctest gcc-debug and clang-debug 377/377). `presets.sh
   prc_refactor` was blocked by the permission system, so asan-ubsan was
   not re-run after the comment-only C++ edit. The checklist script was
-  reviewed by reading only; it was not run in a browser. Both pages
+  reviewed by reading only; it was not run in a browser (superseded:
+  P10-B1a and P10-F1 ran it in headless Chromium). Both pages
   contentStatus complete, reviewStatus reviewed; "(in review)" removed
   from the hub and from PRC-11's link to PRC-08.
 
@@ -3114,10 +3140,266 @@ extra topics. Plan:
   permission system.
 - Limitations: the quiz and checklist scripts were reviewed by reading and
   unit-tested at the logic level only; no browser was available, and no
-  manual keyboard or screen-reader test was done. Mutation results (kiosk
+  manual keyboard or screen-reader test was done. (Superseded for the
+  browser part: P10-B1a and P10-F1 ran headless Chromium keyboard checks,
+  25/25 pass; still no screen-reader test.) Mutation results (kiosk
   12/12, rate limiter 17/18) are the code agents' reports, not rerun.
   P9-B6 review added an exception to ORI-05 (reading-examples.mdx): the
   refactoring start code is labelled flawed although its tests run.
+
+## Phase 10 batches
+
+### P10-B1a — technical audit (complete, 2026-12-05)
+
+- Audited areas 5, 7, 8, 9, 10, 11, 12, 14; results and findings in
+  docs/quality-audit.md (P10-T-01 – P10-T-13). Audit only; nothing fixed.
+- Findings: 0 critical, 1 high (`dompurify` advisory via Mermaid; `npm
+  audit fix` available), 2 medium (four release docs missing; deployment
+  path vs no git, SETUP clone/workflow steps), 10 low.
+- Checks actually run: `npm run validate` exit 0 (ctest 377/377 on gcc
+  and clang, 0 broken links on 166 pages); `npm run cpp:sanitize` exit 0
+  (asan-ubsan 377/377, tsan 18/18); `SITE_BASE=/lld/` build 0 broken
+  links; `npm audit` (network worked) 1 high, 2 low.
+- First real browser checks (headless Chromium via `.tools/pw`; earlier
+  records saying no browser was available were wrong): 165 routes with 0
+  console/page errors, 0 overflow at 375 px, light/dark load, no long
+  motion under reduced motion, skip link present; 25/25 keyboard
+  interaction checks pass (quizzes, checklist, global reset,
+  walkthroughs, search, sidebar, prev/next, 404). Scripts:
+  `/tmp/p10/pages.mjs`, `/tmp/p10/interact.mjs` (not persistent; P10-T-09).
+- Limitations: Chromium only, no screen reader, no page with two quizzes.
+
+### P10-B1b — content audit (complete, 2026-12-05)
+
+- Audited areas 1, 2, 3, 4, 6, 13; results in docs/quality-audit.md
+  "Content audit (P10-B1b)" (P10-C-01 – P10-C-15). Audit only; nothing
+  fixed.
+- Findings: 0 critical, 0 high, 5 medium (192 of 370 hand-written C++
+  blocks have no `CodeLabel`; 30 UML class diagrams outside MOD-08
+  contrary to D-014; mutation-check results on 11 pages not
+  reproducible from the repository; SUP-00 – SUP-03 still
+  draft/not-reviewed; Mediator's prerequisite Observer comes after it),
+  10 low.
+- Checks actually run: Python scripts in `/tmp/p10c/` (not persistent)
+  over all 165 non-dev pages: coverage map (0 missing IDs), word counts,
+  section headings, 12-word shingles, terminology, reading order (0
+  cycles, 0 missing prerequisites), code blocks and examples (159/159
+  referenced), diagram identifiers (243). Sampled 10 diagrams against
+  the code (no structural mismatch) and 10 claims (7 confirmed by
+  compiling with GCC 11.4/Clang 14, counting or reading code, 1 by the
+  cited source, 1 partly, 1 not rerun).
+- Limitations: section checks are heading heuristics; diagrams and
+  claims were sampled; no full technical read of page prose.
+
+### P10-F1 — dependencies and tooling fixes (complete, 2026-12-05)
+
+- Fixed P10-T-01 (`npm audit fix`, no `--force`: `dompurify` 3.4.18 →
+  3.5.1), T-06 (chunk-size limit 700 kB, SETUP §8 on `SITE_URL` and the
+  404 message), T-07 (patch bumps: astro 7.4.14, starlight 0.43.2,
+  prettier 3.10.2, vitest 5.1.2), T-08 (`@astrojs/markdown-satteri`
+  declared), T-09 (browser checks persisted in `scripts/`), T-11
+  (verified only: focus bar contrast 5.02:1 light, 9.05/10.63:1 dark; no
+  change), T-13 (`cpp:report` rerun). T-02 accepted (needs Mermaid 12).
+- Changed files: package.json, package-lock.json, astro.config.mjs,
+  SETUP.md (§7 browser checks, §8 build messages), new
+  scripts/browser-check-pages.mjs, scripts/browser-check-interact.mjs,
+  scripts/lib/playwright.mjs, examples/validation-report.json,
+  docs/quality-audit.md, docs/progress.md (this entry, Known issues).
+- Checks actually run: `npm audit` before 3 (1 high, 2 low), after 2 low
+  (`--omit=dev` also 2 low); `npm outdated` only mermaid 12 / typescript 7;
+  `npm ci` + `npm run build` on a clean copy exit 0, no chunk warning,
+  `SITE_URL` build wrote `sitemap-index.xml`; `npm run cpp:report` exit 0
+  (gcc/clang/asan-ubsan 377, tsan 18); `npm run validate` exit 0 (167
+  pages content check, 135 unit tests, 0 broken links on 166 pages, 243
+  diagrams, search checks, ctest 377/377 gcc and clang); browser checks
+  from `scripts/` against `astro preview` on 4399: pages 165 with 0
+  errors/overflow/theme/motion/skip problems (focus sample flags only
+  `.lld-edge__handle`, see T-11), interact 25/25 PASS; missing-Playwright
+  path tested (message, exit 1).
+- Logs and T-11 screenshots kept machine-local in `.tools/p10f1*`.
+
+### P10-F2 — content consistency fixes (complete, 2026-12-05)
+
+- Fixed P10-C-01: 194 unlabelled hand-written C++ blocks labelled one by
+  one (126 `illustrative`, 68 `flawed`); none is a verbatim, standalone
+  compiled unit, so none is labelled Compiled/Verified. All 373 blocks
+  are now labelled (197 illustrative, 155 flawed, 21 practice blocks
+  already labelled before a `<div>` wrapper). New check
+  `scripts/lib/code-labels.ts`, run by `check-content.ts` (so by
+  `npm run validate`), with `tests/code-labels.test.ts` (4 tests).
+- C-02 resolved by D-017 (content-standard §6 updated; no diagrams
+  converted). Fixed C-05 (PAT-19 dropped from Mediator prerequisites),
+  C-06 (CS-14 prerequisites CS-01 – CS-13; CS-15 – CS-18 related), C-07
+  (5 inheritance edges `==>`; library "is a copy of" edge relabelled),
+  C-08 (state IDs match `LoanStatus`; rate-limiter IDs snake_case),
+  C-12 (behaviour, -ize, Rule of Zero/Five, one H2 wording on 55 pages;
+  prose only), C-13 (practice start-point exception in content-standard
+  §5), C-14 (curriculum coverage map and page count).
+- Changed files (125): 119 pages under src/content/docs/; new
+  scripts/lib/code-labels.ts, tests/code-labels.test.ts;
+  scripts/check-content.ts, docs/content-standard.md (§5, §6),
+  docs/curriculum.md (coverage map, size, PAT-17 and CS-14 prereq
+  notes), docs/quality-audit.md; docs/progress.md (this entry).
+- Checks actually run: `npm run validate` exit 0 (format check, astro
+  check 0 errors, content check 167 pages, 139 unit tests, 0 broken links
+  on 166 pages, 243 diagrams parsed, search checks passed, ctest 377/377
+  gcc and clang). The label check was confirmed to fail (exit 1, file and
+  line reported) on a deliberately unlabelled block added to
+  dev/pipeline-fixture.mdx; the block was then removed and the check
+  passed. Browser checks were not rerun. Scratch scripts in `.tools/p10f2/`.
+
+### P10-F3 — claims and supporting pages (complete, 2026-12-05)
+
+- C-03 fixed: no mutation script exists, so nothing was rerun. The 11
+  pages' notes and body text now use one phrasing: run by hand during
+  development in a scratch copy, result as reported then, scratch copy
+  not kept in the repository, so readers cannot reproduce it as shipped.
+- C-10 fixed after reruns in `.tools/p10f3/` (GCC 11.4, Clang 14):
+  generic-programming program now shown on the page; constrained 23 / 10
+  lines (as stated), unconstrained 6 / 8 (was 7 / 11; corrected; counts
+  depend on the program, now said). security-boundaries: flawed-parser
+  crashes, ASan/UBSan reports, -Wconversion claim and the 60 s fuzz run
+  (17.4 million inputs, no problem) reproduced; first bug found by the
+  fuzzer depends on the seed (3 seeds tried; noted). ownership-graphs:
+  stored-pointer report and exercise B, C, C-fix, D reproduced; exercise
+  A gave heap-use-after-free, not the stated SEGV (answer corrected).
+- C-04 resolved: about, index, glossary, my-progress reviewed and fixed
+  (stale "under construction"/"planned" text, tool versions, presets,
+  165 pages, Phase 10 audit, limitations, stored data); 20 glossary
+  terms sampled, 19 missing entries added. contentStatus set to `review`,
+  not `complete`: content-standard §9 and the content check require
+  reviewStatus `reviewed` for `complete` (left for the reviewer).
+- C-09 accepted (caption and text equivalent say decision table); C-11
+  fixed (content-standard §3a, Summary on PAT-24 – PAT-26, PAT-28, MOD-08
+  "When the requirements change"); C-15 accepted, no change (user
+  decision needed to split).
+- Changed files: 11 mutation pages (case-studies chess, elevator,
+  expense-sharing, file-system, inventory, parcel-locker, shopping-cart,
+  task-scheduler, ticket-reservation; practice walkthrough-coffee-kiosk,
+  walkthrough-rate-limiter); advanced generic-programming,
+  security-boundaries, ownership-graphs; about, index, glossary,
+  my-progress; architecture/choosing; the four patterns/compare-*;
+  modeling/class-diagrams; src/data/glossary.ts;
+  docs/content-standard.md, docs/quality-audit.md, docs/progress.md.
+- Checks actually run: `npm run validate` exit 0 (prettier check, astro
+  check 0 errors, content check 167 pages, 139 unit tests, 0 broken links
+  on 166 pages, 243 diagrams parsed, search checks passed, ctest 377/377
+  gcc and clang). Browser checks not rerun. Log `.tools/p10f3/v.log`.
+
+### P10-F4 — release docs and deployment config (complete, 2026-12-05)
+
+- New docs: docs/content-authoring.md (frontmatter and statuses,
+  CodeLabel and the label check, diagrams with text equivalents, Quiz and
+  Checklist data, MDX pitfalls, checks), docs/cpp-validation.md (layout,
+  presets, ctest labels, cpp:* scripts, validation-report.json, labels,
+  TSan `vm.mmap_rnd_bits`), docs/deployment.md (GitHub Pages workflow,
+  `SITE_URL`/`SITE_BASE`, manual steps, `dist/` upload alternative; not
+  deployed), docs/maintenance.md (npm audit and the accepted katex lows,
+  installs with TLS verification on, routine and browser checks,
+  toolchain updates, review cycle).
+- New `.github/workflows/deploy.yml` (user-approved; push to `main` and
+  `workflow_dispatch`; `actions/checkout@v7`, `setup-node@v7` with
+  `.nvmrc`, `configure-pages@v6`, `upload-pages-artifact@v5`,
+  `deploy-pages@v5`, latest majors per their GitHub release pages on
+  2026-12-05; permissions `contents: read`, `pages: write`,
+  `id-token: write`; no secrets; no C++ job). It has not run on GitHub.
+  D-011 (no git/CI) is unchanged; the owner should update it when a
+  repository is created.
+- SETUP §3 (clone only after the owner pushes) and §8 (workflow,
+  docs/deployment.md); README status "Phases 1–10 complete", release-doc
+  links, Deployment section. Fixed P10-T-03, T-04, T-05, T-10 (stale
+  "no browser" notes marked superseded), T-12; T-02 recorded in
+  docs/maintenance.md.
+- Changed files: docs/content-authoring.md, docs/cpp-validation.md,
+  docs/deployment.md, docs/maintenance.md, .github/workflows/deploy.yml
+  (new); README.md, SETUP.md, docs/quality-audit.md, docs/progress.md.
+- Checks actually run: workflow YAML parsed with Python `yaml.safe_load`
+  (keys and steps as written); dry-run build with
+  `SITE_URL=https://example-account.github.io SITE_BASE=/low-level-design/`
+  exit 0 (`sitemap-index.xml` written, links 0 broken on 166 pages, 243
+  diagrams parsed, search checks passed); Prettier `--check` on the four
+  docs (with `--ignore-path /dev/null`, since `docs/` is ignored), the
+  workflow, README and SETUP: clean after `--write` on the four docs;
+  grep for the hostname and `/local`, `/usr2` paths in the new and
+  changed docs: none; `npm run validate` exit 0 (Prettier clean, astro
+  check 0 errors, content check 167 pages, 139 unit tests, 0 broken links
+  on 166 pages, 243 diagrams, search checks passed, ctest 377/377 gcc and
+  clang). Browser checks not rerun. Logs `.tools/p10f4/`.
+
+### P10-R — independent review and final acceptance (complete, 2026-12-05)
+
+Independent review of P10-F1 – P10-F4 (Opus). Reviewed: quality-audit
+coverage (spot-checked more than 8 findings against the files), 25
+sampled C-01 labels plus `scripts/lib/code-labels.ts` and its tests,
+C-03 mutation wording (chess, inventory, rate-limiter walkthrough, ticket
+reservation), C-10 compiler-output claims (reran the generic-programming
+GCC/Clang line counts; read the ownership-graphs ASan and
+security-boundaries fuzz logs; all match the pages), the four supporting
+pages and `src/data/glossary.ts`, the F4 docs and
+`.github/workflows/deploy.yml` (permissions, concurrency, SITE_URL from
+`origin`, SITE_BASE from `base_path`, lockfile registry, action tags and
+Node 22.23.5 exist), and F2 wording, prerequisite and diagram edits.
+
+Fixed:
+- Labels that gave an exercise answer away: cohesion-and-coupling ("Rank
+  four classes") and thread-safety (question 3) changed from flawed to
+  illustrative.
+- Ten "This code is illustrative and was not compiled" sentences next to
+  flawed blocks now say "This code was not compiled".
+- Glossary: `noexcept` (vector moves only if the move constructor is
+  noexcept or the type cannot be copied) and `mutex` (no claim that one
+  thread is the only one running the code) made accurate.
+- about.mdx: "Every C++ code block" carries a label (sh and text blocks
+  do not).
+- library-management `library-entities` diagram: id/ISBN reference edges
+  made dashed per D-014; caption updated.
+- `.vscode/settings.json`: absolute path replaced by
+  `${workspaceFolder}/examples`.
+- SUP-00 – SUP-03 set to `contentStatus: complete`, `reviewStatus:
+  reviewed` (P10-C-04 closed).
+
+Judgement calls left: other case studies say "by hand" or "scratch copy"
+without "not kept in the repository" (the about page covers it); the
+illustrative label text "not compiled on its own" is kept per
+content-standard §5; two Mediator sentences refer to the Observer feed
+(linked); curriculum.md "Status: NS · NR · NV" lines are stale.
+
+Checks: `npm run validate` exit 0 (Prettier clean, astro check 0 errors,
+content check 167 pages, 139 unit tests, 0 broken links on 166 pages, 243
+diagrams, search checks passed, ctest 377/377 gcc and clang, 0 warnings);
+`npm run cpp:sanitize` exit 0 (ASan/UBSan 377/377, TSan 18/18);
+`test:browser:pages` PASS 165 pages (known `.lld-edge__handle` focus note,
+T-11); `test:browser:interact` PASS 25 checks; `npm audit` 2 low (katex
+via mermaid, fix is a breaking mermaid upgrade); grep for hostname,
+`/usr2` and `/local/mnt` paths: none after the `.vscode` fix. Logs
+`.tools/r_p10/`. Not deployed.
+
+### Phase 10 close-out (complete, 2026-12-05)
+
+- docs/curriculum.md: note added that the per-page "Status" lines are
+  planning-time values; page frontmatter is the current status.
+- D-017 (UML class diagrams beyond MOD-08) recorded after the user chose
+  it for P10-C-02.
+- Release zip rebuilt at `../low-level-design.zip` (5.3 MB), excluding
+  `node_modules/`, `.tools/`, `dist/`, `.astro/`, `examples/build/` and
+  logs. An unzipped copy was grepped for the hostname and machine paths:
+  no hits, except the wording of the P10-R note above.
+- Open for the user: create the GitHub repo, push, set Pages source to
+  "GitHub Actions" (docs/deployment.md); decide whether to amend D-011
+  (no git/CI); acknowledge the ORI-05 rule change from P9-B6; optional
+  split of the longest case studies (P10-C-15); Mermaid 12 upgrade for
+  the katex lows (P10-T-02).
+- GitHub: the user had uploaded the pre-Phase 10 version to
+  <https://github.com/sricharan-vanguru/master-low-level-design> (private,
+  one commit). SETUP.md and docs/deployment.md now use that repository and
+  the base `/master-low-level-design/`; a build with that base had 0 broken
+  links on 166 pages. The push (approved by the user) was blocked by
+  Claude Code's permission check, so nothing was pushed from here. The
+  user made the repository public and said the site is hosted on
+  Cloudflare Pages. D-018 records that. The GitHub Pages workflow now runs
+  only by hand, and README, SETUP §8 and docs/deployment.md §0 describe the
+  Cloudflare settings. The Phase 10 version is staged for the user to
+  commit and push in `../lld-push`.
 
 ## Code explanation batches (D-016, requested 2026-11-19)
 
@@ -3229,7 +3511,7 @@ devices, Firefox/Safari, right-to-left layout, screen readers.
 
 ## Next action
 
-Next: CS-14 case-study extension challenges (called P8-B14 in the handoff; docs/curriculum.md assigns it batch P9-B7, after all case studies). Confirm the batch with the user.
+Next: Phase 10 is complete except the user's manual publishing steps (create the GitHub repository, enable Pages with GitHub Actions, push; see docs/deployment.md). No further batch is planned.
 
 ## Session handoff
 

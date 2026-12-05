@@ -1,0 +1,77 @@
+# Builds the site and publishes it to GitHub Pages (D-008).
+# See docs/deployment.md. The C++ examples are not built here: the page
+# labels come from the committed examples/validation-report.json, which is
+# produced locally with `npm run cpp:report` (docs/cpp-validation.md).
+name: Deploy to GitHub Pages
+
+# The site is hosted on Cloudflare Pages (D-018), which builds on every push
+# to main by itself. This GitHub Pages workflow is kept as a fallback and
+# runs only by hand; enable GitHub Pages (Source: GitHub Actions) first.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer run waits instead of cancelling a
+# deployment that is already in progress.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Read the Pages URL
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - run: npm ci
+
+      - name: Website checks (no C++ toolchain needed)
+        run: |
+          npm run format:check
+          npm run check
+          npm test
+          npm run test:coverage
+
+      # origin is "https://<account>.github.io" (or a custom domain);
+      # base_path is "/<repository>" for a project site, "" otherwise.
+      - name: Build
+        env:
+          SITE_URL: ${{ steps.pages.outputs.origin }}
+          SITE_BASE: ${{ steps.pages.outputs.base_path }}/
+        run: npm run build
+
+      - name: Checks on the built site
+        env:
+          SITE_BASE: ${{ steps.pages.outputs.base_path }}/
+        run: |
+          npm run test:links
+          npm run test:diagrams
+          npm run test:search
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v5

@@ -79,8 +79,8 @@ If that exact version is not available, any Node.js 22 release at or above
 From GitHub:
 
 ```sh
-git clone https://github.com/<your-account>/low-level-design.git
-cd low-level-design
+git clone https://github.com/sricharan-vanguru/master-low-level-design.git
+cd master-low-level-design
 ```
 
 Or from the zip file:
@@ -190,18 +190,42 @@ Useful single commands:
 | `npm run test:search`   | Search index queries            |
 | `npm run test:diagrams` | Mermaid diagrams parse          |
 
-## 8. Publish on GitHub Pages (optional)
+Optional browser checks: `npm run test:browser:pages` (every built page:
+errors, 375 px overflow, themes, reduced motion, skip link) and
+`npm run test:browser:interact` (keyboard use of quizzes, checklist,
+progress reset, walkthroughs, diagrams, search, navigation). They need
+Playwright and Chromium, which are not in `package.json`; this machine keeps
+them in `.tools/pw` and `.tools/ms-playwright` (ignored, machine-local). If
+Playwright is missing the scripts print how to install it and exit 1. Run
+them against `npx astro preview --port 4399` after a build, or set
+`BASE_URL` for another address.
 
-If the site will be served from `https://<account>.github.io/low-level-design/`,
-build it with the site URL and the sub-path:
+## 8. Publishing
+
+The site is hosted on Cloudflare Pages, which rebuilds it on every push to
+`main`; the build settings are in
+[docs/deployment.md](docs/deployment.md) §0.
+
+GitHub Pages is a fallback. The workflow
+`.github/workflows/deploy.yml` runs only by hand: it runs the website
+checks, builds with the Pages URL and sub-path, and deploys `dist/`. The
+manual steps (push, set **Settings → Pages →
+Source** to **GitHub Actions**) and an upload-it-yourself alternative are
+in [docs/deployment.md](docs/deployment.md).
+
+To build locally for `https://sricharan-vanguru.github.io/master-low-level-design/`:
 
 ```sh
-SITE_URL=https://<account>.github.io SITE_BASE=/low-level-design/ npm run build
-SITE_BASE=/low-level-design/ npm run test:links
+SITE_URL=https://sricharan-vanguru.github.io SITE_BASE=/master-low-level-design/ npm run build
+SITE_BASE=/master-low-level-design/ npm run test:links
 ```
 
-Then publish the contents of `dist/`, for example with a GitHub Actions
-workflow that uploads `dist/` as a Pages artifact.
+`SITE_URL` is needed for the sitemap: without it the build prints a
+warning and writes no `sitemap-index.xml`. The message "Entry docs → 404
+was not found" is expected: the site uses Starlight's built-in 404 page.
+The chunk-size warning limit is set to 700 kB in `astro.config.mjs`
+because the Mermaid chunk (about 660 kB) loads only on diagram pages; a
+chunk-size warning therefore means some chunk has grown past that.
 
 ## Troubleshooting
 

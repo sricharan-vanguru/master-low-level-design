@@ -322,6 +322,39 @@ Proposals awaiting approval are listed separately at the end.
 - Trade-offs: pages and source files get longer; trivial lines are left
   uncommented so the important comments stand out.
 
+### D-017 — UML class diagrams allowed beyond MOD-08 (amends D-014 §1)
+
+- Date: 2026-12-05
+- Status: Approved (chosen by the user, 2026-12-05, after audit finding
+  P10-C-02)
+- Topic: Diagram notation
+- Decision: a Mermaid `classDiagram` (`uml-class`) may be used on any page
+  where it shows structure more clearly than a class outline or entity
+  sketch, such as the participants of a pattern or a case study's class
+  model. Each one keeps a text equivalent. Class outlines and entity
+  sketches stay the default for new diagrams, and MOD-08 is still where UML
+  notation is taught.
+- Reason: 30 such diagrams on 28 pages (pattern pages, case studies,
+  ADV-13, two walkthroughs) were already written and reviewed, and they
+  read clearly. Converting them would add work without helping readers.
+- Trade-offs: pages mix two notations, so a reader may meet UML before
+  MOD-08. The arrow-style rules in D-014 §1 still apply to entity
+  sketches.
+
+### D-018 — Hosting on Cloudflare Pages (amends D-008)
+
+- Date: 2026-12-05
+- Status: Approved (the user hosted the site on Cloudflare Pages, 2026-12-05)
+- Topic: Deployment target
+- Decision: Cloudflare Pages is the host. It builds from the GitHub
+  repository `sricharan-vanguru/master-low-level-design` with
+  `npm run build` and output `dist`, served from `/`. The GitHub Pages
+  workflow stays as a fallback that runs only by hand.
+- Reason: the user's choice.
+- Trade-offs: Cloudflare runs only the build, so the checks
+  (`npm run validate`, `npm run cpp:sanitize`) must be run locally before a
+  push.
+
 ## Proposed decisions
 
 None open. P-001 – P-006 were resolved by D-012.

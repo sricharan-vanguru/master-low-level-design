@@ -4,10 +4,16 @@ A static learning site that teaches how to move from an ambiguous problem
 statement to a justified, testable C++ design. Built with Astro + Starlight;
 C++ examples are compiled and tested with CMake/CTest.
 
-Project status: Phases 1–9 complete (lessons, case studies, practice and
-assessments). Phase 10 (audit and release) has not started.
+Project status: Phases 1–10 complete (lessons, case studies, practice and
+assessments, audit and release preparation). Hosted on Cloudflare Pages.
 
-See `docs/progress.md`.
+See `docs/progress.md` (status), `docs/quality-audit.md` (audit findings) and
+the release documents:
+
+- [docs/content-authoring.md](docs/content-authoring.md): adding and editing pages
+- [docs/cpp-validation.md](docs/cpp-validation.md): C++ examples, presets and labels
+- [docs/deployment.md](docs/deployment.md): GitHub Pages workflow and manual steps
+- [docs/maintenance.md](docs/maintenance.md): dependency updates, checks, review cycle
 
 ## Requirements
 
@@ -143,6 +149,9 @@ are marked in sources with `// [snippet:name]` … `// [/snippet:name]`.
 
 ## Deployment
 
-Not deployed yet. The output in `dist/` is plain static files. For hosting
-under a sub-path set `SITE_URL` and `SITE_BASE` at build time, for example
+Hosted on Cloudflare Pages (D-018), which rebuilds the site from
+`main` with `npm run build` and output `dist`. The settings are in
+[docs/deployment.md](docs/deployment.md) §0. A GitHub Pages workflow
+(`.github/workflows/deploy.yml`, run by hand) is kept as a fallback. For hosting under a sub-path
+set `SITE_URL` and `SITE_BASE` at build time, for example
 `SITE_BASE=/lld/ npm run build`.

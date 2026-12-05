@@ -1132,6 +1132,184 @@ export const glossary: GlossaryEntry[] = [
     definedIn: 'CPP-07',
     related: ['shared-ptr'],
   },
+  {
+    id: 'aggregate',
+    term: 'Aggregate',
+    aliases: ['aggregate root'],
+    definition:
+      "In domain-driven design, a cluster of entities and value objects that is changed only through one root object, which keeps the cluster's invariants true. Other code holds a reference or an ID to the root, never to the parts inside it.",
+    definedIn: 'ARC-09',
+    related: ['entity', 'value-object', 'invariant'],
+  },
+  {
+    id: 'borrow',
+    term: 'Borrow',
+    aliases: ['borrowed reference', 'borrowed pointer', 'non-owning reference'],
+    definition:
+      "Using an object through a reference or raw pointer without owning it. A borrow is safe only while the owner keeps the object alive, so this site's rule is: borrow, use, drop, then change.",
+    definedIn: 'ADV-01',
+    related: ['ownership', 'lifetime', 'dangling-reference'],
+  },
+  {
+    id: 'class-diagram',
+    term: 'Class diagram',
+    aliases: ['UML class diagram'],
+    definition:
+      'A UML diagram that shows types, their important members, and the relationships between them, such as inheritance, ownership, and use. It shows structure, not the order in which things happen.',
+    definedIn: 'MOD-08',
+    related: ['sequence-diagram'],
+  },
+  {
+    id: 'condition-variable',
+    term: 'Condition variable',
+    aliases: ['std::condition_variable', 'condition_variable'],
+    definition:
+      'A C++ synchronization object that lets a thread sleep until another thread changes some shared state and notifies it. It is always used with a mutex and a condition that the waiting thread checks again after it wakes.',
+    definedIn: 'ADV-05',
+    related: ['mutex', 'data-race'],
+  },
+  {
+    id: 'cpp-concept',
+    term: 'Concept (C++20)',
+    aliases: ['C++20 concept', 'requires clause', 'requires-expression'],
+    definition:
+      'A named, compile-time requirement on template arguments, such as a sink type that must have a write function. A constrained template rejects a type that does not satisfy its concept where the type is chosen, with a message that names the broken rule.',
+    definedIn: 'ADV-12',
+    related: ['policy-based-design', 'polymorphism'],
+  },
+  {
+    id: 'exception-safety-guarantees',
+    term: 'Exception safety guarantees',
+    aliases: ['strong guarantee', 'basic guarantee', 'no-throw guarantee', 'nothrow guarantee'],
+    definition:
+      'Promises about the state a function leaves behind when it throws. The basic guarantee keeps invariants and leaks nothing; the strong guarantee also leaves the state unchanged, as if the call never happened; the no-throw guarantee means the function does not throw at all.',
+    definedIn: 'ADV-02',
+    related: ['invariant', 'raii', 'noexcept'],
+  },
+  {
+    id: 'fuzzing',
+    term: 'Fuzzing',
+    aliases: ['fuzzer', 'fuzz testing', 'libFuzzer'],
+    definition:
+      'Testing by feeding a program large numbers of generated inputs, usually changed little by little from inputs that reached new code, and watching for crashes or sanitizer reports. A clean fuzzing run is evidence, not proof.',
+    definedIn: 'ADV-16',
+    related: ['sanitizer', 'trust-boundary'],
+  },
+  {
+    id: 'hexagonal-architecture',
+    term: 'Hexagonal architecture',
+    aliases: ['ports and adapters', 'port', 'adapter (architecture)'],
+    definition:
+      'An architecture in which the application core defines interfaces, called ports, for what it needs from the outside world, and adapters at the edge implement them for a database, a network, or a test. The core depends on no technology.',
+    definedIn: 'ARC-04',
+    related: ['dependency-inversion', 'application-architecture'],
+  },
+  {
+    id: 'lru',
+    term: 'LRU (least recently used)',
+    aliases: ['least recently used', 'LRU cache'],
+    definition:
+      'An eviction rule for a cache with a size limit: when the cache is full, it removes the entry that was used longest ago. It is cheap to run with a list and a hash map, but a single scan of many keys can push out every useful entry.',
+    definedIn: 'CS-05',
+    related: ['cache-invalidation', 'time-to-live'],
+  },
+  {
+    id: 'mutation-testing',
+    term: 'Mutation testing',
+    aliases: ['mutant', 'mutation check', 'equivalent mutant'],
+    definition:
+      'Checking tests by making small deliberate changes to the code, called mutants, one at a time, and seeing whether some test fails. A mutant no test notices shows a gap in the tests, unless it is an equivalent mutant that does not change what the program does.',
+    definedIn: 'TST-05',
+    related: ['test-double', 'characterization-test'],
+  },
+  {
+    id: 'mutex',
+    term: 'Mutex',
+    aliases: ['std::mutex', 'lock'],
+    definition:
+      'A synchronization object that only one thread at a time can hold, so the code that runs while holding it never overlaps with another thread doing the same. In C++ it is usually locked through an RAII guard such as std::lock_guard or std::scoped_lock, so it is released even when an exception is thrown.',
+    definedIn: 'ADV-05',
+    related: ['data-race', 'deadlock', 'condition-variable'],
+  },
+  {
+    id: 'noexcept',
+    term: 'noexcept',
+    aliases: ['noexcept specifier'],
+    definition:
+      'A C++ specifier that promises a function does not throw. If it throws anyway, the program ends. When a std::vector grows, it moves its elements only if their move constructor is noexcept (or the type cannot be copied) and copies them otherwise, so it matters for performance as well as for safety.',
+    definedIn: 'CPP-08',
+    related: ['move-semantics', 'exception-safety-guarantees'],
+  },
+  {
+    id: 'optional',
+    term: 'std::optional',
+    aliases: ['optional'],
+    definition:
+      'A C++17 type that holds either a value or nothing. It is the usual return type for a lookup that may find nothing, when that absence is normal and needs no reason.',
+    definedIn: 'CPP-14',
+    related: ['variant'],
+  },
+  {
+    id: 'repository',
+    term: 'Repository',
+    aliases: ['repository pattern'],
+    definition:
+      'An interface that lets domain code store and find aggregates as if they were in a collection, without knowing how they are stored. A test can use an in-memory version, and the real one talks to a database.',
+    definedIn: 'ARC-10',
+    related: ['aggregate', 'hexagonal-architecture'],
+  },
+  {
+    id: 'sanitizer',
+    term: 'Sanitizer',
+    aliases: [
+      'AddressSanitizer',
+      'UndefinedBehaviorSanitizer',
+      'ThreadSanitizer',
+      'ASan',
+      'UBSan',
+      'TSan',
+    ],
+    definition:
+      'A compiler option that adds run-time checks to a program and reports a class of bugs when a run hits them: AddressSanitizer for bad memory access and use after free, UndefinedBehaviorSanitizer for many kinds of undefined behaviour, ThreadSanitizer for data races. It finds a bug only on a path the run takes.',
+    definedIn: 'CPP-15',
+    related: ['undefined-behaviour', 'data-race', 'fuzzing'],
+  },
+  {
+    id: 'sequence-diagram',
+    term: 'Sequence diagram',
+    aliases: ['UML sequence diagram'],
+    definition:
+      'A UML diagram that shows objects as columns and the calls between them, in time order from top to bottom. It is useful for one scenario, including failures, not for the whole design.',
+    definedIn: 'MOD-09',
+    related: ['class-diagram', 'use-case'],
+  },
+  {
+    id: 'state-machine',
+    term: 'State machine',
+    aliases: ['finite state machine', 'state diagram'],
+    definition:
+      'A model in which an object is in exactly one of a fixed set of states, and named events move it from one state to another. Writing down the states and allowed moves makes illegal moves visible and testable.',
+    definedIn: 'MOD-10',
+    related: ['state-pattern', 'variant', 'invariant'],
+  },
+  {
+    id: 'strong-type',
+    term: 'Strong type',
+    aliases: ['strong typedef', 'named type'],
+    definition:
+      'A small wrapper type, such as a meter ID or an amount in cents, used instead of a bare int or string, so the compiler rejects values passed in the wrong place or mixed by mistake.',
+    definedIn: 'ADV-03',
+    related: ['value-object'],
+  },
+  {
+    id: 'variant',
+    term: 'std::variant',
+    aliases: ['variant'],
+    definition:
+      'A C++17 type that holds exactly one value from a fixed list of types at a time, and knows which one it holds. With std::visit, the compiler can check that every alternative is handled.',
+    definedIn: 'ADV-04',
+    related: ['optional', 'state-machine', 'double-dispatch'],
+  },
 ];
 
 export function glossaryEntry(id: string): GlossaryEntry | undefined {

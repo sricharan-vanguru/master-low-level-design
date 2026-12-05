@@ -1,9 +1,11 @@
 // Validates project frontmatter fields and cross-page rules for every page
 // under src/content/docs. Starlight's own fields are validated by Astro.
+// Also requires a CodeLabel before every hand-written C++ block.
 // Run: node scripts/check-content.ts   (Node >= 22.18 strips TS types)
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findUnlabelledCode } from './lib/code-labels.ts';
 import { listPages } from './lib/content-files.ts';
 import { parseCurriculum } from './lib/coverage.ts';
 import { parsePageFile } from './lib/frontmatter.ts';
@@ -16,7 +18,9 @@ const errors: string[] = [];
 const pages: PageRecord[] = [];
 for (const path of listPages(docsDir)) {
   const file = relative(root, path);
-  const result = parsePageFile(file, readFileSync(path, 'utf8'));
+  const text = readFileSync(path, 'utf8');
+  errors.push(...findUnlabelledCode(file, text));
+  const result = parsePageFile(file, text);
   if ('errors' in result) errors.push(...result.errors);
   else pages.push(result.page);
 }

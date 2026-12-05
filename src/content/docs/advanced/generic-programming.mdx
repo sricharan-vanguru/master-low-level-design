@@ -24,12 +24,13 @@ reviewStatus: reviewed
 cppStatus: validated
 provenance:
   sources: []
-  notes: Written from the C++20 rules for templates, concepts, and requires-expressions in our own words. Policy-based design is a common term; no text is reproduced. The logger, the requirements, and the exercise are invented for teaching. The example (examples/advanced/generic/policy-logger) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The compiler messages and their line counts were observed with GCC 11.4 and Clang 14 on this site's build machine, compiling a scratch file, and are paraphrased. The list of instantiated functions was read with nm from the gcc-debug build of the demo. The claim that ThreadSanitizer reports data races with SingleThreaded was checked by compiling the test with that policy. The exercise answer was compiled with GCC 11.4 and Clang 14 and run, including under AddressSanitizer and UndefinedBehaviorSanitizer. No compile times or binary sizes are claimed. During review, LogFormat stopped requiring a void return the logger ignores, the logger now calls write with exactly the string_view that LogSink checks and constrains log_with on calling an lvalue, and caveats were added on formatting outside the lock, on flush detection failing silently (now guarded by a static_assert), on explicit instantiation, and on what an empty log level leaves in a debug build.
+  notes: Written from the C++20 rules for templates, concepts, and requires-expressions in our own words. Policy-based design is a common term; no text is reproduced. The logger, the requirements, and the exercise are invented for teaching. The example (examples/advanced/generic/policy-logger) is original and is compiled, run, and tested with GCC 11.4 and Clang 14, with AddressSanitizer and UndefinedBehaviorSanitizer, and with ThreadSanitizer; the output shown is the example's recorded expected output, which the build compares with the program's real output. The compiler messages and their line counts were observed with GCC 11.4 and Clang 14 on this site's build machine, compiling the small program shown under Error messages against the example's headers (rerun on 2026-12-05; the version without constraints replaces each concept in the Logger template header with typename), and are paraphrased. The list of instantiated functions was read with nm from the gcc-debug build of the demo. The claim that ThreadSanitizer reports data races with SingleThreaded was checked by compiling the test with that policy. The exercise answer was compiled with GCC 11.4 and Clang 14 and run, including under AddressSanitizer and UndefinedBehaviorSanitizer. No compile times or binary sizes are claimed. During review, LogFormat stopped requiring a void return the logger ignores, the logger now calls write with exactly the string_view that LogSink checks and constrains log_with on calling an lvalue, and caveats were added on formatting outside the lock, on flush detection failing silently (now guarded by a static_assert), on explicit instantiation, and on what an empty log level leaves in a debug build.
 ---
 
 import Callout from '../../../components/Callout.astro';
 import ClassOutline from '../../../components/ClassOutline.astro';
 import CodeFromExample from '../../../components/CodeFromExample.astro';
+import CodeLabel from '../../../components/CodeLabel.astro';
 import ExampleOutput from '../../../components/ExampleOutput.astro';
 import Exercise from '../../../components/Exercise.astro';
 import GlossaryTerm from '../../../components/GlossaryTerm.astro';
@@ -321,9 +322,26 @@ to read, so a program names the ones it uses with an alias, once:
 ### Error messages
 
 A constraint moves an error to where the bad type is chosen, and names
-the rule it broke. Compiling `Logger<PlainFormat, PutSink>`, where
-`PutSink` has `put` instead of `write`, gave these results on this
-site's build machine, with GCC 11.4 and Clang 14:
+the rule it broke. This small program names `Logger<PlainFormat, PutSink>`,
+where `PutSink` has `put` instead of `write`, and logs one message:
+
+<CodeLabel kind="flawed" />
+
+```cpp
+#include "logger.hpp"
+using namespace logging;
+struct PutSink {
+    void put(std::string_view) {}
+};
+int main() {
+    Logger<PlainFormat, PutSink> logger{PutSink{}};
+    logger.log<Level::info>("hello");
+}
+```
+
+Compiled against the example's headers with `-std=c++20 -fsyntax-only`,
+on this site's build machine with GCC 11.4 and Clang 14 (rerun on
+2026-12-05), it gave these results:
 
 - **With the constraints**, both compilers reported that the
   constraints of `Logger` were not satisfied, at the line naming the
@@ -334,7 +352,12 @@ site's build machine, with GCC 11.4 and Clang 14:
 - **Without them** (each concept replaced by `typename`), both
   compilers reported that `PutSink` has no member named `write`, at the
   line **inside** `logger.hpp` that calls it, with the instantiation
-  chain as notes: 7 lines from GCC and 11 from Clang.
+  chain as notes: 6 lines from GCC and 8 from Clang.
+
+The line counts are for this program and these compiler versions only.
+A slightly different program changes them: without the `log` call, the
+constrained version gives 20 lines from GCC, because one follow-on error
+goes away. The reasons and the places they point to stay the same.
 
 So for a small template, a constraint does not always make the message
 shorter, and that is worth knowing. What it changes is **where** and
@@ -543,6 +566,8 @@ with suitable types, but it accepts anything, and a mistake shows up
 as an error inside `format`. This code is illustrative and was not
 compiled as shown; the answer was.
 
+<CodeLabel kind="flawed" />
+
 ```cpp
 // A format that wraps another format: it writes the time, a space, and
 // then whatever the inner format writes. Clock supplies the time as text;
@@ -573,6 +598,8 @@ struct Timestamped {
    concept, in both directions.
 
 <Fragment slot="answer">
+
+<CodeLabel kind="illustrative" />
 
 ```cpp
 // A clock policy gives the current time as text.

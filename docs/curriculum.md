@@ -19,6 +19,9 @@ the order of this document. Build order is defined by the batch IDs
 - **Status** line: content · review · C++. Initial values for every
   page: `not-started · not-reviewed · not-validated` (or `n/a` when the
   page has no C++). Abbreviated as `NS · NR · NV` / `NS · NR · n/a`.
+  These are the planning-time values and are not updated: the current
+  status of each page is in its frontmatter (`contentStatus`,
+  `reviewStatus`, `cppStatus`), checked by `npm run check`.
 - Exercises listed here are minimums; pages may add more.
 - Diagram notation (D-014): in the entries below, "class" or "class
   outline" means a class outline plus, where classes connect, an entity
@@ -861,7 +864,7 @@ template; listed examples are verified unless marked flawed.
 
 ### PAT-17 — Mediator
 
-- Route `/patterns/mediator/` · I · Prereqs: PAT-19 · Batch P5-B3
+- Route `/patterns/mediator/` · I · Prereqs: CPP-07 (PAT-19 is related, not a prerequisite: it comes later; P10-F2) · Batch P5-B3
 - Objectives: centralize interaction between colleagues; avoid god mediator.
 - Examples: `patterns/mediator/chat-room`.
 - Diagrams: component + sequence. Exercises: add a colleague.
@@ -1615,7 +1618,7 @@ implementation, tests, evolution (technical-plan §11, Phase 8).
 
 ### CS-14 — Case-study extension challenges
 
-- Route `/case-studies/extensions/` · A · Prereqs: CS-01 – CS-13, CS-15 – CS-18 · Batch P9-B7
+- Route `/case-studies/extensions/` · A · Prereqs: CS-01 – CS-13 (CS-15 – CS-18 are related: they come later; P10-F2) · Batch P9-B7
 - Objectives: one extension per study with hints and evaluation
   criteria (multiple valid designs).
 - Related: PRC-11 · Status: NS · NR · n/a
@@ -1677,8 +1680,9 @@ Master-prompt requirements → pages or features.
 | Multiplicity and lifecycle | MOD-05 |
 | Invariants and encapsulation | MOD-06 |
 | Use cases (modeling) | REQ-06 (use-case diagrams) |
-| Class, sequence, state diagrams | MOD-08, MOD-09, MOD-10 |
+| Class outlines and entity sketches (D-014); UML class diagrams (taught in MOD-08, allowed elsewhere by D-017); traces, sequence and state diagrams | MOD-08, MOD-09, MOD-10 |
 | Not every noun is a class | MOD-07 |
+| Step-by-step method for finding classes, data members, and member functions | MOD-11, MOD-12 |
 | Stakeholders, goals, scope, exclusions | REQ-03 |
 | Functional / non-functional | REQ-04 |
 | Clarification questions | REQ-02 |
@@ -1748,6 +1752,7 @@ Master-prompt requirements → pages or features.
 | Quizzes, exercises, walkthroughs | Exercise (P2-B2), Quiz/Walkthrough (P9), PRC-02 – PRC-10 |
 | No login | D-007 |
 | 13 core case studies | CS-01 – CS-13 |
+| Further case studies (added after the core 13) | CS-15 – CS-18 |
 | 18 case-study elements | content-standard §4 |
 | Stubbed payment/banking; not production finance | content-standard §4, CS-07, CS-08 |
 | Concept quizzes with explained options | PRC-02 – PRC-04 |
@@ -1763,8 +1768,8 @@ Master-prompt requirements → pages or features.
 
 ## Size and trimming options
 
-The curriculum has 155 curriculum pages, above the rough 110–130
-planning estimate. If a smaller site is preferred, the lowest-cost merges
+The curriculum has 161 curriculum pages (plus 4 supporting pages; 164
+pages in the sidebar), above the rough 110–130 planning estimate. If a smaller site is preferred, the lowest-cost merges
 are:
 1. Merge PAT-24 – PAT-28 into two comparison pages (−3).
 2. Merge PRC-02 – PRC-04 into one quiz hub with section filters (−2).
