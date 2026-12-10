@@ -9,7 +9,7 @@ const base = process.env.SITE_BASE ?? '/';
 
 // SITE_URL / SITE_BASE allow hosting under a sub-path (e.g. GitHub Pages).
 export default defineConfig({
-  site: process.env.SITE_URL,
+  site: process.env.SITE_URL ?? 'https://lld.engineeringdeepdive.com',
   base,
   // Root-relative Markdown links in pages get the base added at build time.
   markdown: { processor: satteri({ mdastPlugins: [baseLinksPlugin(base)] }) },
