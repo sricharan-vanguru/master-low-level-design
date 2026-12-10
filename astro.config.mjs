@@ -32,6 +32,7 @@ export default defineConfig({
       routeMiddleware: './src/route-data.ts',
       components: {
         Header: './src/components/Header.astro',
+        SiteTitle: './src/components/SiteTitle.astro',
         PageTitle: './src/components/PageTitle.astro',
         Search: './src/components/Search.astro',
       },
