@@ -23,7 +23,7 @@ export default defineConfig({
       title: 'C++ Low-Level Design',
       description:
         'Learn to move from an ambiguous problem statement to a justified, testable C++ design.',
-      customCss: ['./src/styles/tokens.css', './src/styles/reader.css', './src/styles/layout.css'],
+      customCss: ['./src/styles/fonts.css', './src/styles/tokens.css', './src/styles/reader.css', './src/styles/layout.css', './src/styles/edd-switch.css', './src/styles/edd-starlight.css'],
       // Applies the reader's saved sidebar widths before the first paint.
       head: [{ tag: 'script', content: LAYOUT_INIT_SCRIPT }],
       // The sidebar and previous/next links are generated from page
