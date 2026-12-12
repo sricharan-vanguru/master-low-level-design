@@ -23,7 +23,7 @@ export default defineConfig({
       title: 'C++ Low-Level Design',
       description:
         'Learn to move from an ambiguous problem statement to a justified, testable C++ design.',
-      customCss: ['./src/styles/fonts.css', './src/styles/tokens.css', './src/styles/reader.css', './src/styles/layout.css', './src/styles/edd-switch.css', './src/styles/edd-starlight.css'],
+      customCss: ['./src/styles/fonts.css', './src/styles/edd-theme.css', './src/styles/edd-starlight-theme.css', './src/styles/edd-header.css', './src/styles/edd-starlight-header.css', './src/styles/tokens.css', './src/styles/reader.css', './src/styles/layout.css', './src/styles/edd-switch.css', './src/styles/edd-starlight.css'],
       // Applies the reader's saved sidebar widths before the first paint.
       head: [{ tag: 'script', content: LAYOUT_INIT_SCRIPT }],
       // The sidebar and previous/next links are generated from page
@@ -35,7 +35,12 @@ export default defineConfig({
         SiteTitle: './src/components/SiteTitle.astro',
         PageTitle: './src/components/PageTitle.astro',
         Search: './src/components/Search.astro',
+        // Shared Engineering Deep Dive theme script and theme button (hub/switcher/).
+        ThemeProvider: './src/components/EddThemeProvider.astro',
+        ThemeSelect: './src/components/EddThemeSelect.astro',
       },
+      // Same Shiki themes as System Design; background, border and radius come from edd-starlight-theme.css.
+      expressiveCode: { themes: ['github-dark', 'github-light'] },
       pagefind: {
         // Keep C++ tokens such as `C++`, `unique_ptr`, and `operator==` searchable.
         index: { includeCharacters: '+_=:<>' },
