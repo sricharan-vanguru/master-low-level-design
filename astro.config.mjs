@@ -25,7 +25,11 @@ export default defineConfig({
         'Learn to move from an ambiguous problem statement to a justified, testable C++ design.',
       customCss: ['./src/styles/fonts.css', './src/styles/edd-theme.css', './src/styles/edd-starlight-theme.css', './src/styles/edd-header.css', './src/styles/edd-starlight-header.css', './src/styles/tokens.css', './src/styles/reader.css', './src/styles/layout.css', './src/styles/edd-switch.css', './src/styles/edd-starlight.css'],
       // Applies the reader's saved sidebar widths before the first paint.
-      head: [{ tag: 'script', content: LAYOUT_INIT_SCRIPT }],
+      head: [
+        { tag: 'script', content: LAYOUT_INIT_SCRIPT },
+        // edd-account.js: optional sign-in and synced progress (hub/switcher/); keeps lld:reader-state:v1 in step with the account.
+        { tag: 'script', attrs: { src: `${base.replace(/\/?$/, '/')}edd-account.js`, 'data-site': 'lld', defer: true } },
+      ],
       // The sidebar and previous/next links are generated from page
       // frontmatter by this middleware; no hand-maintained navigation list.
       sidebar: [],
