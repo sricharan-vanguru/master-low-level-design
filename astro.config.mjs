@@ -38,6 +38,8 @@ export default defineConfig({
         // Shared Engineering Deep Dive theme script and theme button (hub/switcher/).
         ThemeProvider: './src/components/EddThemeProvider.astro',
         ThemeSelect: './src/components/EddThemeSelect.astro',
+        // Article rating under each page (hub/switcher/starlight/Footer.astro).
+        Footer: './src/components/EddFooter.astro',
       },
       // Same Shiki themes as System Design; background, border and radius come from edd-starlight-theme.css.
       expressiveCode: { themes: ['github-dark', 'github-light'] },
