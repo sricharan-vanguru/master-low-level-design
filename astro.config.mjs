@@ -29,6 +29,8 @@ export default defineConfig({
         { tag: 'script', content: LAYOUT_INIT_SCRIPT },
         // edd-account.js: optional sign-in and synced progress (hub/switcher/); keeps lld:reader-state:v1 in step with the account.
         { tag: 'script', attrs: { src: `${base.replace(/\/?$/, '/')}edd-account.js`, 'data-site': 'lld', defer: true } },
+        // Ask AI chat widget (served by api.engineeringdeepdive.com; on preview copies it talks to the preview backend).
+        { tag: 'script', attrs: { src: 'https://api.engineeringdeepdive.com/widget.js', defer: true } },
       ],
       // The sidebar and previous/next links are generated from page
       // frontmatter by this middleware; no hand-maintained navigation list.
