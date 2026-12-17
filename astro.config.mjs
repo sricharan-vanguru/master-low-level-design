@@ -26,6 +26,12 @@ export default defineConfig({
       customCss: ['./src/styles/fonts.css', './src/styles/edd-theme.css', './src/styles/edd-starlight-theme.css', './src/styles/edd-header.css', './src/styles/edd-starlight-header.css', './src/styles/tokens.css', './src/styles/reader.css', './src/styles/layout.css', './src/styles/edd-switch.css', './src/styles/edd-starlight.css'],
       // Applies the reader's saved sidebar widths before the first paint.
       head: [
+        { tag: 'meta', attrs: { property: 'og:image', content: 'https://lld.engineeringdeepdive.com/og.png?v=2' } },
+        { tag: 'meta', attrs: { property: 'og:image:width', content: '1200' } },
+        { tag: 'meta', attrs: { property: 'og:image:height', content: '630' } },
+        { tag: 'meta', attrs: { property: 'og:image:alt', content: 'C++ Low-Level Design · Engineering Deep Dive' } },
+        { tag: 'meta', attrs: { name: 'twitter:image', content: 'https://lld.engineeringdeepdive.com/og.png?v=2' } },
+        { tag: 'meta', attrs: { name: 'theme-color', content: '#1f1e1d' } },
         { tag: 'script', content: LAYOUT_INIT_SCRIPT },
         // edd-account.js: optional sign-in and synced progress (hub/switcher/); keeps lld:reader-state:v1 in step with the account.
         { tag: 'script', attrs: { src: `${base.replace(/\/?$/, '/')}edd-account.js`, 'data-site': 'lld', defer: true } },
