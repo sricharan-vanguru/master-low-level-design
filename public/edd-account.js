@@ -26,6 +26,9 @@
 	const API = (script && script.dataset.api) || (LOCAL ? 'http://localhost:8787' : 'https://api.engineeringdeepdive.com');
 	const HUB = (script && script.dataset.hub) ||
 		(LOCAL ? 'http://localhost:4404' : PREVIEW ? 'https://edd-hub-preview.vangurusricharan22.workers.dev' : 'https://engineeringdeepdive.com');
+	// Anonymous visitor analytics (the API serves /t.js; it skips previews, Do Not Track and bots). Loaded here so every site
+	// that has this script is counted, even without the Ask AI widget.
+	if (!window.__eddT && !PREVIEW) { const t = document.createElement('script'); t.src = API + '/t.js'; t.defer = true; document.head.appendChild(t); }
 	const USER_KEY = 'edd-user'; // {id, name, image}: shows the avatar before the session check returns
 	const SYNCED_KEY = 'edd-sync-user'; // id of the account this browser's progress was last merged into
 
